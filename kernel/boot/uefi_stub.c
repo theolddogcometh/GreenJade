@@ -2332,10 +2332,10 @@ efi_main(efi_handle_t hImage, struct efi_system_table *pST)
     flush_boot_log(pBS, hImage);
 
     /*
-     * Soft media (D4): optional ESP r8169.ko -> boot_info before EBS.
-     * Soft!=product; never gates boot. greppable: GJ-EFI: soft media
+     * Do not LoadFile r8169.ko (G-AC-1 leftover). load_soft_media_r8169
+     * remains in this file unused. Dual DoD B OPEN.
      */
-    load_soft_media_r8169(pBS, hImage, pST);
+    (void)load_soft_media_r8169;
     flush_boot_log(pBS, hImage);
 
     /* Optional GOP fill for early desktop FB (kernel may ignore). Soft markers. */

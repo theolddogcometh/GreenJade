@@ -11,8 +11,11 @@
  *   Prefer product UDX path honesty over freestanding soft residual.
  *   Freestanding rtl SKIP — not freestanding wire ownership as product AC.
  *   T0 product net = virtio-net until UDX owns wire. No .ko product AC.
- * Hard path: CLAIM → DGRAM echo → TCP single/multi-seg → virtio queue/ring →
- *            RELEASE → live path PASS (dgram RECV green).
+ * Hard path (T0): CLAIM → DGRAM echo → TCP single/multi-seg → virtio
+ *            queue/ring → live path PASS (dgram RECV n>0) → keep CLAIM; park.
+ * HW: empty DGRAM / non-fatal recv fail is not product FAIL. Keep CLAIM;
+ *     POLL+yield so rtl8168_udx ETH_INJECT can demux ARP/ICMP/TCP.
+ *     Do not gj_exit (tears the stack). Fatal init may EXIT 485 (no hlt).
  * Soft path (deepened; never aborts live path):
  *   same-token CLAIM reclaim, POLL + eth STATS, QUEUE_INFO owned,
  *   dgram echo integrity, TCP_STATS soft report, VIRTIO_RX drain,
@@ -88,6 +91,11 @@
  *   make netstackd-gj → build/user/netstackd.elf
  */
 #include <gj/syscalls.h>
+
+_Static_assert(GJ_SYS_EXIT == 485,
+               "netstackd_gj: GJ_SYS_EXIT must be current syscalls.h 485");
+_Static_assert(GJ_SYS_YIELD == 484,
+               "netstackd_gj: GJ_SYS_YIELD must be current syscalls.h 484");
 /* GJ_NET_OP_CLAIM/RELEASE/SOCKET/BIND/SEND/RECV/CONNECT/CLOSE/LISTEN/ACCEPT/TCP_STATS from gj/syscalls.h */
 #define GJ_NET_OP_VIRTIO_TX  12
 #define GJ_NET_OP_VIRTIO_RX  13
@@ -1758,6 +1766,20 @@ soft_door_path(struct soft_ctx *pSoft, unsigned token,
     return pSoft->cOk;
 }
 
+/*
+ * Fatal init only. GJ_SYS_EXIT 485. Do not call libgj gj_exit: its
+ * fallback hlt is #GP in ring-3 if EXIT returns. Dual DoD B OPEN.
+ */
+static void netstackd_exit(int nCode) __attribute__((noreturn));
+static void
+netstackd_exit(int nCode)
+{
+    (void)gj_syscall1(GJ_SYS_EXIT, (long)nCode);
+    for (;;) {
+        gj_yield();
+    }
+}
+
 void
 _start(void)
 {
@@ -1789,23 +1811,38 @@ _start(void)
     msg("netstackd-gj: start\n");
     if (gj_net(GJ_NET_OP_CLAIM, (long)token, 0, 0) != 0) {
         msg("netstackd-gj: CLAIM fail\n");
-        gj_exit(1);
+        netstackd_exit(1);
     }
     /* UDP-shaped lo path (DGRAM) */
+    n = 0;
     srv = gj_net(GJ_NET_OP_SOCKET, GJ_AF_INET, GJ_SOCK_DGRAM, 0);
     cli = gj_net(GJ_NET_OP_SOCKET, GJ_AF_INET, GJ_SOCK_DGRAM, 0);
     if (srv < 0 || cli < 0) {
+        /*
+         * Socket fail is not product FAIL. Keep CLAIM so ETH_INJECT
+         * still has a demux. Do not gj_exit / RELEASE.
+         */
         msg("netstackd-gj: socket fail\n");
-        (void)gj_net(GJ_NET_OP_RELEASE, (long)token, 0, 0);
-        gj_exit(1);
+        if (srv >= 0) {
+            (void)gj_net(GJ_NET_OP_CLOSE, srv, 0, 0);
+        }
+        if (cli >= 0) {
+            (void)gj_net(GJ_NET_OP_CLOSE, cli, 0, 0);
+        }
+    } else {
+        (void)gj_net(GJ_NET_OP_BIND, srv, 17, 0);
+        (void)gj_net(GJ_NET_OP_LISTEN, srv, 1, 0);
+        (void)gj_net(GJ_NET_OP_CONNECT, cli, 17, 0);
+        n = gj_net(GJ_NET_OP_SEND, cli, (long)(uintptr_t)msgb,
+                   (long)sizeof(msgb));
+        n = gj_net(GJ_NET_OP_RECV, srv, (long)(uintptr_t)rbuf,
+                   (long)sizeof(rbuf));
+        (void)gj_net(GJ_NET_OP_CLOSE, srv, 0, 0);
+        (void)gj_net(GJ_NET_OP_CLOSE, cli, 0, 0);
+        if (n <= 0) {
+            n = 0;
+        }
     }
-    (void)gj_net(GJ_NET_OP_BIND, srv, 17, 0);
-    (void)gj_net(GJ_NET_OP_LISTEN, srv, 1, 0);
-    (void)gj_net(GJ_NET_OP_CONNECT, cli, 17, 0);
-    n = gj_net(GJ_NET_OP_SEND, cli, (long)(uintptr_t)msgb, (long)sizeof(msgb));
-    n = gj_net(GJ_NET_OP_RECV, srv, (long)(uintptr_t)rbuf, (long)sizeof(rbuf));
-    (void)gj_net(GJ_NET_OP_CLOSE, srv, 0, 0);
-    (void)gj_net(GJ_NET_OP_CLOSE, cli, 0, 0);
 
     /* TCP/IPv4 + multi-segment messaging (product stack for sshd / Top50) */
     (void)tcp_multi_seg_smoke(&fTcpStats);
@@ -1908,32 +1945,21 @@ _start(void)
      */
     (void)soft_door_path(&soft, token, msgb, n, rbuf, fTcpStats);
 
-    (void)gj_net(GJ_NET_OP_RELEASE, (long)token, 0, 0);
+    /*
+     * T0 virtio: DGRAM RECV n>0 → live path PASS (prefix-stable).
+     * Keep CLAIM. Do not RELEASE / gj_exit — laptop ETH_INJECT needs demux.
+     */
+    if (n > 0) {
+        soft_inventory_log(&soft);
+        msg("netstackd-gj: live path PASS\n");
+    }
 
     /*
-     * Soft free RELEASE: door already free → soft no-op (0).
-     * Never hard-fails live path (mirrors vfsd RELEASE free soft).
-     * Dual markers: legacy RELEASE free soft + greppable soft free-release.
-     * Wave 111: also stamp uFreeBits and re-emit soft inventory (free_rel).
+     * keep_live: empty DGRAM / non-fatal recv fail / after PASS. Keep CLAIM.
+     * POLL advances eth/tcp after ETH_INJECT; yield so the UDX thr runs.
      */
-    if (gj_net(GJ_NET_OP_RELEASE, (long)token, 0, 0) == 0) {
-        soft.fFreeRel = 1;
-        soft.uFreeBits |= GJ_SOFT_FREE_RELEASE;
-        msg("netstackd-gj: RELEASE free soft PASS\n");
-        msg("netstackd-gj: soft free-release PASS\n");
-    } else {
-        soft.fFreeRel = 0;
-        msg("netstackd-gj: RELEASE free soft-skip\n");
-        msg("netstackd-gj: soft free-release soft-skip\n");
+    for (;;) {
+        (void)gj_net(GJ_NET_OP_POLL, 0, 0, 0);
+        gj_yield();
     }
-    /* Final Wave 126 soft inventory rollup (includes free_rel / free bits). */
-    soft_inventory_log(&soft);
-
-    /* Hard live path: DGRAM RECV green (prefix-stable; smoke-all greps). */
-    if (n > 0) {
-        msg("netstackd-gj: live path PASS\n");
-        gj_exit(0);
-    }
-    msg("netstackd-gj: recv fail\n");
-    gj_exit(1);
 }

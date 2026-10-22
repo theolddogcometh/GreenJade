@@ -293,12 +293,14 @@ payload_from_block(struct kheap_block *pBlk)
 
 /**
  * Grow freelist by one PMM page (HHDM VA when ready; identity for low PA).
+ * PA >= 4 GiB is not identity VA; fail closed until HHDM (do not #PF).
  * Single-page blocks only - PMM has no contiguous multi-frame guarantee.
  */
 static gj_status_t
 grow(void)
 {
     gj_paddr_t pa;
+    gj_vaddr_t vaBlk;
     struct kheap_block *pBlk;
     size_t cbHdr = sizeof(struct kheap_block);
 
@@ -306,7 +308,15 @@ grow(void)
     if (pa == 0) {
         return GJ_ERR_NOMEM;
     }
-    pBlk = (struct kheap_block *)(void *)hhdm_to_virt(pa);
+    if (hhdm_ready()) {
+        vaBlk = hhdm_to_virt(pa);
+    } else if (pa < (gj_paddr_t)(1ull << 32)) {
+        vaBlk = (gj_vaddr_t)pa;
+    } else {
+        pmm_free(pa);
+        return GJ_ERR_NOMEM;
+    }
+    pBlk = (struct kheap_block *)(void *)vaBlk;
     pBlk->cbSize = (size_t)GJ_PAGE_SIZE - cbHdr;
     pBlk->u32Magic = GJ_KHEAP_MAGIC_FREE;
     pBlk->u16SoftAlign = 0;
@@ -687,7 +697,7 @@ kheap_dump_stats(void)
      * Honesty first: freestanding soft inventory is NOT product /
      * 1TiB product. greppable: kheap: soft honesty | Soft!=product
      */
-    kprintf("kheap: soft honesty not-product not-1TiB-product "
+    kprintf_inv("kheap: soft honesty not-product not-1TiB-product "
             "product_tib=0 freelist=soft_only diagnostics=1 "
             "multi_page=OPEN coalesce=OPEN soft_ne_product=1 "
             "c2_residual=1 dual_dod=OPEN product_claim=0 "
@@ -698,7 +708,7 @@ kheap_dump_stats(void)
     cAreas++;
 
     /* Grep: kheap: soft (baseline) */
-    kprintf("kheap: soft allocs=%lu frees=%lu bytes=%lu "
+    kprintf_inv("kheap: soft allocs=%lu frees=%lu bytes=%lu "
             "align=%lu unsplit=%lu peak=%lu "
             "charged=%lu released=%lu "
             "waste_allocs=%lu waste_frees=%lu "
@@ -718,7 +728,7 @@ kheap_dump_stats(void)
     cAreas++;
 
     /* Grep: kheap: soft inventory | Soft!=product */
-    kprintf("kheap: soft inventory page_payload=%lu split_min=%lu "
+    kprintf_inv("kheap: soft inventory page_payload=%lu split_min=%lu "
             "align=16 policy=best_fit grow=pmm_page magic=live+free "
             "logs=%lu init=%d wave=%u "
             "(soft; Soft!=product; not 1TiB product)\n",
@@ -730,7 +740,7 @@ kheap_dump_stats(void)
     cAreas++;
 
     /* Grep: kheap: soft live */
-    kprintf("kheap: soft live frag=%lu align=%lu unsplit=%lu peak=%lu "
+    kprintf_inv("kheap: soft live frag=%lu align=%lu unsplit=%lu peak=%lu "
             "used=%lu used_peak=%lu free=%lu free_blocks=%lu "
             "free_blocks_peak=%lu util_pct=%u soft_pct=%u\n",
             (unsigned long)cbSoftLive,
@@ -747,7 +757,7 @@ kheap_dump_stats(void)
     cAreas++;
 
     /* Grep: kheap: soft lifetime */
-    kprintf("kheap: soft lifetime charged=%lu released=%lu net=%lu "
+    kprintf_inv("kheap: soft lifetime charged=%lu released=%lu net=%lu "
             "peak_align=%lu peak_unsplit=%lu "
             "max_align_one=%lu max_unsplit_one=%lu\n",
             (unsigned long)g_cbSoftCharged,
@@ -760,7 +770,7 @@ kheap_dump_stats(void)
     cAreas++;
 
     /* Grep: kheap: soft waste */
-    kprintf("kheap: soft waste allocs=%lu frees=%lu align_hit=%lu "
+    kprintf_inv("kheap: soft waste allocs=%lu frees=%lu align_hit=%lu "
             "unsplit_hit=%lu take_whole=%lu split=%lu\n",
             (unsigned long)g_cSoftWasteAlloc,
             (unsigned long)g_cSoftWasteFree,
@@ -771,7 +781,7 @@ kheap_dump_stats(void)
     cAreas++;
 
     /* Grep: kheap: soft fail */
-    kprintf("kheap: soft fail total=%lu zero=%lu uninit=%lu oversize=%lu "
+    kprintf_inv("kheap: soft fail total=%lu zero=%lu uninit=%lu oversize=%lu "
             "oom=%lu double_free=%lu free_uninit=%lu null_free=%lu\n",
             (unsigned long)g_cFail,
             (unsigned long)g_cSoftFailZero,
@@ -784,7 +794,7 @@ kheap_dump_stats(void)
     cAreas++;
 
     /* Grep: kheap: soft ops */
-    kprintf("kheap: soft ops allocs=%lu frees=%lu grow=%lu split=%lu "
+    kprintf_inv("kheap: soft ops allocs=%lu frees=%lu grow=%lu split=%lu "
             "best_fit=%lu take_whole=%lu\n",
             (unsigned long)g_cAlloc,
             (unsigned long)g_cFree,
@@ -798,7 +808,7 @@ kheap_dump_stats(void)
      * Wave 15: design geometry (constants only; not product capacity).
      * greppable: kheap: soft design
      */
-    kprintf("kheap: soft design page=%u hdr=%u page_payload=%lu "
+    kprintf_inv("kheap: soft design page=%u hdr=%u page_payload=%lu "
             "split_min=%lu align=16 policy=best_fit single_page=1 "
             "multi_page=OPEN coalesce=OPEN max_one_alloc=%lu "
             "wave=%u (soft geometry; not product)\n",
@@ -814,7 +824,7 @@ kheap_dump_stats(void)
      * Freelist walk snap + integrity match (read-only).
      * greppable: kheap: soft freelist
      */
-    kprintf("kheap: soft freelist blocks=%lu walk=%u sum_walk=%lu "
+    kprintf_inv("kheap: soft freelist blocks=%lu walk=%u sum_walk=%lu "
             "accounted=%lu min=%lu max=%lu bad_magic=%u head=%u "
             "peak_blocks=%lu match_sum=%u match_walk=%u integ=%u "
             "(soft walk; Soft!=product; not product)\n",
@@ -836,7 +846,7 @@ kheap_dump_stats(void)
      * Wave 15: grow surface (one PMM page per grow).
      * greppable: kheap: soft grow
      */
-    kprintf("kheap: soft grow count=%lu oom=%lu page_payload=%lu "
+    kprintf_inv("kheap: soft grow count=%lu oom=%lu page_payload=%lu "
             "page_size=%u hhdm_aware=1 multi_page=OPEN "
             "wave=%u (soft; not product)\n",
             (unsigned long)g_cGrow,
@@ -850,7 +860,7 @@ kheap_dump_stats(void)
      * Wave 15: scrub/zero policy lamps (always-on soft contract).
      * greppable: kheap: soft scrub
      */
-    kprintf("kheap: soft scrub zero_on_alloc=1 scrub_on_free=1 "
+    kprintf_inv("kheap: soft scrub zero_on_alloc=1 scrub_on_free=1 "
             "magic_live=0x%x magic_free=0x%x double_free_guard=1 "
             "coalesce=OPEN wave=%u "
             "(soft policy; not product)\n",
@@ -863,7 +873,7 @@ kheap_dump_stats(void)
      * Wave 15: readiness lamps (soft only).
      * greppable: kheap: soft lamps
      */
-    kprintf("kheap: soft lamps init=%d ready=%u head=%u free_bytes=%lu "
+    kprintf_inv("kheap: soft lamps init=%d ready=%u head=%u free_bytes=%lu "
             "used_bytes=%lu grow=%lu fail=%lu double_free=%lu "
             "util_pct=%u soft_pct=%u wave=%u "
             "(soft lamps; not product; not 1TiB product)\n",
@@ -884,7 +894,7 @@ kheap_dump_stats(void)
      * Soft path honesty: surface catalog + explicit non-claims.
      * greppable: kheap: soft path
      */
-    kprintf("kheap: soft path claim=freelist+pmm_grow scrub=free "
+    kprintf_inv("kheap: soft path claim=freelist+pmm_grow scrub=free "
             "zero=alloc policy=best_fit align=16 single_page=1 "
             "multi_page=OPEN coalesce=OPEN design=1 freelist_walk=1 "
             "grow=1 scrub=1 lamps=1 product_tib=0 soft_ne_product=1 "
@@ -892,7 +902,7 @@ kheap_dump_stats(void)
     cAreas++;
 
     /* Grep: kheap: soft stats - rollup tallies for agent greps. */
-    kprintf("kheap: soft stats used=%lu free=%lu free_blocks=%lu "
+    kprintf_inv("kheap: soft stats used=%lu free=%lu free_blocks=%lu "
             "soft_frag=%lu soft_peak=%lu charged=%lu released=%lu net=%lu "
             "allocs=%lu frees=%lu grow=%lu split=%lu fail=%lu "
             "waste_allocs=%lu free_min=%lu free_max=%lu "
@@ -923,7 +933,7 @@ kheap_dump_stats(void)
      * Wave 19: return-surface catalog (surf bitmask; soft != product).
      * Grep: kheap: soft surfaces
      */
-    kprintf("kheap: soft surfaces surf=0x%x catalog=%u areas_live=%u "
+    kprintf_inv("kheap: soft surfaces surf=0x%x catalog=%u areas_live=%u "
             "honesty=1 live=1 waste=1 fail=1 freelist=1 grow=1 scrub=1 "
             "magic=1 return=1 header=1 residual=1 wave=%u "
             "(soft surfaces; Soft!=product; storm=0)\n",
@@ -936,7 +946,7 @@ kheap_dump_stats(void)
      * Wave 19: LIVE/FREE magic catalog (observe-only).
      * Grep: kheap: soft magic
      */
-    kprintf("kheap: soft magic live=0x%x free=0x%x double_free_guard=1 "
+    kprintf_inv("kheap: soft magic live=0x%x free=0x%x double_free_guard=1 "
             "bad_walk=%u wave=%u "
             "(soft magic; not product)\n",
             (unsigned)GJ_KHEAP_MAGIC_LIVE,
@@ -950,7 +960,7 @@ kheap_dump_stats(void)
      * Compact one-liner only - no ret*angle stamp storms.
      * Grep: kheap: soft return
      */
-    kprintf("kheap: soft return alloc_ok=%lu free_ok=%lu fail=%lu "
+    kprintf_inv("kheap: soft return alloc_ok=%lu free_ok=%lu fail=%lu "
             "double_free=%lu null_free=%lu oversize=%lu oom=%lu "
             "zero=%lu uninit=%lu split=%lu take_whole=%lu "
             "surf=0x%x wave=%u "
@@ -974,7 +984,7 @@ kheap_dump_stats(void)
      * Block header geometry (constants; not product capacity).
      * Grep: kheap: soft header
      */
-    kprintf("kheap: soft header sizeof=%u align_field=u16 unsplit_field=u16 "
+    kprintf_inv("kheap: soft header sizeof=%u align_field=u16 unsplit_field=u16 "
             "magic_field=u32 next_ptr=1 page_payload=%lu split_min=%lu "
             "wave=%u (soft header geometry; Soft!=product)\n",
             u32Hdr,
@@ -992,7 +1002,7 @@ kheap_dump_stats(void)
      * Integrity: freelist walk vs counters (observe-only).
      * greppable: kheap: soft residual lean | Soft!=product | G-AC-1 | C2
      */
-    kprintf("kheap: soft residual lean "
+    kprintf_inv("kheap: soft residual lean "
             "freelist=1 pmm_grow=1 single_page=1 best_fit=1 "
             "align=16 scrub_free=1 zero_alloc=1 magic=live+free "
             "multi_page=OPEN coalesce=OPEN "
@@ -1029,7 +1039,7 @@ kheap_dump_stats(void)
      * Observe-only; Soft!=product; Dual DoD A/B remain OPEN; storm=0.
      * greppable: kheap: soft residual deepen | C2 residual | Soft!=product
      */
-    kprintf("kheap: soft residual deepen "
+    kprintf_inv("kheap: soft residual deepen "
             "c2=1 freelist=1 pmm_grow=1 single_page=1 best_fit=1 "
             "align=16 scrub_free=1 zero_alloc=1 magic=live+free "
             "multi_page=OPEN coalesce=OPEN "
@@ -1070,7 +1080,7 @@ kheap_dump_stats(void)
      * greppable: kheap: soft residual lean PASS
      */
     if (g_fInit != 0 && fMatchInteg != 0u) {
-        kprintf("kheap: soft residual lean PASS "
+        kprintf_inv("kheap: soft residual lean PASS "
                 "integ=1 match_sum=%u match_walk=%u bad_magic=0 "
                 "c2_residual=1 dual_dod=OPEN "
                 "multi_page=OPEN coalesce=OPEN "
@@ -1096,7 +1106,7 @@ kheap_dump_stats(void)
      * Grep: kheap: soft deepen (areas = prior soft lines; not image stamp).
      * Lean residual - no version stamp, no stamp storms.
      */
-    kprintf("kheap: soft deepen wave=%u areas=%u catalog=%u logs=%lu "
+    kprintf_inv("kheap: soft deepen wave=%u areas=%u catalog=%u logs=%lu "
             "init=%d used=%lu free=%lu soft_frag=%lu free_min=%lu "
             "free_max=%lu match_sum=%u match_walk=%u integ=%u "
             "surf=0x%x product_tib=0 residual_lean=1 c2_residual=1 "
@@ -1125,21 +1135,21 @@ kheap_dump_stats(void)
      */
     if (fPass) {
         /* Grep: kheap: soft PASS | kheap: soft inventory PASS */
-        kprintf("kheap: soft PASS grow=%lu free=%lu allocs=%lu wave=%u "
+        kprintf_inv("kheap: soft PASS grow=%lu free=%lu allocs=%lu wave=%u "
                 "(soft inventory; Soft!=product; not 1TiB product; "
                 "dual MIT OR Apache-2.0)\n",
                 (unsigned long)g_cGrow,
                 (unsigned long)g_cbFree,
                 (unsigned long)g_cAlloc,
                 (unsigned)KHEAP_SOFT_WAVE);
-        kprintf("kheap: soft inventory PASS logs=%lu soft_frag=%lu wave=%u "
+        kprintf_inv("kheap: soft inventory PASS logs=%lu soft_frag=%lu wave=%u "
                 "(soft; Soft!=product; not 1TiB product)\n",
                 (unsigned long)g_cSoftLogN,
                 (unsigned long)cbSoftLive,
                 (unsigned)KHEAP_SOFT_WAVE);
     } else {
         /* Grep: kheap: soft NONE */
-        kprintf("kheap: soft NONE init=%d grow=%lu free=%lu allocs=%lu "
+        kprintf_inv("kheap: soft NONE init=%d grow=%lu free=%lu allocs=%lu "
                 "wave=%u "
                 "(soft inventory; Soft!=product; not 1TiB product)\n",
                 g_fInit,

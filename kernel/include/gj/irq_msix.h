@@ -18,10 +18,10 @@
  *
  * Driver-host wait path (soft != product IRQ cap mint; same shape as product):
  *   1) Soft-bind (optional): irq_msix_soft_user_bind / DDI_OP_IRQ_BIND
- *      records handle -> badge mask in a multi-slot soft table (note only;
- *      no hard IRQ in userspace; no CNode IRQ Notification mint).
- *      Multi-host safe residual: each DDI handle is one soft note slot;
- *      concurrent UDX hosts bind distinct handles (up to
+ *      records handle -> distinct badge bit in a multi-slot soft table
+ *      (KD-8; note only; no hard IRQ in userspace; no CNode IRQ mint).
+ *      A second live handle never silently shares bit 0. Multi-host:
+ *      each DDI handle is one soft note slot (up to
  *      IRQ_MSIX_SOFT_USER_SLOTS). unbind(handle) / DDI CLOSE clears THAT
  *      handle only - never other hosts (never bind(0) for single CLOSE).
  *   2) Fire: irq_msix_soft_inject / PLATFORM_INFO op3 / table soft fire /
@@ -53,10 +53,12 @@
  *   Rebind updates that handle only; concurrent hosts keep peer slots.
  *
  * Badge bits (OR into Notification pending):
- *   GJ_MSIX_BADGE_SOFT  - soft inject (bit 0)
+ *   GJ_MSIX_BADGE_SOFT  - soft inject (bit 0); hard IRQ one-vector class
  *   GJ_MSIX_BADGE_HW    - hw-sim pulse (bit 1)
  *   GJ_MSIX_BADGE_TBL(i)- soft table entry i (bit 2+i%61) so smoke masks
  *                         0x7 still observe table-soft fire of entry 0
+ * KD-8: irq_msix_soft_user_bind assigns one distinct bit per live DDI
+ * handle on this same global word (never silent share of bit 0).
  * UDX freestanding alignment: badge bit N -> IRQ line N in udx_run
  * (low 64 bits of the Notification word). Soft table is residual only.
  *
@@ -98,6 +100,12 @@
 
 /** Soft multi-slot soft-bind capacity (DDI handle -> badge mask notes). */
 #define IRQ_MSIX_SOFT_USER_SLOTS 8u
+
+/**
+ * One-vector class (KD-8): one IDT vector + the existing global Notification;
+ * hard IRQ still pulses bit 0. Per-handle badges are soft notes only. Do not
+ * call pci_msix_program_first / pci_msix_enable_first (Command 0x6 / xHCI BME).
+ */
 
 /**
  * Lean residual honesty constants (Soft != product - Hazard H1).
@@ -165,22 +173,32 @@ void irq_msix_handler(void);
 void irq_msix_soft_inject(u64 u64Badge);
 
 /**
- * Soft-record driver-host IRQ note: handle -> badge mask (multi-slot).
+ * Soft-record driver-host IRQ note: handle -> distinct badge bit (KD-8).
  * Soft != product: no CNode IRQ Notification mint; global MSI-X notify only.
  * Product Notification mint remains OPEN (soft_note_only=1).
- * DDI_OP_IRQ_BIND residual foundation (Soft!=product dual license):
+ * DDI_OP_IRQ_BIND foundation (Soft!=product dual license):
  *   door passes live soft handle + badge; never handle 0 (bulk clear).
- *   Rebind updates an existing handle mask only (peer slots stay live).
- *   Multi-host: bind while others live is the concurrent UDX host shape.
- * u64BadgeMask 0 -> GJ_MSIX_BADGE_SOFT. u32Handle 0 clears all soft notes
- * (bulk clear only - DDI CLOSE must use unbind(handle) for multi-host safety).
- * Returns 0 if ready (or clear), -1 if IRQ path not ready or table full.
+ *   Assigns a free bit on the existing global Notification; a second
+ *   live handle never silently shares bit 0 (GJ_MSIX_BADGE_SOFT).
+ *   u64BadgeMask is ABI-kept (ddi_door); assignment ignores it and
+ *   allocates a free bit. Rebind keeps that bit (peer slots stay live).
+ * u32Handle 0 clears all soft notes (bulk clear only - DDI CLOSE must
+ * use unbind(handle) for multi-host safety).
+ * Returns 0 if ready (or clear), -1 if not ready, table full, or no free bit.
  * greppable path: ddi: soft irq note PASS (via DDI_OP_IRQ_BIND)
  * greppable: irq_msix: soft user bind
  * greppable: irq_msix: soft residual user_bind
  * greppable: product_notify_mint=OPEN
  */
 int irq_msix_soft_user_bind(u32 u32Handle, u64 u64BadgeMask);
+
+/**
+ * Residual exact-mask bind (selftests / explicit wait mask).
+ * u64BadgeMask 0 -> GJ_MSIX_BADGE_SOFT. May share wait bits.
+ * Product DDI hosts use irq_msix_soft_user_bind (distinct bit, KD-8).
+ * Same handle-0 bulk-clear and FULL-reject contract as bind().
+ */
+int irq_msix_soft_user_bind_mask(u32 u32Handle, u64 u64BadgeMask);
 
 /**
  * Soft-clear one driver-host IRQ note by handle (multi-host safe).

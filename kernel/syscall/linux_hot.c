@@ -136,11 +136,12 @@
 #include <gj/linux_cold_net.h>
 #include <gj/linux_dispatch.h>
 #include <gj/memobj.h>
+#include <gj/net_eth.h>
 #include <gj/net_lo.h>
 #include <gj/net_tcp.h>
 #include <gj/pmm.h>
 #include <gj/process.h>
-/* process_wait4 used by waitid */
+/* process_waitid_soft / process_wait4 used by waitid */
 #include <gj/string.h>
 #include <gj/thread.h>
 #include <gj/timer.h>
@@ -163,8 +164,8 @@ static u32 g_u32LinuxSgid = 0;
 static u32 g_u32LinuxPgid = 1;
 static u32 g_u32LinuxSid = 1;
 static u32 g_u32LinuxUmask = 0022u; /* POSIX shell default; umask(2) old-mask */
-static u64 g_u64BrkBase = 0x04600000ull; /* 70 MiB: above user.ld + OpenSSH PT_LOAD */
-static u64 g_u64BrkCur = 0x04600000ull;
+static u64 g_u64BrkBase = 0x05000000ull; /* 80 MiB: end of OpenSSH window [0x4000000, 0x5000000) */
+static u64 g_u64BrkCur = 0x05000000ull;
 
 /* Per-wait-pid r/e/s uid/gid. kmain smoke (wait pid 0) keeps the globals. */
 #define GJ_LINUX_HOT_CRED_SLOTS 64u
@@ -177,6 +178,8 @@ struct linux_hot_cred {
     u32 u32Rgid;
     u32 u32Egid;
     u32 u32Sgid;
+    u32 u32Pgid;
+    u32 u32Sid;
 };
 
 static struct linux_hot_cred g_aLinuxCred[GJ_LINUX_HOT_CRED_SLOTS];
@@ -369,7 +372,7 @@ enum {
  * Areas: inventory|groups|io|id|mem|time|futex|sched|sig|sock|info|proc|
  *        live|path|stats|rates|honesty|catalog|deepen|PASS
  */
-#define GJ_LINUX_HOT_SOFT_HANDLERS 107u
+#define GJ_LINUX_HOT_SOFT_HANDLERS 110u
 #define GJ_LINUX_HOT_SOFT_WAVE 126u
 /* Residual UDX-host freestanding deepen (no new public handlers). */
 /* Areas: prior 257 + C2 sock_io send/recv/pump + SO_PROTOCOL/DOMAIN
@@ -377,6 +380,8 @@ enum {
 #define GJ_LINUX_HOT_SOFT_AREAS 261u
 /* Soft residual IO transfer cap (single syscall; Soft!=product). */
 #define HOT_RES_IO_MAX      4096ull
+/* writev/readv iov walk cap (payload is not clamped to 256). */
+#define HOT_IOV_WALK_MAX    8u
 /* Soft residual mremap MAYMOVE copy cap (page loop; Soft!=product). */
 #define HOT_RES_MREMAP_COPY_MAX (256ull << 10) /* 256 KiB residual */
 /* Soft residual mmap max single map (driver-host ring; Soft!=product). */
@@ -471,12 +476,15 @@ static void hot_soft_inventory_maybe_once(void);
 static void hot_residual_lean_once(const char *szVia);
 static void hot_residual_io_lean_once(const char *szVia, i64 i64Fd);
 static void hot_residual_sock_io_once(const char *szVia, i64 i64Fd, int fSend);
+static struct gj_process *hot_bind_calling_user(void);
+static void hot_unbind_calling_user(struct gj_process *pSave);
+static int hot_write_fd_route(i64 i64Fd);
+static int hot_vfs_ram_file_ok(i64 i64Fd);
 static struct hot_tcp_sock_lean *hot_tcp_lean_slot(i64 i64Fd);
 static void hot_tcp_soerr_set(i64 i64Fd, u16 u16Err);
 static void hot_tcp_soerr_clear(i64 i64Fd);
 static int hot_res_is_again(i64 i64Ret);
-static i64 hot_sock_send_lean(i64 i64Fd, const void *pBuf, size_t cb);
-static i64 hot_sock_recv_lean(i64 i64Fd, void *pBuf, size_t cb);
+static i64 hot_sock_recv_lean(i64 i64Fd, u64 u64Dst, size_t cb);
 static int hot_tcp_product_name_sync(i64 i64Fd);
 
 /** Soft: bump path tally (u64 wrap is fine for telemetry). */
@@ -618,7 +626,7 @@ hot_residual_lean_once(const char *szVia)
      * REUSE_star = sock_reuse (ADDR) + sock_reuseport (PORT) tallies.
      * Dual DoD A/B OPEN (agent!=close); freestanding rtl/USB SKIP.
      */
-    kprintf("linux_hot: residual lean via=%s "
+    kprintf_inv("linux_hot: residual lean via=%s "
             "w10_ok=%u/%u so=%u shut=%u poll=%u tcp=%u stream=%u dod=%u "
             "sock_get=%lu sock_set=%lu sock_reuse=%lu sock_reuseport=%lu "
             "sock_gate=%lu "
@@ -701,7 +709,7 @@ hot_residual_lean_once(const char *szVia)
             (unsigned long)g_u64ResSockIoRecv,
             (unsigned long)g_u64ResSockIoBytes,
             (unsigned long)g_u64ResSockIoPump);
-    kprintf("linux_hot: soft residual lean via=%s "
+    kprintf_inv("linux_hot: soft residual lean via=%s "
             "w10_ok=%u/%u sock+fd+mmap+poll+mlock+io+mremap+ctid+futex=1 "
             "aff+pvm+getrandom+mincore=1 "
             "name_sync+peer+shut+soerr+ACCEPTCONN=1 dual_table=1 "
@@ -734,7 +742,7 @@ hot_residual_io_lean_once(const char *szVia, i64 i64Fd)
      * Grep: linux_hot: residual io lean
      * Surfaces: stdio write + vfs_ram R/W + positioned pread/pwrite loops.
      */
-    kprintf("linux_hot: residual io lean via=%s fd=%ld "
+    kprintf_inv("linux_hot: residual io lean via=%s fd=%ld "
             "w_calls=%lu r_calls=%lu vfs=%lu stdio=%lu bytes=%lu "
             "Soft!=product G-AC-1\n",
             szVia, (long)i64Fd,
@@ -789,6 +797,7 @@ hot_soft_inventory_log(void)
     u32 u32GroupsActive;
     u32 iGrp;
 
+    return;
     hot_soft_inc(&g_hotSoft.u64LogN);
     s = g_hotSoft;
     u32HasProc = (g_pLinuxProc != NULL) ? 1u : 0u;
@@ -802,7 +811,7 @@ hot_soft_inventory_log(void)
     }
 
     /* Grep: linux: hot soft inventory */
-    kprintf("linux: hot soft inventory wave=%u handlers=%u groups=%u "
+    kprintf_inv("linux: hot soft inventory wave=%u handlers=%u groups=%u "
             "areas=%u enter=%lu null_regs=%lu ctx_set=%lu log_n=%lu "
             "proc=%u brk_live=%u cred_live=%u grp_active=%u "
             "(soft)\n",
@@ -817,14 +826,14 @@ hot_soft_inventory_log(void)
             u32HasProc, u32BrkLive, u32LiveCred, u32GroupsActive);
 
     /* Grep: linux: hot soft groups (Wave 15 catalog) */
-    kprintf("linux: hot soft groups n=%u active=%u "
+    kprintf_inv("linux: hot soft groups n=%u active=%u "
             "names=io,id,mem,time,futex,sched,sig,sock,info,proc "
             "wave=%u\n",
             (unsigned)HOT_SOFT_GRP_N, u32GroupsActive,
             (unsigned)GJ_LINUX_HOT_SOFT_WAVE);
 
     /* Grep: linux: hot soft io */
-    kprintf("linux: hot soft io enter=%lu "
+    kprintf_inv("linux: hot soft io enter=%lu "
             "surface=write,writev,readv,preadv,pwritev,pread64,pwrite64 "
             "residual_io_lean=1 residual_sock_io=1 vfs_write=1 "
             "preadv_off=1 dual_table_sock=1 loop_cap=%lu wave=%u\n",
@@ -833,14 +842,14 @@ hot_soft_inventory_log(void)
             (unsigned)GJ_LINUX_HOT_SOFT_WAVE);
 
     /* Grep: linux: hot soft id */
-    kprintf("linux: hot soft id enter=%lu "
+    kprintf_inv("linux: hot soft id enter=%lu "
             "surface=get/set uid/gid/pid/sid/groups/personality "
             "wave=%u\n",
             (unsigned long)s.aEnter[HOT_SOFT_GRP_ID],
             (unsigned)GJ_LINUX_HOT_SOFT_WAVE);
 
     /* Grep: linux: hot soft mem */
-    kprintf("linux: hot soft mem enter=%lu "
+    kprintf_inv("linux: hot soft mem enter=%lu "
             "surface=brk,mmap,munmap,mremap,mprotect,msync,mincore,"
             "mlock,pkey,mbind residual_mmap_anon=1 residual_mmap_fixed=1 "
             "residual_mmap_page_round=1 residual_mremap_copy=%lu "
@@ -851,14 +860,14 @@ hot_soft_inventory_log(void)
             (unsigned)GJ_LINUX_HOT_SOFT_WAVE);
 
     /* Grep: linux: hot soft time */
-    kprintf("linux: hot soft time enter=%lu "
+    kprintf_inv("linux: hot soft time enter=%lu "
             "surface=clock_*,nanosleep,itimer,alarm,timeofday,time "
             "wave=%u\n",
             (unsigned long)s.aEnter[HOT_SOFT_GRP_TIME],
             (unsigned)GJ_LINUX_HOT_SOFT_WAVE);
 
     /* Grep: linux: hot soft futex */
-    kprintf("linux: hot soft futex enter=%lu "
+    kprintf_inv("linux: hot soft futex enter=%lu "
             "surface=futex,futex_wake2,futex_wait2,robust_list,"
             "set_tid_address residual_requeue=1 residual_wake_op=1 "
             "residual_set_tid=1 residual_ctid=1 wave=%u\n",
@@ -866,7 +875,7 @@ hot_soft_inventory_log(void)
             (unsigned)GJ_LINUX_HOT_SOFT_WAVE);
 
     /* Grep: linux: hot soft sched */
-    kprintf("linux: hot soft sched enter=%lu "
+    kprintf_inv("linux: hot soft sched enter=%lu "
             "surface=yield,sched_get/set*,affinity,attr,priority "
             "residual_affinity_lean=1 aff_stored=%u wave=%u\n",
             (unsigned long)s.aEnter[HOT_SOFT_GRP_SCHED],
@@ -874,13 +883,13 @@ hot_soft_inventory_log(void)
             (unsigned)GJ_LINUX_HOT_SOFT_WAVE);
 
     /* Grep: linux: hot soft sig */
-    kprintf("linux: hot soft sig enter=%lu "
+    kprintf_inv("linux: hot soft sig enter=%lu "
             "surface=tkill,tgkill,sigaltstack,rt_sig*,pause wave=%u\n",
             (unsigned long)s.aEnter[HOT_SOFT_GRP_SIG],
             (unsigned)GJ_LINUX_HOT_SOFT_WAVE);
 
     /* Grep: linux: hot soft sock */
-    kprintf("linux: hot soft sock enter=%lu "
+    kprintf_inv("linux: hot soft sock enter=%lu "
             "surface=getsockopt,setsockopt,getsockname,getpeername,"
             "shutdown residual_REUSE_star=1 dual_table=1 "
             "residual_name_sync=1 residual_so_error=1 residual_ACCEPTCONN=1 "
@@ -891,21 +900,21 @@ hot_soft_inventory_log(void)
             (unsigned)GJ_LINUX_HOT_SOFT_WAVE);
 
     /* Grep: linux: hot soft info */
-    kprintf("linux: hot soft info enter=%lu "
+    kprintf_inv("linux: hot soft info enter=%lu "
             "surface=uname,sysinfo,times,rusage,prctl,cap,random,getcpu,"
             "priority,arch_prctl residual_getrandom_lean=1 wave=%u\n",
             (unsigned long)s.aEnter[HOT_SOFT_GRP_INFO],
             (unsigned)GJ_LINUX_HOT_SOFT_WAVE);
 
     /* Grep: linux: hot soft proc */
-    kprintf("linux: hot soft proc enter=%lu "
+    kprintf_inv("linux: hot soft proc enter=%lu "
             "surface=exit,exit_group,waitid,process_vm_*,membarrier,rseq "
             "residual_process_vm_lean=1 dual_dod_ab=OPEN wave=%u\n",
             (unsigned long)s.aEnter[HOT_SOFT_GRP_PROC],
             (unsigned)GJ_LINUX_HOT_SOFT_WAVE);
 
     /* Grep: linux: hot soft live */
-    kprintf("linux: hot soft live pid=%u tid=%u ppid=%u pgid=%u sid=%u "
+    kprintf_inv("linux: hot soft live pid=%u tid=%u ppid=%u pgid=%u sid=%u "
             "uid=%u euid=%u gid=%u egid=%u brk_base=0x%lx brk_cur=0x%lx "
             "fs_base=0x%lx gs_base=0x%lx clear_ctid=0x%lx wave=%u\n",
             g_u32LinuxPid, g_u32LinuxTid, g_u32LinuxPpid, g_u32LinuxPgid,
@@ -917,7 +926,7 @@ hot_soft_inventory_log(void)
             (unsigned)GJ_LINUX_HOT_SOFT_WAVE);
 
     /* Grep: linux: hot soft path */
-    kprintf("linux: hot soft path hybrid=OptionC hot=kernel "
+    kprintf_inv("linux: hot soft path hybrid=OptionC hot=kernel "
             "cold=personality enter_only=1 ret_rewrite=0 "
             "handlers=%u groups=%u wave=%u "
             "(soft inventory)\n",
@@ -926,7 +935,7 @@ hot_soft_inventory_log(void)
             (unsigned)GJ_LINUX_HOT_SOFT_WAVE);
 
     /* Grep: linux: hot soft stats */
-    kprintf("linux: hot soft stats enter=%lu io=%lu id=%lu mem=%lu "
+    kprintf_inv("linux: hot soft stats enter=%lu io=%lu id=%lu mem=%lu "
             "time=%lu futex=%lu sched=%lu sig=%lu sock=%lu info=%lu "
             "proc=%lu null=%lu ctx=%lu log_n=%lu wave=%u\n",
             (unsigned long)s.u64EnterTotal,
@@ -960,7 +969,7 @@ hot_soft_inventory_log(void)
             u64BpMem = 0;
             u64BpNull = 0;
         }
-        kprintf("linux: hot soft rates bp_io=%lu bp_mem=%lu bp_null=%lu "
+        kprintf_inv("linux: hot soft rates bp_io=%lu bp_mem=%lu bp_null=%lu "
                 "enter=%lu grp_active=%u handlers=%u wave=%u\n",
                 (unsigned long)u64BpIo,
                 (unsigned long)u64BpMem,
@@ -972,7 +981,7 @@ hot_soft_inventory_log(void)
     }
 
     /* Grep: linux: hot soft honesty (Wave 15 deepen) */
-    kprintf("linux: hot soft honesty hybrid=OptionC open=1 "
+    kprintf_inv("linux: hot soft honesty hybrid=OptionC open=1 "
             "product_linux_abi=open soft_only=1 hot=kernel "
             "dual_dod_ab=OPEN agent_ne_close=1 freestanding_rtl_usb=SKIP "
             "G-AC-1=1 Soft!=product "
@@ -980,7 +989,7 @@ hot_soft_inventory_log(void)
             (unsigned)GJ_LINUX_HOT_SOFT_WAVE);
 
     /* Grep: linux: hot soft surfaces (Wave 20 deepen) */
-    kprintf("linux: hot soft surfaces count=%u wave=%u "
+    kprintf_inv("linux: hot soft surfaces count=%u wave=%u "
             "names=inventory,groups,io,id,mem,time,futex,sched,sig,"
             "sock,info,proc,live,path,stats,rates,honesty,catalog,"
             "surfaces,note,return,retmap,deepen,PASS\n",
@@ -988,13 +997,13 @@ hot_soft_inventory_log(void)
             (unsigned)GJ_LINUX_HOT_SOFT_WAVE);
 
     /* Grep: linux: hot soft note (Wave 20 deepen) */
-    kprintf("linux: hot soft note milestone=wave98 exclusive=1 handlers=%u enter=%lu wave=%u\n",
+    kprintf_inv("linux: hot soft note milestone=wave98 exclusive=1 handlers=%u enter=%lu wave=%u\n",
             (unsigned)GJ_LINUX_HOT_SOFT_HANDLERS,
             (unsigned long)s.u64EnterTotal,
             (unsigned)GJ_LINUX_HOT_SOFT_WAVE);
 
     /* Grep: linux: hot soft catalog (Wave 20 deepen) */
-    kprintf("linux: hot soft catalog wave=%u areas=%u handlers=%u "
+    kprintf_inv("linux: hot soft catalog wave=%u areas=%u handlers=%u "
             "surfaces=inventory,groups,io,id,mem,time,futex,sched,sig,"
             "sock,info,proc,live,path,stats,rates,honesty,catalog,"
             "surfaces,note,return,retmap,deepen,PASS\n",
@@ -1003,7 +1012,7 @@ hot_soft_inventory_log(void)
             (unsigned)GJ_LINUX_HOT_SOFT_HANDLERS);
 
     /* Grep: linux: hot soft deepen wave */
-    kprintf("linux: hot soft deepen wave=%u areas=%u handlers=%u "
+    kprintf_inv("linux: hot soft deepen wave=%u areas=%u handlers=%u "
             "groups=%u enter=%lu logs=%lu "
             "(Wave 92 exclusive)\n",
             (unsigned)GJ_LINUX_HOT_SOFT_WAVE,
@@ -1014,13 +1023,13 @@ hot_soft_inventory_log(void)
             (unsigned long)s.u64LogN);
 
     /* Grep: linux: hot soft inventory PASS / soft PASS */
-    kprintf("linux: hot soft inventory PASS wave=%u logs=%lu "
+    kprintf_inv("linux: hot soft inventory PASS wave=%u logs=%lu "
             "enter=%lu handlers=%u\n",
             (unsigned)GJ_LINUX_HOT_SOFT_WAVE,
             (unsigned long)s.u64LogN,
             (unsigned long)s.u64EnterTotal,
             (unsigned)GJ_LINUX_HOT_SOFT_HANDLERS);
-    kprintf("linux: hot soft PASS wave=%u logs=%lu\n",
+    kprintf_inv("linux: hot soft PASS wave=%u logs=%lu\n",
             (unsigned)GJ_LINUX_HOT_SOFT_WAVE,
             (unsigned long)s.u64LogN);
 }
@@ -1074,6 +1083,87 @@ hot_write_bytes(const char *p, size_t cb)
     }
 }
 
+#define HOT_WR_STDIO 0
+#define HOT_WR_VFS   1
+#define HOT_WR_SOCK  2
+#define HOT_WR_NONE  3
+
+/**
+ * Bind current pProc to the calling USER PCB so vfs_ram fd_select_tab
+ * walks the sshd-session tab (not a doors kthread / parent default).
+ */
+static struct gj_process *
+hot_bind_calling_user(void)
+{
+    struct gj_thread *pCur = thread_current();
+    struct gj_process *pSave;
+    struct gj_process *pUser;
+
+    if (pCur == NULL) {
+        return NULL;
+    }
+    pSave = pCur->pProc;
+    pUser = hot_calling_proc();
+    if (pUser != NULL) {
+        pCur->pProc = pUser;
+    }
+    return pSave;
+}
+
+static void
+hot_unbind_calling_user(struct gj_process *pSave)
+{
+    struct gj_thread *pCur = thread_current();
+
+    if (pCur != NULL) {
+        pCur->pProc = pSave;
+    }
+}
+
+/**
+ * Live LCN/net_tcp/net_lo before vfs: dup2(newsock) must TX, not ram.
+ * VFS only if the name is not a live socket. Dual DoD B OPEN.
+ */
+static int
+hot_write_fd_route(i64 i64Fd)
+{
+    struct gj_process *pSave;
+    int fVfs;
+
+    if (gj_linux_cold_fd_ok(i64Fd) != 0 || net_tcp_fd_ok(i64Fd) != 0 ||
+        net_lo_fd_ok(i64Fd) != 0) {
+        return HOT_WR_SOCK;
+    }
+
+    pSave = hot_bind_calling_user();
+    fVfs = vfs_ram_fd_ok(i64Fd);
+    hot_unbind_calling_user(pSave);
+
+    if (fVfs != 0) {
+        return HOT_WR_VFS;
+    }
+    if (i64Fd >= 0 && i64Fd <= 2) {
+        return HOT_WR_STDIO;
+    }
+    return HOT_WR_NONE;
+}
+
+/** Live RAM file on the calling USER tab. Parkable fds are not ram files. */
+static int
+hot_vfs_ram_file_ok(i64 i64Fd)
+{
+    struct gj_process *pSave;
+    int fOk;
+
+    pSave = hot_bind_calling_user();
+    fOk = vfs_ram_fd_ok(i64Fd);
+    if (fOk != 0 && vfs_ram_fd_poll_parkable(i64Fd) != 0) {
+        fOk = 0;
+    }
+    hot_unbind_calling_user(pSave);
+    return fOk;
+}
+
 i64
 gj_linux_hot_write(struct gj_linux_regs *pRegs)
 {
@@ -1084,8 +1174,8 @@ gj_linux_hot_write(struct gj_linux_regs *pRegs)
     u64 u64Done = 0;
     u64 u64Src;
     gj_status_t st;
+    int nRoute;
     int fVfs;
-    int fSock;
 
     hot_soft_enter(HOT_SOFT_GRP_IO, pRegs);
     if (pRegs == NULL) {
@@ -1095,34 +1185,15 @@ gj_linux_hot_write(struct gj_linux_regs *pRegs)
     u64Src = pRegs->u64Arg1;
     u64Len = pRegs->u64Arg2;
     fVfs = 0;
-    fSock = 0;
-
-    /*
-     * OpenSSH login-shell child dup2(pout[1], 1) leaves a leftover LCN
-     * alias on 1. Prefer vfs pipe/PTY or dash stdout is raw TCP
-     * (QEMU95 Bad packet length 0x50495045 = "PIPE"). Dual DoD B OPEN.
-     */
-    if (vfs_ram_fd_poll_parkable((i64)u64Fd) != 0) {
-        fVfs = 1;
-    } else if (gj_linux_cold_fd_ok((i64)u64Fd) != 0) {
+    nRoute = hot_write_fd_route((i64)u64Fd);
+    if (nRoute == HOT_WR_SOCK) {
         return gj_linux_cold_send(pRegs);
     }
-
-    /*
-     * Hot residual: stdio (0..2) serial + vfs_ram + dual-table sock
-     * (net_tcp|net_lo) for UDX/sshd write(2). Unknown FDs stay ENOSYS
-     * for cold personality (Soft!=product).
-     * greppable: linux_hot: residual io lean
-     * greppable: linux_hot: residual sock io
-     */
-    if (u64Fd > 2) {
-        if (vfs_ram_fd_ok((i64)u64Fd)) {
-            fVfs = 1;
-        } else if (net_tcp_fd_ok((i64)u64Fd) || net_lo_fd_ok((i64)u64Fd)) {
-            fSock = 1;
-        } else {
-            return -LINUX_ENOSYS;
-        }
+    if (nRoute == HOT_WR_NONE) {
+        return -LINUX_ENOSYS;
+    }
+    if (nRoute == HOT_WR_VFS) {
+        fVfs = 1;
     }
     if (u64Len == 0) {
         return 0;
@@ -1152,19 +1223,11 @@ gj_linux_hot_write(struct gj_linux_regs *pRegs)
                    cbChunk);
         }
         if (fVfs != 0) {
+            struct gj_process *pSave;
+
+            pSave = hot_bind_calling_user();
             n = vfs_ram_write((i64)u64Fd, aKbuf, cbChunk);
-            if (n < 0) {
-                return u64Done ? (i64)u64Done : n;
-            }
-            if (n == 0) {
-                break;
-            }
-            u64Done += (u64)n;
-            if ((u64)n < (u64)cbChunk) {
-                break;
-            }
-        } else if (fSock != 0) {
-            n = hot_sock_send_lean((i64)u64Fd, aKbuf, cbChunk);
+            hot_unbind_calling_user(pSave);
             if (n < 0) {
                 return u64Done ? (i64)u64Done : n;
             }
@@ -1185,9 +1248,6 @@ gj_linux_hot_write(struct gj_linux_regs *pRegs)
     if (fVfs != 0) {
         g_u64ResIoVfsHits++;
         hot_residual_io_lean_once("write_vfs", (i64)u64Fd);
-    } else if (fSock != 0) {
-        hot_residual_io_lean_once("write_sock", (i64)u64Fd);
-        hot_residual_sock_io_once("write", (i64)u64Fd, 1);
     } else {
         g_u64ResIoStdioHits++;
         hot_residual_io_lean_once("write_stdio", (i64)u64Fd);
@@ -1230,8 +1290,9 @@ gj_linux_hot_writev(struct gj_linux_regs *pRegs)
     u64 u64Cnt;
     int nIov;
     int i;
+    int nRoute;
     i64 i64Total = 0;
-    struct linux_iovec aIov[8];
+    struct linux_iovec aIov[HOT_IOV_WALK_MAX];
     u8 aChunk[256];
 
     hot_soft_enter(HOT_SOFT_GRP_IO, pRegs);
@@ -1244,72 +1305,96 @@ gj_linux_hot_writev(struct gj_linux_regs *pRegs)
     if (u64Cnt == 0) {
         return 0;
     }
-    nIov = load_iovecs(u64Iov, u64Cnt, aIov, 8);
+    nRoute = hot_write_fd_route((i64)u64Fd);
+    if (nRoute == HOT_WR_NONE) {
+        return -LINUX_EBADF;
+    }
+    nIov = load_iovecs(u64Iov, u64Cnt, aIov, HOT_IOV_WALK_MAX);
     if (nIov < 0) {
         return -LINUX_EFAULT;
     }
     for (i = 0; i < nIov; i++) {
-        u64 off = 0;
         u64 len = aIov[i].u64Len;
         u64 base = aIov[i].u64Base;
 
-        while (off < len) {
-            size_t cb = (size_t)(len - off);
+        /*
+         * SOCK: full iov -> hot_write -> cold_send. Short/EAGAIN stop.
+         * Do not bounce 256 and return as if the SSH record completed.
+         */
+        if (nRoute == HOT_WR_SOCK) {
+            struct gj_linux_regs one;
             i64 n;
 
-            if (cb > sizeof(aChunk)) {
-                cb = sizeof(aChunk);
-            }
-            if (user_range_ok(base + off, cb)) {
-                if (copy_from_user(aChunk, base + off, cb) != GJ_OK) {
-                    return i64Total > 0 ? i64Total : -LINUX_EFAULT;
-                }
-            } else {
-                memcpy(aChunk, (const void *)(gj_vaddr_t)(base + off), cb);
-            }
-            if (u64Fd <= 2) {
-                struct gj_linux_regs one;
-
-                one.u64Arg0 = u64Fd;
-                one.u64Arg1 = (u64)(gj_vaddr_t)aChunk;
-                one.u64Arg2 = cb;
-                n = gj_linux_hot_write(&one);
-            } else if (vfs_ram_fd_ok((i64)u64Fd)) {
-                n = vfs_ram_write((i64)u64Fd, aChunk, cb);
-            } else if (net_tcp_fd_ok((i64)u64Fd) ||
-                       net_lo_fd_ok((i64)u64Fd)) {
-                /*
-                 * C2 sock I/O: writev on STREAM dual-table (sshd/UDX).
-                 * Was -EBADF; STRONGER functional residual.
-                 * greppable: linux_hot: residual sock io
-                 */
-                n = hot_sock_send_lean((i64)u64Fd, aChunk, cb);
-            } else {
-                return i64Total > 0 ? i64Total : -LINUX_EBADF;
-            }
+            memset(&one, 0, sizeof(one));
+            one.u64Arg0 = u64Fd;
+            one.u64Arg1 = base;
+            one.u64Arg2 = len;
+            n = gj_linux_hot_write(&one);
             if (n < 0) {
                 return i64Total > 0 ? i64Total : n;
             }
             i64Total += n;
-            off += (u64)n;
-            if ((u64)n < (u64)cb) {
+            if ((u64)n < len) {
                 goto writev_done;
             }
-            /* Soft residual: cap cumulative writev transfer. */
-            if ((u64)i64Total >= HOT_RES_IO_MAX) {
-                goto writev_done;
+            continue;
+        }
+
+        {
+            u64 off = 0;
+
+            while (off < len) {
+                size_t cb = (size_t)(len - off);
+                i64 n;
+
+                if (cb > sizeof(aChunk)) {
+                    cb = sizeof(aChunk);
+                }
+                if (user_range_ok(base + off, cb)) {
+                    if (copy_from_user(aChunk, base + off, cb) != GJ_OK) {
+                        return i64Total > 0 ? i64Total : -LINUX_EFAULT;
+                    }
+                } else {
+                    memcpy(aChunk, (const void *)(gj_vaddr_t)(base + off),
+                           cb);
+                }
+                if (nRoute == HOT_WR_VFS) {
+                    struct gj_process *pSave;
+
+                    pSave = hot_bind_calling_user();
+                    n = vfs_ram_write((i64)u64Fd, aChunk, cb);
+                    hot_unbind_calling_user(pSave);
+                } else {
+                    struct gj_linux_regs one;
+
+                    memset(&one, 0, sizeof(one));
+                    one.u64Arg0 = u64Fd;
+                    one.u64Arg1 = (u64)(gj_vaddr_t)aChunk;
+                    one.u64Arg2 = cb;
+                    n = gj_linux_hot_write(&one);
+                }
+                if (n < 0) {
+                    return i64Total > 0 ? i64Total : n;
+                }
+                i64Total += n;
+                off += (u64)n;
+                if ((u64)n < (u64)cb) {
+                    goto writev_done;
+                }
+                if ((u64)i64Total >= HOT_RES_IO_MAX) {
+                    goto writev_done;
+                }
             }
         }
     }
 writev_done:
     if (i64Total > 0 && u64Fd > 2) {
-        /* write() residual tallies stdio; vfs/sock writev path tallies here. */
         g_u64ResIoWriteCalls++;
         g_u64ResIoBytes += (u64)i64Total;
-        if (vfs_ram_fd_ok((i64)u64Fd)) {
+        if (nRoute == HOT_WR_VFS) {
             g_u64ResIoVfsHits++;
             hot_residual_io_lean_once("writev", (i64)u64Fd);
-        } else if (net_tcp_fd_ok((i64)u64Fd) || net_lo_fd_ok((i64)u64Fd)) {
+        } else if (nRoute == HOT_WR_SOCK) {
             hot_residual_io_lean_once("writev_sock", (i64)u64Fd);
             hot_residual_sock_io_once("writev", (i64)u64Fd, 1);
         }
@@ -1325,8 +1410,9 @@ gj_linux_hot_readv(struct gj_linux_regs *pRegs)
     u64 u64Cnt;
     int nIov;
     int i;
+    int nRoute;
     i64 i64Total = 0;
-    struct linux_iovec aIov[8];
+    struct linux_iovec aIov[HOT_IOV_WALK_MAX];
     u8 aChunk[256];
 
     hot_soft_enter(HOT_SOFT_GRP_IO, pRegs);
@@ -1339,22 +1425,15 @@ gj_linux_hot_readv(struct gj_linux_regs *pRegs)
     if (u64Cnt == 0) {
         return 0;
     }
-    if (u64Fd == 0) {
-        return 0; /* empty stdin */
-    }
-    if (u64Fd <= 2) {
+    /* Same SOCK-before-vfs route as write/writev. Dual DoD B OPEN. */
+    nRoute = hot_write_fd_route((i64)u64Fd);
+    if (nRoute == HOT_WR_NONE) {
         return -LINUX_EBADF;
     }
-    /*
-     * vfs_ram or dual-table sock (net_tcp|net_lo). Sock was -EBADF;
-     * C2 functional residual for UDX/sshd readv on STREAM.
-     * greppable: linux_hot: residual sock io
-     */
-    if (!vfs_ram_fd_ok((i64)u64Fd) && !net_tcp_fd_ok((i64)u64Fd) &&
-        !net_lo_fd_ok((i64)u64Fd)) {
-        return -LINUX_EBADF;
+    if (nRoute == HOT_WR_STDIO) {
+        return u64Fd == 0 ? 0 : -LINUX_EBADF;
     }
-    nIov = load_iovecs(u64Iov, u64Cnt, aIov, 8);
+    nIov = load_iovecs(u64Iov, u64Cnt, aIov, HOT_IOV_WALK_MAX);
     if (nIov < 0) {
         return -LINUX_EFAULT;
     }
@@ -1367,20 +1446,37 @@ gj_linux_hot_readv(struct gj_linux_regs *pRegs)
             size_t cb = (size_t)(len - off);
             i64 n;
 
+            if (nRoute == HOT_WR_SOCK) {
+                n = hot_sock_recv_lean((i64)u64Fd, base + off, cb);
+                if (n < 0) {
+                    return i64Total > 0 ? i64Total : n;
+                }
+                if (n == 0) {
+                    goto readv_done;
+                }
+                i64Total += n;
+                off += (u64)n;
+                if ((u64)n < (u64)cb) {
+                    goto readv_done;
+                }
+                continue;
+            }
+
             if (cb > sizeof(aChunk)) {
                 cb = sizeof(aChunk);
             }
-            /* Soft residual: cap cumulative transfer (Soft!=product). */
             if ((u64)i64Total + (u64)cb > HOT_RES_IO_MAX) {
                 if ((u64)i64Total >= HOT_RES_IO_MAX) {
                     goto readv_done;
                 }
                 cb = (size_t)(HOT_RES_IO_MAX - (u64)i64Total);
             }
-            if (vfs_ram_fd_ok((i64)u64Fd)) {
+            {
+                struct gj_process *pSave;
+
+                pSave = hot_bind_calling_user();
                 n = vfs_ram_read((i64)u64Fd, aChunk, cb);
-            } else {
-                n = hot_sock_recv_lean((i64)u64Fd, aChunk, cb);
+                hot_unbind_calling_user(pSave);
             }
             if (n < 0) {
                 return i64Total > 0 ? i64Total : n;
@@ -1406,7 +1502,7 @@ readv_done:
     if (i64Total > 0) {
         g_u64ResIoReadCalls++;
         g_u64ResIoBytes += (u64)i64Total;
-        if (vfs_ram_fd_ok((i64)u64Fd)) {
+        if (nRoute == HOT_WR_VFS) {
             g_u64ResIoVfsHits++;
             hot_residual_io_lean_once("readv", (i64)u64Fd);
         } else {
@@ -1768,7 +1864,7 @@ hot_residual_sock_io_once(const char *szVia, i64 i64Fd, int fSend)
      * Honesty: hot direct dual-table != product multi-server confine;
      * Soft!=product · no freestanding rtl residual · G-AC-1.
      */
-    kprintf("linux_hot: residual sock io via=%s fd=%ld send=%d "
+    kprintf_inv("linux_hot: residual sock io via=%s fd=%ld send=%d "
             "send_ok=%lu recv_ok=%lu bytes=%lu pump=%lu "
             "Soft!=product G-AC-1 dual_dod_ab=OPEN "
             "product_dir=UDX+ABI agent_ne_close=1 stamp_storm=0 "
@@ -1778,7 +1874,7 @@ hot_residual_sock_io_once(const char *szVia, i64 i64Fd, int fSend)
             (unsigned long)g_u64ResSockIoRecv,
             (unsigned long)g_u64ResSockIoBytes,
             (unsigned long)g_u64ResSockIoPump);
-    kprintf("linux_hot: residual sock io lean via=%s dual_table=1 "
+    kprintf_inv("linux_hot: residual sock io lean via=%s dual_table=1 "
             "write+writev+readv=1 eagain_pump=1 shut_wr_epipe=1 "
             "soerr_clear_on_send_ok=1 soft_ne_product=1 G-AC-1=1 "
             "dual_dod_ab=OPEN (C2 hot ABI residual; UDX/sshd)\n",
@@ -1810,146 +1906,34 @@ hot_tcp_soerr_clear(i64 i64Fd)
 }
 
 /**
- * C2 hot sock send lean: dual-table net_tcp|net_lo for write/writev.
- * SHUT_WR pre-check EPIPE + sticky SO_ERROR; EAGAIN one poll+retry;
- * send ok clears sticky SO_ERROR. Soft!=product · G-AC-1 · UDX/sshd.
- * greppable: linux_hot: residual sock io
+ * Session-socket readv: LCN alias + canonical tcp/lo via cold recv.
+ * MSG_DONTWAIT so this does not park. EAGAIN: one tcp+eth poll, retry.
+ * Do not yield: post-exec park starved sshd TX close / g_lockT (226).
+ * Dual DoD B OPEN.
  */
 static i64
-hot_sock_send_lean(i64 i64Fd, const void *pBuf, size_t cb)
+hot_sock_recv_lean(i64 i64Fd, u64 u64Dst, size_t cb)
 {
-    struct hot_tcp_sock_lean *pSlot;
+    struct gj_linux_regs one;
     i64 i64N;
-    int fTcp = 0;
 
-    if (pBuf == NULL && cb != 0u) {
-        return -(i64)LINUX_EFAULT;
-    }
     if (cb == 0u) {
         return 0;
     }
-    if (net_tcp_fd_ok(i64Fd)) {
-        fTcp = 1;
-    } else if (!net_lo_fd_ok(i64Fd)) {
-        return -(i64)LINUX_EBADF;
+    memset(&one, 0, sizeof(one));
+    one.u64Arg0 = (u64)i64Fd;
+    one.u64Arg1 = u64Dst;
+    one.u64Arg2 = (u64)cb;
+    one.u64Arg3 = (u64)LINUX_MSG_DONTWAIT;
+    i64N = gj_linux_cold_recv(&one);
+    if (hot_res_is_again(i64N) != 0) {
+        g_u64ResSockIoPump++;
+        net_tcp_poll();
+        net_eth_poll();
+        i64N = gj_linux_cold_recv(&one);
     }
-
-    /*
-     * SHUT_WR pre-check before product send (EPIPE footgun for sshd
-     * half-close). Soft!=product · greppable: residual shutdown lean.
-     */
-    if (fTcp != 0) {
-        pSlot = hot_tcp_lean_slot(i64Fd);
-        if (pSlot != NULL && (pSlot->u8Shut & HOT_SHUT_WR) != 0u) {
-            hot_tcp_soerr_set(i64Fd, (u16)LINUX_EPIPE);
-            return -(i64)LINUX_EPIPE;
-        }
-        i64N = net_tcp_send(i64Fd, pBuf, cb);
-        if (hot_res_is_again(i64N) != 0) {
-            g_u64ResSockIoPump++;
-            net_tcp_poll();
-            i64N = net_tcp_send(i64Fd, pBuf, cb);
-        }
-    } else {
-        i64N = net_lo_send(i64Fd, pBuf, cb);
-    }
-
-    if (i64N < 0) {
-        if (fTcp != 0) {
-            if (i64N == -(i64)LINUX_EPIPE || i64N == -32) {
-                pSlot = hot_tcp_lean_slot(i64Fd);
-                if (pSlot != NULL) {
-                    pSlot->u8Shut = (u8)(pSlot->u8Shut | HOT_SHUT_WR);
-                }
-                hot_tcp_soerr_set(i64Fd, (u16)LINUX_EPIPE);
-            } else if (i64N == -(i64)LINUX_ECONNRESET || i64N == -104) {
-                pSlot = hot_tcp_lean_slot(i64Fd);
-                if (pSlot != NULL) {
-                    pSlot->u8Shut =
-                        (u8)(pSlot->u8Shut | HOT_SHUT_RD | HOT_SHUT_WR);
-                    pSlot->u8AcceptConn = 0u;
-                }
-                hot_tcp_soerr_set(i64Fd, (u16)LINUX_ECONNRESET);
-            }
-        }
-        return i64N;
-    }
-
-    if (fTcp != 0) {
-        hot_tcp_soerr_clear(i64Fd);
-    }
-    g_u64ResSockIoSend++;
-    g_u64ResSockIoBytes += (u64)i64N;
-    return i64N;
-}
-
-/**
- * C2 hot sock recv lean: dual-table net_tcp|net_lo for readv.
- * EAGAIN one poll+retry; recv EOF soft SHUT_RD lean mirror; sticky
- * SO_ERROR on RST. Soft!=product · G-AC-1 · UDX/sshd.
- * greppable: linux_hot: residual sock io
- */
-static i64
-hot_sock_recv_lean(i64 i64Fd, void *pBuf, size_t cb)
-{
-    struct hot_tcp_sock_lean *pSlot;
-    i64 i64N;
-    int fTcp = 0;
-
-    if (pBuf == NULL && cb != 0u) {
-        return -(i64)LINUX_EFAULT;
-    }
-    if (cb == 0u) {
-        return 0;
-    }
-    if (net_tcp_fd_ok(i64Fd)) {
-        fTcp = 1;
-    } else if (!net_lo_fd_ok(i64Fd)) {
-        return -(i64)LINUX_EBADF;
-    }
-
-    if (fTcp != 0) {
-        i64N = net_tcp_recv(i64Fd, pBuf, cb);
-        if (hot_res_is_again(i64N) != 0) {
-            g_u64ResSockIoPump++;
-            net_tcp_poll();
-            i64N = net_tcp_recv(i64Fd, pBuf, cb);
-        }
-    } else {
-        i64N = net_lo_recv(i64Fd, pBuf, cb);
-    }
-
-    if (i64N < 0) {
-        if (fTcp != 0) {
-            if (i64N == -(i64)LINUX_ECONNRESET || i64N == -104) {
-                pSlot = hot_tcp_lean_slot(i64Fd);
-                if (pSlot != NULL) {
-                    pSlot->u8Shut =
-                        (u8)(pSlot->u8Shut | HOT_SHUT_RD | HOT_SHUT_WR);
-                    pSlot->u8AcceptConn = 0u;
-                }
-                hot_tcp_soerr_set(i64Fd, (u16)LINUX_ECONNRESET);
-            }
-        }
-        return i64N;
-    }
-
-    /*
-     * Product recv EOF (0): soft SHUT_RD lean mirror so SO_ACCEPTCONN /
-     * poll residual stay coherent for next get (sshd session end).
-     */
-    if (i64N == 0 && fTcp != 0) {
-        pSlot = hot_tcp_lean_slot(i64Fd);
-        if (pSlot != NULL) {
-            pSlot->u8Shut = (u8)(pSlot->u8Shut | HOT_SHUT_RD);
-            pSlot->u8AcceptConn = 0u;
-        }
-    }
-
     if (i64N > 0) {
-        if (fTcp != 0) {
-            hot_tcp_soerr_clear(i64Fd);
-        }
+        hot_tcp_soerr_clear(i64Fd);
         g_u64ResSockIoRecv++;
         g_u64ResSockIoBytes += (u64)i64N;
     }
@@ -2005,7 +1989,7 @@ hot_residual_sock_gate_deepen(i64 i64Fd, int fTcp)
          * Grep: linux_hot: residual fd lean
          * Dual table: net_lo FDs + net_tcp STREAM FDs (96..111).
          */
-        kprintf("linux_hot: residual fd lean fd=%ld tcp=%d lo=%lu "
+        kprintf_inv("linux_hot: residual fd lean fd=%ld tcp=%d lo=%lu "
                 "tcp_hits=%lu gate=%lu Soft!=product G-AC-1\n",
                 (long)i64Fd, fTcp ? 1 : 0,
                 (unsigned long)g_u64ResFdGateLo,
@@ -2018,7 +2002,7 @@ hot_residual_sock_gate_deepen(i64 i64Fd, int fTcp)
          * Grep: linux_hot: residual poll lean
          * Soft readiness for driver-host poll/epoll consumers (not product).
          */
-        kprintf("linux_hot: residual poll lean fd=%ld tcp=%d mask=0x%x "
+        kprintf_inv("linux_hot: residual poll lean fd=%ld tcp=%d mask=0x%x "
                 "want=0x%x hits=%lu Soft!=product G-AC-1\n",
                 (long)i64Fd, fTcp ? 1 : 0, (unsigned)u32Mask,
                 (unsigned)HOT_POLL_WANT_DEF,
@@ -2026,7 +2010,7 @@ hot_residual_sock_gate_deepen(i64 i64Fd, int fTcp)
     }
     if (fTcp != 0 && g_fResSockOnce == 0u) {
         g_fResSockOnce = 1u;
-        kprintf("linux_hot: residual socket gate tcp_fd=%ld "
+        kprintf_inv("linux_hot: residual socket gate tcp_fd=%ld "
                 "dual_table=1 Soft!=product\n",
                 (long)i64Fd);
     }
@@ -2148,7 +2132,7 @@ hot_tcp_soerr_set(i64 i64Fd, u16 u16Err)
     g_u64ResSoErrSet++;
     if (g_fResSoErrOnce == 0u) {
         g_fResSoErrOnce = 1u;
-        kprintf("linux_hot: residual so_error set fd=%ld err=%u "
+        kprintf_inv("linux_hot: residual so_error set fd=%ld err=%u "
                 "Soft!=product G-AC-1 dual_dod_ab=OPEN "
                 "(C2 hot ABI; sticky clear-on-read)\n",
                 (long)i64Fd, (unsigned)u16Err);
@@ -2219,7 +2203,7 @@ hot_tcp_product_name_sync(i64 i64Fd)
          * Grep: linux_hot: residual peer name
          * Grep: linux_hot: residual C2 hot ABI
          */
-        kprintf("linux_hot: residual name sync fd=%ld lport=%u rport=%u "
+        kprintf_inv("linux_hot: residual name sync fd=%ld lport=%u rport=%u "
                 "peer_ok=%u acceptconn=%u Soft!=product G-AC-1 "
                 "dual_dod_ab=OPEN (product_dir=UDX+ABI; C2 hot ABI)\n",
                 (long)i64Fd,
@@ -2281,7 +2265,7 @@ hot_tcp_getsockopt_lean(i64 i64Fd, int nLevel, int nOpt, int *pV, u32 *pLen)
         g_u64ResSockGet++;
         if (g_fResSockLeanOnce == 0) {
             g_fResSockLeanOnce = 1;
-            kprintf("linux_hot: residual sock lean getopt linger fd=%ld "
+            kprintf_inv("linux_hot: residual sock lean getopt linger fd=%ld "
                     "Soft!=product G-AC-1\n",
                     (long)i64Fd);
             hot_residual_lean_once("sock_get");
@@ -2346,7 +2330,7 @@ hot_tcp_getsockopt_lean(i64 i64Fd, int nLevel, int nOpt, int *pV, u32 *pLen)
     g_u64ResSockGet++;
     if (g_fResSockLeanOnce == 0) {
         g_fResSockLeanOnce = 1;
-        kprintf("linux_hot: residual sock lean getopt opt=%d val=%d fd=%ld "
+        kprintf_inv("linux_hot: residual sock lean getopt opt=%d val=%d fd=%ld "
                 "Soft!=product G-AC-1\n",
                 nOpt, nVal, (long)i64Fd);
         hot_residual_lean_once("sock_get");
@@ -2375,7 +2359,7 @@ hot_tcp_setsockopt_lean(i64 i64Fd, int nLevel, int nOpt, int nVal)
         (void)nVal;
         if (g_fResSockLeanOnce == 0) {
             g_fResSockLeanOnce = 1;
-            kprintf("linux_hot: residual sock lean setopt level=%d soft=1 "
+            kprintf_inv("linux_hot: residual sock lean setopt level=%d soft=1 "
                     "fd=%ld Soft!=product G-AC-1\n",
                     nLevel, (long)i64Fd);
             hot_residual_lean_once("sock_set");
@@ -2394,13 +2378,13 @@ hot_tcp_setsockopt_lean(i64 i64Fd, int nLevel, int nOpt, int nVal)
          */
         if (g_fResSockLeanOnce == 0) {
             g_fResSockLeanOnce = 1;
-            kprintf("linux_hot: residual REUSE_star via=REUSEADDR val=%d "
+            kprintf_inv("linux_hot: residual REUSE_star via=REUSEADDR val=%d "
                     "fd=%ld addr_sets=%lu port_sets=%lu Soft!=product "
                     "G-AC-1\n",
                     nVal ? 1 : 0, (long)i64Fd,
                     (unsigned long)g_u64ResSockReuseSet,
                     (unsigned long)g_u64ResSockReusePortSet);
-            kprintf("linux_hot: residual sock lean reuse=%d fd=%ld "
+            kprintf_inv("linux_hot: residual sock lean reuse=%d fd=%ld "
                     "sets=%lu Soft!=product G-AC-1\n",
                     nVal ? 1 : 0, (long)i64Fd,
                     (unsigned long)g_u64ResSockReuseSet);
@@ -2420,13 +2404,13 @@ hot_tcp_setsockopt_lean(i64 i64Fd, int nLevel, int nOpt, int nVal)
         g_u64ResSockReusePortSet++;
         if (g_fResSockLeanOnce == 0) {
             g_fResSockLeanOnce = 1;
-            kprintf("linux_hot: residual REUSE_star via=REUSEPORT val=%d "
+            kprintf_inv("linux_hot: residual REUSE_star via=REUSEPORT val=%d "
                     "fd=%ld addr_sets=%lu port_sets=%lu Soft!=product "
                     "G-AC-1\n",
                     nVal ? 1 : 0, (long)i64Fd,
                     (unsigned long)g_u64ResSockReuseSet,
                     (unsigned long)g_u64ResSockReusePortSet);
-            kprintf("linux_hot: residual sock lean reuseport=%d fd=%ld "
+            kprintf_inv("linux_hot: residual sock lean reuseport=%d fd=%ld "
                     "port_sets=%lu Soft!=product G-AC-1\n",
                     nVal ? 1 : 0, (long)i64Fd,
                     (unsigned long)g_u64ResSockReusePortSet);
@@ -2605,7 +2589,7 @@ gj_linux_hot_setsockopt(struct gj_linux_regs *pRegs)
             g_u64ResSockSet++;
             if (g_fResSockLeanOnce == 0) {
                 g_fResSockLeanOnce = 1;
-                kprintf("linux_hot: residual sock lean setopt linger fd=%ld "
+                kprintf_inv("linux_hot: residual sock lean setopt linger fd=%ld "
                         "Soft!=product G-AC-1\n",
                         (long)i64Fd);
                 hot_residual_lean_once("sock_set");
@@ -2830,7 +2814,7 @@ gj_linux_hot_shutdown(struct gj_linux_regs *pRegs)
             g_u64ResShut++;
             if (g_fResShutLeanOnce == 0u) {
                 g_fResShutLeanOnce = 1u;
-                kprintf("linux_hot: residual shutdown lean fd=%ld how=%d "
+                kprintf_inv("linux_hot: residual shutdown lean fd=%ld how=%d "
                         "shut=0x%x hits=%lu Soft!=product G-AC-1 "
                         "dual_dod_ab=OPEN (C2 hot ABI; product bridge)\n",
                         (long)i64Fd, nHow,
@@ -2918,7 +2902,7 @@ gj_linux_hot_rt_sigaction(struct gj_linux_regs *pRegs)
             pProc->aSigHandler[u32Sig] = u64H;
             if (u32Sig == GJ_SIGCHLD && g_u32HotSigchldActLog < 8u) {
                 g_u32HotSigchldActLog++;
-                kprintf("linux: rt_sigaction SIGCHLD pid=%u h=0x%lx "
+                kprintf_inv("linux: rt_sigaction SIGCHLD pid=%u h=0x%lx "
                         "Dual DoD B OPEN\n",
                         process_wait_pid_of(pProc), (unsigned long)u64H);
             }
@@ -3098,6 +3082,8 @@ gj_linux_hot_pause(struct gj_linux_regs *pRegs)
 /* prctl option subset (clean-room public values) */
 #define GJ_PR_SET_PDEATHSIG    1
 #define GJ_PR_GET_PDEATHSIG    2
+#define GJ_PR_GET_DUMPABLE     3
+#define GJ_PR_SET_DUMPABLE     4
 #define GJ_PR_SET_NAME         15
 #define GJ_PR_GET_NAME         16
 #define GJ_PR_SET_TIMERSLACK   29
@@ -3113,6 +3099,7 @@ gj_linux_hot_pause(struct gj_linux_regs *pRegs)
 
 static char g_aComm[16] = "greenjade";
 static u32  g_u32Pdeath;
+static u32  g_u32Dumpable = 1;
 static u32  g_u32NoNewPrivs;
 static u32  g_u32ThpDisable;
 static u64  g_u64RobustHead;
@@ -3122,18 +3109,29 @@ i64
 gj_linux_hot_prctl(struct gj_linux_regs *pRegs)
 {
     u64 op;
+    u32 u32Sig;
 
     hot_soft_enter(HOT_SOFT_GRP_INFO, pRegs);
     if (pRegs == NULL) {
         return -LINUX_EINVAL;
     }
     op = pRegs->u64Arg0;
+    if (op == GJ_PR_SET_DUMPABLE) {
+        /* OpenSSH platform-tracing: prctl(PR_SET_DUMPABLE, 0). */
+        g_u32Dumpable = (pRegs->u64Arg1 != 0) ? 1u : 0u;
+        return 0;
+    }
+    if (op == GJ_PR_GET_DUMPABLE) {
+        return (i64)g_u32Dumpable;
+    }
     if (op == GJ_PR_SET_NAME) {
         if (pRegs->u64Arg1 == 0) {
             return -LINUX_EFAULT;
         }
         if (user_range_ok(pRegs->u64Arg1, 16)) {
-            (void)copy_from_user(g_aComm, pRegs->u64Arg1, 15);
+            if (copy_from_user(g_aComm, pRegs->u64Arg1, 15) != GJ_OK) {
+                return -LINUX_EFAULT;
+            }
         } else {
             memcpy(g_aComm, (const void *)(gj_vaddr_t)pRegs->u64Arg1, 15);
         }
@@ -3145,14 +3143,21 @@ gj_linux_hot_prctl(struct gj_linux_regs *pRegs)
             return -LINUX_EFAULT;
         }
         if (user_range_ok(pRegs->u64Arg1, 16)) {
-            (void)copy_to_user(pRegs->u64Arg1, g_aComm, 16);
+            if (copy_to_user(pRegs->u64Arg1, g_aComm, 16) != GJ_OK) {
+                return -LINUX_EFAULT;
+            }
         } else {
             memcpy((void *)(gj_vaddr_t)pRegs->u64Arg1, g_aComm, 16);
         }
         return 0;
     }
     if (op == GJ_PR_SET_PDEATHSIG) {
-        g_u32Pdeath = (u32)pRegs->u64Arg1;
+        /* Store only. Parent-death delivery is process.c (not this file). */
+        u32Sig = (u32)pRegs->u64Arg1;
+        if (u32Sig != 0u && (u32Sig == 9u || u32Sig == 19u || u32Sig >= 64u)) {
+            return -LINUX_EINVAL;
+        }
+        g_u32Pdeath = u32Sig;
         return 0;
     }
     if (op == GJ_PR_GET_PDEATHSIG) {
@@ -3160,7 +3165,9 @@ gj_linux_hot_prctl(struct gj_linux_regs *pRegs)
             return -LINUX_EFAULT;
         }
         if (user_range_ok(pRegs->u64Arg1, 4)) {
-            (void)copy_to_user(pRegs->u64Arg1, &g_u32Pdeath, 4);
+            if (copy_to_user(pRegs->u64Arg1, &g_u32Pdeath, 4) != GJ_OK) {
+                return -LINUX_EFAULT;
+            }
         } else {
             *(u32 *)(gj_vaddr_t)pRegs->u64Arg1 = g_u32Pdeath;
         }
@@ -3294,55 +3301,76 @@ i64
 gj_linux_hot_waitid(struct gj_linux_regs *pRegs)
 {
     /*
-     * waitid(idtype, id, *infop, options)
-     * Map to process_wait4; fill siginfo-shaped buffer if provided.
+     * waitid(idtype, id, *infop, options) - HOT so it never reaches protonrt.
+     * Same reaper as cold wait4/waitid: process_waitid_soft when the calling
+     * PCB has a wait/soft parent id (sshd-session reaps sshd-auth / sftp);
+     * else process_wait4 (kernel smoke). Success is 0; pid lives in siginfo.
      */
     i32 st = 0;
+    int nSiCode = 0;
     i64 r;
     i64 pid = -1;
+    i64 i64Id;
+    u32 u32IdType;
+    int nOpts;
+    struct gj_process *pParent;
     u8 aInfo[128];
 
     hot_soft_enter(HOT_SOFT_GRP_PROC, pRegs);
     if (pRegs == NULL) {
         return -LINUX_EINVAL;
     }
+    u32IdType = (u32)pRegs->u64Arg0;
+    i64Id = (i64)(i32)pRegs->u64Arg1;
+    nOpts = (int)pRegs->u64Arg3;
     /* idtype: 0=P_ALL 1=P_PID 2=P_PGID (PGID not product). */
-    if (pRegs->u64Arg0 == (u64)LINUX_P_PGID) {
+    if (u32IdType == LINUX_P_PGID) {
         return -LINUX_EINVAL;
     }
-    if (pRegs->u64Arg0 == (u64)LINUX_P_PID) {
-        pid = (i64)pRegs->u64Arg1;
-    } else if (pRegs->u64Arg0 != (u64)LINUX_P_ALL) {
-        return -LINUX_EINVAL;
-    }
-    {
-        int nOpts = (int)pRegs->u64Arg3;
-        struct gj_thread *pCur = thread_current();
-        u32 u32UserFl = GJ_THR_F_USER_ENTRY | GJ_THR_F_USER32_ENTRY;
-        int fUser;
-
-        if ((nOpts & (LINUX_WEXITED | LINUX_WSTOPPED | LINUX_WCONTINUED)) ==
-            0) {
+    if (u32IdType == LINUX_P_PID) {
+        if (i64Id <= 0) {
             return -LINUX_EINVAL;
         }
-        fUser = (pCur != NULL && (pCur->u32Flags & u32UserFl) != 0);
-        /* Kernel smoke: WNOHANG prefer. USER: honor waitid options. */
-        if (!fUser) {
+        pid = i64Id;
+    } else if (u32IdType != LINUX_P_ALL) {
+        return -LINUX_EINVAL;
+    }
+    if ((nOpts & (LINUX_WEXITED | LINUX_WSTOPPED | LINUX_WCONTINUED)) == 0) {
+        return -LINUX_EINVAL;
+    }
+    pParent = hot_calling_proc();
+    if (pParent != NULL && process_soft_parent_pid_of(pParent) != 0) {
+        r = process_waitid_soft(pParent, u32IdType, i64Id, (int *)&st, nOpts,
+                                &nSiCode);
+    } else {
+        /* Kernel smoke: no USER parent identity. Unfiltered wait4. */
+        if (hot_thr_is_user(thread_current()) == 0) {
             nOpts |= LINUX_WNOHANG;
         }
         r = process_wait4(pid, &st, nOpts);
+        if (r > 0) {
+            nSiCode = (int)LINUX_CLD_EXITED;
+        }
     }
     if (r == -10) {
         return -LINUX_ECHILD;
     }
+    if (r < 0) {
+        return r;
+    }
     if (r == 0) {
-        return 0; /* no child ready */
+        return 0; /* WNOHANG, no zombie */
     }
     if (pRegs->u64Arg2 != 0) {
         linux_siginfo_sigchld_exited(aInfo, (u32)sizeof(aInfo), (u32)r,
                                      (u32)((st >> 8) & 0xff));
+        if (nSiCode != 0) {
+            aInfo[8] = (u8)nSiCode;
+        }
         if (user_range_ok(pRegs->u64Arg2, sizeof(aInfo))) {
-            (void)copy_to_user(pRegs->u64Arg2, aInfo, sizeof(aInfo));
+            if (copy_to_user(pRegs->u64Arg2, aInfo, sizeof(aInfo)) != GJ_OK) {
+                return -LINUX_EFAULT;
+            }
         } else {
             memcpy((void *)(gj_vaddr_t)pRegs->u64Arg2, aInfo, sizeof(aInfo));
         }
@@ -3408,7 +3436,7 @@ gj_linux_hot_mincore(struct gj_linux_regs *pRegs)
     g_u64ResMincorePages += npages;
     if (g_fResMincoreLeanOnce == 0u) {
         g_fResMincoreLeanOnce = 1u;
-        kprintf("linux_hot: residual mincore lean via=mincore "
+        kprintf_inv("linux_hot: residual mincore lean via=mincore "
                 "pages=%lu calls=%lu total_pages=%lu Soft!=product G-AC-1 "
                 "dual_dod_ab=OPEN\n",
                 (unsigned long)npages,
@@ -3422,8 +3450,17 @@ gj_linux_hot_mincore(struct gj_linux_regs *pRegs)
 i64
 gj_linux_hot_sched_yield(struct gj_linux_regs *pRegs)
 {
+    /*
+     * Linux NR 24 (apps + UDX work thr). Keep_live may also park on
+     * GJ_SYS_YIELD 484 (native 480-486; not this handler).
+     * schedule() parks RUNNING->RUNNABLE then pick_next; even-gen QoS
+     * can self-select (DRIVER sshd/UDX) so one yield is a no-op. Second
+     * yield is odd-gen longest-wait so another RUNNABLE actually runs.
+     * Dual DoD B OPEN.
+     */
     hot_soft_enter(HOT_SOFT_GRP_SCHED, pRegs);
     (void)pRegs;
+    thread_yield();
     thread_yield();
     return 0;
 }
@@ -3537,6 +3574,8 @@ linux_cred_alloc_pid(u32 u32Pid)
             pSlot->u32Rgid = g_u32LinuxGid;
             pSlot->u32Egid = g_u32LinuxEgid;
             pSlot->u32Sgid = g_u32LinuxSgid;
+            pSlot->u32Pgid = 0;
+            pSlot->u32Sid = 0;
             return pSlot;
         }
     }
@@ -3622,15 +3661,24 @@ gj_linux_hot_cred_fork(const struct gj_process *pParent,
     if (pDst == NULL) {
         return;
     }
-    if (pSrc == NULL) {
-        return;
+    if (pSrc != NULL) {
+        pDst->u32Ruid = pSrc->u32Ruid;
+        pDst->u32Euid = pSrc->u32Euid;
+        pDst->u32Suid = pSrc->u32Suid;
+        pDst->u32Rgid = pSrc->u32Rgid;
+        pDst->u32Egid = pSrc->u32Egid;
+        pDst->u32Sgid = pSrc->u32Sgid;
+        pDst->u32Pgid = pSrc->u32Pgid;
+        pDst->u32Sid = pSrc->u32Sid;
     }
-    pDst->u32Ruid = pSrc->u32Ruid;
-    pDst->u32Euid = pSrc->u32Euid;
-    pDst->u32Suid = pSrc->u32Suid;
-    pDst->u32Rgid = pSrc->u32Rgid;
-    pDst->u32Egid = pSrc->u32Egid;
-    pDst->u32Sgid = pSrc->u32Sgid;
+    if (pParent != NULL) {
+        if (pDst->u32Pgid == 0) {
+            pDst->u32Pgid = pParent->u32Pgid;
+        }
+        if (pDst->u32Sid == 0) {
+            pDst->u32Sid = pParent->u32Sid;
+        }
+    }
 }
 
 void
@@ -3654,6 +3702,8 @@ gj_linux_hot_cred_exit(struct gj_process *pProc)
     pSlot->u32Rgid = 0;
     pSlot->u32Egid = 0;
     pSlot->u32Sgid = 0;
+    pSlot->u32Pgid = 0;
+    pSlot->u32Sid = 0;
 }
 
 static int
@@ -3665,10 +3715,19 @@ linux_cred_in_set(u32 u32Want, u32 u32R, u32 u32E, u32 u32S)
     return 0;
 }
 
+static int
+linux_cred_is_nochg(i64 i64Want)
+{
+    if (i64Want == -1 || (u32)i64Want == 0xffffffffu) {
+        return 1;
+    }
+    return 0;
+}
+
 static i64
 linux_cred_res_check(i64 i64Want, u32 u32R, u32 u32E, u32 u32S, u32 u32Euid)
 {
-    if (i64Want == -1) {
+    if (linux_cred_is_nochg(i64Want) != 0) {
         return 0;
     }
     if (u32Euid == 0) {
@@ -3802,10 +3861,10 @@ gj_linux_hot_setreuid(struct gj_linux_regs *pRegs)
                              *stCred.pEuid) != 0) {
         return -LINUX_EPERM;
     }
-    if (i64R != -1) {
+    if (linux_cred_is_nochg(i64R) == 0) {
         *stCred.pRuid = (u32)i64R;
     }
-    if (i64E != -1) {
+    if (linux_cred_is_nochg(i64E) == 0) {
         *stCred.pEuid = (u32)i64E;
     }
     return 0;
@@ -3833,10 +3892,10 @@ gj_linux_hot_setregid(struct gj_linux_regs *pRegs)
                              *stCred.pEuid) != 0) {
         return -LINUX_EPERM;
     }
-    if (i64R != -1) {
+    if (linux_cred_is_nochg(i64R) == 0) {
         *stCred.pRgid = (u32)i64R;
     }
-    if (i64E != -1) {
+    if (linux_cred_is_nochg(i64E) == 0) {
         *stCred.pEgid = (u32)i64E;
     }
     return 0;
@@ -3868,13 +3927,13 @@ gj_linux_hot_setresuid(struct gj_linux_regs *pRegs)
                              *stCred.pEuid) != 0) {
         return -LINUX_EPERM;
     }
-    if (i64R != -1) {
+    if (linux_cred_is_nochg(i64R) == 0) {
         *stCred.pRuid = (u32)i64R;
     }
-    if (i64E != -1) {
+    if (linux_cred_is_nochg(i64E) == 0) {
         *stCred.pEuid = (u32)i64E;
     }
-    if (i64S != -1) {
+    if (linux_cred_is_nochg(i64S) == 0) {
         *stCred.pSuid = (u32)i64S;
     }
     return 0;
@@ -3906,13 +3965,13 @@ gj_linux_hot_setresgid(struct gj_linux_regs *pRegs)
                              *stCred.pEuid) != 0) {
         return -LINUX_EPERM;
     }
-    if (i64R != -1) {
+    if (linux_cred_is_nochg(i64R) == 0) {
         *stCred.pRgid = (u32)i64R;
     }
-    if (i64E != -1) {
+    if (linux_cred_is_nochg(i64E) == 0) {
         *stCred.pEgid = (u32)i64E;
     }
-    if (i64S != -1) {
+    if (linux_cred_is_nochg(i64S) == 0) {
         *stCred.pSgid = (u32)i64S;
     }
     return 0;
@@ -3998,61 +4057,236 @@ gj_linux_hot_getresgid(struct gj_linux_regs *pRegs)
     return 0;
 }
 
+static u32
+hot_proc_wait_pid(struct gj_process *pProc)
+{
+    u32 u32Pid;
+
+    u32Pid = process_wait_pid_of(pProc);
+    if (u32Pid != 0) {
+        return u32Pid;
+    }
+    if (pProc == NULL || pProc == g_pLinuxProc) {
+        return g_u32LinuxPid;
+    }
+    return 0;
+}
+
+static void
+hot_sess_slot_store(u32 u32Pid, u32 u32Pgid, u32 u32Sid)
+{
+    struct linux_hot_cred *pSlot;
+
+    if (u32Pid == 0) {
+        return;
+    }
+    pSlot = linux_cred_find_pid(u32Pid);
+    if (pSlot == NULL) {
+        pSlot = linux_cred_alloc_pid(u32Pid);
+    }
+    if (pSlot == NULL) {
+        return;
+    }
+    pSlot->u32Pgid = u32Pgid;
+    pSlot->u32Sid = u32Sid;
+}
+
+static void
+hot_sess_write_proc(struct gj_process *pProc, u32 u32Pgid, u32 u32Sid)
+{
+    u32 u32Pid;
+
+    if (pProc != NULL) {
+        pProc->u32Pgid = u32Pgid;
+        pProc->u32Sid = u32Sid;
+    }
+    u32Pid = hot_proc_wait_pid(pProc);
+    hot_sess_slot_store(u32Pid, u32Pgid, u32Sid);
+    if (pProc == NULL || pProc == g_pLinuxProc) {
+        g_u32LinuxPgid = u32Pgid;
+        g_u32LinuxSid = u32Sid;
+    }
+}
+
+static void
+hot_sess_ensure(struct gj_process *pProc)
+{
+    u32 u32Pid;
+    u32 u32Pgid;
+    u32 u32Sid;
+    struct linux_hot_cred *pSlot;
+
+    if (pProc == NULL) {
+        return;
+    }
+    u32Pid = process_wait_pid_of(pProc);
+    pSlot = linux_cred_find_pid(u32Pid);
+    u32Pgid = 0;
+    u32Sid = 0;
+    if (pSlot != NULL && pSlot->u32Pgid != 0) {
+        u32Pgid = pSlot->u32Pgid;
+    } else if (pProc->u32Pgid != 0) {
+        u32Pgid = pProc->u32Pgid;
+    } else if (pProc->pParent != NULL && pProc->pParent->u32Pgid != 0) {
+        u32Pgid = pProc->pParent->u32Pgid;
+    } else if (u32Pid != 0) {
+        u32Pgid = u32Pid;
+    } else {
+        u32Pgid = g_u32LinuxPgid;
+    }
+    if (pSlot != NULL && pSlot->u32Sid != 0) {
+        u32Sid = pSlot->u32Sid;
+    } else if (pProc->u32Sid != 0) {
+        u32Sid = pProc->u32Sid;
+    } else if (pProc->pParent != NULL && pProc->pParent->u32Sid != 0) {
+        u32Sid = pProc->pParent->u32Sid;
+    } else {
+        u32Sid = u32Pgid;
+    }
+    pProc->u32Pgid = u32Pgid;
+    pProc->u32Sid = u32Sid;
+    hot_sess_slot_store(u32Pid, u32Pgid, u32Sid);
+}
+
+static struct gj_process *
+hot_sess_proc_for_pid(u32 u32Pid)
+{
+    struct gj_process *pCall;
+    struct gj_process *pChild;
+    u32 u32Self;
+
+    pCall = hot_calling_proc();
+    u32Self = hot_proc_wait_pid(pCall);
+    if (u32Pid == 0 || u32Pid == u32Self) {
+        return pCall;
+    }
+    if (pCall != NULL && pCall->pParent != NULL &&
+        process_wait_pid_of(pCall->pParent) == u32Pid) {
+        return pCall->pParent;
+    }
+    pChild = process_linux_live_user_child(0, 0);
+    if (pChild != NULL && process_wait_pid_of(pChild) == u32Pid) {
+        return pChild;
+    }
+    return NULL;
+}
+
+static i64
+hot_sess_lookup_pgid(u32 u32Pid)
+{
+    struct gj_process *pProc;
+    struct linux_hot_cred *pSlot;
+
+    pProc = hot_sess_proc_for_pid(u32Pid);
+    if (pProc != NULL) {
+        hot_sess_ensure(pProc);
+        if (pProc->u32Pgid != 0) {
+            return (i64)pProc->u32Pgid;
+        }
+    }
+    if (u32Pid != 0) {
+        pSlot = linux_cred_find_pid(u32Pid);
+        if (pSlot != NULL && pSlot->u32Pgid != 0) {
+            return (i64)pSlot->u32Pgid;
+        }
+        if (process_wait_pid_registered(u32Pid) != 0) {
+            return (i64)u32Pid;
+        }
+        if (u32Pid == g_u32LinuxPid) {
+            return (i64)g_u32LinuxPgid;
+        }
+        return -LINUX_ESRCH;
+    }
+    return (i64)g_u32LinuxPgid;
+}
+
+static i64
+hot_sess_lookup_sid(u32 u32Pid)
+{
+    struct gj_process *pProc;
+    struct linux_hot_cred *pSlot;
+
+    pProc = hot_sess_proc_for_pid(u32Pid);
+    if (pProc != NULL) {
+        hot_sess_ensure(pProc);
+        if (pProc->u32Sid != 0) {
+            return (i64)pProc->u32Sid;
+        }
+    }
+    if (u32Pid != 0) {
+        pSlot = linux_cred_find_pid(u32Pid);
+        if (pSlot != NULL && pSlot->u32Sid != 0) {
+            return (i64)pSlot->u32Sid;
+        }
+        if (process_wait_pid_registered(u32Pid) != 0) {
+            return (i64)u32Pid;
+        }
+        if (u32Pid == g_u32LinuxPid) {
+            return (i64)g_u32LinuxSid;
+        }
+        return -LINUX_ESRCH;
+    }
+    return (i64)g_u32LinuxSid;
+}
+
 i64
 gj_linux_hot_setpgid(struct gj_linux_regs *pRegs)
 {
-    u32 pid;
-    u32 pgid;
+    u32 u32Pid;
+    u32 u32Pgid;
+    u32 u32Tgt;
+    u32 u32Set;
+    u32 u32Self;
+    struct gj_process *pTgt;
 
     hot_soft_enter(HOT_SOFT_GRP_ID, pRegs);
     if (pRegs == NULL) {
         return -LINUX_EINVAL;
     }
-    pid = (u32)pRegs->u64Arg0;
-    pgid = (u32)pRegs->u64Arg1;
-    {
-        struct gj_process *pProc = hot_calling_proc();
-        u32 u32Self = g_u32LinuxPid;
-
-        if (pProc != NULL) {
-            u32 u32W = process_wait_pid_of(pProc);
-
-            if (u32W != 0) {
-                u32Self = u32W;
-            }
-        }
-        if (pid == 0 || pid == u32Self || pid == g_u32LinuxPid) {
-            u32 u32Set = pgid ? pgid : u32Self;
-
-            g_u32LinuxPgid = u32Set;
-            if (pProc != NULL) {
-                pProc->u32Pgid = u32Set;
-            }
-        }
+    if ((i64)pRegs->u64Arg0 < 0 || (i64)pRegs->u64Arg1 < 0) {
+        return -LINUX_EINVAL;
     }
-    return 0;
+    u32Pid = (u32)pRegs->u64Arg0;
+    u32Pgid = (u32)pRegs->u64Arg1;
+    pTgt = hot_sess_proc_for_pid(u32Pid);
+    u32Self = hot_proc_wait_pid(hot_calling_proc());
+    u32Tgt = (u32Pid == 0) ? u32Self : u32Pid;
+    u32Set = (u32Pgid == 0) ? u32Tgt : u32Pgid;
+    if (pTgt != NULL) {
+        hot_sess_ensure(pTgt);
+        hot_sess_write_proc(pTgt, u32Set,
+                            (pTgt->u32Sid != 0) ? pTgt->u32Sid : u32Set);
+        return 0;
+    }
+    if (u32Tgt == 0 || u32Tgt == g_u32LinuxPid ||
+        process_wait_pid_registered(u32Tgt) != 0) {
+        struct linux_hot_cred *pSlot = linux_cred_find_pid(u32Tgt);
+        u32 u32SidKeep = u32Set;
+
+        if (pSlot != NULL && pSlot->u32Sid != 0) {
+            u32SidKeep = pSlot->u32Sid;
+        }
+        hot_sess_slot_store(u32Tgt, u32Set, u32SidKeep);
+        return 0;
+    }
+    return -LINUX_ESRCH;
 }
 
 i64
 gj_linux_hot_setsid(struct gj_linux_regs *pRegs)
 {
     struct gj_process *pProc;
-    u32 u32Sid = g_u32LinuxPid;
+    u32 u32Sid;
 
     hot_soft_enter(HOT_SOFT_GRP_ID, pRegs);
     (void)pRegs;
     pProc = hot_calling_proc();
-    if (pProc != NULL) {
-        u32 u32W = process_wait_pid_of(pProc);
-
-        if (u32W != 0) {
-            u32Sid = u32W;
-        }
-        pProc->u32Sid = u32Sid;
-        pProc->u32Pgid = u32Sid;
+    u32Sid = hot_proc_wait_pid(pProc);
+    if (u32Sid == 0) {
+        u32Sid = g_u32LinuxPid;
     }
-    g_u32LinuxSid = u32Sid;
-    g_u32LinuxPgid = u32Sid;
+    hot_sess_write_proc(pProc, u32Sid, u32Sid);
+    process_clear_ctty(pProc);
     return (i64)u32Sid;
 }
 
@@ -4163,14 +4397,14 @@ gj_linux_hot_mlock(struct gj_linux_regs *pRegs)
     }
     if (g_fResMlockOnce == 0) {
         g_fResMlockOnce = 1;
-        kprintf("linux_hot: residual mlock va=0x%lx len=%lu soft=1 "
+        kprintf_inv("linux_hot: residual mlock va=0x%lx len=%lu soft=1 "
                 "Soft!=product\n",
                 (unsigned long)va, (unsigned long)len);
     }
     if (g_fResMlockLeanOnce == 0 &&
         (u64Pages != 0 || fMlock2 != 0)) {
         g_fResMlockLeanOnce = 1;
-        kprintf("linux_hot: residual mlock lean pages=%lu total=%lu "
+        kprintf_inv("linux_hot: residual mlock lean pages=%lu total=%lu "
                 "calls=%lu mlock2=%lu nr=%lu "
                 "Soft!=product G-AC-1\n",
                 (unsigned long)u64Pages,
@@ -4207,7 +4441,7 @@ gj_linux_hot_munlock(struct gj_linux_regs *pRegs)
     g_u64ResMunlockCalls++;
     if (g_fResMlockLeanOnce == 0) {
         g_fResMlockLeanOnce = 1;
-        kprintf("linux_hot: residual mlock lean munlock len=%lu "
+        kprintf_inv("linux_hot: residual mlock lean munlock len=%lu "
                 "Soft!=product G-AC-1\n",
                 (unsigned long)len);
         hot_residual_lean_once("munlock");
@@ -4231,7 +4465,7 @@ gj_linux_hot_mlockall(struct gj_linux_regs *pRegs)
     g_u64ResMlockallCalls++;
     if (g_fResMlockLeanOnce == 0) {
         g_fResMlockLeanOnce = 1;
-        kprintf("linux_hot: residual mlock lean mlockall flags=0x%lx "
+        kprintf_inv("linux_hot: residual mlock lean mlockall flags=0x%lx "
                 "calls=%lu Soft!=product G-AC-1\n",
                 (unsigned long)pRegs->u64Arg0,
                 (unsigned long)g_u64ResMlockallCalls);
@@ -4270,6 +4504,22 @@ gj_linux_hot_pkey_free(struct gj_linux_regs *pRegs)
 }
 
 i64
+gj_linux_hot_getsid(struct gj_linux_regs *pRegs)
+{
+    u32 u32Pid;
+
+    hot_soft_enter(HOT_SOFT_GRP_ID, pRegs);
+    if (pRegs == NULL) {
+        return -LINUX_EINVAL;
+    }
+    if ((i64)pRegs->u64Arg0 < 0) {
+        return -LINUX_EINVAL;
+    }
+    u32Pid = (u32)pRegs->u64Arg0;
+    return hot_sess_lookup_sid(u32Pid);
+}
+
+i64
 gj_linux_hot_getppid(struct gj_linux_regs *pRegs)
 {
     struct gj_thread *pCur;
@@ -4290,14 +4540,6 @@ gj_linux_hot_getppid(struct gj_linux_regs *pRegs)
         }
     }
     return (i64)g_u32LinuxPpid;
-}
-
-i64
-gj_linux_hot_getsid(struct gj_linux_regs *pRegs)
-{
-    hot_soft_enter(HOT_SOFT_GRP_ID, pRegs);
-    (void)pRegs;
-    return (i64)g_u32LinuxSid;
 }
 
 i64
@@ -4462,7 +4704,7 @@ pvm_done:
         }
         if (g_fResPvmLeanOnce == 0u) {
             g_fResPvmLeanOnce = 1u;
-            kprintf("linux_hot: residual process_vm lean via=%s "
+            kprintf_inv("linux_hot: residual process_vm lean via=%s "
                     "bytes=%lu calls=%lu r=%lu w=%lu iov_max=%lu "
                     "Soft!=product G-AC-1 dual_dod_ab=OPEN\n",
                     fWriteRemote != 0 ? "writev" : "readv",
@@ -4524,7 +4766,7 @@ gj_linux_hot_membarrier(struct gj_linux_regs *pRegs)
     if (i64Cmd == 0) {
         if (g_fResMembarrierOnce == 0) {
             g_fResMembarrierOnce = 1;
-            kprintf("linux_hot: membarrier query soft support=0x%lx residual=1\n",
+            kprintf_inv("linux_hot: membarrier query soft support=0x%lx residual=1\n",
                     (unsigned long)i64SoftSupport);
         }
         return i64SoftSupport;
@@ -4580,7 +4822,7 @@ gj_linux_hot_rseq(struct gj_linux_regs *pRegs)
     g_u32RseqSig = u32Sig;
     if (g_fResRseqOnce == 0) {
         g_fResRseqOnce = 1;
-        kprintf("linux_hot: rseq soft register len=%u residual=1\n",
+        kprintf_inv("linux_hot: rseq soft register len=%u residual=1\n",
                 (unsigned)u32Len);
     }
     return 0;
@@ -4668,7 +4910,7 @@ gj_linux_hot_sched_setaffinity(struct gj_linux_regs *pRegs)
     g_u64ResAffSet++;
     if (g_fResAffLeanOnce == 0u) {
         g_fResAffLeanOnce = 1u;
-        kprintf("linux_hot: residual affinity lean via=setaffinity "
+        kprintf_inv("linux_hot: residual affinity lean via=setaffinity "
                 "mask0=0x%x online=%u sets=%lu gets=%lu Soft!=product "
                 "G-AC-1 dual_dod_ab=OPEN\n",
                 (unsigned)g_aResAffMask[0], (unsigned)u32Online,
@@ -4725,7 +4967,7 @@ gj_linux_hot_sched_getaffinity(struct gj_linux_regs *pRegs)
     g_u64ResAffGet++;
     if (g_fResAffLeanOnce == 0u) {
         g_fResAffLeanOnce = 1u;
-        kprintf("linux_hot: residual affinity lean via=getaffinity "
+        kprintf_inv("linux_hot: residual affinity lean via=getaffinity "
                 "mask0=0x%x online=%u stored=%u sets=%lu gets=%lu "
                 "Soft!=product G-AC-1 dual_dod_ab=OPEN\n",
                 (unsigned)aMask[0], (unsigned)u32Online,
@@ -4983,7 +5225,7 @@ gj_linux_hot_exit(struct gj_linux_regs *pRegs)
     u64 u64Ctid;
 
     hot_soft_enter(HOT_SOFT_GRP_PROC, pRegs);
-    kprintf("linux: exit(%ld)\n", (long)i64Code);
+    kprintf_inv("linux: exit(%ld)\n", (long)i64Code);
     /* futex: robust exit - soft G-FUT-ROBUST OWNER_DIED walk before death */
     if (pThr != NULL) {
         (void)futex_exit_robust_list(pThr);
@@ -5003,7 +5245,7 @@ gj_linux_hot_exit(struct gj_linux_regs *pRegs)
         g_u64ResCtidClear++;
         if (g_fResCtidLeanOnce == 0u) {
             g_fResCtidLeanOnce = 1u;
-            kprintf("linux_hot: residual ctid lean via=clear_child_tid "
+            kprintf_inv("linux_hot: residual ctid lean via=clear_child_tid "
                     "ctid=0x%lx clears=%lu sets=%lu Soft!=product G-AC-1 "
                     "(clone-adjacent; clone cold; set_tid hot)\n",
                     (unsigned long)pThr->u64ClearChildTid,
@@ -5048,6 +5290,26 @@ gj_linux_hot_exit_group(struct gj_linux_regs *pRegs)
 }
 
 /*
+ * Zero a pmm frame for brk/anon leaf maps. hhdm_to_virt without HHDM is
+ * identity VA=PA; boot identity is [0, 4GiB) so refuse PA>=4GiB.
+ */
+static int
+hot_zero_pmm_ident(gj_paddr_t pa)
+{
+    void *pK;
+
+    if (pa == 0) {
+        return -1;
+    }
+    if (hhdm_ready() == 0 && (u64)pa >= 0x100000000ull) {
+        return -1;
+    }
+    pK = (void *)hhdm_to_virt(pa);
+    memset(pK, 0, 4096);
+    return 0;
+}
+
+/*
  * brk grow: memobj first, then leaf USER maps in the calling AS.
  * Identity 2MiB leftovers stay supervisor without GJ_VMM_PROT_USER.
  */
@@ -5080,17 +5342,17 @@ hot_map_brk_pages(struct gj_process *pProc, u64 u64Va, size_t cbLen)
     }
     for (u64Off = 0; u64Off < (u64)cbLen; u64Off += 4096ull) {
         gj_paddr_t pa;
-        void *pK;
 
         pa = pmm_alloc();
-        if (pa == 0) {
+        if (pa == 0 || hot_zero_pmm_ident(pa) != 0) {
+            if (pa != 0) {
+                pmm_free(pa);
+            }
             if (u64SavedCr3 != 0) {
                 cpu_load_cr3(u64SavedCr3);
             }
             return 0;
         }
-        pK = (void *)hhdm_to_virt(pa);
-        memset(pK, 0, 4096);
         if (vmm_map_page((gj_vaddr_t)(u64Va + u64Off), pa, u32Prot) != GJ_OK) {
             pmm_free(pa);
             if (u64SavedCr3 != 0) {
@@ -5159,17 +5421,17 @@ hot_map_anon_user(struct gj_process *pProc, u64 u64Hint, size_t cbLen,
     }
     for (u64Off = 0; u64Off < (u64)cbAligned; u64Off += 4096ull) {
         gj_paddr_t pa;
-        void *pK;
 
         pa = pmm_alloc();
-        if (pa == 0) {
+        if (pa == 0 || hot_zero_pmm_ident(pa) != 0) {
+            if (pa != 0) {
+                pmm_free(pa);
+            }
             if (u64SavedCr3 != 0) {
                 cpu_load_cr3(u64SavedCr3);
             }
             return 0;
         }
-        pK = (void *)hhdm_to_virt(pa);
-        memset(pK, 0, 4096);
         if (vmm_map_page((gj_vaddr_t)(u64Va + u64Off), pa, u32Prot) != GJ_OK) {
             pmm_free(pa);
             if (u64SavedCr3 != 0) {
@@ -5210,7 +5472,7 @@ gj_linux_hot_brk(struct gj_linux_regs *pRegs)
                 pProc->u64BrkBase = g_u64BrkBase;
                 pProc->u64BrkCur = g_u64BrkCur;
             } else {
-                pProc->u64BrkBase = 0x04600000ull;
+                pProc->u64BrkBase = 0x05000000ull;
                 pProc->u64BrkCur = pProc->u64BrkBase;
             }
         }
@@ -5218,7 +5480,7 @@ gj_linux_hot_brk(struct gj_linux_regs *pRegs)
         pCur = &pProc->u64BrkCur;
     } else {
         if (g_u64BrkBase == 0) {
-            g_u64BrkBase = 0x04600000ull;
+            g_u64BrkBase = 0x05000000ull;
             g_u64BrkCur = g_u64BrkBase;
         }
         pBase = &g_u64BrkBase;
@@ -5232,7 +5494,7 @@ gj_linux_hot_brk(struct gj_linux_regs *pRegs)
         if (pProc != NULL && pProc->u32Personality == 1u &&
             u64Req > *pCur && s_cBrkGrowLamp < 8u) {
             s_cBrkGrowLamp++;
-            kprintf("linux_hot: brk grow base=0x%lx cur=0x%lx req=0x%lx map=%d\n",
+            kprintf_inv("linux_hot: brk grow base=0x%lx cur=0x%lx req=0x%lx map=%d\n",
                     (unsigned long)*pBase, (unsigned long)*pCur,
                     (unsigned long)u64Req, 0);
         }
@@ -5264,7 +5526,7 @@ gj_linux_hot_brk(struct gj_linux_regs *pRegs)
                 if (pProc != NULL && pProc->u32Personality == 1u &&
                     s_cBrkGrowLamp < 8u) {
                     s_cBrkGrowLamp++;
-                    kprintf("linux_hot: brk grow base=0x%lx cur=0x%lx req=0x%lx map=%d\n",
+                    kprintf_inv("linux_hot: brk grow base=0x%lx cur=0x%lx req=0x%lx map=%d\n",
                             (unsigned long)*pBase, (unsigned long)*pCur,
                             (unsigned long)u64Req, nMap);
                 }
@@ -5275,7 +5537,7 @@ gj_linux_hot_brk(struct gj_linux_regs *pRegs)
         if (pProc != NULL && pProc->u32Personality == 1u &&
             s_cBrkGrowLamp < 8u) {
             s_cBrkGrowLamp++;
-            kprintf("linux_hot: brk grow base=0x%lx cur=0x%lx req=0x%lx map=%d\n",
+            kprintf_inv("linux_hot: brk grow base=0x%lx cur=0x%lx req=0x%lx map=%d\n",
                     (unsigned long)*pBase, (unsigned long)*pCur,
                     (unsigned long)u64Req, nMap);
         }
@@ -5394,11 +5656,11 @@ gj_linux_hot_mmap(struct gj_linux_regs *pRegs)
                  */
                 if (g_fResMmapLeanOnce == 0u) {
                     g_fResMmapLeanOnce = 1u;
-                    kprintf("linux_hot: mmap file soft PASS va=0x%lx "
+                    kprintf_inv("linux_hot: mmap file soft PASS va=0x%lx "
                             "fd=%ld len=%lu off=0x%lx\n",
                             (unsigned long)va, (long)i64Fd,
                             (unsigned long)u64Len, (unsigned long)u64Off);
-                    kprintf("linux_hot: residual mmap lean via=file_pass "
+                    kprintf_inv("linux_hot: residual mmap lean via=file_pass "
                             "va=0x%lx fd=%ld len=%lu pass=%lu enosys=%lu "
                             "fixed=%d page_round=%lu Soft!=product G-AC-1\n",
                             (unsigned long)va, (long)i64Fd,
@@ -5416,7 +5678,7 @@ gj_linux_hot_mmap(struct gj_linux_regs *pRegs)
              * region full, > GJ_MEMOBJ_MAX_PAGES). Not a permanent
              * ENOSYS-only path - soft miss with proper errno.
              */
-            kprintf("linux_hot: mmap file soft FAIL fd=%ld len=%lu "
+            kprintf_inv("linux_hot: mmap file soft FAIL fd=%ld len=%lu "
                     "off=0x%lx (ENOMEM soft)\n",
                     (long)i64Fd, (unsigned long)u64Len,
                     (unsigned long)u64Off);
@@ -5430,11 +5692,11 @@ gj_linux_hot_mmap(struct gj_linux_regs *pRegs)
         g_u64ResMmapFileEnosys++;
         if (g_fResMmapLeanOnce == 0u) {
             g_fResMmapLeanOnce = 1u;
-            kprintf("linux_hot: mmap file soft ENOSYS fd=%ld len=%lu off=0x%lx "
+            kprintf_inv("linux_hot: mmap file soft ENOSYS fd=%ld len=%lu off=0x%lx "
                     "proc=%p\n",
                     (long)i64Fd, (unsigned long)u64Len, (unsigned long)u64Off,
                     (void *)pProc);
-            kprintf("linux_hot: residual mmap lean via=file_enosys "
+            kprintf_inv("linux_hot: residual mmap lean via=file_enosys "
                     "fd=%ld len=%lu pass=%lu enosys=%lu "
                     "Soft!=product G-AC-1\n",
                     (long)i64Fd, (unsigned long)u64Len,
@@ -5482,7 +5744,7 @@ gj_linux_hot_mmap(struct gj_linux_regs *pRegs)
      */
     if (g_fResMmapAnonOnce == 0u) {
         g_fResMmapAnonOnce = 1u;
-        kprintf("linux_hot: residual mmap anon lean via=anon_pass "
+        kprintf_inv("linux_hot: residual mmap anon lean via=anon_pass "
                 "va=0x%lx len=%lu pass=%lu fixed=%d noreplace=%d "
                 "page_round=%lu Soft!=product G-AC-1\n",
                 (unsigned long)va, (unsigned long)u64Len,
@@ -5627,7 +5889,7 @@ gj_linux_hot_mremap(struct gj_linux_regs *pRegs)
         g_u64ResMremapCopy += u64Done;
         if (g_fResMremapLeanOnce == 0u && u64Done > 0) {
             g_fResMremapLeanOnce = 1u;
-            kprintf("linux_hot: residual mremap lean via=maymove_copy "
+            kprintf_inv("linux_hot: residual mremap lean via=maymove_copy "
                     "old=0x%lx new=0x%lx copied=%lu old_sz=%lu new_sz=%lu "
                     "Soft!=product G-AC-1\n",
                     (unsigned long)u64Old, (unsigned long)i64New,
@@ -6063,7 +6325,7 @@ gj_linux_hot_futex(struct gj_linux_regs *pRegs)
         g_u64ResFutexRequeue++;
         if (g_fResFutexRequeueOnce == 0) {
             g_fResFutexRequeueOnce = 1;
-            kprintf("linux_hot: futex requeue soft cmd=%u wake=%u requeue=%u "
+            kprintf_inv("linux_hot: futex requeue soft cmd=%u wake=%u requeue=%u "
                     "hits=%lu residual=1 (collapse; Soft!=product G-AC-1)\n",
                     (unsigned)u32Cmd, (unsigned)u32NrWake,
                     (unsigned)u32NrRequeue,
@@ -6071,7 +6333,7 @@ gj_linux_hot_futex(struct gj_linux_regs *pRegs)
         }
         if (g_fResFutexLeanOnce == 0u) {
             g_fResFutexLeanOnce = 1u;
-            kprintf("linux_hot: residual futex lean via=requeue "
+            kprintf_inv("linux_hot: residual futex lean via=requeue "
                     "rq=%lu wo=%lu Soft!=product G-AC-1\n",
                     (unsigned long)g_u64ResFutexRequeue,
                     (unsigned long)g_u64ResFutexWakeOp);
@@ -6118,14 +6380,14 @@ gj_linux_hot_futex(struct gj_linux_regs *pRegs)
         g_u64ResFutexWakeOp++;
         if (g_fResFutexWakeOpOnce == 0) {
             g_fResFutexWakeOpOnce = 1;
-            kprintf("linux_hot: futex wake_op soft nr=%u hits=%lu residual=1 "
+            kprintf_inv("linux_hot: futex wake_op soft nr=%u hits=%lu residual=1 "
                     "(collapse; Soft!=product G-AC-1)\n",
                     (unsigned)u32NrWake,
                     (unsigned long)g_u64ResFutexWakeOp);
         }
         if (g_fResFutexLeanOnce == 0u) {
             g_fResFutexLeanOnce = 1u;
-            kprintf("linux_hot: residual futex lean via=wake_op "
+            kprintf_inv("linux_hot: residual futex lean via=wake_op "
                     "rq=%lu wo=%lu Soft!=product G-AC-1\n",
                     (unsigned long)g_u64ResFutexRequeue,
                     (unsigned long)g_u64ResFutexWakeOp);
@@ -6255,7 +6517,7 @@ gj_linux_hot_set_tid_address(struct gj_linux_regs *pRegs)
     g_u64ResCtidSet++;
     if (g_fResSetTidLeanOnce == 0u) {
         g_fResSetTidLeanOnce = 1u;
-        kprintf("linux_hot: residual set_tid lean via=set_tid_address "
+        kprintf_inv("linux_hot: residual set_tid lean via=set_tid_address "
                 "ctid=0x%lx sets=%lu clears=%lu Soft!=product G-AC-1 "
                 "(clone-adjacent; clone cold)\n",
                 (unsigned long)u64Ctid,
@@ -6305,29 +6567,22 @@ gj_linux_hot_getgroups(struct gj_linux_regs *pRegs)
 i64
 gj_linux_hot_getpgrp(struct gj_linux_regs *pRegs)
 {
-    struct gj_process *pProc;
-
     hot_soft_enter(HOT_SOFT_GRP_ID, pRegs);
     (void)pRegs;
-    pProc = hot_calling_proc();
-    if (pProc != NULL && pProc->u32Pgid != 0) {
-        return (i64)pProc->u32Pgid;
-    }
-    return (i64)g_u32LinuxPgid;
+    return hot_sess_lookup_pgid(0);
 }
 
 /*
- * getpgid(pid): musl/glibc getpgrp() is getpgid(0). PATH_NONE was ENOSYS and
- * blocked dash/zsh/tcsh job-control probes. Soft residual: one stored pgrp
- * (matches setpgid/getpgrp/setsid). pid<0 -> -EINVAL so scripts can detect
- * the stub (not ENOSYS). Per-child pgrp / ESRCH-on-dead product OPEN.
+ * getpgid(pid): musl/glibc getpgrp() is getpgid(0). Per-process pgrp on the
+ * calling PCB (hot_calling_proc / wait pid), not only g_u32LinuxPgid.
+ * pid<0 -> -EINVAL. Unknown pid -> -ESRCH (not ENOSYS).
  * greppable: linux_hot: residual getpgid
- * Soft!=product. G-AC-1. Dual DoD A/B OPEN.
  */
 i64
 gj_linux_hot_getpgid(struct gj_linux_regs *pRegs)
 {
     u32 u32Pid;
+    i64 i64Pgid;
 
     hot_soft_enter(HOT_SOFT_GRP_ID, pRegs);
     if (pRegs == NULL) {
@@ -6337,23 +6592,17 @@ gj_linux_hot_getpgid(struct gj_linux_regs *pRegs)
         return -LINUX_EINVAL;
     }
     u32Pid = (u32)pRegs->u64Arg0;
-    {
-        struct gj_process *pProc = hot_calling_proc();
-        u32 u32Pgid = g_u32LinuxPgid;
+    i64Pgid = hot_sess_lookup_pgid(u32Pid);
+    if (g_fResGetpgidOnce == 0) {
+        u32 u32Lamp = (i64Pgid >= 0) ? (u32)i64Pgid : 0;
 
-        if (pProc != NULL && pProc->u32Pgid != 0) {
-            u32Pgid = pProc->u32Pgid;
-        }
-        if (g_fResGetpgidOnce == 0) {
-            g_fResGetpgidOnce = 1;
-            kprintf("linux_hot: residual getpgid pid=%u pgid=%u "
-                    "Soft!=product g_ac_1=1 dual_dod_a=OPEN dual_dod_b=OPEN "
-                    "enosys_to_stub=1 shell_id=1\n",
-                    u32Pid, u32Pgid);
-        }
-        (void)u32Pid;
-        return (i64)u32Pgid;
+        g_fResGetpgidOnce = 1;
+        kprintf_inv("linux_hot: residual getpgid pid=%u pgid=%u "
+                "Soft!=product g_ac_1=1 dual_dod_a=OPEN dual_dod_b=OPEN "
+                "enosys_to_stub=1 shell_id=1\n",
+                u32Pid, u32Lamp);
     }
+    return i64Pgid;
 }
 
 /*
@@ -6377,12 +6626,205 @@ gj_linux_hot_umask(struct gj_linux_regs *pRegs)
     g_u32LinuxUmask = u32New;
     if (g_fResUmaskOnce == 0) {
         g_fResUmaskOnce = 1;
-        kprintf("linux_hot: residual umask old=0%o new=0%o "
+        kprintf_inv("linux_hot: residual umask old=0%o new=0%o "
                 "Soft!=product g_ac_1=1 dual_dod_a=OPEN dual_dod_b=OPEN "
                 "enosys_to_stub=1 shell_id=1\n",
                 u32Old, u32New);
     }
     return (i64)u32Old;
+}
+
+/*
+ * Linux x86_64 getrlimit/setrlimit struct rlimit and prlimit64 rlimit64:
+ * two u64, 16 bytes (NR 97 / 160 / 302). glibc getrlimit is NR 97, not
+ * a 32-bit rlim pair. Break COW before copy_to_user so the store cannot
+ * #PF-park (keep_live). No USER-tab bind.
+ */
+struct linux_rlimit64 {
+    u64 rlim_cur;
+    u64 rlim_max;
+};
+_Static_assert(sizeof(struct linux_rlimit64) == 16,
+               "x86_64 rlimit is two u64");
+
+#define HOT_RLIM_N 16u
+#define HOT_RLIM_PTE_P   (1ull << 0)
+#define HOT_RLIM_PTE_W   (1ull << 1)
+#define HOT_RLIM_PTE_COW (1ull << 9)
+
+static u64 g_aRlimCur[HOT_RLIM_N];
+static u64 g_aRlimMax[HOT_RLIM_N];
+static u8 g_fRlimInit;
+
+static void
+hot_rlim_init(void)
+{
+    u32 iRes;
+
+    if (g_fRlimInit != 0) {
+        return;
+    }
+    g_fRlimInit = 1;
+    for (iRes = 0; iRes < HOT_RLIM_N; iRes++) {
+        g_aRlimCur[iRes] = 1024ull * 1024ull * 1024ull;
+        g_aRlimMax[iRes] = g_aRlimCur[iRes];
+    }
+    g_aRlimCur[LINUX_RLIMIT_NOFILE] = 1024ull;
+    g_aRlimMax[LINUX_RLIMIT_NOFILE] = 1024ull;
+    g_aRlimCur[LINUX_RLIMIT_NPROC] = 256ull;
+    g_aRlimMax[LINUX_RLIMIT_NPROC] = 256ull;
+    g_aRlimCur[LINUX_RLIMIT_STACK] = 8ull * 1024ull * 1024ull;
+    g_aRlimMax[LINUX_RLIMIT_STACK] = g_aRlimCur[LINUX_RLIMIT_STACK];
+    g_aRlimCur[LINUX_RLIMIT_CORE] = 0;
+    g_aRlimMax[LINUX_RLIMIT_CORE] = 0;
+    g_aRlimCur[LINUX_RLIMIT_NICE] = 0;
+    g_aRlimMax[LINUX_RLIMIT_NICE] = 0;
+    g_aRlimCur[LINUX_RLIMIT_RTPRIO] = 0;
+    g_aRlimMax[LINUX_RLIMIT_RTPRIO] = 0;
+    g_aRlimCur[LINUX_RLIMIT_AS] = LINUX_RLIM_INFINITY;
+    g_aRlimMax[LINUX_RLIMIT_AS] = LINUX_RLIM_INFINITY;
+}
+
+static int
+hot_rlim_make_w(u64 u64Va, u64 u64Cb)
+{
+    u64 u64Page;
+    u64 u64End;
+    u64 u64Pte;
+
+    if (u64Cb == 0) {
+        return 1;
+    }
+    u64End = u64Va + u64Cb;
+    u64Page = u64Va & ~(u64)(GJ_PAGE_SIZE - 1ull);
+    for (;;) {
+        u64Pte = vmm_read_pte((gj_vaddr_t)u64Page);
+        if ((u64Pte & HOT_RLIM_PTE_COW) != 0) {
+            if (vmm_cow_break_page((gj_vaddr_t)u64Page) != GJ_OK) {
+                return 0;
+            }
+            u64Pte = vmm_read_pte((gj_vaddr_t)u64Page);
+        }
+        if ((u64Pte & HOT_RLIM_PTE_P) == 0 ||
+            (u64Pte & HOT_RLIM_PTE_W) == 0) {
+            return 0;
+        }
+        if (u64Page + (u64)GJ_PAGE_SIZE >= u64End) {
+            return 1;
+        }
+        u64Page += (u64)GJ_PAGE_SIZE;
+    }
+}
+
+static i64
+hot_rlim_copy_in(u64 u64Va, struct linux_rlimit64 *pLim)
+{
+    if (u64Va == 0) {
+        return -LINUX_EFAULT;
+    }
+    if (user_range_ok(u64Va, sizeof(*pLim))) {
+        if (copy_from_user(pLim, u64Va, sizeof(*pLim)) != GJ_OK) {
+            return -LINUX_EFAULT;
+        }
+    } else {
+        memcpy(pLim, (const void *)(gj_vaddr_t)u64Va, sizeof(*pLim));
+    }
+    return 0;
+}
+
+static i64
+hot_rlim_copy_out(u64 u64Va, const struct linux_rlimit64 *pLim)
+{
+    if (u64Va == 0) {
+        return 0;
+    }
+    if (!user_range_ok(u64Va, sizeof(*pLim))) {
+        memcpy((void *)(gj_vaddr_t)u64Va, pLim, sizeof(*pLim));
+        return 0;
+    }
+    if (hot_rlim_make_w(u64Va, sizeof(*pLim)) == 0) {
+        return -LINUX_EFAULT;
+    }
+    if (copy_to_user(u64Va, pLim, sizeof(*pLim)) != GJ_OK) {
+        return -LINUX_EFAULT;
+    }
+    return 0;
+}
+
+static i64
+hot_rlim_op(i32 i32Res, u64 u64New, u64 u64Old)
+{
+    struct linux_rlimit64 stLim;
+    struct linux_rlimit64 stNew;
+    i64 i64St;
+
+    if (i32Res < 0 || i32Res > (i32)LINUX_RLIMIT_RTTIME) {
+        return -LINUX_EINVAL;
+    }
+    hot_rlim_init();
+    if (u64New != 0) {
+        i64St = hot_rlim_copy_in(u64New, &stNew);
+        if (i64St != 0) {
+            return i64St;
+        }
+        if (stNew.rlim_cur > stNew.rlim_max) {
+            return -LINUX_EINVAL;
+        }
+        g_aRlimCur[i32Res] = stNew.rlim_cur;
+        g_aRlimMax[i32Res] = stNew.rlim_max;
+    }
+    stLim.rlim_cur = g_aRlimCur[i32Res];
+    stLim.rlim_max = g_aRlimMax[i32Res];
+    if (i32Res == (i32)LINUX_RLIMIT_NOFILE && stLim.rlim_cur < 1024ull) {
+        stLim.rlim_cur = 1024ull;
+        if (stLim.rlim_max < 1024ull) {
+            stLim.rlim_max = 1024ull;
+        }
+    }
+    if (u64Old != 0) {
+        i64St = hot_rlim_copy_out(u64Old, &stLim);
+        if (i64St != 0) {
+            return i64St;
+        }
+    }
+    return 0;
+}
+
+i64
+gj_linux_hot_getrlimit(struct gj_linux_regs *pRegs)
+{
+    hot_soft_enter(HOT_SOFT_GRP_INFO, pRegs);
+    if (pRegs == NULL) {
+        return -LINUX_EINVAL;
+    }
+    if (pRegs->u64Arg1 == 0) {
+        return -LINUX_EFAULT;
+    }
+    return hot_rlim_op((i32)pRegs->u64Arg0, 0, pRegs->u64Arg1);
+}
+
+i64
+gj_linux_hot_setrlimit(struct gj_linux_regs *pRegs)
+{
+    hot_soft_enter(HOT_SOFT_GRP_INFO, pRegs);
+    if (pRegs == NULL) {
+        return -LINUX_EINVAL;
+    }
+    if (pRegs->u64Arg1 == 0) {
+        return -LINUX_EFAULT;
+    }
+    return hot_rlim_op((i32)pRegs->u64Arg0, pRegs->u64Arg1, 0);
+}
+
+i64
+gj_linux_hot_prlimit64(struct gj_linux_regs *pRegs)
+{
+    hot_soft_enter(HOT_SOFT_GRP_INFO, pRegs);
+    if (pRegs == NULL) {
+        return -LINUX_EINVAL;
+    }
+    (void)pRegs->u64Arg0;
+    return hot_rlim_op((i32)pRegs->u64Arg1, pRegs->u64Arg2, pRegs->u64Arg3);
 }
 
 /* Linux sysinfo - public layout (partial fill) */
@@ -6444,7 +6886,7 @@ gj_linux_hot_sysinfo(struct gj_linux_regs *pRegs)
     si.mem_unit = 1;
     if (g_fResSysinfoOnce == 0) {
         g_fResSysinfoOnce = 1;
-        kprintf("linux_hot: sysinfo pmm soft total=%lu free=%lu residual=1\n",
+        kprintf_inv("linux_hot: sysinfo pmm soft total=%lu free=%lu residual=1\n",
                 (unsigned long)si.totalram, (unsigned long)si.freeram);
     }
     if (user_range_ok(pRegs->u64Arg0, sizeof(si))) {
@@ -6677,7 +7119,7 @@ gj_linux_hot_getrandom(struct gj_linux_regs *pRegs)
         g_u64ResGetrandomBytes += u64Done;
         if (g_fResGetrandomLeanOnce == 0u) {
             g_fResGetrandomLeanOnce = 1u;
-            kprintf("linux_hot: residual getrandom lean via=getrandom "
+            kprintf_inv("linux_hot: residual getrandom lean via=getrandom "
                     "bytes=%lu calls=%lu total=%lu Soft!=product G-AC-1 "
                     "dual_dod_ab=OPEN\n",
                     (unsigned long)u64Done,
@@ -6693,7 +7135,7 @@ i64
 gj_linux_hot_pread64(struct gj_linux_regs *pRegs)
 {
     /*
-     * pread64 loop residual (chunked; cap HOT_RES_IO_MAX). Soft!=product.
+     * pread64: vfs_ram_pread on calling USER tab. No park.
      * greppable: linux_hot: residual io lean
      */
     u8 aBuf[512];
@@ -6718,16 +7160,19 @@ gj_linux_hot_pread64(struct gj_linux_regs *pRegs)
     if (u64Want > HOT_RES_IO_MAX) {
         u64Want = HOT_RES_IO_MAX;
     }
-    if (!vfs_ram_fd_ok(fd)) {
+    if (!hot_vfs_ram_file_ok(fd)) {
         return -LINUX_EBADF;
     }
     while (u64Done < u64Want) {
         size_t cb = (size_t)(u64Want - u64Done);
+        struct gj_process *pSave;
 
         if (cb > sizeof(aBuf)) {
             cb = sizeof(aBuf);
         }
+        pSave = hot_bind_calling_user();
         n = vfs_ram_pread(fd, aBuf, cb, u64Off + u64Done);
+        hot_unbind_calling_user(pSave);
         if (n < 0) {
             return u64Done ? (i64)u64Done : n;
         }
@@ -6759,7 +7204,7 @@ i64
 gj_linux_hot_pwrite64(struct gj_linux_regs *pRegs)
 {
     /*
-     * pwrite64 loop residual (chunked; cap HOT_RES_IO_MAX). Soft!=product.
+     * pwrite64: vfs_ram_pwrite on calling USER tab. No park.
      * greppable: linux_hot: residual io lean
      */
     u8 aBuf[512];
@@ -6784,11 +7229,12 @@ gj_linux_hot_pwrite64(struct gj_linux_regs *pRegs)
     if (u64Want > HOT_RES_IO_MAX) {
         u64Want = HOT_RES_IO_MAX;
     }
-    if (!vfs_ram_fd_ok(fd)) {
+    if (!hot_vfs_ram_file_ok(fd)) {
         return -LINUX_EBADF;
     }
     while (u64Done < u64Want) {
         size_t cb = (size_t)(u64Want - u64Done);
+        struct gj_process *pSave;
 
         if (cb > sizeof(aBuf)) {
             cb = sizeof(aBuf);
@@ -6800,7 +7246,9 @@ gj_linux_hot_pwrite64(struct gj_linux_regs *pRegs)
         } else {
             memcpy(aBuf, (const void *)(gj_vaddr_t)(u64Src + u64Done), cb);
         }
+        pSave = hot_bind_calling_user();
         n = vfs_ram_pwrite(fd, aBuf, cb, u64Off + u64Done);
+        hot_unbind_calling_user(pSave);
         if (n < 0) {
             return u64Done ? (i64)u64Done : n;
         }

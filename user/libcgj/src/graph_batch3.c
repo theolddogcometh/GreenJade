@@ -282,7 +282,7 @@ exit_group(int nStatus)
 {
     (void)sys6(NR_exit_group, nStatus, 0, 0, 0, 0, 0);
     for (;;) {
-        __asm__ volatile("hlt");
+        __asm__ volatile("pause" ::: "memory");
     }
 }
 

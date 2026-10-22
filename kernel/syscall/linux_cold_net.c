@@ -14,7 +14,7 @@
  * STREAM/:22). H1: net_tcp_poll only on thr stack (never IRQ).
  *
  * Interim table routing (matches net_door SOCKET..ACCEPT policy):
- *   AF_INET + SOCK_STREAM  -> net_tcp_*  (multi-seg TCP table)
+ *   AF_INET / AF_INET6(10) + SOCK_STREAM -> net_tcp_* (multi-seg TCP)
  *   DGRAM / AF_UNIX / other -> net_lo_*
  * Per-op ownership: net_tcp_fd_ok / net_lo_fd_ok select the table.
  * User memory: user_range_ok + copy_{from,to}_user; kernel smoke buffers
@@ -70,6 +70,7 @@
 #include <gj/klog.h>
 #include <gj/linux_abi.h>
 #include <gj/linux_cold_net.h>
+#include <gj/net_door.h>
 #include <gj/net_eth.h>
 #include <gj/net_l2.h>
 #include <gj/net_lo.h>
@@ -79,8 +80,12 @@
 #include <gj/types.h>
 #include <gj/user_access.h>
 
+struct gj_process;
+void vfs_ram_exec_fds(struct gj_process *pProc);
+
 /* Public Linux socket constants (man pages / ABI docs only). */
 #define LCN_AF_INET     2
+#define LCN_AF_INET6    10
 #define LCN_AF_UNIX     1
 #define LCN_SOCK_STREAM 1
 #define LCN_SOCK_DGRAM  2
@@ -115,6 +120,14 @@
 
 /* Align bounce with net_door NET_XFER_MAX / net_tcp multi-seg bulk. */
 #define LCN_XFER_MAX 4096u
+
+/*
+ * After each accepted MSS: extra eth_poll+yield so even-gen rtl can
+ * ETH_TX_PULL before the next sendto. Dual DoD B OPEN.
+ */
+#define LCN_SEND_PULL_YIELDS 2u
+/* Newest-gen ESTAB send: park this many then EAGAIN. Dual DoD B OPEN. */
+#define LCN_SEND_PARK_MAX    2u
 
 /* Soft TCP SO_REUSEADDR bits for FD 96..111 (matches net_tcp layout). */
 #define LCN_TCP_FD_BASE 96u
@@ -260,6 +273,13 @@ static u8 g_lcnTcpShut[LCN_TCP_MAX];
  */
 static u8 g_lcnTcpListen[LCN_TCP_MAX];
 
+/*
+ * Newest accept-seeded ESTAB generation (never 0 once bumped) and
+ * per-slot u32EstabGen (0 = unpaired / cleared). Dual DoD B OPEN.
+ */
+static u32 g_u32LcnEstabGen;
+static u32 g_lcnTcpEstabGen[LCN_TCP_MAX];
+
 /* User fd -> canonical tcp/lo fd (-1 free). Refcount is indexed by canon fd. */
 static i64 g_ai64LcnCanon[LCN_ALIAS_MAX];
 static u16 g_au16LcnRef[LCN_ALIAS_MAX];
@@ -339,7 +359,7 @@ lcn_soft_maybe_log(int fForce)
 	g_lcnSoft.u64LogN++;
 	/* greppable: linux_cold_net: soft inventory */
 	/* One inventory line only - NO stamp storms (HARD). Soft!=product. */
-	kprintf("linux_cold_net: soft inventory ops=%llu sock=%llu tcp=%llu "
+	kprintf_inv("linux_cold_net: soft inventory ops=%llu sock=%llu tcp=%llu "
 		"lo=%llu bind=%llu listen=%llu listen22=%llu "
 		"accept=%llu again=%llu ready=%llu pump=%llu prepump=%llu "
 		"connect=%llu close=%llu sendto=%llu recvfrom=%llu "
@@ -542,7 +562,7 @@ lcn_soft_residual_lean_once(void)
 	 * Grep: linux_cold_net C2 recv eof mirror reset accept gate Soft!=product
 	 * Grep: linux_cold_net functional residual sshd/stack Soft!=product
 	 */
-	kprintf("linux_cold_net: soft residual lean "
+	kprintf_inv("linux_cold_net: soft residual lean "
 		"ok=%u/10 dual=MIT_OR_Apache-2.0 soft_ne_product=1 G-AC-1=1 "
 		"product_dir=UDX+ABI product_NIC=UDX "
 		"freestanding_rtl_product_close=0 freestanding_rtl_skip=1 "
@@ -628,7 +648,8 @@ lcn_copy_out(u64 u64Dst, const void *pKsrc, size_t cb)
 }
 
 /**
- * Read sockaddr_in port at offset 2 (network / big-endian) -> host order.
+ * Read AF_INET sin_port / AF_INET6 sin6_port at offset 2 (network order)
+ * -> host order. Both structs store the port in that slot.
  * Returns 0 and *pPortHost, or -LINUX_EFAULT / -LINUX_EINVAL.
  */
 static i64
@@ -642,7 +663,7 @@ lcn_parse_sin_port(u64 u64Sa, u32 u32Len, u16 *pPortHost)
 	if (u64Sa == 0u) {
 		return -(i64)LINUX_EFAULT;
 	}
-	/* Need at least family(2) + port(2). Soft accept short smokes >=4. */
+	/* family(2) + port(2); sin6_port sits at the same offset as sin_port. */
 	if (u32Len != 0u && u32Len < 4u) {
 		return -(i64)LINUX_EINVAL;
 	}
@@ -734,7 +755,7 @@ lcn_fill_sin_tcp(u8 *pSa, u16 u16PortHost)
 		lcn_soft_bump(&g_lcnSoft.u64NameL2);
 		if (!g_u8LcnNameL2Once) {
 			g_u8LcnNameL2Once = 1;
-			kprintf("linux_cold_net: soft name l2 "
+			kprintf_inv("linux_cold_net: soft name l2 "
 				"%u.%u.%u.%u port=%u Soft!=product "
 				"(product_dir=UDX+ABI; "
 				"freestanding_rtl_product_close=0)\n",
@@ -869,7 +890,7 @@ lcn_tcp_soerr_take(i64 i64Fd)
 
 /**
  * Soft clear all TCP soft state for fd
- * (reuse/bind/peer/so_error/half-close/listen). Soft!=product.
+ * (reuse/bind/peer/so_error/half-close/listen/estab gen). Soft!=product.
  * greppable: linux_cold_net: soft tcp state clear
  */
 static void
@@ -889,6 +910,7 @@ lcn_tcp_soft_clear(i64 i64Fd)
 		g_lcnTcpListen[u32Slot] = 0;
 		g_lcnTcpKeepalive[u32Slot] = 0;
 		g_lcnTcpNodelay[u32Slot] = 0;
+		g_lcnTcpEstabGen[u32Slot] = 0;
 	}
 }
 
@@ -955,6 +977,8 @@ lcn_tcp_shut_or(i64 i64Fd, int nHow)
 
 /* Forward: sticky RST SO_ERROR IO (defined with half-close helpers). */
 static i64 lcn_tcp_rst_sticky_io(i64 i64Fd);
+/* Newest accept-seeded ESTAB only; leftover send/recv is EAGAIN. */
+static int lcn_tcp_estab_park_ok(i64 i64Fd);
 
 /**
  * Soft send after SHUT_WR -> -EPIPE + sticky SO_ERROR. Soft!=product.
@@ -982,14 +1006,14 @@ lcn_tcp_send_if_open(i64 i64Fd)
 		lcn_tcp_soerr_set(i64Fd, (u16)LINUX_EPIPE);
 		if (!g_u8LcnSendEpipeOnce) {
 			g_u8LcnSendEpipeOnce = 1;
-			kprintf("linux_cold_net: soft send epipe fd=%lld "
+			kprintf_inv("linux_cold_net: soft send epipe fd=%lld "
 				"Soft!=product\n",
 				(long long)i64Fd);
 		}
 		if (!g_u8LcnSendPreShutOnce) {
 			g_u8LcnSendPreShutOnce = 1;
 			/* greppable: linux_cold_net: soft send preshut Soft!=product */
-			kprintf("linux_cold_net: soft send preshut fd=%lld "
+			kprintf_inv("linux_cold_net: soft send preshut fd=%lld "
 				"EPIPE before copy Soft!=product "
 				"(product_dir=UDX+ABI)\n",
 				(long long)i64Fd);
@@ -1028,7 +1052,7 @@ lcn_tcp_epipe_soft_mirror(i64 i64Fd)
 	lcn_tcp_shut_or(i64Fd, LCN_SHUT_WR);
 	if (!g_u8LcnEpipeMirrorOnce) {
 		g_u8LcnEpipeMirrorOnce = 1;
-		kprintf("linux_cold_net: soft epipe mirror fd=%lld "
+		kprintf_inv("linux_cold_net: soft epipe mirror fd=%lld "
 			"SHUT_WR Soft!=product "
 			"(product_dir=UDX+ABI; cold ABI half-close)\n",
 			(long long)i64Fd);
@@ -1054,7 +1078,7 @@ lcn_tcp_recv_eof_soft_mirror(i64 i64Fd)
 	lcn_tcp_shut_or(i64Fd, LCN_SHUT_RD);
 	if (!g_u8LcnRecvEofMirrorOnce) {
 		g_u8LcnRecvEofMirrorOnce = 1;
-		kprintf("linux_cold_net: soft recv eof mirror fd=%lld "
+		kprintf_inv("linux_cold_net: soft recv eof mirror fd=%lld "
 			"SHUT_RD Soft!=product "
 			"(product_dir=UDX+ABI; cold ABI half-close; "
 			"sshd_shaped_path=1)\n",
@@ -1092,7 +1116,7 @@ lcn_tcp_reset_soft_mirror(i64 i64Fd)
 	lcn_tcp_listen_set(i64Fd, 0);
 	if (!g_u8LcnResetMirrorOnce) {
 		g_u8LcnResetMirrorOnce = 1;
-		kprintf("linux_cold_net: soft reset mirror fd=%lld "
+		kprintf_inv("linux_cold_net: soft reset mirror fd=%lld "
 			"RDWR Soft!=product "
 			"(product_dir=UDX+ABI; ECONNRESET; "
 			"cold ABI half-close)\n",
@@ -1160,7 +1184,7 @@ lcn_tcp_rst_sticky_io(i64 i64Fd)
 	lcn_soft_bump(&g_lcnSoft.u64RstIo);
 	if (!g_u8LcnRstIoOnce) {
 		g_u8LcnRstIoOnce = 1;
-		kprintf("linux_cold_net: soft rst io fd=%lld err=%u "
+		kprintf_inv("linux_cold_net: soft rst io fd=%lld err=%u "
 			"Soft!=product (sshd_stack_functional=1; "
 			"product_dir=UDX+ABI; sticky SO_ERROR)\n",
 			(long long)i64Fd, (unsigned)u16Err);
@@ -1191,7 +1215,7 @@ lcn_tcp_listen_rearm_soft(i64 i64Fd)
 		lcn_soft_bump(&g_lcnSoft.u64ListenRearm);
 		if (!g_u8LcnListenRearmOnce) {
 			g_u8LcnListenRearmOnce = 1;
-			kprintf("linux_cold_net: soft listen rearm fd=%lld "
+			kprintf_inv("linux_cold_net: soft listen rearm fd=%lld "
 				"clear_SHUT_RD Soft!=product "
 				"(sshd_stack_functional=1; "
 				"product_dir=UDX+ABI)\n",
@@ -1220,6 +1244,13 @@ lcn_tcp_accept_peer_seed(i64 i64Peer, u16 u16ListenPort)
 	/* Ephemeral-ish host port: 49152 + slot (soft; not product RNG). */
 	u16Eph = (u16)(49152u + (u32Slot < LCN_TCP_MAX ? u32Slot : 0u));
 	lcn_tcp_peer_set(i64Peer, u16Eph);
+	++g_u32LcnEstabGen;
+	if (g_u32LcnEstabGen == 0u) {
+		g_u32LcnEstabGen = 1u;
+	}
+	if (u32Slot < LCN_TCP_MAX) {
+		g_lcnTcpEstabGen[u32Slot] = g_u32LcnEstabGen;
+	}
 
 	/*
 	 * Prefer product name tables when peer is ESTABLISHED (shared C2 helper).
@@ -1232,7 +1263,7 @@ lcn_tcp_accept_peer_seed(i64 i64Peer, u16 u16ListenPort)
 		if (!g_u8LcnAcceptNameSyncOnce) {
 			g_u8LcnAcceptNameSyncOnce = 1;
 			/* greppable: linux_cold_net: soft accept name sync Soft!=product */
-			kprintf("linux_cold_net: soft accept name sync "
+			kprintf_inv("linux_cold_net: soft accept name sync "
 				"peer_fd=%lld lport=%u rport=%u Soft!=product "
 				"(product_dir=UDX+ABI; sshd_shaped_path=1)\n",
 				(long long)i64Peer,
@@ -1247,6 +1278,30 @@ static int
 lcn_tcp_is_ssh_port(i64 i64Fd)
 {
 	return lcn_tcp_port_get(i64Fd) == (u16)LCN_PORT_SSH ? 1 : 0;
+}
+
+/**
+ * 1 if AcceptQ ESTAB :22 should surface POLLIN on this TCP fd.
+ * Does not require LCN u16Port==22 (shadow may miss AF_INET6 / dup2).
+ * Dual DoD B OPEN.
+ */
+static int
+lcn_tcp_acceptq_pollin(i64 i64Fd, u32 u32TcpMask)
+{
+	if (net_tcp_acceptq_estab22() == 0) {
+		return 0;
+	}
+	if (lcn_tcp_listen_get(i64Fd) != 0u) {
+		return 1;
+	}
+	if ((u32TcpMask & LCN_POLLIN) != 0u) {
+		return 1;
+	}
+	/* Unconnected STREAM (listen / unbound). LCN port table may be 0. */
+	if (lcn_tcp_peer_get(i64Fd) == 0u) {
+		return 1;
+	}
+	return 0;
 }
 
 /**
@@ -1266,7 +1321,7 @@ lcn_soft_path22_once(void)
 		return;
 	}
 	g_u8LcnPathResidualOnce = 1;
-	kprintf("linux_cold_net: soft path residual :22 "
+	kprintf_inv("linux_cold_net: soft path residual :22 "
 		"sock=%llu bind=%llu listen=%llu accept=%llu "
 		"send=%llu recv=%llu shut=%llu name=%llu peer=%llu close=%llu "
 		"soft_listen_ne_host_banner=1 "
@@ -1297,6 +1352,47 @@ lcn_is_again(i64 i64Ret)
 		return 1;
 	}
 	return 0;
+}
+
+/**
+ * Take ESTABLISHED AcceptQ :22. Prefer the listen fd OpenSSH passed;
+ * if that slot lost u8Listening / lport, walk TCP 96..111 so a leftover
+ * listen-bit child is not treated as the parent.
+ * Dual DoD B OPEN.
+ */
+static i64
+lcn_tcp_accept_take(i64 i64Listen)
+{
+	i64 i64Peer;
+	u32 u32Slot;
+
+	i64Peer = net_tcp_accept(i64Listen);
+	if (i64Peer >= 0) {
+		return i64Peer;
+	}
+	if (net_tcp_acceptq_estab22() == 0) {
+		return i64Peer;
+	}
+	for (u32Slot = 0; u32Slot < LCN_TCP_MAX; u32Slot++) {
+		i64 i64Try;
+		i64 i64Got;
+
+		i64Try = (i64)(LCN_TCP_FD_BASE + u32Slot);
+		if (i64Try == i64Listen) {
+			continue;
+		}
+		if (net_tcp_fd_ok(i64Try) == 0) {
+			continue;
+		}
+		i64Got = net_tcp_accept(i64Try);
+		if (i64Got >= 0) {
+			return i64Got;
+		}
+		if (lcn_is_again(i64Got) != 0) {
+			i64Peer = i64Got;
+		}
+	}
+	return i64Peer;
 }
 
 /**
@@ -1378,7 +1474,7 @@ lcn_tcp_send_ok_lamp(i64 i64Fd, i64 i64N)
 		if (!g_u8LcnSend22Once) {
 			g_u8LcnSend22Once = 1;
 			/* greppable: linux_cold_net: soft send :22 Soft!=product */
-			kprintf("linux_cold_net: soft send :22 fd=%lld n=%lld "
+			kprintf_inv("linux_cold_net: soft send :22 fd=%lld n=%lld "
 				"Soft!=product (sshd_shaped_path=1; "
 				"soft_send_ne_host_banner=1; "
 				"product_dir=UDX+ABI)\n",
@@ -1388,7 +1484,7 @@ lcn_tcp_send_ok_lamp(i64 i64Fd, i64 i64N)
 	}
 	if (!g_u8LcnSendOnce) {
 		g_u8LcnSendOnce = 1;
-		kprintf("linux_cold_net: soft send tcp fd=%lld n=%lld "
+		kprintf_inv("linux_cold_net: soft send tcp fd=%lld n=%lld "
 			"Soft!=product\n",
 			(long long)i64Fd, (long long)i64N);
 	}
@@ -1413,7 +1509,7 @@ lcn_tcp_recv_ok_lamp(i64 i64Fd, i64 i64N)
 		if (!g_u8LcnRecv22Once) {
 			g_u8LcnRecv22Once = 1;
 			/* greppable: linux_cold_net: soft recv :22 Soft!=product */
-			kprintf("linux_cold_net: soft recv :22 fd=%lld n=%lld "
+			kprintf_inv("linux_cold_net: soft recv :22 fd=%lld n=%lld "
 				"Soft!=product (sshd_shaped_path=1; "
 				"product_dir=UDX+ABI)\n",
 				(long long)i64Fd, (long long)i64N);
@@ -1422,7 +1518,7 @@ lcn_tcp_recv_ok_lamp(i64 i64Fd, i64 i64N)
 	}
 	if (!g_u8LcnRecvOnce) {
 		g_u8LcnRecvOnce = 1;
-		kprintf("linux_cold_net: soft recv tcp fd=%lld n=%lld "
+		kprintf_inv("linux_cold_net: soft recv tcp fd=%lld n=%lld "
 			"Soft!=product\n",
 			(long long)i64Fd, (long long)i64N);
 	}
@@ -1528,6 +1624,14 @@ lcn_alias_seed(i64 i64Fd)
 		return;
 	}
 	if (g_ai64LcnCanon[i64Fd] >= 0) {
+		/*
+		 * Identity with a zero ref still last-refs on close.
+		 * Heal so fork_dup can bump 1 -> 2.
+		 */
+		if (g_ai64LcnCanon[i64Fd] == i64Fd &&
+		    g_au16LcnRef[i64Fd] == 0u) {
+			g_au16LcnRef[i64Fd] = 1;
+		}
 		return;
 	}
 	g_ai64LcnCanon[i64Fd] = i64Fd;
@@ -1535,8 +1639,41 @@ lcn_alias_seed(i64 i64Fd)
 }
 
 /**
+ * Accept take: force identity on the new ESTAB so a recycled slot cannot
+ * keep a stale alias (or stay unseeded). A leftover user-row (dup of a
+ * prior ESTAB that returned this fd number) is not a holder of the new
+ * TCB — reset to 1 so fork_dup bumps 1 -> 2. Does not last-ref.
+ */
+static void
+lcn_alias_take(i64 i64Fd)
+{
+	i64 i64Old;
+
+	lcn_alias_init();
+	if (i64Fd < 0 || i64Fd >= (i64)LCN_ALIAS_MAX) {
+		return;
+	}
+	i64Old = g_ai64LcnCanon[i64Fd];
+	if (i64Old >= 0 && i64Old < (i64)LCN_ALIAS_MAX && i64Old != i64Fd) {
+		if (g_au16LcnRef[i64Old] > 0u) {
+			g_au16LcnRef[i64Old] =
+			    (u16)(g_au16LcnRef[i64Old] - 1u);
+		}
+		/* User-row leftover from aliasing i64Old is not this TCB. */
+		g_au16LcnRef[i64Fd] = 0;
+	}
+	g_ai64LcnCanon[i64Fd] = i64Fd;
+	if (g_au16LcnRef[i64Fd] == 0u) {
+		g_au16LcnRef[i64Fd] = 1;
+	}
+}
+
+/**
  * Drop one user name. *pfLast is 1 when the canonical table slot must close.
- * Unseeded identity tcp/lo fds count as last-ref.
+ * Seeded extra-hold close decrements; user!=canon leftover name only;
+ * fLast only when canon refs hit 0. Unseeded vacated tcp/lo names
+ * (canon[fd] < 0) are NOT last-ref - parent still uses the global TCB.
+ * Do not unmap leftover canon identity elsewhere.
  */
 static i64
 lcn_alias_drop(i64 i64User, i64 *pCanon, int *pfLast)
@@ -1555,16 +1692,21 @@ lcn_alias_drop(i64 i64User, i64 *pCanon, int *pfLast)
 	if (i64User >= 0 && i64User < (i64)LCN_ALIAS_MAX &&
 	    g_ai64LcnCanon[i64User] >= 0) {
 		i64Canon = g_ai64LcnCanon[i64User];
-		g_ai64LcnCanon[i64User] = -1;
 		if (i64Canon >= 0 && i64Canon < (i64)LCN_ALIAS_MAX) {
 			if (g_au16LcnRef[i64Canon] > 0u) {
 				g_au16LcnRef[i64Canon] =
 				    (u16)(g_au16LcnRef[i64Canon] - 1u);
 			}
-			if (g_au16LcnRef[i64Canon] == 0u) {
-				fLast = 1;
+			if (i64User != i64Canon) {
+				/* Leftover extra name only; canon identity stays. */
+				g_au16LcnRef[i64User] = 0;
+				g_ai64LcnCanon[i64User] = -1;
+			} else if (g_au16LcnRef[i64Canon] == 0u) {
+				g_ai64LcnCanon[i64User] = -1;
 			}
+			fLast = (g_au16LcnRef[i64Canon] == 0u) ? 1 : 0;
 		} else {
+			g_ai64LcnCanon[i64User] = -1;
 			fLast = 1;
 		}
 		if (pCanon != NULL) {
@@ -1578,19 +1720,17 @@ lcn_alias_drop(i64 i64User, i64 *pCanon, int *pfLast)
 
 	if (net_tcp_fd_ok(i64User) || net_lo_fd_ok(i64User)) {
 		/*
-		 * Identity close after a sibling already dropped the alias
-		 * row (linux_fork inherit). Honor leftover g_au16LcnRef so
-		 * parent close(newsock) then child close/dup2 is not last-ref.
+		 * Vacated leftover name after dup2(accepted,0/1): canon[fd]<0
+		 * but the TCB is still live. Ghost close: leftover ref drop
+		 * only; never last-ref FIN. Dual DoD B OPEN.
 		 */
-		fLast = 1;
-		if (i64User >= 0 && i64User < (i64)LCN_ALIAS_MAX &&
-		    g_au16LcnRef[i64User] > 0u) {
-			g_au16LcnRef[i64User] =
-			    (u16)(g_au16LcnRef[i64User] - 1u);
-			if (g_au16LcnRef[i64User] != 0u) {
-				fLast = 0;
+		if (i64User >= 0 && i64User < (i64)LCN_ALIAS_MAX) {
+			if (g_au16LcnRef[i64User] > 0u) {
+				g_au16LcnRef[i64User] =
+				    (u16)(g_au16LcnRef[i64User] - 1u);
 			}
 		}
+		fLast = 0;
 		if (pCanon != NULL) {
 			*pCanon = i64User;
 		}
@@ -1600,6 +1740,19 @@ lcn_alias_drop(i64 i64User, i64 *pCanon, int *pfLast)
 		return 0;
 	}
 	return -(i64)LINUX_EBADF;
+}
+
+/** 1 if fd is a listen park (skip extra-hold; mint :22 SYN). Dual DoD B OPEN. */
+static int
+lcn_skip_listen(i64 i64Fd)
+{
+	if (net_tcp_is_listen(i64Fd) != 0) {
+		return 1;
+	}
+	if (lcn_tcp_listen_get(i64Fd) != 0u) {
+		return 1;
+	}
+	return 0;
 }
 
 /** Live user names still pointing at a canonical tcp/lo fd. */
@@ -1700,6 +1853,38 @@ gj_linux_cold_fd_ok(i64 i64Fd)
 	return 0;
 }
 
+/* vacated ESTAB close_range skip; Dual DoD B OPEN. */
+int
+gj_linux_cold_vacated_estab(i64 i64Fd)
+{
+	int nAcc;
+	u32 u32Len;
+
+	lcn_alias_init();
+	if (lcn_skip_listen(i64Fd) != 0 ||
+	    net_tcp_is_listen(i64Fd) != 0) {
+		return 0;
+	}
+	if (net_lo_fd_ok(i64Fd) != 0) {
+		nAcc = 0;
+		u32Len = 4u;
+		if (net_lo_getsockopt(i64Fd, (int)LCN_SOL_SOCKET,
+		    LCN_SO_ACCEPTCONN, &nAcc, &u32Len) == 0 && nAcc != 0) {
+			return 0;
+		}
+	}
+	if (net_tcp_fd_ok(i64Fd) == 0) {
+		return 0;
+	}
+	if (i64Fd < 0 || i64Fd >= (i64)LCN_ALIAS_MAX) {
+		return 0;
+	}
+	if (g_ai64LcnCanon[i64Fd] < 0) {
+		return 1;
+	}
+	return 0;
+}
+
 /* ---- exported cold handlers ------------------------------------------- */
 
 i64
@@ -1722,11 +1907,12 @@ gj_linux_cold_socket(struct gj_linux_regs *pRegs)
 	nProto = (int)pRegs->u64Arg2;
 
 	/*
-	 * Product STREAM path: AF_INET SOCK_STREAM -> net_tcp (matches
-	 * GJ_NET_OP_SOCKET). Type may include SOCK_CLOEXEC/NONBLOCK bits
-	 * in low glibc; mask to base type for bring-up (0xFF).
+	 * STREAM path: AF_INET or AF_INET6 SOCK_STREAM -> net_tcp
+	 * (matches GJ_NET_OP_SOCKET). AF_INET6 bind uses sin6_port at
+	 * sockaddr offset 2 (same as sin_port). Type may include
+	 * SOCK_CLOEXEC/NONBLOCK; mask to base type (0xFF).
 	 */
-	if (nDomain == LCN_AF_INET &&
+	if ((nDomain == LCN_AF_INET || nDomain == LCN_AF_INET6) &&
 	    (nType & 0xff) == LCN_SOCK_STREAM) {
 		i64Fd = net_tcp_socket();
 		lcn_soft_bump(&g_lcnSoft.u64SocketTcp);
@@ -1746,7 +1932,7 @@ gj_linux_cold_socket(struct gj_linux_regs *pRegs)
 			lcn_soft_bump(&g_lcnSoft.u64PathSocket22);
 			if (!g_u8LcnSocketTcpOnce) {
 				g_u8LcnSocketTcpOnce = 1;
-				kprintf("linux_cold_net: soft socket tcp "
+				kprintf_inv("linux_cold_net: soft socket tcp "
 					"fd=%lld STREAM (Soft!=product; "
 					"product_dir=UDX+ABI; product_NIC=UDX; "
 					"sshd_shaped_path=1; bridge=net_tcp; "
@@ -1815,7 +2001,7 @@ gj_linux_cold_bind(struct gj_linux_regs *pRegs)
 			lcn_soft_bump(&g_lcnSoft.u64PathBind22);
 			if (!g_u8LcnBind22Once) {
 				g_u8LcnBind22Once = 1;
-				kprintf("linux_cold_net: soft bind :22 fd=%lld "
+				kprintf_inv("linux_cold_net: soft bind :22 fd=%lld "
 					"(Soft!=product; product_dir=UDX+ABI; "
 					"product_NIC=UDX; sshd_shaped_path=1; "
 					"not product OpenSSH; "
@@ -1826,7 +2012,7 @@ gj_linux_cold_bind(struct gj_linux_regs *pRegs)
 		} else if (!g_u8LcnBindTcpOnce) {
 			/* greppable: linux_cold_net: soft bind tcp Soft!=product */
 			g_u8LcnBindTcpOnce = 1;
-			kprintf("linux_cold_net: soft bind tcp fd=%lld "
+			kprintf_inv("linux_cold_net: soft bind tcp fd=%lld "
 				"port=%u Soft!=product\n",
 				(long long)i64Fd, (unsigned)u16Port);
 		}
@@ -1873,6 +2059,17 @@ gj_linux_cold_listen(struct gj_linux_regs *pRegs)
 			return lcn_norm_err(i64St);
 		}
 		u16Port = lcn_tcp_port_get(i64Fd);
+		if (u16Port == 0u) {
+			u8 aSa[16];
+			u32 u32Plen = 16u;
+
+			if (net_tcp_getsockname(i64Fd, aSa, &u32Plen) == 0) {
+				u16Port = lcn_sin_port_host(aSa);
+				if (u16Port != 0u) {
+					lcn_tcp_port_set(i64Fd, u16Port);
+				}
+			}
+		}
 		/* Listen success clears sticky SO_ERROR. Soft!=product. */
 		lcn_tcp_soerr_set(i64Fd, 0);
 		/* Soft listen bit -> SO_ACCEPTCONN honesty (v9). Soft!=product. */
@@ -1906,7 +2103,7 @@ gj_linux_cold_listen(struct gj_linux_regs *pRegs)
 			lcn_soft_bump(&g_lcnSoft.u64ListenNotBanner);
 			if (!g_u8LcnListen22Once) {
 				g_u8LcnListen22Once = 1;
-				kprintf("linux_cold_net: soft listen :22 "
+				kprintf_inv("linux_cold_net: soft listen :22 "
 					"fd=%lld backlog=%d "
 					"soft_listen_ne_host_banner=1 "
 					"(Soft!=product; product_dir=UDX+ABI; "
@@ -1924,7 +2121,7 @@ gj_linux_cold_listen(struct gj_linux_regs *pRegs)
 			 */
 			if (!g_u8LcnListenPumpOnce) {
 				g_u8LcnListenPumpOnce = 1;
-				kprintf("linux_cold_net: soft listen :22 pump "
+				kprintf_inv("linux_cold_net: soft listen :22 pump "
 					"fd=%lld Soft!=product "
 					"product_dir=UDX+ABI "
 					"soft_listen_ne_host_banner=1\n",
@@ -1934,7 +2131,7 @@ gj_linux_cold_listen(struct gj_linux_regs *pRegs)
 		} else if (!g_u8LcnListenOnce) {
 			/* greppable: linux_cold_net: soft listen tcp Soft!=product */
 			g_u8LcnListenOnce = 1;
-			kprintf("linux_cold_net: soft listen tcp fd=%lld "
+			kprintf_inv("linux_cold_net: soft listen tcp fd=%lld "
 				"port=%u backlog=%d Soft!=product\n",
 				(long long)i64Fd, (unsigned)u16Port, nBacklog);
 		}
@@ -1978,17 +2175,17 @@ gj_linux_cold_accept(struct gj_linux_regs *pRegs)
 		fTcp = 1;
 		u16Port = lcn_tcp_port_get(i64Fd);
 		/*
-		 * C2 deepen: soft listen-bit gate (Linux-shaped).
-		 * accept without listen / after SHUT_RD cleared SO_ACCEPTCONN
-		 * -> -EINVAL. Soft!=product; product DoD B = UDX+ABI.
-		 * greppable: linux_cold_net: soft accept not-listen Soft!=product
+		 * Listen-bit gate: accept without listen -> -EINVAL.
+		 * Bypass when AcceptQ ESTAB :22 (LCN listen bit may be 0
+		 * after AF_INET6/dup2 miss). Dual DoD B OPEN.
 		 */
-		if (lcn_tcp_listen_get(i64Fd) == 0u) {
+		if (lcn_tcp_listen_get(i64Fd) == 0u &&
+		    net_tcp_acceptq_estab22() == 0) {
 			lcn_soft_bump(&g_lcnSoft.u64AcceptNotListen);
 			lcn_soft_bump(&g_lcnSoft.u64Fail);
 			if (!g_u8LcnAcceptNotListenOnce) {
 				g_u8LcnAcceptNotListenOnce = 1;
-				kprintf("linux_cold_net: soft accept "
+				kprintf_inv("linux_cold_net: soft accept "
 					"not-listen fd=%lld port=%u "
 					"Soft!=product "
 					"(product_dir=UDX+ABI; "
@@ -2004,6 +2201,15 @@ gj_linux_cold_accept(struct gj_linux_regs *pRegs)
 		 */
 		u32Ready = lcn_accept_ready_mask(i64Fd);
 		/*
+		 * AcceptQ ESTAB :22: take even if LCN port shadow is 0
+		 * (same force as gj_linux_cold_poll_mask, before first take).
+		 * Dual DoD B OPEN. No extra pump/yield.
+		 */
+		if ((u32Ready & LCN_POLLIN) == 0u &&
+		    lcn_tcp_acceptq_pollin(i64Fd, u32Ready) != 0) {
+			u32Ready |= LCN_POLLIN;
+		}
+		/*
 		 * Soft pre-pump when !POLLIN so interim net_tcp handshake
 		 * can progress before the first take (userspace-shaped park).
 		 * Soft!=product; product DoD B = UDX+ABI.
@@ -2016,7 +2222,7 @@ gj_linux_cold_accept(struct gj_linux_regs *pRegs)
 			/* Once-lamp only - accept-yield loops must not spam. */
 			if (!g_u8LcnAcceptPrePumpOnce) {
 				g_u8LcnAcceptPrePumpOnce = 1;
-				kprintf("linux_cold_net: soft accept pre-pump "
+				kprintf_inv("linux_cold_net: soft accept pre-pump "
 					"fd=%lld port=%u ready=0x%x "
 					"(Soft!=product)\n",
 					(long long)i64Fd, (unsigned)u16Port,
@@ -2031,29 +2237,35 @@ gj_linux_cold_accept(struct gj_linux_regs *pRegs)
 			 */
 			if (!g_u8LcnAcceptReadyOnce) {
 				g_u8LcnAcceptReadyOnce = 1;
-				kprintf("linux_cold_net: soft accept readiness "
+				kprintf_inv("linux_cold_net: soft accept readiness "
 					"fd=%lld port=%u mask=0x%x "
 					"(Soft!=product)\n",
 					(long long)i64Fd, (unsigned)u16Port,
 					(unsigned)u32Ready);
 			}
 		}
-		i64Peer = net_tcp_accept(i64Fd);
+		i64Peer = lcn_tcp_accept_take(i64Fd);
 		/* greppable: linux_cold_net: soft accept tcp */
 		/*
 		 * Soft pump + one re-accept so interim net_tcp handshake
 		 * can complete while userspace-shaped sshd parks on accept.
+		 * Do not UDX-yield while AcceptQ ESTAB :22 (starves take).
 		 * Soft!=product; product DoD B = UDX+ABI.
 		 */
-		if (lcn_is_again(i64Peer)) {
+		if (lcn_is_again(i64Peer) ||
+		    (i64Peer < 0 && net_tcp_acceptq_estab22() != 0)) {
 			lcn_soft_bump(&g_lcnSoft.u64AcceptPump);
 			net_tcp_poll();
+			if (net_door_udx_ready() != 0 &&
+			    net_tcp_acceptq_estab22() == 0) {
+				thread_yield();
+			}
 			u32Ready = lcn_accept_ready_mask(i64Fd);
-			i64Peer = net_tcp_accept(i64Fd);
+			i64Peer = lcn_tcp_accept_take(i64Fd);
 			/* greppable: linux_cold_net: soft accept pump */
 			if (i64Peer >= 0 && !g_u8LcnAcceptPumpOnce) {
 				g_u8LcnAcceptPumpOnce = 1;
-				kprintf("linux_cold_net: soft accept pump "
+				kprintf_inv("linux_cold_net: soft accept pump "
 					"listen_fd=%lld peer=%lld port=%u "
 					"ready=0x%x (Soft!=product)\n",
 					(long long)i64Fd, (long long)i64Peer,
@@ -2084,6 +2296,14 @@ gj_linux_cold_accept(struct gj_linux_regs *pRegs)
 			lcn_soft_bump(&g_lcnSoft.u64AcceptAgain);
 			return -(i64)LINUX_EAGAIN;
 		}
+		/*
+		 * ESTAB :22 still queued: OpenSSH treats EINVAL as fatal.
+		 * Park with EAGAIN so the next accept can take.
+		 */
+		if (fTcp != 0 && net_tcp_acceptq_estab22() != 0) {
+			lcn_soft_bump(&g_lcnSoft.u64AcceptAgain);
+			return -(i64)LINUX_EAGAIN;
+		}
 		/* Hard fail on listen fd -> sticky SO_ERROR (nc/sshd honesty). */
 		if (fTcp != 0) {
 			lcn_tcp_soerr_from_ret(i64Fd, i64Peer);
@@ -2100,6 +2320,9 @@ gj_linux_cold_accept(struct gj_linux_regs *pRegs)
 	 */
 	if (fTcp != 0) {
 		lcn_tcp_accept_peer_seed(i64Peer, u16Port);
+		if (u16Port == 0u) {
+			u16Port = lcn_tcp_port_get(i64Peer);
+		}
 	}
 
 	/*
@@ -2117,7 +2340,7 @@ gj_linux_cold_accept(struct gj_linux_regs *pRegs)
 		lcn_soft_bump(&g_lcnSoft.u64PathAccept22);
 		if (!g_u8LcnAccept22Once) {
 			g_u8LcnAccept22Once = 1;
-			kprintf("linux_cold_net: soft accept :22 listen_fd=%lld "
+			kprintf_inv("linux_cold_net: soft accept :22 listen_fd=%lld "
 				"peer_fd=%lld ready=0x%x "
 				"soft_listen_ne_host_banner=1 "
 				"(Soft!=product; product_dir=UDX+ABI; "
@@ -2131,7 +2354,7 @@ gj_linux_cold_accept(struct gj_linux_regs *pRegs)
 		lcn_soft_path22_once();
 	} else if (!g_u8LcnAcceptOnce) {
 		g_u8LcnAcceptOnce = 1;
-		kprintf("linux_cold_net: soft accept listen_fd=%lld "
+		kprintf_inv("linux_cold_net: soft accept listen_fd=%lld "
 			"peer_fd=%lld port=%u tcp=%d Soft!=product\n",
 			(long long)i64Fd, (long long)i64Peer,
 			(unsigned)u16Port, fTcp);
@@ -2200,7 +2423,7 @@ gj_linux_cold_accept(struct gj_linux_regs *pRegs)
 			}
 		}
 	}
-	lcn_alias_seed(i64Peer);
+	lcn_alias_take(i64Peer);
 	return i64Peer;
 }
 
@@ -2267,7 +2490,7 @@ gj_linux_cold_connect(struct gj_linux_regs *pRegs)
 			lcn_soft_bump(&g_lcnSoft.u64ConnectNameSync);
 			if (!g_u8LcnConnectNameSyncOnce) {
 				g_u8LcnConnectNameSyncOnce = 1;
-				kprintf("linux_cold_net: soft connect name "
+				kprintf_inv("linux_cold_net: soft connect name "
 					"sync fd=%lld lport=%u rport=%u "
 					"Soft!=product (product_dir=UDX+ABI)\n",
 					(long long)i64Fd,
@@ -2277,7 +2500,7 @@ gj_linux_cold_connect(struct gj_linux_regs *pRegs)
 		}
 		if (!g_u8LcnConnectOnce) {
 			g_u8LcnConnectOnce = 1;
-			kprintf("linux_cold_net: soft connect tcp fd=%lld "
+			kprintf_inv("linux_cold_net: soft connect tcp fd=%lld "
 				"port=%u Soft!=product\n",
 				(long long)i64Fd, (unsigned)u16Port);
 		}
@@ -2296,11 +2519,187 @@ gj_linux_cold_connect(struct gj_linux_regs *pRegs)
 	return -(i64)LINUX_EBADF;
 }
 
+/**
+ * Even-gen rtl ETH_TX_PULL after an accepted MSS. One yield left the
+ * next sendto ahead of the door pull. Dual DoD B OPEN.
+ */
+static void
+lcn_tcp_send_pull_yield(void)
+{
+	/*
+	 * write() already accepted the bytes. One yield
+	 * lets rtl8168_udx pull a queued :22 frame.
+	 * Flag 3 resumes this writer once the door is
+	 * empty. Signature is before PostAuth.
+	 * Dual DoD B OPEN.
+	 */
+	if (net_tcp_ssh_post_auth() == 0 ||
+	    net_door_udx_tx_pending() == 0u) {
+		return;
+	}
+	thread_note_pipe_data_self();
+	{
+		static u8 s_u8TxYield;
+
+		if (s_u8TxYield < 4u) {
+			s_u8TxYield++;
+			if (s_u8TxYield == 1u) {
+				kprintf("lcn: tx yield\n");
+			}
+		}
+	}
+	thread_yield();
+}
+
+static void
+lcn_tcp_send_tx_pull(void)
+{
+	/*
+	 * Do not yield or poll here. On one vCPU a yield from the
+	 * banner write does not resume, so write() never returns.
+	 * The NIC thread drains ETH_TX_PULL. Dual DoD B OPEN.
+	 */
+}
+
+/**
+ * TCP send: one-unacked lives in net_tcp_send. Newest-gen ESTAB parks
+ * at most LCN_SEND_PARK_MAX then short/EAGAIN so ppoll can wait
+ * (POLLOUT is clear while unacked). Leftover ESTAB is EAGAIN.
+ * Never resubmit bytes already returned as sent.
+ * Dual DoD B OPEN.
+ */
+static i64
+lcn_tcp_send_block(i64 i64Fd, const void *pBuf, size_t cb)
+{
+	const u8 *pData = (const u8 *)pBuf;
+	size_t cbLeft = cb;
+	i64 i64Sent = 0;
+	u32 u32Park = 0;
+
+	if (pBuf == NULL || cb == 0u) {
+		return 0;
+	}
+	for (;;) {
+		i64 i64N;
+
+		i64N = net_tcp_send(i64Fd, pData, cbLeft);
+		if (i64N > 0) {
+			i64Sent += i64N;
+			pData += (size_t)i64N;
+			cbLeft -= (size_t)i64N;
+			lcn_tcp_send_tx_pull();
+			if (cbLeft == 0u) {
+				lcn_tcp_send_pull_yield();
+				return i64Sent;
+			}
+			continue;
+		}
+		if (lcn_is_again(i64N) == 0) {
+			return i64Sent > 0 ? i64Sent : i64N;
+		}
+		if (u32Park >= (u32)LCN_SEND_PARK_MAX ||
+		    lcn_tcp_estab_park_ok(i64Fd) == 0) {
+			return i64Sent > 0 ? i64Sent :
+			    -(i64)LINUX_EAGAIN;
+		}
+		u32Park++;
+		lcn_soft_bump(&g_lcnSoft.u64SendPump);
+		net_tcp_poll();
+		i64N = net_tcp_send(i64Fd, pData, cbLeft);
+		if (i64N > 0) {
+			i64Sent += i64N;
+			pData += (size_t)i64N;
+			cbLeft -= (size_t)i64N;
+			lcn_tcp_send_tx_pull();
+			if (cbLeft == 0u) {
+				lcn_tcp_send_pull_yield();
+				return i64Sent;
+			}
+			continue;
+		}
+		if (lcn_is_again(i64N) == 0) {
+			return i64Sent > 0 ? i64Sent : i64N;
+		}
+		if (u32Park >= (u32)LCN_SEND_PARK_MAX) {
+			return i64Sent > 0 ? i64Sent :
+			    -(i64)LINUX_EAGAIN;
+		}
+		net_eth_poll();
+		/*
+		 * Queue is full, so the NIC must run. Without a mark,
+		 * the empty door afterwards keeps the NIC and this
+		 * write never resumes. After userauth the listen
+		 * ppoll still wins a flag-2 mark, so the hostkey
+		 * tail does not return until the client FIN.
+		 * Flag 3 only while the door still has frames.
+		 * The signature stays flag 2. Dual DoD B OPEN.
+		 */
+		if (net_tcp_ssh_post_auth() != 0 &&
+		    net_door_udx_tx_pending() != 0u) {
+			static u8 s_u8PostSend;
+
+			if (s_u8PostSend == 0u) {
+				s_u8PostSend = 1u;
+				kprintf("lcn: send post\n");
+			}
+			thread_note_pipe_data_self();
+		} else {
+			thread_note_pipe_woke_self();
+		}
+		thread_yield();
+	}
+}
+
+/**
+ * Walk user send length in LCN_XFER_MAX copies. A clamp-and-return of
+ * 4096 would cut an SSH record and still look complete to write().
+ * Dual DoD B OPEN.
+ */
+static i64
+lcn_tcp_send_from(i64 i64Fd, u64 u64Src, size_t cb)
+{
+	u8 aBuf[LCN_XFER_MAX];
+	size_t cbOff = 0;
+	i64 i64Total = 0;
+
+	if (cb == 0u) {
+		return 0;
+	}
+	if (u64Src == 0u) {
+		return -(i64)LINUX_EFAULT;
+	}
+	while (cbOff < cb) {
+		size_t cbChunk = cb - cbOff;
+		i64 i64St;
+		i64 i64N;
+
+		if (cbChunk > (size_t)LCN_XFER_MAX) {
+			cbChunk = (size_t)LCN_XFER_MAX;
+		}
+		i64St = lcn_copy_in(aBuf, u64Src + (u64)cbOff, cbChunk);
+		if (i64St != 0) {
+			return i64Total > 0 ? i64Total : i64St;
+		}
+		i64N = lcn_tcp_send_block(i64Fd, aBuf, cbChunk);
+		if (i64N < 0) {
+			return i64Total > 0 ? i64Total : i64N;
+		}
+		if (i64N == 0) {
+			break;
+		}
+		i64Total += i64N;
+		cbOff += (size_t)i64N;
+		if ((size_t)i64N < cbChunk) {
+			break;
+		}
+	}
+	return i64Total;
+}
+
 i64
 gj_linux_cold_sendto(struct gj_linux_regs *pRegs)
 {
 	i64 i64Fd;
-	u8 aBuf[LCN_XFER_MAX];
 	size_t cb;
 	i64 i64N;
 	i64 i64St;
@@ -2331,9 +2730,6 @@ gj_linux_cold_sendto(struct gj_linux_regs *pRegs)
 		lcn_soft_bump(&g_lcnSoft.u64Fail);
 		return -(i64)LINUX_EFAULT;
 	}
-	if (cb > (size_t)LCN_XFER_MAX) {
-		cb = (size_t)LCN_XFER_MAX;
-	}
 
 	/* Soft half-close: SHUT_WR -> EPIPE before copy. Soft!=product. */
 	if (net_tcp_fd_ok(i64Fd)) {
@@ -2341,24 +2737,19 @@ gj_linux_cold_sendto(struct gj_linux_regs *pRegs)
 		if (i64St != 0) {
 			return i64St;
 		}
-	}
-
-	i64St = lcn_copy_in(aBuf, pRegs->u64Arg1, cb);
-	if (i64St != 0) {
-		lcn_soft_bump(&g_lcnSoft.u64Fail);
-		return i64St;
-	}
-
-	if (net_tcp_fd_ok(i64Fd)) {
-		i64N = net_tcp_send(i64Fd, aBuf, cb);
 		/* greppable: linux_cold_net: soft sendto tcp */
-		/* Soft: eth TX window may EAGAIN; one poll+retry. Soft!=product. */
-		if (lcn_is_again(i64N)) {
-			lcn_soft_bump(&g_lcnSoft.u64SendPump);
-			net_tcp_poll();
-			i64N = net_tcp_send(i64Fd, aBuf, cb);
-		}
+		i64N = lcn_tcp_send_from(i64Fd, pRegs->u64Arg1, cb);
 	} else {
+		u8 aBuf[LCN_XFER_MAX];
+
+		if (cb > (size_t)LCN_XFER_MAX) {
+			cb = (size_t)LCN_XFER_MAX;
+		}
+		i64St = lcn_copy_in(aBuf, pRegs->u64Arg1, cb);
+		if (i64St != 0) {
+			lcn_soft_bump(&g_lcnSoft.u64Fail);
+			return i64St;
+		}
 		i64N = net_lo_send(i64Fd, aBuf, cb);
 		/* greppable: linux_cold_net: soft sendto lo */
 	}
@@ -2396,6 +2787,34 @@ gj_linux_cold_sendto(struct gj_linux_regs *pRegs)
 }
 
 /**
+ * 1 if a blocking empty-recv / send-EAGAIN should kernel-park.
+ * Listen / CLOSED / unpaired stay EAGAIN so smokes do not hang the
+ * boot. Park only the newest accept-seeded slot (u32EstabGen ==
+ * g_u32LcnEstabGen, gen != 0). Stale leftover ESTAB is EAGAIN.
+ * Dual DoD B OPEN.
+ */
+static int
+lcn_tcp_estab_park_ok(i64 i64Fd)
+{
+	u32 u32Slot;
+	u32 u32Gen;
+
+	if (net_tcp_is_listen(i64Fd) != 0 ||
+	    lcn_tcp_listen_get(i64Fd) != 0u) {
+		return 0;
+	}
+	u32Slot = lcn_tcp_slot(i64Fd);
+	if (u32Slot >= LCN_TCP_MAX) {
+		return 0;
+	}
+	u32Gen = g_lcnTcpEstabGen[u32Slot];
+	if (u32Gen != 0u && u32Gen == g_u32LcnEstabGen) {
+		return 1;
+	}
+	return 0;
+}
+
+/**
  * TCP recv: empty ESTAB is -EAGAIN only with MSG_DONTWAIT. Blocking
  * recvs park (eth + net_tcp_poll + yield) until bytes, RST, or a
  * table EOF (peer FIN / CLOSE_WAIT). net_tcp_recv 0 is real EOF;
@@ -2405,6 +2824,7 @@ static i64
 lcn_tcp_recv_block(i64 i64Fd, void *pBuf, size_t cb, int fDontWait)
 {
 	i64 i64N;
+	int fPark = 0;
 
 	for (;;) {
 		i64N = net_tcp_recv(i64Fd, pBuf, cb);
@@ -2416,14 +2836,16 @@ lcn_tcp_recv_block(i64 i64Fd, void *pBuf, size_t cb, int fDontWait)
 			return -(i64)LINUX_EAGAIN;
 		}
 		/*
-		 * Park only on live ESTABLISHED (POLLOUT). ST_CLOSED /
-		 * listen / unpaired smokes must stay EAGAIN so kernel
-		 * recvfrom does not hang the boot. Dual DoD B OPEN.
+		 * Park empty ESTAB until bytes/RST/EOF, including TX-full
+		 * (POLLOUT clear). Listen / CLOSED / unpaired stay EAGAIN.
+		 * Dual DoD B OPEN.
 		 */
-		if ((net_tcp_poll_mask(i64Fd, LCN_POLLOUT) &
-		     LCN_POLLOUT) == 0u) {
-			lcn_soft_bump(&g_lcnSoft.u64RecvAgain);
-			return -(i64)LINUX_EAGAIN;
+		if (fPark == 0) {
+			if (lcn_tcp_estab_park_ok(i64Fd) == 0) {
+				lcn_soft_bump(&g_lcnSoft.u64RecvAgain);
+				return -(i64)LINUX_EAGAIN;
+			}
+			fPark = 1;
 		}
 		lcn_soft_bump(&g_lcnSoft.u64RecvAgain);
 		net_tcp_poll();
@@ -2574,7 +2996,6 @@ gj_linux_cold_sendmsg(struct gj_linux_regs *pRegs)
 	i64 i64Fd;
 	u64 u64Base = 0;
 	u64 u64Len = 0;
-	u8 aBuf[LCN_XFER_MAX];
 	size_t cb;
 	i64 i64St;
 	i64 i64N;
@@ -2620,25 +3041,20 @@ gj_linux_cold_sendmsg(struct gj_linux_regs *pRegs)
 	}
 
 	cb = (size_t)u64Len;
-	if (cb > (size_t)LCN_XFER_MAX) {
-		cb = (size_t)LCN_XFER_MAX;
-	}
-
-	i64St = lcn_copy_in(aBuf, u64Base, cb);
-	if (i64St != 0) {
-		lcn_soft_bump(&g_lcnSoft.u64Fail);
-		return i64St;
-	}
-
 	if (net_tcp_fd_ok(i64Fd)) {
-		i64N = net_tcp_send(i64Fd, aBuf, cb);
 		/* greppable: linux_cold_net: soft sendmsg tcp */
-		if (lcn_is_again(i64N)) {
-			lcn_soft_bump(&g_lcnSoft.u64SendPump);
-			net_tcp_poll();
-			i64N = net_tcp_send(i64Fd, aBuf, cb);
-		}
+		i64N = lcn_tcp_send_from(i64Fd, u64Base, cb);
 	} else {
+		u8 aBuf[LCN_XFER_MAX];
+
+		if (cb > (size_t)LCN_XFER_MAX) {
+			cb = (size_t)LCN_XFER_MAX;
+		}
+		i64St = lcn_copy_in(aBuf, u64Base, cb);
+		if (i64St != 0) {
+			lcn_soft_bump(&g_lcnSoft.u64Fail);
+			return i64St;
+		}
 		i64N = net_lo_send(i64Fd, aBuf, cb);
 		/* greppable: linux_cold_net: soft sendmsg lo */
 	}
@@ -2835,7 +3251,7 @@ gj_linux_cold_shutdown(struct gj_linux_regs *pRegs)
 			lcn_soft_bump(&g_lcnSoft.u64PathShut22);
 			if (!g_u8LcnShut22Once) {
 				g_u8LcnShut22Once = 1;
-				kprintf("linux_cold_net: soft shutdown :22 "
+				kprintf_inv("linux_cold_net: soft shutdown :22 "
 					"fd=%lld how=%d bits=0x%x "
 					"Soft!=product (sshd_shaped_path=1; "
 					"product_dir=UDX+ABI)\n",
@@ -2846,7 +3262,7 @@ gj_linux_cold_shutdown(struct gj_linux_regs *pRegs)
 		}
 		if (!g_u8LcnShutdownOnce) {
 			g_u8LcnShutdownOnce = 1;
-			kprintf("linux_cold_net: soft shutdown tcp fd=%lld "
+			kprintf_inv("linux_cold_net: soft shutdown tcp fd=%lld "
 				"how=%d bits=0x%x bridge=net_tcp_shutdown "
 				"Soft!=product (product_dir=UDX+ABI; "
 				"product_NIC=UDX; "
@@ -2925,7 +3341,7 @@ gj_linux_cold_getsockname(struct gj_linux_regs *pRegs)
 				lcn_soft_bump(&g_lcnSoft.u64PathName22);
 				if (!g_u8LcnName22Once) {
 					g_u8LcnName22Once = 1;
-					kprintf("linux_cold_net: soft "
+					kprintf_inv("linux_cold_net: soft "
 						"getsockname :22 fd=%lld "
 						"port=%u Soft!=product "
 						"soft_listen_ne_host_banner=1 "
@@ -2939,7 +3355,7 @@ gj_linux_cold_getsockname(struct gj_linux_regs *pRegs)
 			}
 			if (!g_u8LcnNameTcpOnce) {
 				g_u8LcnNameTcpOnce = 1;
-				kprintf("linux_cold_net: soft getsockname tcp "
+				kprintf_inv("linux_cold_net: soft getsockname tcp "
 					"bridge fd=%lld port=%u Soft!=product "
 					"(product_dir=UDX+ABI; "
 					"product_NIC=UDX)\n",
@@ -2958,7 +3374,7 @@ gj_linux_cold_getsockname(struct gj_linux_regs *pRegs)
 				lcn_soft_bump(&g_lcnSoft.u64PathName22);
 				if (!g_u8LcnName22Once) {
 					g_u8LcnName22Once = 1;
-					kprintf("linux_cold_net: soft "
+					kprintf_inv("linux_cold_net: soft "
 						"getsockname :22 fd=%lld "
 						"port=%u soft_fb=1 Soft!=product "
 						"soft_listen_ne_host_banner=1 "
@@ -3053,7 +3469,7 @@ gj_linux_cold_getpeername(struct gj_linux_regs *pRegs)
 			lcn_soft_bump(&g_lcnSoft.u64PeerTcp);
 			if (!g_u8LcnPeerTcpOnce) {
 				g_u8LcnPeerTcpOnce = 1;
-				kprintf("linux_cold_net: soft getpeername tcp "
+				kprintf_inv("linux_cold_net: soft getpeername tcp "
 					"bridge fd=%lld rport=%u Soft!=product "
 					"(product_dir=UDX+ABI)\n",
 					(long long)i64Fd, (unsigned)u16Peer);
@@ -3079,7 +3495,7 @@ gj_linux_cold_getpeername(struct gj_linux_regs *pRegs)
 			lcn_soft_bump(&g_lcnSoft.u64PathName22);
 			if (!g_u8LcnPeerName22Once) {
 				g_u8LcnPeerName22Once = 1;
-				kprintf("linux_cold_net: soft getpeername :22 "
+				kprintf_inv("linux_cold_net: soft getpeername :22 "
 					"fd=%lld rport=%u Soft!=product "
 					"soft_listen_ne_host_banner=1 "
 					"(sshd_shaped_path=1; "
@@ -3209,7 +3625,7 @@ gj_linux_cold_setsockopt(struct gj_linux_regs *pRegs)
 			lcn_soft_bump(&g_lcnSoft.u64Keepalive);
 			if (!g_u8LcnKeepaliveOnce) {
 				g_u8LcnKeepaliveOnce = 1;
-				kprintf("linux_cold_net: soft keepalive "
+				kprintf_inv("linux_cold_net: soft keepalive "
 					"set fd=%lld val=%d Soft!=product "
 					"(sshd_shaped_path=1; "
 					"product_dir=UDX+ABI)\n",
@@ -3245,7 +3661,7 @@ gj_linux_cold_setsockopt(struct gj_linux_regs *pRegs)
 			lcn_soft_bump(&g_lcnSoft.u64Nodelay);
 			if (!g_u8LcnNodelayOnce) {
 				g_u8LcnNodelayOnce = 1;
-				kprintf("linux_cold_net: soft nodelay set "
+				kprintf_inv("linux_cold_net: soft nodelay set "
 					"fd=%lld val=%d Soft!=product "
 					"(sshd_stack_functional=1; "
 					"product_dir=UDX+ABI)\n",
@@ -3359,7 +3775,7 @@ gj_linux_cold_getsockopt(struct gj_linux_regs *pRegs)
 			 */
 			if (nVal != 0 && !g_u8LcnSoErrOnce) {
 				g_u8LcnSoErrOnce = 1;
-				kprintf("linux_cold_net: soft so_error take "
+				kprintf_inv("linux_cold_net: soft so_error take "
 					"fd=%lld err=%d Soft!=product\n",
 					(long long)i64Fd, nVal);
 			}
@@ -3377,7 +3793,7 @@ gj_linux_cold_getsockopt(struct gj_linux_regs *pRegs)
 			lcn_soft_bump(&g_lcnSoft.u64AcceptConn);
 			if (!g_u8LcnAcceptConnOnce) {
 				g_u8LcnAcceptConnOnce = 1;
-				kprintf("linux_cold_net: soft acceptconn "
+				kprintf_inv("linux_cold_net: soft acceptconn "
 					"fd=%lld val=%d Soft!=product "
 					"(product_dir=UDX+ABI; "
 					"freestanding_rtl_product_close=0)\n",
@@ -3499,6 +3915,9 @@ gj_linux_cold_poll_mask(i64 i64Fd, u32 u32Want)
 
 	if (net_tcp_fd_ok(i64Fd)) {
 		u16 u16SoErr;
+		u32 u32TcpMask;
+		int fEstab22;
+		int fListen;
 		static u8 s_u8AfterEthOnce;
 
 		/*
@@ -3510,14 +3929,19 @@ gj_linux_cold_poll_mask(i64 i64Fd, u32 u32Want)
 		 */
 		if (s_u8AfterEthOnce == 0u) {
 			s_u8AfterEthOnce = 1u;
-			kprintf("linux_cold_net: soft poll after_eth fd=%lld\n",
+			kprintf_inv("linux_cold_net: soft poll after_eth fd=%lld\n",
 				(long long)i64Fd);
 		}
-		u32Got = net_tcp_poll_mask(i64Fd, u32Want);
+		u32TcpMask = net_tcp_poll_mask(i64Fd, u32Want);
+		u32Got = u32TcpMask;
 		u16Port = lcn_tcp_port_get(i64Fd);
-		if (u16Port == (u16)LCN_PORT_SSH &&
-		    (u32Got & LCN_POLLIN) == 0u &&
-		    net_tcp_acceptq_estab22() != 0) {
+		fEstab22 = net_tcp_acceptq_estab22() != 0 ? 1 : 0;
+		fListen = lcn_tcp_listen_get(i64Fd) != 0u ? 1 : 0;
+		/*
+		 * AcceptQ ESTAB :22 is POLLIN without LCN u16Port==22.
+		 * Listen-shaped / LCN listen bit / net_tcp POLLIN.
+		 */
+		if (lcn_tcp_acceptq_pollin(i64Fd, u32TcpMask) != 0) {
 			u32Got |= LCN_POLLIN;
 		}
 		/*
@@ -3532,7 +3956,7 @@ gj_linux_cold_poll_mask(i64 i64Fd, u32 u32Want)
 			lcn_soft_bump(&g_lcnSoft.u64PollErr);
 			if (!g_u8LcnPollErrOnce) {
 				g_u8LcnPollErrOnce = 1;
-				kprintf("linux_cold_net: soft poll_mask "
+				kprintf_inv("linux_cold_net: soft poll_mask "
 					"POLLERR fd=%lld so_error=%u "
 					"ready=0x%x Soft!=product\n",
 					(long long)i64Fd, (unsigned)u16SoErr,
@@ -3551,21 +3975,22 @@ gj_linux_cold_poll_mask(i64 i64Fd, u32 u32Want)
 		 */
 		{
 			u8 u8Shut = lcn_tcp_shut_get(i64Fd);
-			int fListen = lcn_tcp_listen_get(i64Fd) != 0u ? 1 : 0;
 
 			if ((u8Shut & LCN_SHUT_BIT_RD) != 0u) {
-				if (fListen != 0) {
+				if (fListen != 0 && fEstab22 == 0 &&
+				    (u32TcpMask & LCN_POLLIN) == 0u) {
 					/*
 					 * Listen SHUT_RD: stop accept, do NOT
-					 * force POLLIN (false accept wake).
-					 * Soft!=product; sshd/stack residual.
+					 * force POLLIN (false accept wake). Keep POLLIN
+					 * when net_tcp / AcceptQ ESTAB is ready
+					 * (stale LCN SHUT_RD must not hide it).
 					 */
 					u32Got &= ~(u32)LCN_POLLIN;
 					lcn_soft_bump(
 					    &g_lcnSoft.u64PollListenShut);
 					if (!g_u8LcnPollListenShutOnce) {
 						g_u8LcnPollListenShutOnce = 1;
-						kprintf("linux_cold_net: soft "
+						kprintf_inv("linux_cold_net: soft "
 							"poll listen shut "
 							"fd=%lld clear_POLLIN "
 							"Soft!=product "
@@ -3590,7 +4015,7 @@ gj_linux_cold_poll_mask(i64 i64Fd, u32 u32Want)
 				lcn_soft_bump(&g_lcnSoft.u64PollHup);
 				if (!g_u8LcnPollHupOnce) {
 					g_u8LcnPollHupOnce = 1;
-					kprintf("linux_cold_net: soft "
+					kprintf_inv("linux_cold_net: soft "
 						"poll_mask POLLHUP fd=%lld "
 						"ready=0x%x Soft!=product\n",
 						(long long)i64Fd,
@@ -3602,14 +4027,14 @@ gj_linux_cold_poll_mask(i64 i64Fd, u32 u32Want)
 		/* Once only - NO stamp storms (HARD RULE). */
 		if (!g_u8LcnPollMaskOnce) {
 			g_u8LcnPollMaskOnce = 1;
-			kprintf("linux_cold_net: soft poll_mask ready=0x%x "
+			kprintf_inv("linux_cold_net: soft poll_mask ready=0x%x "
 				"fd=%lld want=0x%x port=%u tcp=1 "
 				"(Soft!=product)\n",
 				(unsigned)u32Got, (long long)i64Fd,
 				(unsigned)u32Want, (unsigned)u16Port);
 			if (u16Port == (u16)LCN_PORT_SSH) {
 				/* greppable: linux_cold_net: soft poll_mask :22 */
-				kprintf("linux_cold_net: soft poll_mask :22 "
+				kprintf_inv("linux_cold_net: soft poll_mask :22 "
 					"ready=0x%x fd=%lld Soft!=product\n",
 					(unsigned)u32Got, (long long)i64Fd);
 			}
@@ -3621,7 +4046,7 @@ gj_linux_cold_poll_mask(i64 i64Fd, u32 u32Want)
 		/* greppable: linux_cold_net: soft poll_mask lo */
 		if (!g_u8LcnPollMaskOnce) {
 			g_u8LcnPollMaskOnce = 1;
-			kprintf("linux_cold_net: soft poll_mask ready=0x%x "
+			kprintf_inv("linux_cold_net: soft poll_mask ready=0x%x "
 				"fd=%lld want=0x%x lo=1 (Soft!=product)\n",
 				(unsigned)u32Got, (long long)i64Fd,
 				(unsigned)u32Want);
@@ -3659,7 +4084,7 @@ lcn_close_canon(i64 i64Fd)
 			lcn_soft_bump(&g_lcnSoft.u64PathClose22);
 			if (!g_u8LcnClose22Once) {
 				g_u8LcnClose22Once = 1;
-				kprintf("linux_cold_net: soft close :22 "
+				kprintf_inv("linux_cold_net: soft close :22 "
 					"fd=%lld Soft!=product "
 					"(sshd_shaped_path=1; "
 					"product_dir=UDX+ABI; "
@@ -3670,7 +4095,7 @@ lcn_close_canon(i64 i64Fd)
 		}
 		if (!g_u8LcnCloseOnce) {
 			g_u8LcnCloseOnce = 1;
-			kprintf("linux_cold_net: soft close tcp fd=%lld "
+			kprintf_inv("linux_cold_net: soft close tcp fd=%lld "
 				"Soft!=product\n",
 				(long long)i64Fd);
 		}
@@ -3694,23 +4119,65 @@ lcn_close_user(i64 i64User)
 {
 	i64 i64Canon;
 	int fLast;
+	int fIdent;
 	i64 i64St;
 	u32 cLeft;
 
+	lcn_alias_init();
+	/*
+	 * Live identity (canon[fd]==fd) before drop. Vacated newsock
+	 * close is not this — extra-hold stays until child closefrom.
+	 */
+	fIdent = 0;
+	if (i64User >= 0 && i64User < (i64)LCN_ALIAS_MAX &&
+	    g_ai64LcnCanon[i64User] == i64User) {
+		fIdent = 1;
+	}
 	i64St = lcn_alias_drop(i64User, &i64Canon, &fLast);
 	if (i64St != 0) {
 		return i64St;
 	}
-	/*
-	 * Heal ref vs remaining aliases (0/1 after close(newsock)). Never
-	 * last-ref FIN the accepted ESTAB while a user name still points at it.
-	 */
 	cLeft = lcn_alias_count(i64Canon);
+	/*
+	 * Identity close (child close(connection) / closefrom of live
+	 * extra-hold). Do not snap extras to live names while another
+	 * name still holds — that stole the sshd-session hold 234 used
+	 * for 98. sftp never open(/bin/true), so exec_fds does not run:
+	 * drop leftover extra-hold to one and vacate so later closefrom
+	 * is skip. Do not last-ref FIN. Dual DoD B OPEN.
+	 */
+	if (fIdent != 0 && i64User == i64Canon &&
+	    lcn_skip_listen(i64Canon) == 0) {
+		if (cLeft > 1u) {
+			lcn_alias_vacate_canon(i64Canon);
+		} else if (i64Canon >= 0 && i64Canon < (i64)LCN_ALIAS_MAX &&
+		    g_ai64LcnCanon[i64Canon] == i64Canon &&
+		    g_au16LcnRef[i64Canon] > 0u) {
+			if (g_au16LcnRef[i64Canon] > 1u) {
+				g_au16LcnRef[i64Canon] = 1;
+			}
+			g_ai64LcnCanon[i64Canon] = -1;
+		}
+		cLeft = lcn_alias_count(i64Canon);
+	}
+	/*
+	 * Never last-ref FIN the accepted ESTAB while a user name still
+	 * points at it. Bump refs up to live names if a drop undershot.
+	 */
 	if (cLeft != 0u) {
 		fLast = 0;
-		if (i64Canon >= 0 && i64Canon < (i64)LCN_ALIAS_MAX) {
+		if (i64Canon >= 0 && i64Canon < (i64)LCN_ALIAS_MAX &&
+		    g_au16LcnRef[i64Canon] < (u16)cLeft) {
 			g_au16LcnRef[i64Canon] = (u16)cLeft;
 		}
+	}
+	if (i64Canon >= 0 && i64Canon < (i64)LCN_ALIAS_MAX &&
+	    g_au16LcnRef[i64Canon] > 0u) {
+		fLast = 0;
+	}
+	if (i64User >= 0 && i64User < (i64)LCN_ALIAS_MAX &&
+	    g_au16LcnRef[i64User] > 0u) {
+		fLast = 0;
 	}
 	/*
 	 * stdin/out/err aliases after execve: do not FIN the accepted
@@ -3729,6 +4196,28 @@ lcn_close_user(i64 i64User)
 	if (fLast == 0) {
 		return 0;
 	}
+	/*
+	 * Global LCN is not a per-process fd table. OpenSSH child
+	 * close(listen) after fork would last-ref fd 96 and free the
+	 * product :22 park; parent still ppoll(96) but SYN-ACK is
+	 * skipped on leftover mint. Keep the listen PCB. Dual DoD B OPEN.
+	 */
+	if (i64Canon >= 0 &&
+	    (lcn_tcp_listen_get(i64Canon) != 0u ||
+	     net_tcp_is_listen(i64Canon) != 0)) {
+		if (i64Canon < (i64)LCN_ALIAS_MAX) {
+			g_ai64LcnCanon[i64Canon] = i64Canon;
+			if (g_au16LcnRef[i64Canon] == 0u) {
+				g_au16LcnRef[i64Canon] = 1;
+			}
+		}
+		return 0;
+	}
+	/*
+	 * Extra-hold leftover already returned above (child close is
+	 * not last-ref). Do not reseat vacated ESTAB identity — that
+	 * is the 225 sftp dual-writer. Dual DoD B OPEN.
+	 */
 	return lcn_close_canon(i64Canon);
 }
 
@@ -3773,6 +4262,20 @@ gj_linux_cold_dup2(struct gj_linux_regs *pRegs)
 
 	i64Old = (i64)pRegs->u64Arg0;
 	if (gj_linux_cold_fd_ok(i64Old) == 0) {
+		/*
+		 * Linux dup2/dup3 still close newfd. Drop this LCN name
+		 * without FIN so dup2(socketpair, 0/1) is not leftover
+		 * ESTAB for internal-sftp. vfs_ram then owns the name.
+		 */
+		if (pRegs->u64Nr != (u64)LINUX_NR_dup) {
+			i64New = (i64)pRegs->u64Arg1;
+			lcn_alias_init();
+			if (i64New >= 0 && i64New < (i64)LCN_ALIAS_MAX &&
+			    (g_ai64LcnCanon[i64New] >= 0 ||
+			     gj_linux_cold_fd_ok(i64New) != 0)) {
+				(void)lcn_close_user(i64New);
+			}
+		}
 		return -(i64)LINUX_EBADF;
 	}
 
@@ -3826,9 +4329,84 @@ gj_linux_cold_dup2(struct gj_linux_regs *pRegs)
 }
 
 /**
- * One extra holder per already-seeded LCN user name (socket/accept/dup2).
- * process_linux_fork calls this for USER children so OpenSSH parent
- * close(accepted) does not FIN the child's ESTAB.
+ * Drop leftover extra-hold on live ESTAB so the parent remains the sole
+ * LCN holder. Does not FIN. Vacated ESTAB keeps one hold (true 98).
+ * Dual DoD B OPEN.
+ */
+static void
+lcn_exec_drop_extra_hold(void)
+{
+	u32 u32Fd;
+	u8 aSeen[LCN_ALIAS_MAX];
+
+	lcn_alias_init();
+	for (u32Fd = 0; u32Fd < LCN_ALIAS_MAX; u32Fd++) {
+		aSeen[u32Fd] = 0;
+	}
+	for (u32Fd = 0; u32Fd < LCN_ALIAS_MAX; u32Fd++) {
+		i64 i64Canon;
+		u32 u32Canon;
+		u32 cLive;
+
+		i64Canon = g_ai64LcnCanon[u32Fd];
+		if (i64Canon < 0 || i64Canon >= (i64)LCN_ALIAS_MAX) {
+			continue;
+		}
+		if (lcn_skip_listen(i64Canon) != 0) {
+			continue;
+		}
+		if (net_tcp_fd_ok(i64Canon) == 0 &&
+		    net_lo_fd_ok(i64Canon) == 0) {
+			continue;
+		}
+		u32Canon = (u32)i64Canon;
+		if (aSeen[u32Canon] != 0u) {
+			continue;
+		}
+		aSeen[u32Canon] = 1;
+		cLive = lcn_alias_count(i64Canon);
+		if (g_au16LcnRef[u32Canon] > (u16)cLive) {
+			g_au16LcnRef[u32Canon] = (u16)cLive;
+		}
+		if (g_au16LcnRef[u32Canon] == 0u &&
+		    lcn_skip_listen(i64Canon) == 0 &&
+		    (net_tcp_fd_ok(i64Canon) != 0 ||
+		     net_lo_fd_ok(i64Canon) != 0)) {
+			g_au16LcnRef[u32Canon] = 1;
+		}
+	}
+	for (u32Fd = LCN_TCP_FD_BASE;
+	     u32Fd < LCN_TCP_FD_BASE + LCN_TCP_MAX;
+	     u32Fd++) {
+		u32 cLive;
+
+		if (aSeen[u32Fd] != 0u) {
+			continue;
+		}
+		if (lcn_skip_listen((i64)u32Fd) != 0) {
+			continue;
+		}
+		if (net_tcp_fd_ok((i64)u32Fd) == 0) {
+			continue;
+		}
+		if (g_ai64LcnCanon[u32Fd] == (i64)u32Fd) {
+			continue;
+		}
+		cLive = lcn_alias_count((i64)u32Fd);
+		if (g_au16LcnRef[u32Fd] > (u16)cLive) {
+			g_au16LcnRef[u32Fd] = (u16)cLive;
+		}
+		if (g_au16LcnRef[u32Fd] == 0u) {
+			g_au16LcnRef[u32Fd] = 1;
+		}
+	}
+}
+
+/**
+ * One extra holder per already-live ESTAB (socket/accept/dup2).
+ * process_linux_fork calls this so OpenSSH parent close(accepted) and
+ * child close(connection) do not FIN the session ESTAB. Skip listen 96.
+ * Does not reseat vacated ESTAB identity (accept 96..111).
  * greppable: linux_cold_net: soft fork dup names
  */
 void
@@ -3840,13 +4418,24 @@ gj_linux_cold_fork_dup_names(void)
 
 	lcn_alias_init();
 	/*
-	 * Only names seeded by socket/accept/dup2. Do not seed kernel
-	 * tcp_soft_ensure_listen22 mint (fd 96): extra refs there steal
-	 * :22 SYN from product listen fd 97 (QEMU52 hang after RX 58B).
+	 * POSIX fork extra-hold of already-live ESTAB names. Skip mint
+	 * listen fd 96: extra refs there steal :22 SYN. Do not reseat
+	 * vacated ESTAB identity.
 	 */
 	for (u32Fd = 0; u32Fd < LCN_ALIAS_MAX; u32Fd++) {
+		if (u32Fd == LCN_TCP_FD_BASE &&
+		    lcn_skip_listen((i64)u32Fd) != 0) {
+			continue;
+		}
 		i64Canon = g_ai64LcnCanon[u32Fd];
 		if (i64Canon < 0 || i64Canon >= (i64)LCN_ALIAS_MAX) {
+			continue;
+		}
+		if (lcn_skip_listen(i64Canon) != 0) {
+			continue;
+		}
+		if (net_tcp_fd_ok(i64Canon) == 0 &&
+		    net_lo_fd_ok(i64Canon) == 0) {
 			continue;
 		}
 		if (g_au16LcnRef[i64Canon] < 0xffffu) {
@@ -3855,11 +4444,36 @@ gj_linux_cold_fork_dup_names(void)
 			cBumped++;
 		}
 	}
+	/*
+	 * Already-live ESTAB identity: hold ≥2 (parent name + child
+	 * inherit). Vacated 96..111 stay vacated — no reseed.
+	 */
+	for (u32Fd = LCN_TCP_FD_BASE;
+	     u32Fd < LCN_TCP_FD_BASE + LCN_TCP_MAX;
+	     u32Fd++) {
+		if (g_ai64LcnCanon[u32Fd] != (i64)u32Fd) {
+			continue;
+		}
+		if (lcn_skip_listen((i64)u32Fd) != 0) {
+			continue;
+		}
+		if (g_au16LcnRef[u32Fd] < 2u) {
+			g_au16LcnRef[u32Fd] = 2;
+			cBumped++;
+		}
+	}
 	if (cBumped != 0u && g_u8LcnForkDupOnce == 0u) {
 		g_u8LcnForkDupOnce = 1;
-		kprintf("linux_cold_net: soft fork dup names refs=%u "
+		kprintf_inv("linux_cold_net: soft fork dup names refs=%u "
 			"Soft!=product (inherit_ne_last_ref=1; "
 			"Dual_DoD_B_OPEN=1)\n",
 			(unsigned)cBumped);
 	}
+}
+
+void
+gj_linux_cold_exec_fds(struct gj_process *pProc)
+{
+	lcn_exec_drop_extra_hold();
+	vfs_ram_exec_fds(pProc);
 }

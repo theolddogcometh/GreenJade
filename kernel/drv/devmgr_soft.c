@@ -448,7 +448,7 @@ devmgr_soft_residual_lean_once(void)
      * Product hosts = rtl8168_udx (DoD B) + xhci_udx (DoD A); mint=OPEN.
      * Match graph product remains OPEN. Soft inventory seed only.
      */
-    kprintf("devmgr: soft residual lean dual_dod "
+    kprintf_inv("devmgr: soft residual lean dual_dod "
             "rtl8168=%s idx=%d bar=%d pa=0x%lx cb=0x%lx is64=%u pref=%u "
             "class_ok=%d "
             "pref_rtl0=%d pa0=0x%lx cb0=0x%lx "
@@ -609,7 +609,7 @@ devmgr_soft_pci_scan_residual_deepen_once(void)
      * idx feeds ddi_door OPEN/GET; pref BAR + is64/pref seed MAP_BAR honesty.
      * cmd_io/mem/bm soft observe only (not pci_enable product).
      */
-    kprintf("devmgr: soft pci scan residual deepen "
+    kprintf_inv("devmgr: soft pci scan residual deepen "
             "rtl8168=%s idx=%d bdf=%02x:%02x.%u class=%02x:%02x:%02x "
             "rev=0x%02x irq=%u pin=%u cmd=0x%04x st=0x%04x cap=0x%02x "
             "subsys=%04x:%04x mf=%u bar=%d pa=0x%lx cb=0x%lx "
@@ -1051,7 +1051,7 @@ devmgr_pci_emit_found_lamps(void)
         int fMem = ((pRtl->u16Cmd & DEVMGR_SOFT_CMD_MEM) != 0u) ? 1 : 0;
         int fBm = ((pRtl->u16Cmd & DEVMGR_SOFT_CMD_BM) != 0u) ? 1 : 0;
 
-        kprintf("devmgr: soft found 10ec:8168 HIT @ %02x:%02x.%u "
+        kprintf_inv("devmgr: soft found 10ec:8168 HIT @ %02x:%02x.%u "
                 "class=%02x:%02x:%02x irq=%u pin=%u cmd=0x%04x "
                 "bar=%d pa=0x%lx cb=0x%lx mem_n=%u class_ok=%d "
                 "pref_rtl0=%d pref_rtl2=%d io=%d mem=%d bm=%d "
@@ -1072,7 +1072,7 @@ devmgr_pci_emit_found_lamps(void)
                 devmgr_soft_class_ok_rtl(pRtl),
                 fPref0, fPref2, fIo, fMem, fBm);
     } else {
-        kprintf("devmgr: soft found 10ec:8168 MISS "
+        kprintf_inv("devmgr: soft found 10ec:8168 MISS "
                 "soft=1 product=0 Soft!=product G-AC-1 "
                 "dod_b=seed host=rtl8168_udx match_graph=OPEN "
                 "(inventory look only; not sole BAR owner)\n");
@@ -1089,7 +1089,7 @@ devmgr_pci_emit_found_lamps(void)
         int fMem = ((pXhci->u16Cmd & DEVMGR_SOFT_CMD_MEM) != 0u) ? 1 : 0;
         int fBm = ((pXhci->u16Cmd & DEVMGR_SOFT_CMD_BM) != 0u) ? 1 : 0;
 
-        kprintf("devmgr: soft found 8086:a12f HIT @ %02x:%02x.%u "
+        kprintf_inv("devmgr: soft found 8086:a12f HIT @ %02x:%02x.%u "
                 "class=%02x:%02x:%02x irq=%u pin=%u cmd=0x%04x "
                 "bar=%d pa=0x%lx cb=0x%lx mem_n=%u class_ok=%d "
                 "pref_xhci0=%d io=%d mem=%d bm=%d "
@@ -1110,7 +1110,7 @@ devmgr_pci_emit_found_lamps(void)
                 devmgr_soft_class_ok_xhci(pXhci),
                 fPref0, fIo, fMem, fBm);
     } else {
-        kprintf("devmgr: soft found 8086:a12f MISS "
+        kprintf_inv("devmgr: soft found 8086:a12f MISS "
                 "soft=1 product=0 Soft!=product G-AC-1 "
                 "dod_a=seed host=xhci_udx match_graph=OPEN "
                 "(inventory look only)\n");
@@ -1159,7 +1159,7 @@ devmgr_soft_init(void)
     if (g_fInitLampOnce == 0u) {
         g_fInitLampOnce = 1u;
         /* Grep: devmgr: soft init PASS */
-        kprintf("devmgr: soft init PASS win_max=%u bar_max=%u bdf_max=%u "
+        kprintf_inv("devmgr: soft init PASS win_max=%u bar_max=%u bdf_max=%u "
                 "soft=1 product=0 Soft!=product G-AC-1 "
                 "path=DDI/UDX hosts=UDX match_graph=OPEN mint=OPEN "
                 "dual=MIT_OR_Apache-2.0\n",
@@ -1167,11 +1167,11 @@ devmgr_soft_init(void)
                 (unsigned)GJ_DEVMGR_SOFT_BAR_MAX,
                 (unsigned)GJ_DEVMGR_SOFT_BDF_MAX);
         /* Scan deferred until first pci_scan (greppable honesty). */
-        kprintf("devmgr: soft pci scan deferred "
+        kprintf_inv("devmgr: soft pci scan deferred "
                 "(call pci_scan to fill; Soft!=product; UDX seed; "
                 "match_graph=OPEN)\n");
         /* Grep: devmgr: soft dma window note */
-        kprintf("devmgr: soft dma window note "
+        kprintf_inv("devmgr: soft dma window note "
                 "(soft table ready; no VT-d; Soft!=product; mint=OPEN)\n");
     }
 }
@@ -1223,7 +1223,7 @@ devmgr_soft_pci_scan(struct gj_devmgr_bdf *pOut, u32 cMax)
         if (g_fScanLampOnce == 0u) {
             g_fScanLampOnce = 1u;
             /* Grep: devmgr: soft pci scan PASS n=N */
-            kprintf("devmgr: soft pci scan PASS n=%u call=%u hits=0x%x "
+            kprintf_inv("devmgr: soft pci scan PASS n=%u call=%u hits=0x%x "
                     "soft=1 product=0 Soft!=product G-AC-1 "
                     "(inventory seed for ddi_door/UDX; not sole BAR owner; "
                     "match_graph=OPEN hosts=UDX mint=OPEN)\n",
@@ -1426,7 +1426,7 @@ devmgr_soft_dma_window_note(const struct gj_devmgr_bdf *pBdf,
         if (g_fWinRejectLampOnce == 0u) {
             g_fWinRejectLampOnce = 1u;
             /* Grep: devmgr: soft dma window note */
-            kprintf("devmgr: soft dma window note REJECT full bdf=%u:%u.%u "
+            kprintf_inv("devmgr: soft dma window note REJECT full bdf=%u:%u.%u "
                     "pa=0x%lx cb=0x%lx soft=1 Soft!=product\n",
                     (unsigned)pBdf->u8Bus, (unsigned)pBdf->u8Slot,
                     (unsigned)pBdf->u8Func, (unsigned long)u64PaBase,
@@ -1456,7 +1456,7 @@ devmgr_soft_dma_window_note(const struct gj_devmgr_bdf *pBdf,
     if (g_fWinNoteLampOnce == 0u) {
         g_fWinNoteLampOnce = 1u;
         /* Grep: devmgr: soft dma window note */
-        kprintf("devmgr: soft dma window note id=%u bdf=%u:%u.%u pa=0x%lx "
+        kprintf_inv("devmgr: soft dma window note id=%u bdf=%u:%u.%u pa=0x%lx "
                 "cb=0x%lx rw=0x%x used=%u soft=1 product=0 Soft!=product "
                 "mint=OPEN G-AC-1 dual=MIT_OR_Apache-2.0 "
                 "(UDX DMA window seed; no live VT-d; match_graph=OPEN)\n",

@@ -15,6 +15,7 @@
  *   (seeded nodes + virtual dirs + Unix98 /dev/pts/N; ld-gj.so.1 ~30 KiB)
  *   pipes 16x2 KiB; Unix98 pty 4 (pipe rings); SCM_RIGHTS FIFO 4/pipe
  *   eventfd/epoll/timerfd/signalfd/inotify fixed tables
+ *   RAM inodes store mode + uid/gid (chmod/chown). /home/jay is uid 1000.
  *
  * Block mounts (optional, after device probe):
  *   vfs_ram_mount_blk  -> /dev/vda over virtio-blk (sector R/W)
@@ -23,8 +24,10 @@
  * FD policy:
  *   open returns fd ≥ 3 or -errno; kinds RAM/BLK/SCSI/PIPE/EVENTFD/...
  *   /dev/null is a seeded char node (read EOF, write discard)
- *   /dev/tty: after TIOCSCTTY (or a unique live slave) open is that slave;
- *   else a seeded char (not ENOENT; read EOF, write discard). Dual DoD B OPEN.
+ *   /var/log/dmesg /proc/kmsg /dev/kmsg: kprintf ring (st_size = klog_len;
+ *   read from offset until EOF; scp of /var/log/dmesg is the debug path)
+ *   /dev/tty: after TIOCSCTTY + sid match, open is that slave; else -ENXIO
+ *   (OpenSSH pty_make_controlling_tty). Dual DoD B OPEN.
  *   /dev/ptmx and /dev/pts/ptmx are Unix98 multiplexers (not RAM files):
  *   open allocates a pipe-ring pair (locked) and publishes /dev/pts/N;
  *   TIOCGPTN reports N while locked (minor of master 128:N / slave 136:N);
@@ -64,16 +67,28 @@ void vfs_ram_mount_scsi(void);
 
 /**
  * Open path (absolute preferred). Returns fd >= 3 or negative Linux errno.
- * fCreate: create empty file if missing (O_CREAT-like). Directories need
- * mkdir first for DIR kind; block/scsi nodes appear after mount_*.
+ * nFlags 0/1 is historic fCreate (O_CREAT-like). Any value >1 is a Linux
+ * open(2) word: LINUX_O_CREAT 0x40, LINUX_O_TRUNC 0x200. O_TRUNC sets
+ * RAM cbData=0 (dirs -EISDIR; char/blk/scsi ignore). Prefer
+ * vfs_ram_open_flags for a raw flags word (O_WRONLY is 1).
+ * Directories need mkdir first for DIR kind; block/scsi after mount_*.
  * /dev/ptmx and /dev/pts/ptmx allocate a Unix98 master (locked pipe rings)
  * and publish /dev/pts/N; TIOCGPTN reports N (128:N/136:N) while locked;
  * unlock with vfs_ram_ioctl TIOCSPTLCK 0. /dev/pts/N is the slave if
  * unlocked. Last master close unpublishes N (open then -ENOENT). Dual DoD B OPEN.
- * /dev/tty is the ctty slave when one is set, else a seeded char (not ENOENT).
+ * /dev/tty is the ctty slave when one is set, else -ENXIO (no seeded char).
  * Product SSH = OpenSSH, not sshd_gj. Dual DoD B OPEN.
  */
-i64 vfs_ram_open(const char *szPath, int fCreate);
+i64 vfs_ram_open(const char *szPath, int nFlags);
+
+/**
+ * Open with a Linux open(2) flags word (LINUX_O_CREAT 0x40, LINUX_O_TRUNC
+ * 0x200, LINUX_O_EXCL 0x80). Stores ACCMODE/CLOEXEC/NONBLOCK in u8Fl.
+ * O_CREAT|O_EXCL on an existing path -> -EEXIST. O_TRUNC zeros RAM file
+ * size. /dev/tty with no ctty -> -ENXIO. Returns fd >= 3 or -errno.
+ * Dual DoD B OPEN.
+ */
+i64 vfs_ram_open_flags(const char *szPath, int nFlags);
 
 /** Read from fd into kernel buffer. Returns bytes or -errno. */
 i64 vfs_ram_read(i64 i64Fd, void *pBuf, size_t cb);
@@ -149,10 +164,13 @@ i64 vfs_ram_pipe2(i32 *pFds, int nFlags);
 
 /*
  * Compact fd flags (live on vfs_fd.u8Fl). CLOEXEC/NONBLOCK for fcntl
- * F_GETFD/F_SETFD and pipe2. Not raw Linux O_* (those do not fit in u8).
+ * F_GETFD/F_SETFD and pipe2. ACCMODE as WRONLY/RDWR (RDONLY = neither).
+ * Not raw Linux O_* (those do not fit in u8).
  */
 #define VFS_FD_FL_CLOEXEC  0x01u
 #define VFS_FD_FL_NONBLOCK 0x02u
+#define VFS_FD_FL_WRONLY   0x08u /* LINUX_O_WRONLY; 0x04 is PIPEPIN in .c */
+#define VFS_FD_FL_RDWR     0x10u
 
 /** Compact flags or -EBADF. */
 i64 vfs_ram_fd_fl_get(i64 i64Fd);
@@ -179,6 +197,12 @@ i64 vfs_ram_scm_recv_fd(i64 i64Sock);
 
 /** Infinite poll/select: park until a pipe/eventfd kick. Soft!=product. */
 void vfs_ram_poll_park(void);
+/**
+ * Wake a parked poll after the NIC has run. A pure :22 ACK
+ * uses this so exit-status can be written. Dual DoD B OPEN.
+ */
+void vfs_ram_poll_kick_after_nic(void);
+void vfs_ram_poll_kick_after_auth(void);
 /** Non-zero if fd is a pipe or eventfd (parkable for poll -1). */
 int vfs_ram_fd_poll_parkable(i64 i64Fd);
 
@@ -186,12 +210,19 @@ int vfs_ram_fd_poll_parkable(i64 i64Fd);
 i64 vfs_ram_eventfd2(u32 u32Init, int nFlags);
 
 /**
- * getdents64-shaped directory listing of seeded paths.
- * pBuf receives packed linux_dirent64-like records.
+ * getdents64: packed linux_dirent64 (d_type at byte 18).
+ * Direct children of the open dir plus "." / "..".
  * Returns bytes written, 0 at end, or -errno.
  * Cursor stored in fd offset (entry index).
+ * sftp ls of / /home /home/jay /home/jay/.ssh after REALPATH.
  */
 i64 vfs_ram_getdents64(i64 i64Fd, void *pBuf, size_t cb);
+
+/**
+ * getdents: packed linux_dirent (x86_64; d_type at last byte).
+ * Same children / cursor as getdents64. Returns bytes, 0 at end, or -errno.
+ */
+i64 vfs_ram_getdents(i64 i64Fd, void *pBuf, size_t cb);
 
 /** pread/pwrite: positioned R/W without permanently changing offset. */
 i64 vfs_ram_pread(i64 i64Fd, void *pBuf, size_t cb, u64 u64Off);
@@ -237,11 +268,27 @@ i64 vfs_ram_ftruncate(i64 i64Fd, i64 i64Len);
 /** Path-based truncate (RAM files only). */
 i64 vfs_ram_truncate(const char *szPath, i64 i64Len);
 
-/** Path-based chmod (RAM files only; mode stored for fstat). */
+/** Path-based chmod (RAM files/dirs; permission nibble stored for fstat). */
 i64 vfs_ram_chmod(const char *szPath, u32 u32Mode);
 
-/** mkdir-shaped: create empty directory marker at path. */
+/**
+ * Path-based chown (follows symlink table). uid/gid 0xffffffff = no change.
+ * Stores inode uid/gid for fstat/stat. Missing path -> -ENOENT.
+ */
+i64 vfs_ram_chown(const char *szPath, u32 u32Uid, u32 u32Gid);
+
+/**
+ * mkdir-shaped: create a real directory (u8IsDir + S_IFDIR), not a 0-byte
+ * file. Parent must exist. Inherits parent uid/gid. Returns 0 or -errno.
+ */
 i64 vfs_ram_mkdir(const char *szPath, u32 u32Mode);
+
+/**
+ * mknod/mkfifo. S_IFIFO is a RAM node (mode 001xxxx) that open() attaches;
+ * S_IFREG or type 0 creates an empty RAM file. Parent must exist.
+ * u32Dev ignored for FIFO/REG. Returns 0 or -errno. Dual DoD B OPEN.
+ */
+i64 vfs_ram_mknod(const char *szPath, u32 u32Mode, u32 u32Dev);
 
 /**
  * F_DUPFD-shaped: clone fd to lowest free >= i64Min.
@@ -270,8 +317,14 @@ i64 vfs_ram_unlink(const char *szPath);
 /** rmdir: only empty marker dirs under /tmp for bring-up. */
 i64 vfs_ram_rmdir(const char *szPath);
 
-/** fchmod: set mode bits on RAM file (stored for fstat). */
+/** fchmod: set mode bits on RAM file/dir or PTY slave node (for fstat). */
 i64 vfs_ram_fchmod(i64 i64Fd, u32 u32Mode);
+
+/**
+ * fchown: set uid/gid on RAM inode or published PTY slave node.
+ * uid/gid 0xffffffff = no change. Live non-RAM fds succeed without store.
+ */
+i64 vfs_ram_fchown(i64 i64Fd, u32 u32Uid, u32 u32Gid);
 
 /** Mark open RAM fd as directory (mkdir path). */
 i64 vfs_ram_mark_dir(i64 i64Fd);

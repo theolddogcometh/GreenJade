@@ -11,20 +11,27 @@
  *  - Soft-inventory stamp lines dropped on LOG (STATUS holds milestones)
  * Trap detail is pinned on STATUS via fb_console_trap - safe to wrap LOG.
  *
+ * Paint fail-closed (glass-on / panel_hold): GOP stores only when current CR3
+ * identity-maps the span RW supervisor (PA==VA, no USER), 32bpp linear.
+ * Identity miss or USER leaf → skip (no #PF). UC (PCD) is required for GOP
+ * MMIO (identity_map / smep_maps). COM1 still via console_putchar.
+ *
  * FAULT STATUS pin (product halt only; lean; Soft!=product):
  *  - fb_console_trap sets sticky g_fFaultHold
  *  - hold rows 0 + 1 refuse later overwrite (live pin)
  *  - LOG putchar drops after pin (flood must not fight FAULT visibility)
  *  - hold1 isolate / FAULT RIP stays pinned with hold 0
+ *  - USER KILL does not set the pin; holds 3-6 stay writable (UDX op11)
  *  - leftover MAP: hold6 NET snap to hold15/hold9 is leftover diagnose, not live pin
  * Grep: g_fFaultHold | FAULT PINNED | KERNEL FAULT | NET residual
  *
  * Dual DoD honesty lean (product=UDX; Soft!=product; never product PASS):
  *   Product Dual DoD A OPEN until host USB path; Dual DoD B OPEN until interactive SSH login.
  *   Soft/freestanding STATUS lamps never close A/B (not freestanding stage).
- * Residual honesty lamps (live 178 panel holds 1/3/4/5/7/8):
+ * Residual honesty lamps (live panel holds 1/3/4/5/7/8/9):
  *   hold2  kernel TE/identity persist (mode tes tt slpt bus3 id1g)
  *   hold6  UDX mac_rclm residual diagnose only
+ *   hold9  TCP22 syn/est/ack/acc/rtx/id/sk handshake glass (Soft!=product)
  * leftover MAP (not live 178 panel): historical hold13 USB / hold14 L2 /
  * hold8 r8169 SKIP / hold12 xhci_pci SKIP.
  *   Any hold text with SKIP paints dim (never warm PASS look).
@@ -56,12 +63,17 @@
  * greppable: dual DoD hold6 | dual DoD hold13 | dual DoD hold14 | NET residual
  * greppable: iommu: vtd TE hold2 | TE mode=
  */
+#include <gj/arch.h>
 #include <gj/boot_info.h>
 #include <gj/config.h>
 #include <gj/fb_console.h>
 #include <gj/klog.h>
 #include <gj/string.h>
 #include <gj/types.h>
+#if defined(GJ_ARCH_X86_64)
+#include <gj/virtio_gpu.h>
+#include <gj/vmm.h>
+#endif
 
 /*
  * Compile-time panel title (adjacent string merge -> one rodata C-string).
@@ -71,6 +83,8 @@
  */
 #define FB_STATUS_TITLE_OK    "STATUS (static) v" GJ_IMAGE_VERSION
 #define FB_STATUS_TITLE_FAULT "STATUS FAULT PINNED v" GJ_IMAGE_VERSION
+/* Title-row dim cue only. Do not append to TITLE_OK (gj-image-version $). */
+#define FB_PHOTO_CUE          " photo 3 4 9"
 
 #include "fb_console_font.inc"
 
@@ -123,6 +137,15 @@ static u32 g_u32Cy;
 static int g_fReady;
 
 /*
+ * Current-CR3 identity probe cache. g_fMapOk is only trusted for g_u64MapCr3.
+ * USER or non-identity PA skip stores. UC/PCD GOP is allowed. Soft!=product.
+ */
+static u64 g_u64MapCr3;
+static int g_fMapOk;
+static int g_fNeedFullRedraw;
+static int g_fGlassInited;
+
+/*
  * Sticky after fb_console_trap: FAULT STATUS rows stay painted; LOG paint
  * stops so soft/product flood cannot bury the halt. Soft!=product.
  * Grep: g_fFaultHold
@@ -160,6 +183,11 @@ static u32 g_u32SoftLeanFail;
 /* Functional residual arm count (title/fault/clip/lic). */
 #define FB_SOFT_LEAN_CHECKS 4u
 
+/* virtio-gpu present of this GOP succeeded; flush after STATUS/LOG paints. */
+static int g_fGpuFlush;
+/* Once: flush ran while the caller was not on the kernel page tables. */
+static int g_fScanoutUserCr3;
+
 /* Forward: C0 residual lean once-lamp (defined near trap helpers). */
 static void fb_soft_residual_lean_once(void);
 
@@ -170,7 +198,7 @@ static void fb_soft_residual_lean_once(void);
 static int
 fb_hold_line_is_fault_pin(u32 u32Line)
 {
-    /* Sticky 0+1 only — leave TE / UDX / IP / DoD visible. */
+    /* Sticky 0+1 only. USER KILL does not pin 3-6. TE/IP/DoD stay writable. */
     if (u32Line == 0u || u32Line == 1u) {
         return 1;
     }
@@ -396,6 +424,285 @@ fb_hold_residual_field_clip(const char *sz, u32 u32Len, u32 u32MaxCols,
     *pu32DrawCols = u32MaxCols;
 }
 
+#define FB_PTE_P    (1ull << 0)
+#define FB_PTE_W    (1ull << 1)
+#define FB_PTE_U    (1ull << 2)
+#define FB_PTE_PS   (1ull << 7)
+#define FB_PTE_ADDR 0x000ffffffffff000ull
+#define FB_ID_LIM   0x100000000ull
+#define FB_LEAF_2M  (1ull << 21)
+#define FB_MAX_W    4096u
+#define FB_MAX_H    2160u
+#define FB_MAX_PITCH 32768u
+
+static int
+fb_geom_ok(u64 u64Fb, u32 u32W, u32 u32H, u32 u32Pitch, u32 u32Bpp)
+{
+    u64 u64MinPitch;
+    u64 cbFb;
+
+    if (u64Fb == 0 || u32Bpp != 32u) {
+        return 0;
+    }
+    if (u32W < 320u || u32H < 200u || u32W > FB_MAX_W || u32H > FB_MAX_H) {
+        return 0;
+    }
+    if (u32Pitch == 0u || u32Pitch > FB_MAX_PITCH || (u32Pitch & 3u) != 0u) {
+        return 0;
+    }
+    u64MinPitch = (u64)u32W * 4ull;
+    if ((u64)u32Pitch < u64MinPitch) {
+        return 0;
+    }
+    cbFb = (u64)u32H * (u64)u32Pitch;
+    if ((cbFb / (u64)u32H) != (u64)u32Pitch) {
+        return 0;
+    }
+    if (u64Fb + cbFb < u64Fb) {
+        return 0;
+    }
+    return 1;
+}
+
+static const u64 *
+fb_pt_page(u64 paPage)
+{
+    if (paPage == 0 || (paPage & 0xfffull) != 0) {
+        return NULL;
+    }
+    if (paPage < FB_ID_LIM) {
+        return (const u64 *)(gj_vaddr_t)paPage;
+    }
+#if defined(GJ_ARCH_X86_64)
+    {
+        gj_vaddr_t vaTab;
+
+        vaTab = hhdm_to_virt((gj_paddr_t)paPage);
+        if (vaTab == 0) {
+            return NULL;
+        }
+        return (const u64 *)vaTab;
+    }
+#else
+    return NULL;
+#endif
+}
+
+/*
+ * Current-CR3 walk: present+RW identity (PA==VA), no USER.
+ * PCD (UC) is allowed — GOP is MMIO. Does not store to the GOP.
+ */
+static int
+fb_id_leaf_ok(u64 u64Va, u64 paPml4)
+{
+    const u64 *pTab;
+    u64 u64Ent;
+    u64 paTab;
+    u64 u64Mask;
+
+    if (u64Va >= 0x0000800000000000ull) {
+        return 0;
+    }
+    pTab = fb_pt_page(paPml4);
+    if (pTab == NULL) {
+        return 0;
+    }
+    u64Ent = pTab[(u64Va >> 39) & 0x1ffull];
+    if ((u64Ent & (FB_PTE_P | FB_PTE_W)) != (FB_PTE_P | FB_PTE_W)) {
+        return 0;
+    }
+    paTab = u64Ent & FB_PTE_ADDR;
+    pTab = fb_pt_page(paTab);
+    if (pTab == NULL) {
+        return 0;
+    }
+    u64Ent = pTab[(u64Va >> 30) & 0x1ffull];
+    if ((u64Ent & (FB_PTE_P | FB_PTE_W)) != (FB_PTE_P | FB_PTE_W)) {
+        return 0;
+    }
+    if ((u64Ent & FB_PTE_PS) != 0) {
+        if ((u64Ent & FB_PTE_U) != 0) {
+            return 0;
+        }
+        u64Mask = 0x000fffffc0000000ull;
+        if ((u64Ent & u64Mask) != (u64Va & u64Mask)) {
+            return 0;
+        }
+        return 1;
+    }
+    paTab = u64Ent & FB_PTE_ADDR;
+    pTab = fb_pt_page(paTab);
+    if (pTab == NULL) {
+        return 0;
+    }
+    u64Ent = pTab[(u64Va >> 21) & 0x1ffull];
+    if ((u64Ent & (FB_PTE_P | FB_PTE_W)) != (FB_PTE_P | FB_PTE_W)) {
+        return 0;
+    }
+    if ((u64Ent & FB_PTE_PS) != 0) {
+        if ((u64Ent & FB_PTE_U) != 0) {
+            return 0;
+        }
+        u64Mask = 0x000fffffffe00000ull;
+        if ((u64Ent & u64Mask) != (u64Va & u64Mask)) {
+            return 0;
+        }
+        return 1;
+    }
+    paTab = u64Ent & FB_PTE_ADDR;
+    pTab = fb_pt_page(paTab);
+    if (pTab == NULL) {
+        return 0;
+    }
+    u64Ent = pTab[(u64Va >> 12) & 0x1ffull];
+    if ((u64Ent & (FB_PTE_P | FB_PTE_W)) != (FB_PTE_P | FB_PTE_W)) {
+        return 0;
+    }
+    if ((u64Ent & FB_PTE_U) != 0) {
+        return 0;
+    }
+    if ((u64Ent & FB_PTE_ADDR) != (u64Va & FB_PTE_ADDR)) {
+        return 0;
+    }
+    return 1;
+}
+
+static int
+fb_span_idmap_ok(u64 paPml4)
+{
+    u64 u64Off;
+    u64 cbFb;
+
+    if (fb_geom_ok(g_u64Fb, g_u32W, g_u32H, g_u32Pitch, 32u) == 0) {
+        return 0;
+    }
+    cbFb = (u64)g_u32H * (u64)g_u32Pitch;
+    for (u64Off = 0; u64Off < cbFb; u64Off += FB_LEAF_2M) {
+        if (fb_id_leaf_ok(g_u64Fb + u64Off, paPml4) == 0) {
+            return 0;
+        }
+    }
+    if (fb_id_leaf_ok(g_u64Fb + cbFb - 1ull, paPml4) == 0) {
+        return 0;
+    }
+    return 1;
+}
+
+static void fb_fill_rect(u32 x0, u32 y0, u32 w, u32 h, u32 u32Color);
+static void fb_hold_redraw_all(void);
+static void fb_state_redraw_all(void);
+static void fb_draw_divider(void);
+static void fb_log_clear(void);
+
+/*
+ * Cheap paint gate: geometry + current CR3 identity RW supervisor.
+ * Cached per CR3. 0→1 sets g_fNeedFullRedraw for STATUS (not a new lamp).
+ */
+static int
+fb_draw_begin(void)
+{
+    int fPrev;
+
+    if (g_fReady == 0 || g_u64Fb == 0) {
+        g_fMapOk = 0;
+        return 0;
+    }
+    if (fb_geom_ok(g_u64Fb, g_u32W, g_u32H, g_u32Pitch, 32u) == 0) {
+        g_fMapOk = 0;
+        return 0;
+    }
+#if defined(GJ_ARCH_X86_64)
+    {
+        u64 u64Cr3;
+
+        __asm__ volatile("mov %%cr3, %0" : "=r"(u64Cr3));
+        if (g_u64MapCr3 == u64Cr3) {
+            return g_fMapOk;
+        }
+        fPrev = g_fMapOk;
+        g_u64MapCr3 = u64Cr3;
+        g_fMapOk = fb_span_idmap_ok(u64Cr3 & FB_PTE_ADDR);
+        if (g_fMapOk != 0 && fPrev == 0) {
+            g_fNeedFullRedraw = 1;
+        }
+        return g_fMapOk;
+    }
+#else
+    (void)fPrev;
+    g_fMapOk = 0;
+    return 0;
+#endif
+}
+
+static void
+fb_paint_mapped(void)
+{
+    if (fb_draw_begin() == 0) {
+        return;
+    }
+    if (g_fNeedFullRedraw == 0) {
+        return;
+    }
+    g_fNeedFullRedraw = 0;
+    if (g_fGlassInited == 0) {
+        g_fGlassInited = 1;
+        fb_fill_rect(0, 0, g_u32W, g_u32H, FB_BG);
+        fb_hold_redraw_all();
+        fb_state_redraw_all();
+        fb_draw_divider();
+        fb_log_clear();
+        return;
+    }
+    fb_hold_redraw_all();
+    fb_state_redraw_all();
+}
+
+static void
+fb_gpu_flush(void)
+{
+#if defined(GJ_ARCH_X86_64)
+    u64 u64Cr3;
+    u64 u64Ker;
+    u64 u64Flags;
+    int fIe;
+
+    if (g_fGpuFlush == 0) {
+        return;
+    }
+    /*
+     * virtio-gpu controlq is mapped in the kernel AS. A user thread's
+     * syscall can still be on the user CR3. Switch for the flush, then
+     * put the caller's CR3 back. GOP stores stay on the identity map.
+     */
+    u64Ker = vmm_kernel_cr3();
+    if (u64Ker == 0) {
+        return;
+    }
+    __asm__ volatile("mov %%cr3, %0" : "=r"(u64Cr3));
+    if ((u64Cr3 & FB_PTE_ADDR) == (u64Ker & FB_PTE_ADDR)) {
+        (void)virtio_gpu_flush(0, 0, 0, 0);
+        return;
+    }
+    if (g_fScanoutUserCr3 == 0) {
+        g_fScanoutUserCr3 = 1;
+        kprintf("fb_console: scanout flush user_cr3\n");
+    }
+    __asm__ volatile("pushfq; pop %0" : "=r"(u64Flags));
+    fIe = ((u64Flags & 0x200ull) != 0ull) ? 1 : 0;
+    if (fIe != 0) {
+        __asm__ volatile("cli" ::: "memory");
+    }
+    __asm__ volatile("mov %0, %%cr3" :: "r"(u64Ker) : "memory");
+    (void)virtio_gpu_flush(0, 0, 0, 0);
+    __asm__ volatile("mov %0, %%cr3" :: "r"(u64Cr3) : "memory");
+    if (fIe != 0) {
+        __asm__ volatile("sti" ::: "memory");
+    }
+#else
+    (void)g_fGpuFlush;
+#endif
+}
+
 static void
 fb_fill_rect(u32 x0, u32 y0, u32 w, u32 h, u32 u32Color)
 {
@@ -405,7 +712,7 @@ fb_fill_rect(u32 x0, u32 y0, u32 w, u32 h, u32 u32Color)
     u32 y1;
     u32 u32Run;
 
-    if (w == 0 || h == 0 || g_u64Fb == 0) {
+    if (w == 0 || h == 0 || g_u64Fb == 0 || g_fMapOk == 0) {
         return;
     }
     x1 = x0 + w;
@@ -443,7 +750,7 @@ fb_glyph_xy(u32 u32Px, u32 u32Py, char ch, u32 u32Color)
     u32 u32Idx;
     u8 u8Bits;
 
-    if (g_u64Fb == 0 || u32Px >= g_u32W || u32Py >= g_u32H) {
+    if (g_fMapOk == 0 || g_u64Fb == 0 || u32Px >= g_u32W || u32Py >= g_u32H) {
         return;
     }
     if ((u8)ch < 32u || (u8)ch > 126u) {
@@ -568,6 +875,21 @@ fb_hold_redraw_title(void)
     fb_fill_rect(g_u32HoldX0 + 2u, u32Y, g_u32HoldW - 4u, g_u32CellH, FB_BG);
     fb_draw_str(g_u32HoldX0 + FB_MARGIN, u32Y, g_u32HoldCols, szTitle,
                 u32Color);
+    /*
+     * Lab photo cue on the static title row. Identity string stays
+     * TITLE_OK only. Dual DoD A/B OPEN. Soft!=product.
+     */
+    if (g_fFaultHold == 0 && g_u32HoldCols > 8u) {
+        u32 u32N = 0;
+
+        while (szTitle[u32N] != '\0') {
+            u32N++;
+        }
+        if (u32N < g_u32HoldCols) {
+            fb_draw_str(g_u32HoldX0 + FB_MARGIN + u32N * g_u32CellW, u32Y,
+                        g_u32HoldCols - u32N, FB_PHOTO_CUE, FB_DIM);
+        }
+    }
 }
 
 static void
@@ -603,8 +925,24 @@ fb_hold_redraw_line(u32 u32Line)
     } else {
         u32Color = FB_HOLD_FG;
     }
-    fb_draw_str_hold(g_u32HoldX0 + FB_MARGIN, u32Y, g_u32HoldCols,
-                     g_aHold[u32Line], u32Color);
+    {
+        u32 u32X = g_u32HoldX0 + FB_MARGIN;
+        u32 u32Cols = g_u32HoldCols;
+
+        /* Number the photo rows so title "photo 3 4 9" matches glass. */
+        if (g_fFaultHold == 0 && u32Cols > 2u &&
+            (u32Line == 3u || u32Line == 4u || u32Line == 9u)) {
+            char aTag[3];
+
+            aTag[0] = (char)('0' + (int)u32Line);
+            aTag[1] = ' ';
+            aTag[2] = '\0';
+            fb_draw_str(u32X, u32Y, 2u, aTag, FB_DIM);
+            u32X += 2u * g_u32CellW;
+            u32Cols -= 2u;
+        }
+        fb_draw_str_hold(u32X, u32Y, u32Cols, g_aHold[u32Line], u32Color);
+    }
 }
 
 static void
@@ -675,7 +1013,10 @@ fb_hold_set_raw(u32 u32Line, const char *szText)
     if (szText == NULL) {
         g_aHold[u32Line][0] = '\0';
         g_aHoldBright[u32Line] = 0;
-        fb_hold_redraw_line(u32Line);
+        fb_paint_mapped();
+        if (g_fMapOk != 0) {
+            fb_hold_redraw_line(u32Line);
+        }
         return;
     }
     u32Len = 0u;
@@ -719,10 +1060,10 @@ fb_hold_set_raw(u32 u32Line, const char *szText)
         }
     }
     /*
-     * Same text → no redraw. Hold7 IP and other once-pins were flashing
-     * because hot net_l2_ready / poll paths re-held identical strings.
+     * Same text → no redraw while this CR3 still identity-maps the GOP.
+     * If map is dead, still store so a later CR3 can paint without UC.
      */
-    if (g_aHold[u32Line][u32Len] == '\0') {
+    if (g_fMapOk != 0 && g_aHold[u32Line][u32Len] == '\0') {
         u32 fSame = 1u;
 
         for (i = 0; i < u32Len; i++) {
@@ -739,7 +1080,11 @@ fb_hold_set_raw(u32 u32Line, const char *szText)
         g_aHold[u32Line][i] = pSrc[i];
     }
     g_aHold[u32Line][i] = '\0';
-    fb_hold_redraw_line(u32Line);
+    fb_paint_mapped();
+    if (g_fMapOk != 0) {
+        fb_hold_redraw_line(u32Line);
+        fb_gpu_flush();
+    }
 }
 
 static void
@@ -985,6 +1330,7 @@ fb_log_flush_line(void)
             fb_log_emit_char(g_aLine[i]);
         }
         fb_newline();
+        fb_gpu_flush();
     }
     g_u32LineLen = 0;
 }
@@ -1004,27 +1350,17 @@ fb_panel_text_y0(u32 u32FbHeight)
     return 0;
 }
 
-void
-fb_console_init(const struct gj_boot_info *pInfo)
+static int
+fb_apply_geom(u64 u64Fb, u32 u32W, u32 u32H, u32 u32Pitch)
 {
-    u32 i;
-
-    g_fReady = 0;
-    g_fFaultHold = 0;
-    g_fFaultNetSnap = 0;
-    g_fSoftResidualOnce = 0;
-    g_u32SoftLeanOk = 0;
-    g_u32SoftLeanFail = 0;
-    if (pInfo == NULL || pInfo->u64FbBase == 0 || pInfo->u32FbBpp != 32u ||
-        pInfo->u32FbWidth < 320u || pInfo->u32FbHeight < 200u ||
-        pInfo->u32FbPitch == 0) {
-        return;
+    if (fb_geom_ok(u64Fb, u32W, u32H, u32Pitch, 32u) == 0) {
+        return -1;
     }
 
-    g_u64Fb = pInfo->u64FbBase;
-    g_u32Pitch = pInfo->u32FbPitch;
-    g_u32W = pInfo->u32FbWidth;
-    g_u32H = pInfo->u32FbHeight;
+    g_u64Fb = u64Fb;
+    g_u32Pitch = u32Pitch;
+    g_u32W = u32W;
+    g_u32H = u32H;
     g_u32CellW = 8u * FB_SCALE;
     g_u32CellH = 8u * FB_SCALE;
 
@@ -1061,7 +1397,6 @@ fb_console_init(const struct gj_boot_info *pInfo)
     g_u32StateH = 0;
     g_u32StateCols = 0;
     g_u32StateRows = 0;
-    g_u32StateN = 0;
     {
         u32 u32MinHold = FB_MARGIN * 2u + g_u32CellH * 8u;
         u32 u32MinState = FB_MARGIN * 2u + g_u32CellH * 4u;
@@ -1086,7 +1421,7 @@ fb_console_init(const struct gj_boot_info *pInfo)
 
     if (g_u32HoldW < FB_MARGIN * 2u + g_u32CellW ||
         g_u32LogW < FB_MARGIN * 2u + g_u32CellW) {
-        return;
+        return -1;
     }
 
     g_u32HoldCols = (g_u32HoldW - FB_MARGIN * 2u) / g_u32CellW;
@@ -1100,13 +1435,13 @@ fb_console_init(const struct gj_boot_info *pInfo)
     }
     /* Need title + enough content for milestones (ksym/mod/netdev/probe). */
     if (g_u32HoldRows < 5u) {
-        return;
+        return -1;
     }
 
     g_u32LogCols = (g_u32LogW - FB_MARGIN * 2u) / g_u32CellW;
     g_u32LogRows = (g_u32LogH - FB_MARGIN * 2u) / g_u32CellH;
     if (g_u32LogCols < 8u || g_u32LogRows < 4u) {
-        return;
+        return -1;
     }
 
     if (g_u32StateH != 0u) {
@@ -1124,6 +1459,37 @@ fb_console_init(const struct gj_boot_info *pInfo)
             }
         }
     }
+    return 0;
+}
+
+void
+fb_console_init(const struct gj_boot_info *pInfo)
+{
+    u32 i;
+
+    g_fReady = 0;
+    g_fFaultHold = 0;
+    g_fFaultNetSnap = 0;
+    g_fSoftResidualOnce = 0;
+    g_u32SoftLeanOk = 0;
+    g_u32SoftLeanFail = 0;
+    g_fGpuFlush = 0;
+    g_fMapOk = 0;
+    g_u64MapCr3 = 0;
+    g_fNeedFullRedraw = 0;
+    g_fGlassInited = 0;
+    g_u64Fb = 0;
+    if (pInfo == NULL ||
+        fb_geom_ok(pInfo->u64FbBase, pInfo->u32FbWidth, pInfo->u32FbHeight,
+                   pInfo->u32FbPitch, pInfo->u32FbBpp) == 0) {
+        return;
+    }
+    if (fb_apply_geom(pInfo->u64FbBase, pInfo->u32FbWidth, pInfo->u32FbHeight,
+                      pInfo->u32FbPitch) != 0) {
+        g_u64Fb = 0;
+        return;
+    }
+    g_u32StateN = 0;
 
     for (i = 0; i < FB_HOLD_LINES; i++) {
         g_aHold[i][0] = '\0';
@@ -1133,16 +1499,24 @@ fb_console_init(const struct gj_boot_info *pInfo)
         g_aState[i][0] = '\0';
     }
 
-    fb_fill_rect(0, 0, g_u32W, g_u32H, FB_BG);
     g_fReady = 1;
     g_u32Cx = 0;
     g_u32Cy = 1; /* leave title row on log pane */
-
     g_u32LineLen = 0;
-    fb_hold_redraw_all();
-    fb_state_redraw_all();
-    fb_draw_divider();
-    fb_log_clear();
+
+    /*
+     * Paint only if current CR3 identity-maps the GOP RW supervisor.
+     * Miss / USER → skip stores; hold text still lands for a later map.
+     */
+    if (fb_draw_begin() != 0) {
+        g_fNeedFullRedraw = 0;
+        g_fGlassInited = 1;
+        fb_fill_rect(0, 0, g_u32W, g_u32H, FB_BG);
+        fb_hold_redraw_all();
+        fb_state_redraw_all();
+        fb_draw_divider();
+        fb_log_clear();
+    }
 
     /* Title carries version. Content fills as TE / UDX / M0 land. */
     fb_console_hold(8, "DoD A=OPEN B=OPEN");
@@ -1154,6 +1528,210 @@ fb_console_init(const struct gj_boot_info *pInfo)
      * Grep: fb_console: soft residual lean
      */
     fb_soft_residual_lean_once();
+}
+
+#if defined(GJ_ARCH_X86_64)
+#define FB_VBE_IX      0x01CEu
+#define FB_VBE_DATA    0x01CFu
+#define FB_VBE_ID      0u
+#define FB_VBE_XRES    1u
+#define FB_VBE_YRES    2u
+#define FB_VBE_BPP     3u
+#define FB_VBE_EN      4u
+#define FB_VBE_VW      6u
+#define FB_VBE_VH      7u
+#define FB_VBE_XO      8u
+#define FB_VBE_YO      9u
+#define FB_VBE_MEM     10u
+#define FB_VBE_EN_ON   0x01u
+#define FB_VBE_EN_CAP  0x02u
+#define FB_VBE_EN_LFB  0x40u
+#define FB_VBE_ID5     0xB0C5u
+
+static u16
+fb_vbe_in(u16 u16Idx)
+{
+    u16 u16V;
+
+    __asm__ volatile("outw %0, %1" : : "a"(u16Idx), "Nd"(FB_VBE_IX));
+    __asm__ volatile("inw %1, %0" : "=a"(u16V) : "Nd"(FB_VBE_DATA));
+    return u16V;
+}
+
+static void
+fb_vbe_out(u16 u16Idx, u16 u16V)
+{
+    __asm__ volatile("outw %0, %1" : : "a"(u16Idx), "Nd"(FB_VBE_IX));
+    __asm__ volatile("outw %0, %1" : : "a"(u16V), "Nd"(FB_VBE_DATA));
+}
+
+static int
+fb_bochs_set(u32 u32W, u32 u32H, u32 *pPitch)
+{
+    u16 u16Id;
+    u16 u16MaxW;
+    u16 u16MaxH;
+    u16 u16Vw;
+    u16 u16Mem;
+    u64 cbNeed;
+
+    if (pPitch == NULL || u32W == 0 || u32H == 0 ||
+        u32W > 0xffffu || u32H > 0xffffu) {
+        return -1;
+    }
+    fb_vbe_out(FB_VBE_ID, FB_VBE_ID5);
+    u16Id = fb_vbe_in(FB_VBE_ID);
+    if (u16Id < 0xB0C0u || u16Id > 0xB0C5u) {
+        return -1;
+    }
+    fb_vbe_out(FB_VBE_EN, FB_VBE_EN_CAP);
+    u16MaxW = fb_vbe_in(FB_VBE_XRES);
+    u16MaxH = fb_vbe_in(FB_VBE_YRES);
+    fb_vbe_out(FB_VBE_EN, 0);
+    if (u16MaxW != 0 && u32W > (u32)u16MaxW) {
+        return -1;
+    }
+    if (u16MaxH != 0 && u32H > (u32)u16MaxH) {
+        return -1;
+    }
+    u16Mem = fb_vbe_in(FB_VBE_MEM);
+    cbNeed = (u64)u32W * 4ull * (u64)u32H;
+    if (u16Mem != 0 && ((u64)u16Mem * 65536ull) < cbNeed) {
+        return -1;
+    }
+    fb_vbe_out(FB_VBE_EN, 0);
+    fb_vbe_out(FB_VBE_XRES, (u16)u32W);
+    fb_vbe_out(FB_VBE_YRES, (u16)u32H);
+    fb_vbe_out(FB_VBE_BPP, 32);
+    fb_vbe_out(FB_VBE_VW, (u16)u32W);
+    fb_vbe_out(FB_VBE_VH, (u16)u32H);
+    fb_vbe_out(FB_VBE_XO, 0);
+    fb_vbe_out(FB_VBE_YO, 0);
+    fb_vbe_out(FB_VBE_EN, (u16)(FB_VBE_EN_ON | FB_VBE_EN_LFB));
+    if ((u32)fb_vbe_in(FB_VBE_XRES) != u32W ||
+        (u32)fb_vbe_in(FB_VBE_YRES) != u32H) {
+        return -1;
+    }
+    u16Vw = fb_vbe_in(FB_VBE_VW);
+    if (u16Vw < (u16)u32W) {
+        u16Vw = (u16)u32W;
+    }
+    *pPitch = (u32)u16Vw * 4u;
+    return 0;
+}
+
+static void
+fb_publish_geom(void)
+{
+    struct gj_boot_info bi;
+    const struct gj_boot_info *pBi;
+
+    pBi = boot_info_get();
+    if (pBi == NULL) {
+        return;
+    }
+    bi = *pBi;
+    bi.u64FbBase = g_u64Fb;
+    bi.u32FbWidth = g_u32W;
+    bi.u32FbHeight = g_u32H;
+    bi.u32FbPitch = g_u32Pitch;
+    bi.u32FbBpp = 32u;
+    boot_info_set_global(&bi);
+}
+
+static void
+fb_repaint_full(void)
+{
+    g_u64MapCr3 = 0;
+    g_fMapOk = 0;
+    g_fNeedFullRedraw = 1;
+    g_fGlassInited = 0;
+    if (g_u32LogRows != 0u && g_u32Cy >= g_u32LogRows) {
+        g_u32Cy = 1;
+    }
+    if (g_u32LogCols != 0u && g_u32Cx >= g_u32LogCols) {
+        g_u32Cx = 0;
+    }
+    if (fb_draw_begin() != 0) {
+        g_fNeedFullRedraw = 0;
+        g_fGlassInited = 1;
+        fb_fill_rect(0, 0, g_u32W, g_u32H, FB_BG);
+        fb_hold_redraw_all();
+        fb_state_redraw_all();
+        fb_draw_divider();
+        fb_log_clear();
+    }
+}
+#endif
+
+int
+fb_console_bind_gpu_scanout(u32 u32Width, u32 u32Height)
+{
+#if defined(GJ_ARCH_X86_64)
+    u32 u32OldW;
+    u32 u32OldH;
+    u32 u32OldPitch;
+    u32 u32Pitch;
+    int fBochs;
+
+    if (g_fReady == 0 || g_u64Fb == 0) {
+        return -1;
+    }
+    u32Pitch = u32Width * 4u;
+    if (fb_geom_ok(g_u64Fb, u32Width, u32Height, u32Pitch, 32u) == 0) {
+        return -1;
+    }
+    if (g_u32W == u32Width && g_u32H == u32Height) {
+        if (virtio_gpu_ready() &&
+            virtio_gpu_present(g_u32W, g_u32H, (void *)(gj_vaddr_t)g_u64Fb,
+                               g_u32Pitch) == 0) {
+            g_fGpuFlush = 1;
+            fb_gpu_flush();
+        }
+        return 0;
+    }
+
+    u32OldW = g_u32W;
+    u32OldH = g_u32H;
+    u32OldPitch = g_u32Pitch;
+    fBochs = (fb_bochs_set(u32Width, u32Height, &u32Pitch) == 0) ? 1 : 0;
+    (void)vmm_map_device((gj_paddr_t)g_u64Fb,
+                         (u64)u32Pitch * (u64)u32Height);
+
+    if (fBochs == 0 && !virtio_gpu_ready()) {
+        kprintf("fb_console: scanout skip %ux%u (no DISPI)\n",
+                u32Width, u32Height);
+        return -1;
+    }
+
+    if (fb_apply_geom(g_u64Fb, u32Width, u32Height, u32Pitch) != 0) {
+        (void)fb_apply_geom(g_u64Fb, u32OldW, u32OldH, u32OldPitch);
+        return -1;
+    }
+    fb_publish_geom();
+    fb_repaint_full();
+
+    g_fGpuFlush = 0;
+    if (virtio_gpu_ready() &&
+        virtio_gpu_present(g_u32W, g_u32H, (void *)(gj_vaddr_t)g_u64Fb,
+                           g_u32Pitch) == 0) {
+        g_fGpuFlush = 1;
+        fb_gpu_flush();
+    } else if (fBochs == 0) {
+        (void)fb_apply_geom(g_u64Fb, u32OldW, u32OldH, u32OldPitch);
+        fb_publish_geom();
+        fb_repaint_full();
+        kprintf("fb_console: scanout skip %ux%u\n", u32Width, u32Height);
+        return -1;
+    }
+
+    kprintf("fb_console: scanout %ux%u pitch=%u\n", g_u32W, g_u32H, g_u32Pitch);
+    return 0;
+#else
+    (void)u32Width;
+    (void)u32Height;
+    return -1;
+#endif
 }
 
 int
@@ -1176,6 +1754,16 @@ fb_console_putchar(char chOut)
     if (g_fFaultHold != 0) {
         g_u32LineLen = 0;
         return;
+    }
+    if (fb_draw_begin() == 0) {
+        g_u32LineLen = 0;
+        return;
+    }
+    if (g_fNeedFullRedraw != 0) {
+        fb_paint_mapped();
+        if (g_fMapOk == 0) {
+            return;
+        }
     }
     if (chOut == '\r') {
         return; /* line buffer ignores CR */
@@ -1249,6 +1837,9 @@ fb_console_state(const char *szLine)
             }
         }
         if (fSame != 0u) {
+            if (g_fMapOk == 0) {
+                fb_paint_mapped();
+            }
             return;
         }
     }
@@ -1267,13 +1858,25 @@ fb_console_state(const char *szLine)
     }
     g_aState[g_u32StateN][u32Len] = '\0';
     g_u32StateN++;
-    fb_state_redraw_all();
+    fb_paint_mapped();
+    if (g_fMapOk != 0) {
+        fb_state_redraw_all();
+        fb_gpu_flush();
+    }
 }
 
 void
 fb_console_hold(u32 u32Line, const char *szText)
 {
     if (g_fReady == 0 || u32Line >= FB_HOLD_LINES) {
+        return;
+    }
+    /*
+     * UDX 3-6 stay writable after USER KILL and after FAULT pin (op11).
+     * Title/isolate/TE/IP/DoD keep existing sticky policy (FAULT: 0+1 only).
+     */
+    if (u32Line >= 3u && u32Line <= 6u) {
+        fb_hold_set_raw(u32Line, szText);
         return;
     }
     /*
@@ -1415,6 +2018,7 @@ fb_soft_residual_lean_once(void)
 
     /*
      * Arm 2: FAULT pin contract (live 0 + 1 sticky). Soft!=product.
+     * USER KILL must not sticky-lock 3-6. TE(2)/IP(7)/DoD(8) stay writable.
      */
     u32Checks++;
     if (fb_hold_line_is_fault_pin(0u) != 0 &&
@@ -1422,6 +2026,9 @@ fb_soft_residual_lean_once(void)
         fb_hold_line_is_fault_pin(2u) == 0 &&
         fb_hold_line_is_fault_pin(3u) == 0 &&
         fb_hold_line_is_fault_pin(4u) == 0 &&
+        fb_hold_line_is_fault_pin(5u) == 0 &&
+        fb_hold_line_is_fault_pin(6u) == 0 &&
+        fb_hold_line_is_fault_pin(7u) == 0 &&
         fb_hold_line_is_fault_pin(8u) == 0) {
         u32FaultOk = 1u;
         u32Ok++;
@@ -1470,7 +2077,7 @@ fb_soft_residual_lean_once(void)
      * Soft residual honesty only - never Dual DoD A/B close / never product.
      * No version stamp invent (title reuses GJ_IMAGE_VERSION; stamp_storm=0).
      */
-    kprintf("fb_console: soft residual lean "
+    kprintf_inv("fb_console: soft residual lean "
             "ready=%u hold_lines=%u hold_chars=%u fault_hold=%u net_snap=%u "
             "title=%u fault=%u clip=%u lic=%u ok=%u/%u "
             "lean_ok=%u lean_fail=%u "
@@ -1488,7 +2095,7 @@ fb_soft_residual_lean_once(void)
      * Grep: fb_console: soft residual lean PASS
      * Grep: fb_console: soft residual lean SKIP
      */
-    kprintf("fb_console: soft residual lean %s "
+    kprintf_inv("fb_console: soft residual lean %s "
             "ready=%u title=%u fault=%u clip=%u lic=%u ok=%u/%u "
             "soft=1 product=0 soft_ne_product=1 stamp_storm=0 "
             "dual_dod_a=OPEN_UDX dual_dod_b=OPEN_UDX product=UDX "
@@ -1509,6 +2116,7 @@ fb_console_trap(u32 u32Vec, u64 u64Err, u64 u64Rip, u64 u64Cr2, u32 u32Thr,
     if (g_fReady == 0) {
         return;
     }
+    (void)fb_draw_begin();
 
     (void)u64Err;
 

@@ -309,7 +309,7 @@ smp_ap_c_entry(u32 u32CpuIndex)
     if (u32Spins > g_u32SoftApTimerSpinHwm) {
         g_u32SoftApTimerSpinHwm = u32Spins;
     }
-    kprintf("cpu: AP id=%u timer_ticks=%lu\n", u32CpuIndex,
+    kprintf_inv("cpu: AP id=%u timer_ticks=%lu\n", u32CpuIndex,
             (unsigned long)apic_timer_ticks_cpu(u32CpuIndex));
 
     /* Per-CPU idle before signalling ready (serialize vs next SIPI). */
@@ -334,7 +334,7 @@ smp_ap_c_entry(u32 u32CpuIndex)
     g_u32ApReady = 1;
     smp_soft_inc(&g_u32SoftApSchedReady);
     /* Greppable: smp: AP schedule ready */
-    kprintf("smp: AP schedule ready cpu=%u phase=%u\n", u32CpuIndex,
+    kprintf_inv("smp: AP schedule ready cpu=%u phase=%u\n", u32CpuIndex,
             (unsigned)smp_bringup_soft_phase(u32CpuIndex));
     scheduler_run_ap();
 }
@@ -466,7 +466,7 @@ parse_madt(const struct acpi_madt *pMadt)
     }
     if (!acpi_checksum(pMadt, pMadt->hdr.u32Length)) {
         smp_soft_inc(&g_u32SoftMadtCsumBad);
-        kprintf("smp: MADT checksum bad\n");
+        kprintf_inv("smp: MADT checksum bad\n");
         return;
     }
     g_Smp.fHasMadt = 1;
@@ -634,7 +634,7 @@ smp_finish_madt_log(void)
     if (g_Smp.u32NLocalApic == 0) {
         smp_soft_inc(&g_u32SoftInitUpFallback);
         smp_add_apic(0, 1, 0);
-        kprintf("smp: MADT missing; UP fallback\n");
+        kprintf_inv("smp: MADT missing; UP fallback\n");
     } else {
         u32 i;
         u32 u32En = 0;
@@ -645,11 +645,11 @@ smp_finish_madt_log(void)
             }
         }
         g_Smp.u32BspApicId = g_Smp.aApicId[0];
-        kprintf("smp: MADT local_apics=%u enabled=%u online=%u x2=%d bsp_id=%u\n",
+        kprintf_inv("smp: MADT local_apics=%u enabled=%u online=%u x2=%d bsp_id=%u\n",
                 g_Smp.u32NLocalApic, u32En, g_Smp.u32NOnline, g_Smp.fX2ApicIds,
                 g_Smp.u32BspApicId);
         for (i = 0; i < g_Smp.u32NLocalApic && i < 8u; i++) {
-            kprintf("smp:  apic[%u]=%u enabled=%u\n", i, g_Smp.aApicId[i],
+            kprintf_inv("smp:  apic[%u]=%u enabled=%u\n", i, g_Smp.aApicId[i],
                     g_Smp.aEnabled[i]);
         }
     }
@@ -659,7 +659,7 @@ void
 smp_init_from_rsdp(u64 u64Rsdp)
 {
     smp_soft_inc(&g_u32SoftInitRsdp);
-    kprintf("smp: init_from_rsdp pa=0x%lx\n", (unsigned long)u64Rsdp);
+    kprintf_inv("smp: init_from_rsdp pa=0x%lx\n", (unsigned long)u64Rsdp);
     memset(&g_Smp, 0, sizeof(g_Smp));
     g_Smp.u32NOnline = 1;
     g_Smp.u32BspApicId = 0;
@@ -685,7 +685,7 @@ smp_init_from_mb2(u32 paMb2Info)
     u32 u32Total;
 
     smp_soft_inc(&g_u32SoftInitMb2);
-    kprintf("smp: init_from_mb2 pa=0x%x\n", paMb2Info);
+    kprintf_inv("smp: init_from_mb2 pa=0x%x\n", paMb2Info);
     memset(&g_Smp, 0, sizeof(g_Smp));
     g_Smp.u32NOnline = 1;
     g_Smp.u32BspApicId = 0;
@@ -695,7 +695,7 @@ smp_init_from_mb2(u32 paMb2Info)
         /* Multiboot2 total_size is first u32 of info struct */
         u32Total = *(const u32 *)(const void *)pInfo;
         if (u32Total < 16u || u32Total > (4u * 1024u * 1024u)) {
-            kprintf("smp: mb2 total_size bad %u - skip tags\n", u32Total);
+            kprintf_inv("smp: mb2 total_size bad %u - skip tags\n", u32Total);
             u32Total = 0;
         }
         pTag = (struct mb2_tag *)(pInfo + 8);
@@ -707,7 +707,7 @@ smp_init_from_mb2(u32 paMb2Info)
             u8 *pEnd = pInfo + u32Total;
 
             if ((u8 *)pTag + 8 > pEnd) {
-                kprintf("smp: mb2 tag overrun\n");
+                kprintf_inv("smp: mb2 tag overrun\n");
                 break;
             }
             if (pTag->u32Type == MB2_TAG_ACPI_OLD ||
@@ -715,7 +715,7 @@ smp_init_from_mb2(u32 paMb2Info)
                 const u8 *pPayload = (const u8 *)pTag + 8;
                 u32 cb = pTag->u32Size > 8 ? pTag->u32Size - 8 : 0;
 
-                kprintf("smp: mb2 ACPI tag type=%u size=%u\n", pTag->u32Type,
+                kprintf_inv("smp: mb2 ACPI tag type=%u size=%u\n", pTag->u32Type,
                         pTag->u32Size);
                 from_rsdp(pPayload, cb);
                 if (g_Smp.fHasMadt) {
@@ -724,22 +724,22 @@ smp_init_from_mb2(u32 paMb2Info)
             }
             cbTag = (pTag->u32Size + 7u) & ~7u;
             if (cbTag < 8u) {
-                kprintf("smp: mb2 tag size %u - stop\n", pTag->u32Size);
+                kprintf_inv("smp: mb2 tag size %u - stop\n", pTag->u32Size);
                 break;
             }
             pNext = (u8 *)pTag + cbTag;
             if (pNext <= (u8 *)pTag || pNext > pEnd) {
-                kprintf("smp: mb2 tag walk stop next=%p\n", (void *)pNext);
+                kprintf_inv("smp: mb2 tag walk stop next=%p\n", (void *)pNext);
                 break;
             }
             pTag = (struct mb2_tag *)pNext;
             u32Tags++;
         }
-        kprintf("smp: mb2 tags walked=%u madt=%u\n", u32Tags, g_Smp.fHasMadt);
+        kprintf_inv("smp: mb2 tags walked=%u madt=%u\n", u32Tags, g_Smp.fHasMadt);
     }
 
     if (!g_Smp.fHasMadt) {
-        kprintf("smp: scan BIOS RSDP\n");
+        kprintf_inv("smp: scan BIOS RSDP\n");
         scan_bios_rsdp();
     }
     smp_finish_madt_log();
@@ -856,13 +856,13 @@ smp_start_aps(void)
 
     if (!apic_ready()) {
         smp_soft_inc(&g_u32SoftStartNoApic);
-        kprintf("smp: start_aps skipped (no APIC)\n");
+        kprintf_inv("smp: start_aps skipped (no APIC)\n");
         smp_bringup_soft_log();
         return;
     }
     if (g_Smp.u32NLocalApic <= 1) {
         smp_soft_inc(&g_u32SoftStartUp);
-        kprintf("smp: start_aps UP (no APs in MADT)\n");
+        kprintf_inv("smp: start_aps UP (no APs in MADT)\n");
         smp_bringup_soft_log();
         return;
     }
@@ -891,10 +891,10 @@ smp_start_aps(void)
     if (x2apic_supported() && !x2apic_enabled()) {
         if (x2apic_enable() == 0) {
             smp_soft_inc(&g_u32SoftStartX2Arm);
-            kprintf("smp: bringup soft x2APIC ICR path armed\n");
+            kprintf_inv("smp: bringup soft x2APIC ICR path armed\n");
         }
     }
-    kprintf("smp: bringup soft begin cap=%u madt=%u x2ids=%d x2apic=%d\n",
+    kprintf_inv("smp: bringup soft begin cap=%u madt=%u x2ids=%d x2apic=%d\n",
             u32Cap, g_Smp.u32NLocalApic, g_Smp.fX2ApicIds,
             x2apic_enabled());
 
@@ -943,7 +943,7 @@ smp_start_aps(void)
         g_aSoftSpins[u32CpuSlot] = 0;
         g_u32ApReady = 0;
 
-        kprintf("smp: starting AP apic_id=%u slot=%u stack=0x%lx "
+        kprintf_inv("smp: starting AP apic_id=%u slot=%u stack=0x%lx "
                 "icr_writes=%lu\n",
                 u32ApicId, u32CpuSlot, (unsigned long)pInfo->u64Stack,
                 (unsigned long)x2apic_icr_soft_writes());
@@ -973,7 +973,7 @@ smp_start_aps(void)
             if (g_Smp.u32NOnline < GJ_SMP_MAX_APICS) {
                 g_Smp.u32NOnline++;
             }
-            kprintf("smp: AP apic_id=%u online ok spins=%u phase=%u "
+            kprintf_inv("smp: AP apic_id=%u online ok spins=%u phase=%u "
                     "status=%u\n",
                     u32ApicId, u32Spins,
                     (unsigned)g_aSoftApPhase[u32CpuSlot],
@@ -1008,9 +1008,9 @@ smp_start_aps(void)
      *   smp: soft ...          (lean soft residual inventory)
      *   smp: bringup soft ...  (legacy soft bring-up lines)
      */
-    kprintf("smp: start_aps tried=%u ok=%u online=%u cpu_online=%u\n",
+    kprintf_inv("smp: start_aps tried=%u ok=%u online=%u cpu_online=%u\n",
             u32Tried, u32Ok, g_Smp.u32NOnline, cpu_online_count());
-    kprintf("smp: inventory detected=%u online=%u bringup_cap=%u "
+    kprintf_inv("smp: inventory detected=%u online=%u bringup_cap=%u "
             "cpu_online=%u dyn_percpu=%u\n",
             smp_cpu_count_detected(), g_Smp.u32NOnline, smp_bringup_cap(),
             cpu_online_count(), cpu_dyn_percpu_count());
@@ -1169,29 +1169,29 @@ smp_bringup_soft_log(void)
      *   smp: soft PASS|PARTIAL|UP|NONE ...
      *   smp: soft inventory|madt|phases|ap_run|slot=...
      */
-    kprintf("smp: soft %s tried=%u ok=%u timeout=%u skipped=%u "
+    kprintf_inv("smp: soft %s tried=%u ok=%u timeout=%u skipped=%u "
             "online=%u cap=%u sched_ready=%u headroom=%u "
             "last_spins=%u last_apic=%u last_slot=%u\n",
             szVerdict, stSoft.u32Tried, stSoft.u32Ok, stSoft.u32Timeout,
             stSoft.u32Skipped, stSoft.u32Online, stSoft.u32Cap,
             stSoft.u32SchedReady, u32Headroom, stSoft.u32LastSpins,
             stSoft.u32LastApicId, stSoft.u32LastSlot);
-    kprintf("smp: soft inventory detected=%u online=%u bringup_cap=%u "
+    kprintf_inv("smp: soft inventory detected=%u online=%u bringup_cap=%u "
             "cpu_online=%u dyn_percpu=%u status_online=%u status_to=%u "
             "status_fail=%u status_none=%u ph_max=%u ph_sched=%u\n",
             smp_cpu_count_detected(), stSoft.u32Online, stSoft.u32Cap,
             cpu_online_count(), cpu_dyn_percpu_count(), u32StOnline,
             u32StTimeout, u32StFail, u32StNone, u32PhMax, u32PhSched);
-    kprintf("smp: soft madt has=%u local=%u enabled=%u bsp_id=%u x2ids=%d "
+    kprintf_inv("smp: soft madt has=%u local=%u enabled=%u bsp_id=%u x2ids=%d "
             "x2apic=%d stack_slots=%u static_max=%u\n",
             g_Smp.fHasMadt ? 1u : 0u, g_Smp.u32NLocalApic, u32MadtEn,
             g_Smp.u32BspApicId, g_Smp.fX2ApicIds, x2apic_enabled(),
             (u32)GJ_AP_STACK_SLOTS, (u32)GJ_CPU_STATIC_MAX);
-    kprintf("smp: soft phases none=%u entry=%u percpu=%u x2apic=%u "
+    kprintf_inv("smp: soft phases none=%u entry=%u percpu=%u x2apic=%u "
             "timer=%u idle=%u sched=%u\n",
             aPhHist[0], aPhHist[1], aPhHist[2], aPhHist[3], aPhHist[4],
             aPhHist[5], aPhHist[6]);
-    kprintf("smp: soft ap_run ok=%u fail=%u timeout=%u\n",
+    kprintf_inv("smp: soft ap_run ok=%u fail=%u timeout=%u\n",
             stSoft.u32ApRunOk, stSoft.u32ApRunFail, stSoft.u32ApRunTimeout);
 
     /* Per-slot soft detail (cap-bounded; skip pure NONE beyond BSP). */
@@ -1202,7 +1202,7 @@ smp_bringup_soft_log(void)
         if (i > 0 && u32St == GJ_SMP_SOFT_SLOT_NONE && u32Ph == 0) {
             continue;
         }
-        kprintf("smp: soft slot=%u status=%u phase=%u spins=%u "
+        kprintf_inv("smp: soft slot=%u status=%u phase=%u spins=%u "
                 "apic=%u sched=%u online=%u\n",
                 i, u32St, u32Ph, smp_bringup_soft_spins(i),
                 smp_apic_id_for_cpu(i),
@@ -1214,37 +1214,37 @@ smp_bringup_soft_log(void)
      * Lean residual path tallies (complementary; primary lines stable).
      * greppable: smp: soft init|madt_path|start|skip|ap_entry|ap_run_path
      */
-    kprintf("smp: soft init rsdp=%u mb2=%u rsdp_hit=%u bios_scan=%u "
+    kprintf_inv("smp: soft init rsdp=%u mb2=%u rsdp_hit=%u bios_scan=%u "
             "bios_hit=%u up_fallback=%u logs=%u\n",
             g_u32SoftInitRsdp, g_u32SoftInitMb2, g_u32SoftInitRsdpHit,
             g_u32SoftInitBiosScan, g_u32SoftInitBiosHit,
             g_u32SoftInitUpFallback, g_u32SoftLogN);
-    kprintf("smp: soft madt_path parse=%u csum_bad=%u local=%u x2=%u "
+    kprintf_inv("smp: soft madt_path parse=%u csum_bad=%u local=%u x2=%u "
             "dedup=%u full=%u disabled=%u\n",
             g_u32SoftMadtParse, g_u32SoftMadtCsumBad, g_u32SoftMadtLocal,
             g_u32SoftMadtX2, g_u32SoftMadtDedup, g_u32SoftMadtFull,
             g_u32SoftMadtDisabled);
-    kprintf("smp: soft start enter=%u no_apic=%u up=%u bad_tramp=%u "
+    kprintf_inv("smp: soft start enter=%u no_apic=%u up=%u bad_tramp=%u "
             "x2_arm=%u sipi=%u\n",
             g_u32SoftStartEnter, g_u32SoftStartNoApic, g_u32SoftStartUp,
             g_u32SoftStartBadTramp, g_u32SoftStartX2Arm, g_u32SoftStartSipi);
-    kprintf("smp: soft skip total=%u dis=%u bsp=%u cap=%u\n",
+    kprintf_inv("smp: soft skip total=%u dis=%u bsp=%u cap=%u\n",
             stSoft.u32Skipped, g_u32SoftSkipDis, g_u32SoftSkipBsp,
             g_u32SoftSkipCap);
-    kprintf("smp: soft ap_entry n=%u percpu_fail=%u idle_fail=%u "
+    kprintf_inv("smp: soft ap_entry n=%u percpu_fail=%u idle_fail=%u "
             "sched_ready=%u timer_spin_hwm=%u\n",
             g_u32SoftApEntry, g_u32SoftApPercpuFail, g_u32SoftApIdleFail,
             g_u32SoftApSchedReady, g_u32SoftApTimerSpinHwm);
-    kprintf("smp: soft ap_run_path enter=%u inval=%u busy=%u ipi=%u "
+    kprintf_inv("smp: soft ap_run_path enter=%u inval=%u busy=%u ipi=%u "
             "ok=%u fail=%u timeout=%u poll=%u drain=%u\n",
             g_u32SoftApRunEnter, g_u32SoftApRunInval, g_u32SoftApRunBusy,
             g_u32SoftApRunIpi, stSoft.u32ApRunOk, stSoft.u32ApRunFail,
             stSoft.u32ApRunTimeout, g_u32SoftApPoll, g_u32SoftApPollDrain);
-    kprintf("smp: soft spins last=%u hwm=%u timer_hwm=%u last_slot=%u "
+    kprintf_inv("smp: soft spins last=%u hwm=%u timer_hwm=%u last_slot=%u "
             "last_apic=%u\n",
             stSoft.u32LastSpins, g_u32SoftSpinsHwm, g_u32SoftApTimerSpinHwm,
             stSoft.u32LastSlot, stSoft.u32LastApicId);
-    kprintf("smp: soft caps bringup=%u stack_slots=%u static_max=%u "
+    kprintf_inv("smp: soft caps bringup=%u stack_slots=%u static_max=%u "
             "madt_max=%u headroom=%u online=%u\n",
             stSoft.u32Cap, (u32)GJ_AP_STACK_SLOTS, (u32)GJ_CPU_STATIC_MAX,
             (u32)GJ_SMP_MAX_APICS, u32Headroom, stSoft.u32Online);
@@ -1345,7 +1345,7 @@ smp_bringup_soft_log(void)
          *            residual lean
          */
         /* Grep: smp: soft deepen */
-        kprintf("smp: soft deepen areas=%u verdict=%s tried=%u ok=%u "
+        kprintf_inv("smp: soft deepen areas=%u verdict=%s tried=%u ok=%u "
                 "timeout=%u skipped=%u online=%u cap=%u logs=%u "
                 "log_cap=%u soft_ne_product=1 product_gate=0\n",
                 (u32)SMP_SOFT_AREAS, szVerdict, stSoft.u32Tried,
@@ -1353,14 +1353,14 @@ smp_bringup_soft_log(void)
                 stSoft.u32Online, stSoft.u32Cap, g_u32SoftLogN,
                 (u32)SMP_SOFT_LOG_CAP);
         /* Grep: smp: soft verdict */
-        kprintf("smp: soft verdict %s ok_bp=%u to_bp=%u skip_bp=%u "
+        kprintf_inv("smp: soft verdict %s ok_bp=%u to_bp=%u skip_bp=%u "
                 "sched_bp=%u ph_max=%u ph_sched=%u status_on=%u "
                 "status_to=%u status_fail=%u\n",
                 szVerdict, u32OkBp, u32ToBp, u32SkipBp, u32SchedBp,
                 u32PhMax, u32PhSched, u32StOnline, u32StTimeout,
                 u32StFail);
         /* Grep: smp: soft handshake */
-        kprintf("smp: soft handshake tried=%u ok=%u timeout=%u "
+        kprintf_inv("smp: soft handshake tried=%u ok=%u timeout=%u "
                 "last_spins=%u spins_hwm=%u timer_spin_hwm=%u "
                 "last_slot=%u last_apic=%u sipi=%u\n",
                 stSoft.u32Tried, stSoft.u32Ok, stSoft.u32Timeout,
@@ -1368,7 +1368,7 @@ smp_bringup_soft_log(void)
                 g_u32SoftApTimerSpinHwm, stSoft.u32LastSlot,
                 stSoft.u32LastApicId, g_u32SoftStartSipi);
         /* Grep: smp: soft online */
-        kprintf("smp: soft online smp=%u cpu=%u dyn_percpu=%u "
+        kprintf_inv("smp: soft online smp=%u cpu=%u dyn_percpu=%u "
                 "sched_ready=%u cap=%u madt_en=%u madt_head=%u "
                 "cap_head=%u headroom=%u\n",
                 stSoft.u32Online, cpu_online_count(),
@@ -1376,14 +1376,14 @@ smp_bringup_soft_log(void)
                 stSoft.u32Cap, u32MadtEn, u32MadtHead, u32CapHead,
                 u32Headroom);
         /* Grep: smp: soft sipi */
-        kprintf("smp: soft sipi enter=%u no_apic=%u up=%u bad_tramp=%u "
+        kprintf_inv("smp: soft sipi enter=%u no_apic=%u up=%u bad_tramp=%u "
                 "x2_arm=%u sipi=%u skip_dis=%u skip_bsp=%u skip_cap=%u\n",
                 g_u32SoftStartEnter, g_u32SoftStartNoApic,
                 g_u32SoftStartUp, g_u32SoftStartBadTramp,
                 g_u32SoftStartX2Arm, g_u32SoftStartSipi, g_u32SoftSkipDis,
                 g_u32SoftSkipBsp, g_u32SoftSkipCap);
         /* Grep: smp: soft fail */
-        kprintf("smp: soft fail timeout=%u status_fail=%u percpu=%u "
+        kprintf_inv("smp: soft fail timeout=%u status_fail=%u percpu=%u "
                 "idle=%u ap_fail=%u ap_run_fail=%u ap_run_to=%u "
                 "ap_run_inval=%u ap_run_busy=%u\n",
                 stSoft.u32Timeout, u32StFail, g_u32SoftApPercpuFail,
@@ -1391,20 +1391,20 @@ smp_bringup_soft_log(void)
                 stSoft.u32ApRunTimeout, g_u32SoftApRunInval,
                 g_u32SoftApRunBusy);
         /* Grep: smp: soft ratio */
-        kprintf("smp: soft ratio ok_bp=%u to_bp=%u skip_bp=%u "
+        kprintf_inv("smp: soft ratio ok_bp=%u to_bp=%u skip_bp=%u "
                 "sched_bp=%u ph_max=%u ph_sched=%u status_on=%u "
                 "status_to=%u status_fail=%u\n",
                 u32OkBp, u32ToBp, u32SkipBp, u32SchedBp, u32PhMax,
                 u32PhSched, u32StOnline, u32StTimeout, u32StFail);
         /* Grep: smp: soft headroom */
-        kprintf("smp: soft headroom cap=%u madt=%u stack_slots=%u "
+        kprintf_inv("smp: soft headroom cap=%u madt=%u stack_slots=%u "
                 "static_max=%u online=%u cap_head=%u madt_head=%u "
                 "cpu_online=%u dyn_percpu=%u\n",
                 stSoft.u32Cap, g_Smp.u32NLocalApic, (u32)GJ_AP_STACK_SLOTS,
                 (u32)GJ_CPU_STATIC_MAX, stSoft.u32Online, u32CapHead,
                 u32MadtHead, cpu_online_count(), cpu_dyn_percpu_count());
         /* Grep: smp: soft x2 */
-        kprintf("smp: soft x2 enabled=%d supported_ids=%d icr_writes=%lu "
+        kprintf_inv("smp: soft x2 enabled=%d supported_ids=%d icr_writes=%lu "
                 "icr_init=%lu icr_sipi=%lu icr_fixed=%lu last_mode=%u "
                 "arm=%u\n",
                 x2apic_enabled(), g_Smp.fX2ApicIds,
@@ -1419,7 +1419,7 @@ smp_bringup_soft_log(void)
          * Return-path catalog (bring-up / AP park / ap_run / start early-out).
          * Soft!=product multi-CPU; product_kernel=OPEN; stamp-free.
          */
-        kprintf("smp: soft return ok=%u timeout=%u skipped=%u status_fail=%u "
+        kprintf_inv("smp: soft return ok=%u timeout=%u skipped=%u status_fail=%u "
                 "ap_percpu_fail=%u ap_idle_fail=%u ap_run_ok=%u "
                 "ap_run_fail=%u ap_run_to=%u ap_run_inval=%u ap_run_busy=%u "
                 "start_no_apic=%u start_up=%u start_bad_tramp=%u "
@@ -1432,7 +1432,7 @@ smp_bringup_soft_log(void)
                 g_u32SoftStartUp, g_u32SoftStartBadTramp, g_u32SoftMadtCsumBad,
                 g_u32SoftSkipDis, g_u32SoftSkipBsp, g_u32SoftSkipCap);
         /* Grep: smp: soft path */
-        kprintf("smp: soft path claim=MADT+INIT-SIPI+ap_run "
+        kprintf_inv("smp: soft path claim=MADT+INIT-SIPI+ap_run "
                 "phases=ENTRY..SCHED soft_ne_product=1 product_gate=0 "
                 "(soft inventory; Soft!=product multi-CPU)\n");
         /*
@@ -1441,7 +1441,7 @@ smp_bringup_soft_log(void)
          * Soft!=product; dual MIT OR Apache-2.0; G-AC-1; no version stamp.
          * W4 densify: integrity lamps + Dual DoD A/B OPEN residual_ne_close.
          */
-        kprintf("smp: soft residual verdict=%s areas=%u online=%u cap=%u "
+        kprintf_inv("smp: soft residual verdict=%s areas=%u online=%u cap=%u "
                 "tried=%u ok=%u timeout=%u skipped=%u sched_ready=%u "
                 "headroom=%u madt_en=%u ph_max=%u ap_fail=%u "
                 "ap_run_ok=%u ap_run_fail=%u logs=%u log_cap=%u "
@@ -1464,7 +1464,7 @@ smp_bringup_soft_log(void)
          * C0 residual deepen: integrity-first rollup (not a stamp storm).
          * One companion line; Soft!=product; Dual DoD A/B OPEN; never gates.
          */
-        kprintf("smp: soft residual lean verdict=%s integrity=%u "
+        kprintf_inv("smp: soft residual lean verdict=%s integrity=%u "
                 "hs_ok=%u skip_ok=%u sipi_ok=%u phase_ok=%u online_ok=%u "
                 "ok_bp=%u to_bp=%u skip_bp=%u sched_bp=%u occ_bp=%u "
                 "online=%u cap=%u tried=%u ok=%u timeout=%u skipped=%u "
@@ -1493,14 +1493,14 @@ smp_bringup_soft_log(void)
      * Legacy greppable soft bring-up rollup (smoke greps).
      * Slot detail lives on smp: soft slot=... only (no duplicate storm).
      */
-    kprintf("smp: bringup soft %s tried=%u ok=%u timeout=%u skipped=%u "
+    kprintf_inv("smp: bringup soft %s tried=%u ok=%u timeout=%u skipped=%u "
             "online=%u cap=%u sched_ready=%u last_spins=%u last_apic=%u "
             "last_slot=%u\n",
             szVerdict, stSoft.u32Tried, stSoft.u32Ok, stSoft.u32Timeout,
             stSoft.u32Skipped, stSoft.u32Online, stSoft.u32Cap,
             stSoft.u32SchedReady, stSoft.u32LastSpins, stSoft.u32LastApicId,
             stSoft.u32LastSlot);
-    kprintf("smp: bringup soft ap_run ok=%u fail=%u timeout=%u\n",
+    kprintf_inv("smp: bringup soft ap_run ok=%u fail=%u timeout=%u\n",
             stSoft.u32ApRunOk, stSoft.u32ApRunFail, stSoft.u32ApRunTimeout);
 
     /* Couple AP bring-up soft to x2APIC ICR soft (same boot window). */

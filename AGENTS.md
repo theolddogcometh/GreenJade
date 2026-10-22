@@ -19,7 +19,7 @@ in chat.
 | **T0 net** | **virtio-net** on QEMU. Laptop wire is **`rtl8168_udx`**. |
 | **Dual DoD A** | USB via `xhci_udx`. **OPEN** until host USB path. Scratchpad ≠ close. Never `USBCMD.RS=1` unless the operator named that experiment. |
 | **Dual DoD B** | NIC + stack + sshd. **OPEN** until host **interactive SSH login**. Banner / ARP / ping / PK_OK / SUCCESS are proven-class, not close. |
-| **0.2.0** | Reserved. Do not ship. |
+| **0.2.0** | Reserved. Do not ship. Operator close (2026-09-09): **Linux-ABI net** + **SSH shell login** + **file transfer** + **USB drive write**. Not live dash, GPU, Steam, or bar3. |
 | **Fly stamp** | `GJ_IMAGE_VERSION` in `kernel/include/gj/config.h`. Do **not invent the next N**. Bump only on a real flashable cut the operator asked for. |
 | **Vendor source** | Non-dual licenses live **only** under `third_party/<license>/`. Do not mix into `kernel/`, `user/`, `scripts/`, or `abandoned/`. Table: [PROVENANCE.md](third_party/PROVENANCE.md). Gate: `make license`. |
 
@@ -101,6 +101,7 @@ make hwtest-img           # build/greenjade-hwtest.img
 - Exclusive soft deepen, continuum `makefile_max` / `graph_batch*` as work, leftover flybar docs as primary
 - Parallel writers on the same file (`kernel/main.c`, `rtl8168_udx.c`, …)
 - Overnight STOP-loop / path-lock farms; more than one durable coordinator
+- Another `0.1.N` after **VFIO hang cap 2** (`own=` + `rok=0`, serial frozen, no host ping) unless the operator named a new hole
 - Dropping vendor (BSD/ISC/Apache/Public Domain/zsh) sources into `kernel/`, `user/`, `scripts/`, or `abandoned/`
 - Importing GPL / LGPL / AGPL / CDDL into the product core or `third_party/`
 
@@ -114,6 +115,7 @@ real shell (the flash-deny hook blocks it from Grok). Override only if the
 |------|------|------|
 | Agent | `honesty-auditor` | Read-only verdicts. Soft≠product, G-AC-1, Dual DoD wording, stamp match, vendor-license folder law. |
 | Agent | `hwtest-packer` | May run `make`. Must not flash. Must not edit product sources unless the task named the file. |
+| Agent | `hw-vm` | Laptop VFIO QEMU. Stop with monitor **`quit`**, never kill the qemu pid / `pkill -f`. Must not flash, netplan apply, or `USBCMD.RS=1`. |
 | Agent | `pr-writer` | Patreon + X **only on major milestones**. Stills from `media/` (logo/mascot) or `image_edit` thereof. Never publish. |
 | Persona | `fail-closed` | No claim without extracted-object or host-probe evidence. |
 | Persona | `vendor-license` | Non-dual source only under `third_party/<license>/`. `make license` is the gate. |
@@ -122,6 +124,20 @@ real shell (the flash-deny hook blocks it from Grok). Override only if the
 | Persona | `m0-ok` | Lab-diary public voice: stamp, evidence, still OPEN. |
 
 If two agents can touch the same path, one of them is wrong. Shard by directory.
+
+### Swarm and fly (hard)
+
+“As many agents as you can” still shards by path. It is not a named workflow
+and it does not replace `/workflow overnight-sshd` or `/workflow hw-vm`.
+One durable coordinator. No second STOP-loop.
+
+| Rule | Meaning |
+|------|---------|
+| **Parent owns the stamp** | Children do not edit `GJ_IMAGE_VERSION`. Parent bumps only when the operator asked **this turn**, after writers finish, then one VFIO score. |
+| **File allow-list** | Each writer prompt names the only paths it may edit. Anything else is out of shard — report it, do not patch it. |
+| **Linux ELF ≠ embed** | `linux/*.h` is compile-time. `module_init` is not a loader. Catalog embed of `rtl8168_udx` is not `r8169` and not `insmod`. Do not say a Linux driver loaded. |
+| **Load ≠ wire** | `udx: live elf` + `freestanding main` means the ELF ran. GARP enqueue/pull, `linkok=1`, ARP announce PASS are not host ping and not Dual DoD B. |
+| **VFIO hang cap 2** | Two consecutive VFIO boots, same last class (`own=` + `rok=0`, serial frozen, host neigh incomplete or ping loss) → **stop writers** on ChipCmd, FOVW, TNPDS, Own, and VT-d TES. Do not bump another `0.1.N` for that class. Keep `x-no-mmap=on`. |
 
 ### Major milestones (`pr-writer` / `/pr-post` only)
 
@@ -134,7 +150,7 @@ Spawn `pr-writer` **only** when one of these is newly proven (glass + host on th
 | **Dual DoD B** | Host **interactive SSH login** (banner / `nc` Connected ≠ this) |
 | **Dual DoD A** | Host USB path on `xhci_udx` (scratchpad / RS-off ≠ this) |
 | **Live dash** | Interactive `/bin/sh` on the DUT (isolate SKIP ≠ this) |
-| **0.2.0** | Operator reserved that stamp and named the close |
+| **0.2.0** | Host on that stamp: Linux-ABI net + **interactive SSH login** + **file transfer** (sftp/scp get/put, not only `Connected to`) + **USB drive write** on `xhci_udx`. RS-off / scratchpad / `true` / REALPATH hang ≠ this |
 
 **Not a milestone:** any `0.1.N` fly, GOP/STATUS cleanup, hold7 flash, Own-all reclaim, spad clamp, isolate, pack-only, glass without a row above. Refuse those. The operator may override with the sentence **treat this as a major milestone**.
 
@@ -147,6 +163,7 @@ Spawn `pr-writer` **only** when one of these is newly proven (glass + host on th
 | `/workflow glass-triage {"stamp":"0.1.184"}` | Score glass/holds/host probes vs a stamp. No writers. |
 | `/workflow overnight-sshd {"hole":"…"}` | **One Dual DoD B cycle:** path-lock vs QEMU51 keys, optional one writer file, score, 12-line report. Caps identical hangs. Does not flash. |
 | `/workflow license-gj` | Vendor-license law: leaks outside `third_party/<license>/`, omitted GPL paths, `make license`. Read-only + gate. |
+| `/workflow hw-vm {"stamp":"0.1.263"}` | Laptop VFIO QEMU: inventory + serial score. Default **does not** stop the VM. `deploy=true` → ELF match, **monitor `quit`**, scp, relaunch. Never kill pid. Does not flash. |
 
 Watch runs in `/workflows`. Overnight “work toward goals” is **not** a substitute
 for a named workflow and a budget.
@@ -161,7 +178,7 @@ Playbook: [docs/OVERNIGHT.md](docs/OVERNIGHT.md). Persona: `overnight`.
 | **One hole** | One sentence. Newest log after `Server listening` names it — not PTY/vfork/dash/listen-not-working/`0x1000000`. |
 | **One writer** | At most one product file per cycle. Two agents on one path ⇒ one is wrong. |
 | **Baseline gate** | Keep QEMU51 keys (`271 ret=1`, accept, USER fork). Losing them is a **regress** — revert that ELF; do not stack another cut. |
-| **Hang cap 2** | Two consecutive boots, same hang line, no `271 ret=` after listen → **stop writers**. |
+| **Hang cap 2** | Two consecutive boots, same hang line, no `271 ret=` after listen → **stop writers**. VFIO wire class is the same cap: `own=` + `rok=0`, serial frozen, no host ping — see **Swarm and fly**. |
 | **One scheduler** | At most one durable coordinator. Prompt must name the **live** hole. STOP at the operator Chicago deadline. |
 | **DUT** | Do not relink `build/openssh-dut` unless the operator named it. Entry **0x4000000**. |
 | **Scoreboard** | End the cycle in 12 lines. Dual DoD B stays OPEN. |

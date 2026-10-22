@@ -74,6 +74,9 @@
  */
 #include <gj/syscalls.h>
 
+_Static_assert(GJ_SYS_EXIT == 485,
+               "hda_gj: GJ_SYS_EXIT must be current syscalls.h 485");
+
 /*
  * Prefer libgj GJ_HDA_OP_* (GJ_SYS_HDA_STREAM = 94). Local aliases keep the
  * file self-describing if headers lag; numbers must not drift from libgj.
@@ -317,13 +320,28 @@ msg_tick(const char *tag, long nPlayed)
     msg(aLine);
 }
 
+/*
+ * Terminate via GJ_SYS_EXIT (syscalls.h 485). Do not call libgj gj_exit:
+ * its fallback hlt is #GP in ring-3 if EXIT returns. Dual DoD A/B OPEN.
+ */
+static void hda_exit(int nCode) __attribute__((noreturn));
+
+static void
+hda_exit(int nCode)
+{
+    (void)gj_syscall1(GJ_SYS_EXIT, (long)nCode);
+    for (;;) {
+        __asm__ volatile ("pause" ::: "memory");
+    }
+}
+
 /* Hard-path failure: log, best-effort CLOSE, exit 1. */
 static void
 hard_fail(const char *tag, long nRet)
 {
     msg_fail_ret(tag, nRet);
     (void)gj_hda_stream(GJ_HDA_OP_CLOSE, 0, 0, 0);
-    gj_exit(1);
+    hda_exit(1);
 }
 
 /* Square-ish 16-bit LE stereo PCM; period in bytes of the high/low half. */
@@ -1736,5 +1754,5 @@ _start(void)
     soft_suite();
 
     msg("hda_client-gj: live path PASS\n");
-    gj_exit(0);
+    hda_exit(0);
 }

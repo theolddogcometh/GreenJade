@@ -13,6 +13,9 @@
  *
  * Narrow panels: top (holds) / mid (STATE) / bottom (scroll).
  * Soft: never hard-gates boot. No-op until fb_console_init succeeds.
+ * Paint fail-closed: GOP stores skip if pitch/bpp is wrong or the FB span is
+ * not identity-mapped RW supervisor (UC/PCD is the GOP MMIO type). Serial is
+ * independent (COM1).
  * Colour progress bars are intentionally unused (text-first panel path).
  */
 #pragma once
@@ -24,6 +27,7 @@
  * Max fixed status lines on the hold (static) pane.
  * Visual row 0 is the image-version title (test what you fly):
  *   "STATUS (static) v" GJ_IMAGE_VERSION
+ *   dim suffix " photo 3 4 9" (lab glass; not Dual DoD close)
  *   "STATUS FAULT PINNED v" GJ_IMAGE_VERSION  (after trap pin)
  * Content uses lines 0..N-1. 16 is enough for milestones + Linux module
  * path (7-12) + dual-DoD holds + NET/R residual spare.
@@ -32,13 +36,14 @@
  *   0  empty / FAULT vec= / user kill
  *   1  M0 OK dash SKIP isolate  · FAULT/user-kill rip+cr2
  *   2  TE (iommu_vtd once; te_disarm updates)
- *   3  UDX xhci (scratchpad SKIP / product)
- *   4  UDX inj= tx= lnk=        (rtl8168_udx live)
+ *   3  UDX xhci (scratchpad SKIP / product)  — glass paints "3 "
+ *   4  UDX inj= tx= lnk=        (rtl8168_udx live) — glass paints "4 "
  *   5  UDX own rok fovw c=      (rtl8168_udx glass)
  *   6  UDX mac_rclm / te_re
  *   7  IP 10.200.125.50 :22
  *   8  DoD A=OPEN B=OPEN
- *   9..15 unused (do not write abandoned r8169/ksym/xhci_pci lamps)
+ *   9  TCP22 syn= est= ack= acc= rtx= id= sk=  — glass paints "9 "
+ *   10..15 unused (do not write abandoned r8169/ksym/xhci_pci lamps)
  *
  * Dual DoD honesty lean (product=UDX; Soft!=product; G-AC-1):
  *   Product Dual DoD A = Linux-shaped USB via UDX/DDI  - OPEN until host USB path
@@ -84,11 +89,19 @@
 
 /**
  * Bind to boot_info GOP (32 bpp linear). Clears the screen and draws the
- * split panes. Safe to call more than once.
+ * split panes when the FB is identity-mapped RW. Safe to call more than once.
+ * Fail-closed: bad pitch/bpp or identity miss / UC leaf → no GOP stores.
  */
 void fb_console_init(const struct gj_boot_info *pInfo);
 
-/** Non-zero if putchar will paint the scroll pane. */
+/**
+ * Rebind the GOP console to a host scanout size (QEMU Bochs DISPI, then
+ * virtio-gpu present of the same LFB). Preserves hold/STATE text. No-op when
+ * already matching. Fail-closed: restore prior geom if the mode set misses.
+ */
+int fb_console_bind_gpu_scanout(u32 u32Width, u32 u32Height);
+
+/** Non-zero if init accepted FB geometry (paint still skips if unmapped/UC). */
 int fb_console_ready(void);
 
 /** One character to the flying scroll pane (CRLF for '\\n'). */
@@ -112,6 +125,7 @@ void fb_console_state(const char *szLine);
  * Soft!=product: dual-DoD short strings on 6/13/14 are honesty lamps only -
  * never Dual DoD A/B close (product=UDX OPEN). Freestanding SKIP text paints dim.
  * After fb_console_trap: rows 0 + 1 sticky (live pin).
+ * Paint skips (no UC) if the current CR3 does not identity-map the FB.
  */
 void fb_console_hold(u32 u32Line, const char *szText);
 

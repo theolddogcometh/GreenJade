@@ -268,7 +268,7 @@
 #define LINUX_NR_lstat             6   /* COLD: no-follow stat */
 #define LINUX_NR_poll              7   /* COLD: apps poll; UDX soft wait */
 #define LINUX_NR_lseek             8   /* COLD: file offset */
-#define LINUX_NR_mmap              9   /* HOT: apps heap + UDX BAR/DMA map */
+#define LINUX_NR_mmap              9   /* HOT: anon/vfs_ram/io_uring heap/file; BAR map is DDI_OP_MAP_BAR, not this NR */
 #define LINUX_NR_mprotect         10   /* HOT: CapJit / UDX window prot */
 #define LINUX_NR_munmap           11   /* HOT: unmap */
 #define LINUX_NR_brk              12   /* HOT: heap break (apps) */
@@ -396,6 +396,19 @@
 #define LINUX_NR_getdents          78  /* COLD: apps directory read */
 #define LINUX_NR_syslog           103
 #define LINUX_NR_getsid           124  /* HOT typical: session id */
+
+/* LINUX_NR_syslog (klogctl) types. */
+#define LINUX_SYSLOG_ACTION_CLOSE          0
+#define LINUX_SYSLOG_ACTION_OPEN           1
+#define LINUX_SYSLOG_ACTION_READ           2
+#define LINUX_SYSLOG_ACTION_READ_ALL       3
+#define LINUX_SYSLOG_ACTION_READ_CLEAR     4
+#define LINUX_SYSLOG_ACTION_CLEAR          5
+#define LINUX_SYSLOG_ACTION_CONSOLE_OFF    6
+#define LINUX_SYSLOG_ACTION_CONSOLE_ON     7
+#define LINUX_SYSLOG_ACTION_CONSOLE_LEVEL  8
+#define LINUX_SYSLOG_ACTION_SIZE_UNREAD    9
+#define LINUX_SYSLOG_ACTION_SIZE_BUFFER   10
 
 /*
  * Slot 134 public name is uselib; historical tree used bdflush for this
@@ -880,6 +893,22 @@
 #define LINUX_RLIMIT_RTTIME    15
 #define LINUX_RLIM_INFINITY    (~0ULL)
 
+/*
+ * x86_64 getrlimit/setrlimit/prlimit64 user struct: two u64, 16 bytes.
+ * Same layout as public rlimit and rlimit64 (LP64). Fields keep the
+ * published names. Catalog only — handler lives in linux_hot.
+ * greppable: linux_rlimit LINUX_RLIMIT_SIZE
+ */
+#define LINUX_RLIMIT_SIZE 16u
+
+struct linux_rlimit {
+    u64 rlim_cur;
+    u64 rlim_max;
+};
+
+_Static_assert(sizeof(struct linux_rlimit) == LINUX_RLIMIT_SIZE,
+               "x86_64 rlimit is two u64");
+
 /* memfd / F_ADD_SEALS seal bits (public; cold memfd + mseal residual) */
 #define LINUX_F_SEAL_SEAL         0x0001
 #define LINUX_F_SEAL_SHRINK       0x0002
@@ -1102,6 +1131,29 @@ linux_siginfo_sigchld_exited(u8 *pInfo, u32 cb, u32 u32Pid, u32 u32Exit)
 #define LINUX_SO_PROTOCOL 38
 #define LINUX_SO_DOMAIN  39
 
+/*
+ * sendmsg/recvmsg SCM (public). cmsghdr is u64 len @0, i32 level @8,
+ * i32 type @12; payload at CMSG_ALIGN(16). x86_64: LEN(4)=20 SPACE(4)=24.
+ * greppable: LINUX_SCM_RIGHTS LINUX_CMSG_
+ */
+#define LINUX_SCM_RIGHTS 1
+#define LINUX_CMSG_HDR_SIZE 16u
+#define LINUX_CMSG_ALIGN(cb) (((u64)(cb) + 7ull) & ~7ull)
+#define LINUX_CMSG_LEN(cb)   (LINUX_CMSG_ALIGN((u64)LINUX_CMSG_HDR_SIZE) + (u64)(cb))
+#define LINUX_CMSG_SPACE(cb) (LINUX_CMSG_ALIGN((u64)LINUX_CMSG_HDR_SIZE) + \
+                              LINUX_CMSG_ALIGN(cb))
+#define LINUX_CMSG_DATA_OFF  LINUX_CMSG_ALIGN((u64)LINUX_CMSG_HDR_SIZE)
+#define LINUX_CMSG_DATA(pCmsg) ((u8 *)(pCmsg) + LINUX_CMSG_DATA_OFF)
+
+struct linux_cmsghdr {
+    u64 u64Len;
+    i32 i32Level;
+    i32 i32Type;
+};
+
+_Static_assert(sizeof(struct linux_cmsghdr) == LINUX_CMSG_HDR_SIZE,
+               "linux_cmsghdr is 16 bytes");
+
 /* poll(2) event bits (subset; cold poll/ppoll) */
 #define LINUX_POLLIN     0x0001
 #define LINUX_POLLPRI    0x0002
@@ -1205,6 +1257,49 @@ linux_siginfo_sigchld_exited(u8 *pInfo, u32 cb, u32 u32Pid, u32 u32Exit)
 #define LINUX_TIOCPKT_IOCTL      0x40
 
 /*
+ * termios flag bits + c_cc indices (asm-generic termbits; x86_64 public).
+ * TCGETS/TCSETS user buffer is glibc 60-byte termios: iflag@0 oflag@4
+ * cflag@8 lflag@12 c_line@16 c_cc[0]@17.
+ * greppable: LINUX_ISIG LINUX_ICANON LINUX_VINTR
+ */
+#define LINUX_IGNBRK  0x0001
+#define LINUX_BRKINT  0x0002
+#define LINUX_IGNPAR  0x0004
+#define LINUX_ISTRIP  0x0020
+#define LINUX_INLCR   0x0040
+#define LINUX_IGNCR   0x0080
+#define LINUX_ICRNL   0x0100
+#define LINUX_IXON    0x0400
+#define LINUX_IXOFF   0x1000
+
+#define LINUX_OPOST   0x0001
+#define LINUX_ONLCR   0x0004
+
+#define LINUX_CSIZE   0x0030
+#define LINUX_CS8     0x0030
+#define LINUX_CREAD   0x0080
+#define LINUX_CLOCAL  0x0800
+
+#define LINUX_ISIG    0x0001
+#define LINUX_ICANON  0x0002
+#define LINUX_ECHO    0x0008
+#define LINUX_ECHOE   0x0010
+#define LINUX_ECHOK   0x0020
+#define LINUX_ECHONL  0x0040
+#define LINUX_NOFLSH  0x0080
+#define LINUX_TOSTOP  0x0100
+#define LINUX_IEXTEN  0x8000
+
+#define LINUX_VINTR   0
+#define LINUX_VQUIT   1
+#define LINUX_VERASE  2
+#define LINUX_VKILL   3
+#define LINUX_VEOF    4
+#define LINUX_VTIME   5
+#define LINUX_VMIN    6
+#define LINUX_VSUSP   10
+
+/*
  * Linux x86_64 calling convention at syscall entry (apps + UDX hosts):
  *   nr  = rax
  *   a0  = rdi, a1 = rsi, a2 = rdx, a3 = r10 (not rcx), a4 = r8, a5 = r9
@@ -1244,6 +1339,80 @@ struct linux_timeval {
     i64 i64Sec;
     i64 i64Usec;
 };
+
+/*
+ * Linux x86_64 struct statfs (uapi asm-generic/statfs.h). 120 bytes;
+ * protonrt copy_to_user uses a 128-byte aSf and copies LINUX_STATFS_SIZE.
+ * greppable: linux_statfs LINUX_STATFS_
+ */
+#define LINUX_STATFS_SIZE        120u
+#define LINUX_STATFS_BUF         128u
+#define LINUX_STATFS_OFF_TYPE      0
+#define LINUX_STATFS_OFF_BSIZE     8
+#define LINUX_STATFS_OFF_BLOCKS   16
+#define LINUX_STATFS_OFF_BFREE    24
+#define LINUX_STATFS_OFF_BAVAIL   32
+#define LINUX_STATFS_OFF_FILES    40
+#define LINUX_STATFS_OFF_FFREE    48
+#define LINUX_STATFS_OFF_FSID     56
+#define LINUX_STATFS_OFF_NAMELEN  64
+#define LINUX_STATFS_OFF_FRSIZE   72
+#define LINUX_STATFS_OFF_FLAGS    80
+
+struct linux_statfs {
+    i64 i64Type;
+    i64 i64Bsize;
+    i64 i64Blocks;
+    i64 i64Bfree;
+    i64 i64Bavail;
+    i64 i64Files;
+    i64 i64Ffree;
+    i32 ai32Fsid[2];
+    i64 i64Namelen;
+    i64 i64Frsize;
+    i64 i64Flags;
+    i64 ai64Spare[4];
+};
+
+_Static_assert(sizeof(struct linux_statfs) == LINUX_STATFS_SIZE,
+               "linux_statfs is 120 bytes");
+_Static_assert(sizeof(struct linux_statfs) <= LINUX_STATFS_BUF,
+               "linux_statfs fits protonrt aSf[128]");
+
+/*
+ * glibc/POSIX statvfs LP64 (not a syscall; userspace maps from statfs).
+ * greppable: linux_statvfs LINUX_STATVFS_
+ */
+#define LINUX_STATVFS_SIZE         112u
+#define LINUX_STATVFS_OFF_BSIZE      0
+#define LINUX_STATVFS_OFF_FRSIZE     8
+#define LINUX_STATVFS_OFF_BLOCKS    16
+#define LINUX_STATVFS_OFF_BFREE     24
+#define LINUX_STATVFS_OFF_BAVAIL    32
+#define LINUX_STATVFS_OFF_FILES     40
+#define LINUX_STATVFS_OFF_FFREE     48
+#define LINUX_STATVFS_OFF_FAVAIL    56
+#define LINUX_STATVFS_OFF_FSID      64
+#define LINUX_STATVFS_OFF_FLAG      72
+#define LINUX_STATVFS_OFF_NAMEMAX   80
+
+struct linux_statvfs {
+    u64 u64Bsize;
+    u64 u64Frsize;
+    u64 u64Blocks;
+    u64 u64Bfree;
+    u64 u64Bavail;
+    u64 u64Files;
+    u64 u64Ffree;
+    u64 u64Favail;
+    u64 u64Fsid;
+    u64 u64Flag;
+    u64 u64Namemax;
+    i32 ai32Spare[6];
+};
+
+_Static_assert(sizeof(struct linux_statvfs) == LINUX_STATVFS_SIZE,
+               "linux_statvfs is 112 bytes");
 
 /*
  * Path classification for hybrid Option C (docs/LINUX_ABI_HYBRID.md).

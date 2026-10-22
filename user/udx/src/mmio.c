@@ -1797,3 +1797,144 @@ udx_iounmap(struct udx_iomem *pIo)
  * greppable: udx: mmio soft residual lean UDX eng
  * greppable: stamp_free=1 bar=v2026.08.04.75 never_invent=.76
  */
+
+#define UDX_LINUX_MMIO_BASE    0x100000000ull
+#define UDX_LINUX_MMIO_STRIDE  0x100000u
+#define UDX_LINUX_MMIO_SLOTS   8
+
+static struct udx_iomem *g_apLinuxMmio[UDX_LINUX_MMIO_SLOTS];
+
+void *
+udx_linux_mmio_publish(struct udx_iomem *pIo)
+{
+    u32 i;
+
+    if (pIo == NULL) {
+        return NULL;
+    }
+    for (i = 0u; i < UDX_LINUX_MMIO_SLOTS; i++) {
+        if (g_apLinuxMmio[i] == NULL) {
+            g_apLinuxMmio[i] = pIo;
+            return (void *)(uintptr_t)(UDX_LINUX_MMIO_BASE +
+                                       (u64)i * UDX_LINUX_MMIO_STRIDE);
+        }
+    }
+    return NULL;
+}
+
+static int
+udx_linux_mmio_decode(const volatile void *pAddr, struct udx_iomem **ppIo,
+                      u64 *pOff)
+{
+    uintptr_t uAddr;
+    u32 u32Slot;
+    u64 u64Off;
+
+    if (pAddr == NULL || ppIo == NULL || pOff == NULL) {
+        return -1;
+    }
+    uAddr = (uintptr_t)pAddr;
+    if ((u64)uAddr < UDX_LINUX_MMIO_BASE) {
+        return -1;
+    }
+    u64Off = (u64)uAddr - UDX_LINUX_MMIO_BASE;
+    u32Slot = (u32)(u64Off / UDX_LINUX_MMIO_STRIDE);
+    u64Off = u64Off % UDX_LINUX_MMIO_STRIDE;
+    if (u32Slot >= UDX_LINUX_MMIO_SLOTS || g_apLinuxMmio[u32Slot] == NULL) {
+        return -1;
+    }
+    *ppIo = g_apLinuxMmio[u32Slot];
+    *pOff = u64Off;
+    return 0;
+}
+
+void
+udx_linux_mmio_release(const volatile void *pAddr)
+{
+    struct udx_iomem *pIo;
+    u64 u64Off;
+    uintptr_t uAddr;
+    u32 u32Slot;
+
+    if (udx_linux_mmio_decode(pAddr, &pIo, &u64Off) != 0) {
+        return;
+    }
+    uAddr = (uintptr_t)pAddr;
+    u32Slot = (u32)(((u64)uAddr - UDX_LINUX_MMIO_BASE) / UDX_LINUX_MMIO_STRIDE);
+    if (u32Slot < UDX_LINUX_MMIO_SLOTS) {
+        g_apLinuxMmio[u32Slot] = NULL;
+    }
+    udx_iounmap(pIo);
+}
+
+u32
+udx_linux_readl(const volatile void *pAddr)
+{
+    struct udx_iomem *pIo;
+    u64 u64Off;
+
+    if (udx_linux_mmio_decode(pAddr, &pIo, &u64Off) != 0) {
+        return 0xffffffffu;
+    }
+    return udx_readl(pIo, u64Off);
+}
+
+void
+udx_linux_writel(const volatile void *pAddr, u32 u32Val)
+{
+    struct udx_iomem *pIo;
+    u64 u64Off;
+
+    if (udx_linux_mmio_decode(pAddr, &pIo, &u64Off) != 0) {
+        return;
+    }
+    udx_writel(pIo, u64Off, u32Val);
+}
+
+u16
+udx_linux_readw(const volatile void *pAddr)
+{
+    struct udx_iomem *pIo;
+    u64 u64Off;
+
+    if (udx_linux_mmio_decode(pAddr, &pIo, &u64Off) != 0) {
+        return 0xffffu;
+    }
+    return udx_readw(pIo, u64Off);
+}
+
+void
+udx_linux_writew(const volatile void *pAddr, u16 u16Val)
+{
+    struct udx_iomem *pIo;
+    u64 u64Off;
+
+    if (udx_linux_mmio_decode(pAddr, &pIo, &u64Off) != 0) {
+        return;
+    }
+    udx_writew(pIo, u64Off, u16Val);
+}
+
+u8
+udx_linux_readb(const volatile void *pAddr)
+{
+    struct udx_iomem *pIo;
+    u64 u64Off;
+
+    if (udx_linux_mmio_decode(pAddr, &pIo, &u64Off) != 0) {
+        return 0xffu;
+    }
+    return udx_readb(pIo, u64Off);
+}
+
+void
+udx_linux_writeb(const volatile void *pAddr, u8 u8Val)
+{
+    struct udx_iomem *pIo;
+    u64 u64Off;
+
+    if (udx_linux_mmio_decode(pAddr, &pIo, &u64Off) != 0) {
+        return;
+    }
+    udx_writeb(pIo, u64Off, u8Val);
+}

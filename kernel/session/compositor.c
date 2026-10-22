@@ -7,7 +7,8 @@
  *
  * Owns one BGRA scanout buffer and presents via virtio-gpu (Proton A1 T0).
  * Invariants while ready:
- *   - g_pScanout is a valid HHDM pointer to g_u32W * g_u32H * 4 bytes
+ *   - g_pScanout is HHDM if ready, else identity VA for PA < 4 GiB
+ *     (never HIGH identity walk; 186: HIGH PA as VA #PF)
  *   - g_u32W/H are clamped to a small tile (<= GJ_COMP_MAX_DIM) for bring-up
  * session_door / sessiond claim ownership of *policy*; this module still
  * holds the physical scanout until a full userspace compositor lands.
@@ -292,7 +293,7 @@ comp_soft_residual_once(void)
      * Functional deepen densifies this line (dims/path/multi/query/batch/lic).
      * class=C0 · DualDoD=OPEN · stamp_free · never GJ_IMAGE_VERSION.
      */
-    kprintf("compositor: soft residual lean "
+    kprintf_inv("compositor: soft residual lean "
             "class=C0 interim_scanout=1 ready=%u w=%u h=%u stride=%u bpp=%u "
             "presents=%u fail=%u multi=%u gen=%u idx=%u gpu=%u multi_max=%u "
             "dims=%u path=%u multi_arm=%u query=%u batch=%u lic=%u ok=%u/%u "
@@ -311,7 +312,7 @@ comp_soft_residual_once(void)
      * Grep: compositor: soft residual lean PASS
      * Grep: compositor: soft residual lean SKIP
      */
-    kprintf("compositor: soft residual lean %s "
+    kprintf_inv("compositor: soft residual lean %s "
             "class=C0 ready=%u presents=%u fail=%u multi=%u gen=%u "
             "dims=%u path=%u multi_arm=%u query=%u batch=%u lic=%u ok=%u/%u "
             "soft=1 product=0 soft_ne_product=1 stamp_free=1 "
@@ -325,9 +326,30 @@ comp_soft_residual_once(void)
 }
 
 /**
+ * CPU VA for a PMM scanout frame: HHDM if ready, else identity for PA < 4 GiB.
+ * pmm_alloc may hand HIGH after HHDM unlock; identity is first 4 GiB only.
+ * Refuse HIGH identity walk (186: HIGH PA as VA #PF).
+ */
+static void *
+comp_scanout_va(gj_paddr_t pa)
+{
+    if (pa == 0) {
+        return NULL;
+    }
+    if (hhdm_ready()) {
+        return (void *)hhdm_to_virt(pa);
+    }
+    if (pa < (gj_paddr_t)(1ull << 32)) {
+        return (void *)(gj_vaddr_t)pa;
+    }
+    return NULL;
+}
+
+/**
  * Allocate scanout, fill a jade-ish gradient, mark ready.
  * Idempotent when already ready. Returns 0 on success, -1 if virtio-gpu
- * or PMM cannot back a tile.
+ * or PMM cannot back a tile. pmm_alloc + identity/HHDM: HIGH without
+ * HHDM is freed, never walked as VA=PA.
  */
 int
 session_compositor_init(void)
@@ -377,8 +399,10 @@ session_compositor_init(void)
      */
     if (u32W < GJ_COMP_MIN_W || u32H < GJ_COMP_MIN_H ||
         u32W > GJ_COMP_MAX_DIM || u32H > GJ_COMP_MAX_DIM) {
-        u32W = GJ_COMP_FALLBACK_W;
-        u32H = GJ_COMP_FALLBACK_H;
+        /* Do not replace GOP STATUS with a 64x64 jade tile. */
+        kprintf("compositor: skip overlay %ux%u (console GOP)\n", u32W, u32H);
+        comp_soft_residual_once();
+        return -1;
     }
 
     g_u32W = u32W;
@@ -396,10 +420,21 @@ session_compositor_init(void)
     }
 
     g_paScanout = pmm_alloc_pages(u32Pages);
-    if (g_paScanout == 0) {
+    g_pScanout = (g_paScanout != 0) ? comp_scanout_va(g_paScanout) : NULL;
+    if (g_pScanout == NULL) {
+        if (g_paScanout != 0) {
+            /* HIGH without HHDM: do not identity-walk; retry a low single. */
+            pmm_free_pages(g_paScanout, u32Pages);
+            g_paScanout = 0;
+        }
         /* Last-ditch single page: shrink tile so one frame still presents. */
         g_paScanout = pmm_alloc();
-        if (g_paScanout == 0) {
+        g_pScanout = (g_paScanout != 0) ? comp_scanout_va(g_paScanout) : NULL;
+        if (g_pScanout == NULL) {
+            if (g_paScanout != 0) {
+                pmm_free(g_paScanout);
+                g_paScanout = 0;
+            }
             g_u32W = 0;
             g_u32H = 0;
             g_u32Stride = 0;
@@ -412,17 +447,6 @@ session_compositor_init(void)
         g_u32Stride = g_u32W * GJ_COMP_BPP;
         u32Pages = 1;
         u32Bytes = g_u32Stride * g_u32H;
-    }
-
-    g_pScanout = (void *)hhdm_to_virt(g_paScanout);
-    if (g_pScanout == NULL) {
-        /* HHDM must cover PMM frames; treat as hard failure. */
-        g_paScanout = 0;
-        g_u32W = 0;
-        g_u32H = 0;
-        g_u32Stride = 0;
-        comp_soft_residual_once();
-        return -1;
     }
 
     p = (u8 *)g_pScanout;

@@ -27,7 +27,7 @@
  * H3: process_kill -> process_death (thr_exit before as_destroy) preserved.
  * Launch residual path (soft honesty only; product host launch OPEN):
  *   process_spawn -> G-PROC-2 mint PROCESS -> first thr -> wait_register
- *   -> host runs (native personality preferred) -> DDI/UDX ops later
+ *   -> host runs (LINUX personality; GJ_SPAWN_HOST_PERSONA_LINUX=1) -> DDI/UDX
  *   -> process_kill / thr_exit -> G-PROC-5 death (H3) -> process_wait reap
  * Concurrent: GJ_SPAWN_HOST_CLASS_N (3) named hosts fit in GJ_SPAWN_MAX.
  * greppable: "spawn: soft residual" / "spawn: soft residual lean"
@@ -94,6 +94,8 @@ struct gj_process;
  * OPEN (not this unit). G-AC-1: userspace hosts only — never in-kernel .ko.
  * Dual DoD A host = xhci_udx (OPEN until USB path); Dual DoD B host = rtl8168_udx (OPEN until interactive SSH login). ddi_host_gj = DDI residual.
  * Concurrent class hosts must fit fixed table: HOST_CLASS_N <= SPAWN_MAX.
+ * Catalog plants LINUX=1 (spawn.c). 96/98/99/103 stay Linux;
+ * UDX doors are 480-483 (NET/PLATFORM/NOTIFY/DDI).
  */
 #define GJ_SPAWN_HOST_CLASS_N            3u
 #define GJ_SPAWN_HOST_DDI_NAME           "ddi_host_gj"
@@ -105,8 +107,10 @@ struct gj_process;
 /** Intel xHCI HC class (Dual DoD A direction; G752 soft 8086:a12f). */
 #define GJ_SPAWN_HOST_XHCI_VEND          0x8086u
 #define GJ_SPAWN_HOST_XHCI_DEV           0xa12fu
-/** Preferred personality for UDX driver hosts (0 = native GJ_SYS_*). */
+/** Native GJ_SYS_* personality (0). Catalog UDX does not plant this. */
 #define GJ_SPAWN_HOST_PERSONA_NATIVE     0u
+/** LINUX=1. Catalog UDX plants this. 96/98/99/103 stay Linux; doors 480-483. */
+#define GJ_SPAWN_HOST_PERSONA_LINUX      1u
 /**
  * Soft self-check budget for host-launch residual (geometry + honesty).
  * ok/GJ_SPAWN_HOST_LAUNCH_OK_N — never hard-gates product.
@@ -125,13 +129,13 @@ struct gj_process;
 /**
  * Spawn arguments for the first child thread / personality.
  * pfnEntry may be a kernel thr entry or paired with user_task maps later.
- * u32Personality: 0 native (GJ_SYS_*), 1 linux (Option C hybrid).
+ * u32Personality: 0 native (GJ_SYS_*), 1 LINUX (Option C). Catalog plants 1.
  */
 struct gj_spawn_args {
     void              (*pfnEntry)(void *pArg);
     void               *pArg;
     u32                 u32Jit;         /* CapJit for child */
-    u32                 u32Personality; /* 0 native, 1 linux */
+    u32                 u32Personality; /* 0 native, 1 LINUX; catalog=LINUX */
 };
 
 /**

@@ -68,7 +68,20 @@ mb2_header:
     .long MB2_ARCH
     .long MB2_HDRLEN
     .long MB2_CHECKSUM
+    /*
+     * Optional framebuffer (type 5): 1024x768x32 linear RGB.
+     * Flags=0 so boot continues without FB (serial still works).
+     * Info tag 8 is consumed in kmain → fb_console_init.
+     */
+    .align 8
+    .word 5
+    .word 0
+    .long 20
+    .long 1024
+    .long 768
+    .long 32
     /* end tag (type=0, flags=0, size=8) — Multiboot2 requires this terminator */
+    .align 8
     .word 0
     .word 0
     .long 8

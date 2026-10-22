@@ -74,6 +74,8 @@ static int g_iPwSyn;
 static int g_iGrSyn;
 static int g_fPwDone;
 static int g_fGrDone;
+static int g_fPasswdAbsent; /* fopen miss: do not retry (open may park) */
+static int g_fGroupAbsent;
 
 /* Scratch for non-_r lookups that parse a line. */
 static char g_aPwLine[512];
@@ -423,13 +425,36 @@ gr_syn_by_name(const char *szName)
     return NULL;
 }
 
+static FILE *
+open_db_file(const char *szPath, int *pAbsent)
+{
+    FILE *pF;
+
+    if (pAbsent != NULL && *pAbsent) {
+        return NULL;
+    }
+    pF = fopen(szPath, "r");
+    if (pF == NULL) {
+        if (pAbsent != NULL) {
+            *pAbsent = 1;
+        }
+        return NULL;
+    }
+    return pF;
+}
+
 struct passwd *
 getpwuid(uid_t uid)
 {
     FILE *pF;
     struct passwd pw;
+    const struct pw_syn *pSyn = pw_syn_by_uid(uid);
 
-    pF = fopen("/etc/passwd", "r");
+    /* Synthetic first: sftp ls users-groups-by-id must not park on fopen. */
+    if (pSyn != NULL) {
+        return passwd_from_syn(pSyn);
+    }
+    pF = open_db_file("/etc/passwd", &g_fPasswdAbsent);
     if (pF != NULL) {
         while (fgets(g_aPwLine, (int)sizeof(g_aPwLine), pF) != NULL) {
             if (parse_pw_line(g_aPwLine, &pw) == 0 && pw.pw_uid == uid) {
@@ -440,13 +465,6 @@ getpwuid(uid_t uid)
         }
         (void)fclose(pF);
     }
-    {
-        const struct pw_syn *pSyn = pw_syn_by_uid(uid);
-
-        if (pSyn != NULL) {
-            return passwd_from_syn(pSyn);
-        }
-    }
     errno = 0;
     return NULL;
 }
@@ -456,12 +474,17 @@ getpwnam(const char *szName)
 {
     FILE *pF;
     struct passwd pw;
+    const struct pw_syn *pSyn;
 
     if (szName == NULL) {
         errno = EINVAL;
         return NULL;
     }
-    pF = fopen("/etc/passwd", "r");
+    pSyn = pw_syn_by_name(szName);
+    if (pSyn != NULL) {
+        return passwd_from_syn(pSyn);
+    }
+    pF = open_db_file("/etc/passwd", &g_fPasswdAbsent);
     if (pF != NULL) {
         while (fgets(g_aPwLine, (int)sizeof(g_aPwLine), pF) != NULL) {
             if (parse_pw_line(g_aPwLine, &pw) == 0 &&
@@ -472,13 +495,6 @@ getpwnam(const char *szName)
             }
         }
         (void)fclose(pF);
-    }
-    {
-        const struct pw_syn *pSyn = pw_syn_by_name(szName);
-
-        if (pSyn != NULL) {
-            return passwd_from_syn(pSyn);
-        }
     }
     errno = 0;
     return NULL;
@@ -493,10 +509,15 @@ getpwent(void)
         return NULL;
     }
     if (g_pPwFile == NULL && !g_fPwSynthetic) {
-        g_pPwFile = fopen("/etc/passwd", "r");
-        if (g_pPwFile == NULL) {
+        if (g_fPasswdAbsent) {
             g_fPwSynthetic = 1;
             g_iPwSyn = 0;
+        } else {
+            g_pPwFile = open_db_file("/etc/passwd", &g_fPasswdAbsent);
+            if (g_pPwFile == NULL) {
+                g_fPwSynthetic = 1;
+                g_iPwSyn = 0;
+            }
         }
     }
     if (g_pPwFile != NULL) {
@@ -547,17 +568,18 @@ getpwuid_r(uid_t uid, struct passwd *pPwd, char *szBuf, size_t cb,
     struct passwd *p;
     int nErr;
 
+    if (ppResult != NULL) {
+        *ppResult = NULL;
+    }
     if (pPwd == NULL || ppResult == NULL || szBuf == NULL) {
         return EINVAL;
     }
     p = getpwuid(uid);
     if (p == NULL) {
-        *ppResult = NULL;
         return 0;
     }
     nErr = pack_passwd(pPwd, szBuf, cb, p);
     if (nErr != 0) {
-        *ppResult = NULL;
         return nErr;
     }
     *ppResult = pPwd;
@@ -571,17 +593,18 @@ getpwnam_r(const char *szName, struct passwd *pPwd, char *szBuf, size_t cb,
     struct passwd *p;
     int nErr;
 
+    if (ppResult != NULL) {
+        *ppResult = NULL;
+    }
     if (pPwd == NULL || ppResult == NULL || szBuf == NULL) {
         return EINVAL;
     }
     p = getpwnam(szName);
     if (p == NULL) {
-        *ppResult = NULL;
         return 0;
     }
     nErr = pack_passwd(pPwd, szBuf, cb, p);
     if (nErr != 0) {
-        *ppResult = NULL;
         return nErr;
     }
     *ppResult = pPwd;
@@ -593,8 +616,12 @@ getgrgid(gid_t gid)
 {
     FILE *pF;
     struct group gr;
+    const struct gr_syn *pSyn = gr_syn_by_gid(gid);
 
-    pF = fopen("/etc/group", "r");
+    if (pSyn != NULL) {
+        return group_from_syn(pSyn);
+    }
+    pF = open_db_file("/etc/group", &g_fGroupAbsent);
     if (pF != NULL) {
         while (fgets(g_aGrLine, (int)sizeof(g_aGrLine), pF) != NULL) {
             if (parse_gr_line(g_aGrLine, &gr) == 0 && gr.gr_gid == gid) {
@@ -605,13 +632,6 @@ getgrgid(gid_t gid)
         }
         (void)fclose(pF);
     }
-    {
-        const struct gr_syn *pSyn = gr_syn_by_gid(gid);
-
-        if (pSyn != NULL) {
-            return group_from_syn(pSyn);
-        }
-    }
     errno = 0;
     return NULL;
 }
@@ -621,12 +641,17 @@ getgrnam(const char *szName)
 {
     FILE *pF;
     struct group gr;
+    const struct gr_syn *pSyn;
 
     if (szName == NULL) {
         errno = EINVAL;
         return NULL;
     }
-    pF = fopen("/etc/group", "r");
+    pSyn = gr_syn_by_name(szName);
+    if (pSyn != NULL) {
+        return group_from_syn(pSyn);
+    }
+    pF = open_db_file("/etc/group", &g_fGroupAbsent);
     if (pF != NULL) {
         while (fgets(g_aGrLine, (int)sizeof(g_aGrLine), pF) != NULL) {
             if (parse_gr_line(g_aGrLine, &gr) == 0 &&
@@ -637,13 +662,6 @@ getgrnam(const char *szName)
             }
         }
         (void)fclose(pF);
-    }
-    {
-        const struct gr_syn *pSyn = gr_syn_by_name(szName);
-
-        if (pSyn != NULL) {
-            return group_from_syn(pSyn);
-        }
     }
     errno = 0;
     return NULL;
@@ -658,10 +676,15 @@ getgrent(void)
         return NULL;
     }
     if (g_pGrFile == NULL && !g_fGrSynthetic) {
-        g_pGrFile = fopen("/etc/group", "r");
-        if (g_pGrFile == NULL) {
+        if (g_fGroupAbsent) {
             g_fGrSynthetic = 1;
             g_iGrSyn = 0;
+        } else {
+            g_pGrFile = open_db_file("/etc/group", &g_fGroupAbsent);
+            if (g_pGrFile == NULL) {
+                g_fGrSynthetic = 1;
+                g_iGrSyn = 0;
+            }
         }
     }
     if (g_pGrFile != NULL) {
@@ -712,17 +735,18 @@ getgrgid_r(gid_t gid, struct group *pGrp, char *szBuf, size_t cb,
     struct group *p;
     int nErr;
 
+    if (ppResult != NULL) {
+        *ppResult = NULL;
+    }
     if (pGrp == NULL || ppResult == NULL || szBuf == NULL) {
         return EINVAL;
     }
     p = getgrgid(gid);
     if (p == NULL) {
-        *ppResult = NULL;
         return 0;
     }
     nErr = pack_group(pGrp, szBuf, cb, p);
     if (nErr != 0) {
-        *ppResult = NULL;
         return nErr;
     }
     *ppResult = pGrp;
@@ -736,17 +760,18 @@ getgrnam_r(const char *szName, struct group *pGrp, char *szBuf, size_t cb,
     struct group *p;
     int nErr;
 
+    if (ppResult != NULL) {
+        *ppResult = NULL;
+    }
     if (pGrp == NULL || ppResult == NULL || szBuf == NULL) {
         return EINVAL;
     }
     p = getgrnam(szName);
     if (p == NULL) {
-        *ppResult = NULL;
         return 0;
     }
     nErr = pack_group(pGrp, szBuf, cb, p);
     if (nErr != 0) {
-        *ppResult = NULL;
         return nErr;
     }
     *ppResult = pGrp;

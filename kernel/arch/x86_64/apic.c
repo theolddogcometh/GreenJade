@@ -524,7 +524,7 @@ apic_soft_inventory(const char *szVia)
      * Grep: apic: soft PASS|PARTIAL|UP|FAIL|NONE
      * Primary verdict line - field order stable for smoke greps.
      */
-    kprintf("apic: soft %s via=%s ready=%u cal=%u bus_hz=%lu hz=%u "
+    kprintf_inv("apic: soft %s via=%s ready=%u cal=%u bus_hz=%lu hz=%u "
             "init=%u npt=%lu bsp_ticks=%lu log_n=%u\n",
             szVerdict, szVia, g_fReady ? 1u : 0u,
             g_fCalibrated ? 1u : 0u, (unsigned long)g_u64BusHz,
@@ -533,7 +533,7 @@ apic_soft_inventory(const char *szVia)
             (unsigned)g_u32SoftLogN);
 
     /* Grep: apic: soft inventory */
-    kprintf("apic: soft inventory via=%s ready=%u cal=%u status=%s "
+    kprintf_inv("apic: soft inventory via=%s ready=%u cal=%u status=%s "
             "attempts=%u ok=%u fail=%u samples=%u period=%u hz=%u "
             "bsp_ticks=%lu cpu_ticks_sum=%u inits=%u cal_calls=%u "
             "timer_hz_n=%u local_n=%u eoi_n=%u log_n=%u wave=%u\n",
@@ -548,7 +548,7 @@ apic_soft_inventory(const char *szVia)
             (unsigned)APIC_SOFT_WAVE);
 
     /* Grep: apic: soft timer */
-    kprintf("apic: soft timer vec=%u div=%u div_cfg=0x%x lvt=0x%x "
+    kprintf_inv("apic: soft timer vec=%u div=%u div_cfg=0x%x lvt=0x%x "
             "period_init=%u cur=%u init_reg=%u hz=%u npt=%lu "
             "bus_hz=%lu s0=%lu s1=%lu mono_src_hint=%u "
             "masked=%u periodic=%u cal_path=%lu guess_path=%lu "
@@ -567,7 +567,7 @@ apic_soft_inventory(const char *szVia)
             (unsigned long)g_u64SoftTimerHzSkip);
 
     /* Grep: apic: soft cal - companion to legacy "apic: cal soft" */
-    kprintf("apic: soft cal status=%s attempts=%u ok=%u fail=%u "
+    kprintf_inv("apic: soft cal status=%s attempts=%u ok=%u fail=%u "
             "samples=%u pit_ticks=%u elapsed=%u align=%u wait=%u "
             "bus_hz=%lu s0=%lu s1=%lu fail_rdy=%lu fail_pit=%lu "
             "fail_cur=%lu fail_hz=%lu fail_win=%lu s1_skip=%lu\n",
@@ -586,7 +586,7 @@ apic_soft_inventory(const char *szVia)
             (unsigned long)g_u64SoftCalSample1Skip);
 
     /* Grep: apic: soft ipi */
-    kprintf("apic: soft ipi send=%lu self=%lu init_sipi=%lu resched=%lu "
+    kprintf_inv("apic: soft ipi send=%lu self=%lu init_sipi=%lu resched=%lu "
             "last_dest=%u last_vec=%u resched_vec=%u tlb_vec=%u "
             "x2=%lu xapic=%lu nrdy=%lu self_x2=%lu self_xapic=%lu "
             "self_nrdy=%lu init_x2=%lu init_xapic=%lu init_nrdy=%lu "
@@ -611,7 +611,7 @@ apic_soft_inventory(const char *szVia)
             (unsigned long)g_u64SoftReschedSkip);
 
     /* Grep: apic: soft tlb */
-    kprintf("apic: soft tlb shoot=%lu ipi=%lu timeout=%lu local_only=%lu "
+    kprintf_inv("apic: soft tlb shoot=%lu ipi=%lu timeout=%lu local_only=%lu "
             "last_expect=%u last_ack=%u va=0x%lx invlpg=%lu cr3=%lu "
             "not_ready=%lu online1=%lu irq=%lu\n",
             (unsigned long)g_u64SoftTlbShoot,
@@ -628,14 +628,14 @@ apic_soft_inventory(const char *szVia)
             (unsigned long)g_u64SoftTlbIrq);
 
     /* Grep: apic: soft vectors */
-    kprintf("apic: soft vectors timer=%u resched=%u tlb=%u spur=0xff "
+    kprintf_inv("apic: soft vectors timer=%u resched=%u tlb=%u spur=0xff "
             "svr=0x%x id=%u svr_en=%u\n",
             (unsigned)LAPIC_TIMER_VEC, (unsigned)LAPIC_IPI_RESCHED_VEC,
             (unsigned)LAPIC_IPI_TLB_VEC, (unsigned)u32Svr,
             (unsigned)u32Id, (unsigned)u32SvrEn);
 
     /* Grep: apic: soft mode */
-    kprintf("apic: soft mode xapic_mmio=%p base_en=%u bsp=%u x2_msr=%u "
+    kprintf_inv("apic: soft mode xapic_mmio=%p base_en=%u bsp=%u x2_msr=%u "
             "x2_enabled=%u base=0x%lx div_factor=%u cal_samples_max=%u "
             "wave=%u\n",
             (void *)g_pLapic, (unsigned)u32BaseEn, (unsigned)u32Bsp,
@@ -644,7 +644,7 @@ apic_soft_inventory(const char *szVia)
             (unsigned)APIC_CAL_SAMPLES_MAX, (unsigned)APIC_SOFT_WAVE);
 
     /* Grep: apic: soft stats */
-    kprintf("apic: soft stats init=%u cal_calls=%u timer_hz_n=%u "
+    kprintf_inv("apic: soft stats init=%u cal_calls=%u timer_hz_n=%u "
             "local_n=%u eoi_n=%u ipi_send=%lu ipi_self=%lu "
             "init_sipi=%lu resched=%lu tlb_shoot=%lu timer_irq=%lu "
             "ipi_init=%lu log_n=%u wave=%u\n",
@@ -661,7 +661,7 @@ apic_soft_inventory(const char *szVia)
             (unsigned)g_u32SoftLogN, (unsigned)APIC_SOFT_WAVE);
 
     /* Grep: apic: soft last */
-    kprintf("apic: soft last dest=%u vec=%u tlb_expect=%u tlb_ack=%u "
+    kprintf_inv("apic: soft last dest=%u vec=%u tlb_expect=%u tlb_ack=%u "
             "icr_spins=%u via=%s\n",
             (unsigned)g_u32SoftLastApicId,
             (unsigned)g_u32SoftLastIpiVec,
@@ -670,14 +670,14 @@ apic_soft_inventory(const char *szVia)
             (unsigned)g_u32SoftIcrLastSpins, szVia);
 
     /* Grep: apic: soft eoi */
-    kprintf("apic: soft eoi total=%u x2=%lu mmio=%lu skip=%lu\n",
+    kprintf_inv("apic: soft eoi total=%u x2=%lu mmio=%lu skip=%lu\n",
             (unsigned)g_u32SoftEoi,
             (unsigned long)g_u64SoftEoiX2,
             (unsigned long)g_u64SoftEoiMmio,
             (unsigned long)g_u64SoftEoiSkip);
 
     /* Grep: apic: soft icr */
-    kprintf("apic: soft icr waits=%lu last_spins=%u xapic_ipi=%lu "
+    kprintf_inv("apic: soft icr waits=%lu last_spins=%u xapic_ipi=%lu "
             "x2_ipi=%lu self_xapic=%lu self_x2=%lu init_xapic=%lu "
             "init_x2=%lu\n",
             (unsigned long)g_u64SoftIcrWait,
@@ -691,7 +691,7 @@ apic_soft_inventory(const char *szVia)
 
     /* Grep: apic: soft irq - tallies only; handlers never net_eth_poll (H1) */
     /* Soft!=product · dual_dod_b_irq_safe · IRQ never net_eth_poll */
-    kprintf("apic: soft irq timer=%lu bsp=%lu ap=%lu mono=%lu "
+    kprintf_inv("apic: soft irq timer=%lu bsp=%lu ap=%lu mono=%lu "
             "resched_irq=%lu tlb_irq=%lu local_default=%lu "
             "local_prog=%lu no_net_eth_poll=1 net_eth_irq=0 "
             "hot_kprintf=0 dual_dod_b_irq_safe=1 Soft!=product "
@@ -714,7 +714,7 @@ apic_soft_inventory(const char *szVia)
         szBringup = "active";
     }
     /* Grep: apic: soft bringup */
-    kprintf("apic: soft bringup %s init_sipi=%lu ipi=%lu self=%lu "
+    kprintf_inv("apic: soft bringup %s init_sipi=%lu ipi=%lu self=%lu "
             "resched=%lu timer_irq=%lu ready=%u cal=%u\n",
             szBringup,
             (unsigned long)g_u64SoftInitSipi,
@@ -730,7 +730,7 @@ apic_soft_inventory(const char *szVia)
      * H1 Dual DoD B: timer/IPI IRQ never net_eth_poll (sched run loop only).
      * Soft!=product · dual_dod_b_irq_safe denser residual tokens.
      */
-    kprintf("apic: soft path claim=xapic_timer+ipi+tlb p_irq1=1 "
+    kprintf_inv("apic: soft path claim=xapic_timer+ipi+tlb p_irq1=1 "
             "p_time4=1 p_smp5=1 mono=bsp_only x2_optional=1 "
             "no_net_eth_poll=1 net_eth_irq=0 hot_irq_kprintf=0 "
             "soft_ne_product=1 dual_dod_b_irq_safe=1 Soft!=product "
@@ -743,7 +743,7 @@ apic_soft_inventory(const char *szVia)
      * Wave 15 complementary sub-lines (kept; never reshape primary).
      */
     /* Grep: apic: soft query */
-    kprintf("apic: soft query ready=%lu cal=%lu bus_hz=%lu ticks=%lu "
+    kprintf_inv("apic: soft query ready=%lu cal=%lu bus_hz=%lu ticks=%lu "
             "ticks_cpu=%lu ticks_cpu_bad=%lu npt=%lu init_cnt=%lu "
             "cur_cnt=%lu cur_skip=%lu snap=%lu snap_null=%lu log=%lu\n",
             (unsigned long)g_u64SoftQReady,
@@ -761,7 +761,7 @@ apic_soft_inventory(const char *szVia)
             (unsigned long)g_u64SoftQLog);
 
     /* Grep: apic: soft lapic */
-    kprintf("apic: soft lapic rd_x2=%lu rd_mmio=%lu rd_null=%lu "
+    kprintf_inv("apic: soft lapic rd_x2=%lu rd_mmio=%lu rd_null=%lu "
             "wr_x2=%lu wr_mmio=%lu wr_null=%lu "
             "path=x2_msr|mmio|null\n",
             (unsigned long)g_u64SoftLapicRdX2,
@@ -772,7 +772,7 @@ apic_soft_inventory(const char *szVia)
             (unsigned long)g_u64SoftLapicWrNull);
 
     /* Grep: apic: soft sample */
-    kprintf("apic: soft sample enter=%lu ok=%lu fail=%lu "
+    kprintf_inv("apic: soft sample enter=%lu ok=%lu fail=%lu "
             "wait_ticks=%u max_samples=%u s1_skip=%lu "
             "align_last=%u wait_last=%u\n",
             (unsigned long)g_u64SoftCalSample,
@@ -785,7 +785,7 @@ apic_soft_inventory(const char *szVia)
             (unsigned)g_u32CalWaitSpins);
 
     /* Grep: apic: soft lamps */
-    kprintf("apic: soft lamps ready=%u cal=%u period=%u hz=%u "
+    kprintf_inv("apic: soft lamps ready=%u cal=%u period=%u hz=%u "
             "svr_en=%u lvt_masked=%u lvt_periodic=%u x2=%u "
             "base_en=%u bsp=%u mono_hint=%u verdict=%s\n",
             g_fReady ? 1u : 0u, g_fCalibrated ? 1u : 0u,
@@ -798,7 +798,7 @@ apic_soft_inventory(const char *szVia)
             szVerdict);
 
     /* Grep: apic: soft reject */
-    kprintf("apic: soft reject ipi_nrdy=%lu self_nrdy=%lu "
+    kprintf_inv("apic: soft reject ipi_nrdy=%lu self_nrdy=%lu "
             "init_nrdy=%lu resched_skip=%lu resched_slot0=%lu "
             "timer_hz_skip=%lu timer_hz_clamp=%lu local_skip=%lu "
             "icr_cap=%lu tlb_nrdy=%lu\n",
@@ -814,7 +814,7 @@ apic_soft_inventory(const char *szVia)
             (unsigned long)g_u64SoftTlbNotReady);
 
     /* Grep: apic: soft capacity (geometry) */
-    kprintf("apic: soft capacity timer_vec=%u resched_vec=%u tlb_vec=%u "
+    kprintf_inv("apic: soft capacity timer_vec=%u resched_vec=%u tlb_vec=%u "
             "div=%u cal_samples_max=%u cal_wait_ticks=%u "
             "icr_spin_max=%u ready=%u cal=%u wave=%u\n",
             (unsigned)LAPIC_TIMER_VEC, (unsigned)LAPIC_IPI_RESCHED_VEC,
@@ -828,7 +828,7 @@ apic_soft_inventory(const char *szVia)
      * Wave 16 complementary sub-lines (kept; never reshape primary).
      */
     /* Grep: apic: soft exclusive · Soft!=product · dual_dod_b_irq_safe */
-    kprintf("apic: soft exclusive wave=%u exclusive=1 soft=1 "
+    kprintf_inv("apic: soft exclusive wave=%u exclusive=1 soft=1 "
             "unit=apic.c hard_gate=0 multi_server=0 "
             "hot_irq_kprintf=0 no_net_eth_poll=1 net_eth_irq=0 "
             "dual_dod_b_irq_safe=1 soft_ne_product=1 Soft!=product "
@@ -836,7 +836,7 @@ apic_soft_inventory(const char *szVia)
             (unsigned)APIC_SOFT_WAVE, szVia);
 
     /* Grep: apic: soft claim - product claim bounds; Soft!=product */
-    kprintf("apic: soft claim xapic_timer=1 ipi=1 tlb=1 "
+    kprintf_inv("apic: soft claim xapic_timer=1 ipi=1 tlb=1 "
             "p_irq1=1 p_time4=1 p_smp5=1 mono=bsp_only "
             "x2_optional=1 multi_server=0 hard_gate=0 "
             "no_net_eth_poll=1 net_eth_irq=0 dual_dod_b_irq_safe=1 "
@@ -845,7 +845,7 @@ apic_soft_inventory(const char *szVia)
             (unsigned)APIC_SOFT_WAVE, szVia);
 
     /* Grep: apic: soft ratio - cal/ipi/tlb/irq path ratios */
-    kprintf("apic: soft ratio cal_ok=%u cal_fail=%u samples=%u "
+    kprintf_inv("apic: soft ratio cal_ok=%u cal_fail=%u samples=%u "
             "ipi_send=%lu ipi_self=%lu init_sipi=%lu resched=%lu "
             "tlb_shoot=%lu timer_irq=%lu eoi=%u "
             "ipi_nrdy=%lu timer_hz_skip=%lu wave=%u\n",
@@ -863,7 +863,7 @@ apic_soft_inventory(const char *szVia)
             (unsigned)APIC_SOFT_WAVE);
 
     /* Grep: apic: soft honesty · Soft!=product · dual_dod_b_irq_safe */
-    kprintf("apic: soft honesty soft_ne_product_complete=1 "
+    kprintf_inv("apic: soft honesty soft_ne_product_complete=1 "
             "multi_server=0 hard_gate=0 "
             "claim=xapic_timer+ipi+tlb mono=bsp_only "
             "x2_optional=1 no_net_eth_poll=1 net_eth_irq=0 "
@@ -879,7 +879,7 @@ apic_soft_inventory(const char *szVia)
      * greppable: apic: soft deepen
      * Soft!=product · dual_dod_b_irq_safe denser residual tokens.
      */
-    kprintf("apic: soft deepen wave=%u areas="
+    kprintf_inv("apic: soft deepen wave=%u areas="
             "inventory,timer,cal,ipi,tlb,vectors,mode,stats,last,"
             "eoi,icr,irq,bringup,path,query,lapic,sample,lamps,reject,"
             "capacity,exclusive,claim,ratio,honesty,h1,eth,residual "
@@ -899,7 +899,7 @@ apic_soft_inventory(const char *szVia)
      * Grep: C0 residual lean | APIC_H1_NET_ETH_POLL_FROM=0
      */
     /* Grep: apic: soft h1 */
-    kprintf("apic: soft h1 hazard=H1 hot_path=counter+eoi+mono "
+    kprintf_inv("apic: soft h1 hazard=H1 hot_path=counter+eoi+mono "
             "timer_irq=lean resched_irq=lean tlb_irq=lean eoi=lean "
             "hot_kprintf=0 hot_soft_inv=0 no_net_eth_poll=1 net_eth_irq=0 "
             "net_eth_poll=run_loop_only fault_class=H1_irq_stack_smash "
@@ -910,7 +910,7 @@ apic_soft_inventory(const char *szVia)
             (unsigned)APIC_H1_NET_ETH_POLL_FROM,
             (unsigned)APIC_H1_NET_ETH_IRQ);
     /* Grep: apic: soft eth */
-    kprintf("apic: soft eth net_eth_poll=run_loop_only net_eth_irq=0 "
+    kprintf_inv("apic: soft eth net_eth_poll=run_loop_only net_eth_irq=0 "
             "timer_irq=0 resched_irq=0 tlb_irq=0 eoi_path=0 "
             "owner=scheduler_run stack=thr fault_class=H1_irq_stack_smash "
             "no_net_eth_poll=1 dual_dod_b_irq_safe=1 "
@@ -918,7 +918,7 @@ apic_soft_inventory(const char *szVia)
             "APIC_H1_NET_ETH_POLL_FROM=%u C0_residual=1\n",
             (unsigned)APIC_H1_NET_ETH_POLL_FROM);
     /* Grep: apic: soft residual · C0 residual lean */
-    kprintf("apic: soft residual dual_dod_a=OPEN dual_dod_b=OPEN "
+    kprintf_inv("apic: soft residual dual_dod_a=OPEN dual_dod_b=OPEN "
             "dual_dod_b_irq_safe=1 no_net_eth_poll=1 net_eth_irq=0 "
             "owner=scheduler_run never_on_timer_irq=1 never_on_ipi_irq=1 "
             "never_on_eoi=1 product_sshd_tcp22=OPEN soft_ne_product=1 "

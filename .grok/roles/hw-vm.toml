@@ -1,0 +1,4 @@
+# Hardware VM operator — laptop VFIO QEMU; never flash; never kill qemu pid
+description = "GreenJade laptop VFIO QEMU operator (monitor quit, serial score; never dd/kill-pid/netplan)"
+default_capability_mode = "execute"
+reasoning_effort = "high"

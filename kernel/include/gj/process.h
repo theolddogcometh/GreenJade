@@ -181,6 +181,7 @@ struct gj_process {
     u64                  u64BrkCur;      /* Linux brk heap break */
     u32                  u32Pgid;        /* Linux-shaped process group */
     u32                  u32Sid;         /* Linux-shaped session id */
+    u32                  u32CttyRdev;    /* controlling tty rdev; 0 = none */
 #define GJ_PROC_NSIG 32u
 #define GJ_SIGCHLD   17u /* Linux-shaped; aSigHandler index + pending bit */
     u64                  aSigHandler[GJ_PROC_NSIG]; /* sa_handler; no sigframe */
@@ -252,8 +253,9 @@ struct gj_process {
 /**
  * Initialize process + CNode over caller-provided storage.
  * Zeros pager, regions, exec facts, excPort, u64SigPending, user-sys
- * last-fields (RIP/RSP/thr + pUserThr); sets u32Alive=1,
- * personality=linux (1), promises=ALL ambient, anon cursor 0x40000000.
+ * last-fields (RIP/RSP/thr + pUserThr), session (sid/pgid/ctty);
+ * sets u32Alive=1, personality=linux (1), promises=ALL ambient,
+ * anon cursor 0x40000000.
  * Slot 0 left INVALID until bootstrap_root_meta. Pager empty (gen 0).
  * NULL args: no-op.
  */
@@ -365,6 +367,24 @@ int  gj_process_promise_require(const struct gj_process *pProc, u32 u32Promise);
 
 /** CapJit cache non-zero? NULL -> 0. */
 int  gj_process_has_jit(const struct gj_process *pProc);
+
+/* ---- Linux session / controlling tty (OpenSSH setsid + TIOCSCTTY) -------- */
+/*
+ * PCB fields only. linux_hot / protonrt call later (TIOCSCTTY / TIOCNOTTY).
+ * Fork copies u32Sid / u32Pgid / u32CttyRdev with szCwd. Dual DoD B OPEN.
+ */
+
+/**
+ * Bind this PCB's controlling tty by Linux-shaped rdev (UNIX98 136:N).
+ * u32Rdev==0 clears. NULL process: no-op.
+ */
+void process_set_ctty(struct gj_process *pProc, u32 u32Rdev);
+
+/** Drop controlling tty (rdev 0). NULL process: no-op. */
+void process_clear_ctty(struct gj_process *pProc);
+
+/** PCB ctty rdev, or 0 if none / NULL process. */
+u32  process_ctty_rdev(const struct gj_process *pProc);
 
 /* ---- Linux wait4 reaper (interim; product: PROCESS caps G-PROC-5) -------- */
 /*
@@ -479,6 +499,16 @@ struct gj_process *process_linux_live_user_child(u64 u64Rip, u64 u64Rsp);
 
 /** Look up wait-table pid for a process pointer (0 if unregistered). */
 u32 process_wait_pid_of(struct gj_process *pProc);
+
+#ifndef GJ_WAIT_SLOTS
+#define GJ_WAIT_SLOTS 64u
+#endif
+
+/**
+ * Live unreaped wait-table PCB at iSlot, or NULL.
+ * iSlot in [0, GJ_WAIT_SLOTS).
+ */
+struct gj_process *process_wait_slot_proc(u32 iSlot);
 
 /**
  * wait4 filtered by parent pid (u32Ppid==0 -> any parent, legacy).

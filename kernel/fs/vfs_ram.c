@@ -5,8 +5,9 @@
  * Minimal ramdisk: fixed files + open/read/write for cold Linux path.
  * Optional /dev/vda (virtio-blk) and /dev/sda (virtio-scsi) when mounted.
  * Also hosts pipes, Unix98 PTY (/dev/ptmx + /dev/pts/ptmx + /dev/pts/N),
- * /dev/tty (ctty slave after TIOCSCTTY / unique live slave, else seeded
- * char), /dev/urandom + /dev/random (seeded char, tiny LCG fill not EOF),
+ * /dev/tty (ctty slave after TIOCSCTTY + sid, else -ENXIO),
+ * /dev/urandom + /dev/random (seeded char, tiny LCG fill not EOF),
+ * kprintf ring /var/log/dmesg /proc/kmsg /dev/kmsg (scp / klogctl),
  * eventfd, epoll, timerfd, signalfd, pidfd, inotify for the Linux ABI
  * bring-up path -
  * independent of vfs_door product mini-FS.
@@ -35,10 +36,13 @@
 #include <gj/net_lo.h>
 #include <gj/thread.h>
 #include <gj/process.h>
+#include <gj/except.h>
 #include <gj/net_tcp.h>
 #include <gj/scsi_mid.h>
 #include <gj/string.h>
+#include <gj/timer.h>
 #include <gj/linux_abi.h>
+#include <gj/linux_cold_net.h>
 #include <gj/vfs_ram.h>
 #include <gj/virtio_blk.h>
 #include <gj/virtio_scsi.h>
@@ -120,6 +124,7 @@
 #define VFS_KIND_PIDFD   8
 #define VFS_KIND_INOTIFY 9
 #define VFS_KIND_IOURING 10
+#define VFS_FD_FL_PIPEPIN 0x04u /* dup2 onto 0/1/2; not a header VFS_FD_FL_* */
 #define VFS_SCSI_SEC     512u
 #define VFS_MAX_EVENTFD  8
 #define VFS_MAX_EPOLL    4
@@ -138,6 +143,9 @@ struct vfs_file {
     u32  cbData;
     u32  u32Mode; /* permission bits (low 12) + type bits */
     u32  u32Nlink;
+    u32  u32Uid;  /* chmod/chown; /home/jay tree is 1000 */
+    u32  u32Gid;
+    u32  u32Mtime; /* seconds; write/utimens/O_TRUNC */
     char szPath[VFS_MAX_PATH];
     u8   aData[VFS_MAX_DATA];
 };
@@ -146,7 +154,7 @@ struct vfs_fd {
     u8   u8Used;
     u8   u8Kind;
     u8   u8End;  /* pipe: 0 or 1 */
-    u8   u8Fl;   /* VFS_FD_FL_CLOEXEC / VFS_FD_FL_NONBLOCK */
+    u8   u8Fl;   /* CLOEXEC / NONBLOCK / PIPEPIN / ACCMODE */
     u32  u32File; /* index for RAM; pipe pair index for PIPE */
     u64  u64Off;  /* byte offset (supports large blk) */
 };
@@ -155,11 +163,14 @@ struct vfs_fd {
 #define VFS_PIPE_TAG_WR 2u /* waiters for space */
 #define VFS_POLL_TAG    1u
 
-/* Bidirectional pair: ring[e] is written by end e, read by end 1-e. */
+/* Bidirectional pair: ring[e] is written by end e, read by end 1-e.
+ * pipe() pin[1] write lands on ring[1]; pin[0] / dup2'd stdin reads it.
+ * pout[1] (dup2 stdout) write lands on ring[1]; parent pout[0] reads it. */
 struct vfs_pipe_pair {
     u8  u8Used;
-    u8  u8Open[2]; /* refcount-ish: end open */
-    u8  u8Pad[1];
+    u8  u8Pty; /* 1 = Unix98 ptmx rings; pipe()/socketpair stay 0 */
+    u8  u8Open[2]; /* live ends: fd count + u8Pin */
+    u8  u8Pin[2];  /* dup2 0/1/2 holds; survive tab recount miss */
     u32 u32Len[2];
     u32 u32Head[2];
     u8  aRing[2][VFS_PIPE_BUF];
@@ -245,8 +256,9 @@ static struct vfs_file g_aFiles[VFS_MAX_FILES];
  * OpenSSH dup2(config_s[1], 4) and privsep dup2(monitor, 3). Dual DoD B OPEN.
  * thread_exec_replace keeps the same PCB: that tab must survive exec so
  * unix-pair fd 3 (PRIVSEP_MONITOR_FD, CLOEXEC cleared by dup2) stays.
- * 16 tabs: listener + sshd-session + sshd-auth + leftovers after reap. */
-#define VFS_FD_TABS 16u
+ * Never share a table: second sshd-auth needs its own monitor/log pair.
+ * 32 tabs: listener + session + auth + unreaped leftovers (zombie 157). */
+#define VFS_FD_TABS 32u
 static struct vfs_fd g_aFdStore[VFS_FD_TABS][VFS_MAX_FDS];
 static struct gj_process *g_apFdProc[VFS_FD_TABS];
 static u32 g_au32FdPid[VFS_FD_TABS];
@@ -381,6 +393,10 @@ static u32 g_u32SoftChmodOk;
 static u32 g_u32SoftChmodFail;
 static u32 g_u32SoftFchmodOk;
 static u32 g_u32SoftFchmodFail;
+static u32 g_u32SoftChownOk;
+static u32 g_u32SoftChownFail;
+static u32 g_u32SoftFchownOk;
+static u32 g_u32SoftFchownFail;
 static u32 g_u32SoftUtimensOk;
 static u32 g_u32SoftUtimensFail;
 static u32 g_u32SoftFallocateOk;
@@ -437,6 +453,14 @@ static void vfs_ram_poll_kick(void);
 static i32 pty_find_by_pipe(u32 u32Pipe);
 static i32 pty_find_by_n(u32 u32N);
 static int pty_path_n(const char *szPath, u32 *pN);
+static int path_is_known_dir(const char *szPath);
+static int path_is_abs_dir(const char *szPath);
+static int path_is_proc_pid_dir(const char *szPath);
+static int path_is_proc_fd_dir(const char *szPath);
+static int path_proc_fd_n(const char *szPath, u32 *pFd);
+static int file_is_vfs_dir(const struct vfs_file *pFile);
+static int path_is_ls_dotent(const char *szPath);
+static i32 find_file(const char *szPath);
 static void pty_fmt_path(char *szOut, u32 u32N);
 static int pty_publish(u32 iPty);
 static void pty_unpublish(u32 iPty);
@@ -459,11 +483,17 @@ static void soft_inventory_maybe_once(void);
 static void soft_residual_lean_once(void);
 static void fd_select_tab(void);
 static struct gj_process *fd_calling_proc(void);
-static u8 fd_tab_pick_free(void);
+static int fd_proc_is_udx(const struct gj_process *pProc);
+static u8 fd_tab_pick_priv(u8 u8Skip);
 static void fd_inh_snap(void);
+static void fd_inh_keep(u8 u8Src, struct gj_process *pFrom);
+static void pipe_open_refresh(u32 u32Pair);
 static void pipe_open_sync(u32 u32Pair);
 static void pipe_open_sync_all(void);
+static void pipe_pin_end(u32 u32Pair, u8 u8End);
+static void pipe_pin_drop(u32 u32Pair, u8 u8End, u8 u8Fl);
 static void pipe_scm_drop(u32 u32Pair);
+void vfs_ram_exec_fds(struct gj_process *pProc);
 
 /**
  * Live slot counts for soft inventory (tables only; no alloc).
@@ -848,7 +878,7 @@ soft_inventory_log(void)
      * Grep: vfs_ram: soft inventory
      * One-line rollup (live tables + mount lamps). Soft residual only.
      */
-    kprintf("vfs_ram: soft inventory seeded=%u files=%u/%u fds=%u/%u "
+    kprintf_inv("vfs_ram: soft inventory seeded=%u files=%u/%u fds=%u/%u "
             "pipes=%u eventfd=%u epoll=%u timerfd=%u signalfd=%u inotify=%u "
             "sym=%u blk=%u scsi=%u ok=%u fail=%u logs=%u\n",
             g_u32SoftSeeded, u32Files, (u32)VFS_MAX_FILES, u32Fds,
@@ -861,7 +891,7 @@ soft_inventory_log(void)
      * Dual-path residual surface - lean, no per-area stamp storm.
      * soft=1 product=0 Soft!=product (cold Linux interim != vfsd LBA).
      */
-    kprintf("vfs_ram: soft residual dual=ramfs+specials "
+    kprintf_inv("vfs_ram: soft residual dual=ramfs+specials "
             "max_files=%u max_fds=%u max_data=%u path=%u pipe_buf=%u "
             "open=%u/%u read=%u/%u write=%u/%u "
             "deny_noent=%u deny_badf=%u deny_inval=%u "
@@ -878,18 +908,18 @@ soft_inventory_log(void)
      * Grep: vfs_ram: soft path | vfs_ram: soft honesty
      * Kernel soft cold-Linux surface != product vfs_door / vfsd mini-FS.
      */
-    kprintf("vfs_ram: soft path claim=kernel_soft cold_linux=1 "
+    kprintf_inv("vfs_ram: soft path claim=kernel_soft cold_linux=1 "
             "ramfs+specials=1 product_vfsd=0 door_lba=0 dual=ramfs+specials "
             "(soft residual; Soft!=product)\n");
-    kprintf("vfs_ram: soft honesty product_vfs=0 door_mini_fs=0 "
+    kprintf_inv("vfs_ram: soft honesty product_vfs=0 door_mini_fs=0 "
             "claim=kernel_soft soft=1 product=0 Soft!=product "
             "dual=MIT|Apache-2.0 soft PASS\n");
 
     /* Grep: vfs_ram: soft inventory PASS | vfs_ram: soft PASS */
-    kprintf("vfs_ram: soft inventory PASS seeded=%u files=%u fds=%u "
+    kprintf_inv("vfs_ram: soft inventory PASS seeded=%u files=%u fds=%u "
             "logs=%u\n",
             g_u32SoftSeeded, u32Files, u32Fds, u32Samples);
-    kprintf("vfs_ram: soft PASS seeded=%u\n", g_u32SoftSeeded);
+    kprintf_inv("vfs_ram: soft PASS seeded=%u\n", g_u32SoftSeeded);
 }
 
 /**
@@ -934,10 +964,10 @@ path_eq(const char *szA, const char *szB)
 }
 
 /*
- * Seeded char nodes. /dev/null and dummy /dev/tty: read EOF, write discard.
- * /dev/tty becomes the ctty slave after TIOCSCTTY / unique live slave
- * (open is not ENOENT). /dev/urandom and /dev/random: tiny LCG fill,
- * never silent EOF (OpenSSL may treat EOF as unseeded). Writes discard.
+ * Seeded char nodes. /dev/null: read EOF, write discard.
+ * /dev/tty open is the ctty slave or -ENXIO (no dummy-char fallback).
+ * /dev/urandom and /dev/random: tiny LCG fill, never silent EOF
+ * (OpenSSL may treat EOF as unseeded). Writes discard.
  * Dual DoD B OPEN.
  */
 static int
@@ -958,6 +988,29 @@ file_is_chr_rand(const struct vfs_file *pFile)
     }
     return path_eq(pFile->szPath, "/dev/urandom") ||
            path_eq(pFile->szPath, "/dev/random");
+}
+
+static int
+file_is_klog(const struct vfs_file *pFile)
+{
+    if (pFile == NULL || pFile->u8Used == 0) {
+        return 0;
+    }
+    return path_eq(pFile->szPath, "/var/log/dmesg") ||
+           path_eq(pFile->szPath, "/proc/kmsg") ||
+           path_eq(pFile->szPath, "/dev/kmsg");
+}
+
+static i64
+file_klog_size(const struct vfs_file *pFile)
+{
+    if (file_is_klog(pFile)) {
+        return (i64)klog_len();
+    }
+    if (pFile == NULL) {
+        return 0;
+    }
+    return (i64)pFile->cbData;
 }
 
 static u8
@@ -1313,7 +1366,7 @@ soft_residual_lean_once(void)
      * Grep: vfs_ram: soft residual lean
      * Two lean residual lines max - Soft!=product dual license; no version stamp.
      */
-    kprintf("vfs_ram: soft residual lean dual=ramfs+specials "
+    kprintf_inv("vfs_ram: soft residual lean dual=ramfs+specials "
             "path_norm=%u path_eq=%u path_dir=%u path_copy=%u "
             "geom=%u kinds=%u bounds=%u honesty=%u ok=%u/%u "
             "lean_runs=%u lean_ok=%u "
@@ -1340,14 +1393,14 @@ soft_residual_lean_once(void)
 
     /* Grep: vfs_ram: soft residual lean PASS | FAIL */
     if (u32Ok == u32Checks) {
-        kprintf("vfs_ram: soft residual lean PASS dual=ramfs+specials "
+        kprintf_inv("vfs_ram: soft residual lean PASS dual=ramfs+specials "
                 "ok=%u/%u soft_ne_product=1 dual=MIT_OR_Apache-2.0 G-AC-1=1 "
                 "dual_dod=OPEN "
                 "(Soft!=product; no version stamp; cold Linux interim "
                 "residual; not vfsd product)\n",
                 (unsigned)u32Ok, (unsigned)u32Checks);
     } else {
-        kprintf("vfs_ram: soft residual lean FAIL ok=%u/%u "
+        kprintf_inv("vfs_ram: soft residual lean FAIL ok=%u/%u "
                 "(soft residual only; not product gate; Soft!=product; "
                 "dual=ramfs+specials dual_dod=OPEN)\n",
                 (unsigned)u32Ok, (unsigned)u32Checks);
@@ -1464,6 +1517,145 @@ path_is_child_of(const char *szDir, const char *szPath)
     return szPath[nDir + 1] != '\0';
 }
 
+/** Non-zero if szPath is szDir or a descendant (szDir + "/..."). */
+static int
+path_is_under(const char *szPath, const char *szDir)
+{
+    size_t nDir;
+    size_t i;
+
+    if (szPath == NULL || szDir == NULL) {
+        return 0;
+    }
+    nDir = 0;
+    while (szDir[nDir] != '\0') {
+        nDir++;
+    }
+    if (nDir == 0) {
+        return 0;
+    }
+    for (i = 0; i < nDir; i++) {
+        if (szPath[i] != szDir[i]) {
+            return 0;
+        }
+    }
+    return szPath[nDir] == '\0' || szPath[nDir] == '/';
+}
+
+static const char *
+path_basename(const char *szPath)
+{
+    const char *szBase;
+    u32 i;
+
+    if (szPath == NULL || szPath[0] == '\0') {
+        return "";
+    }
+    szBase = szPath;
+    for (i = 0; szPath[i] != '\0'; i++) {
+        if (szPath[i] == '/' && szPath[i + 1] != '\0') {
+            szBase = szPath + i + 1;
+        }
+    }
+    return szBase;
+}
+
+/* Lab passwd: jay is 1000:1000; everything else is 0:0. */
+static void
+path_default_owner(const char *szPath, u32 *pUid, u32 *pGid)
+{
+    if (pUid != NULL) {
+        *pUid = 0;
+    }
+    if (pGid != NULL) {
+        *pGid = 0;
+    }
+    if (szPath == NULL) {
+        return;
+    }
+    if (path_eq(szPath, "/home/jay") != 0 ||
+        path_is_under(szPath, "/home/jay") != 0) {
+        if (pUid != NULL) {
+            *pUid = 1000u;
+        }
+        if (pGid != NULL) {
+            *pGid = 1000u;
+        }
+    }
+}
+
+static void
+file_inherit_owner(struct vfs_file *pFile)
+{
+    char szDir[VFS_MAX_PATH];
+    i32 iDir;
+    u32 u32Uid;
+    u32 u32Gid;
+
+    if (pFile == NULL) {
+        return;
+    }
+    path_default_owner(pFile->szPath, &u32Uid, &u32Gid);
+    if (path_dirname(szDir, pFile->szPath) == 0) {
+        iDir = find_file(szDir);
+        if (iDir >= 0) {
+            u32Uid = g_aFiles[iDir].u32Uid;
+            u32Gid = g_aFiles[iDir].u32Gid;
+        }
+    }
+    pFile->u32Uid = u32Uid;
+    pFile->u32Gid = u32Gid;
+}
+
+static void
+file_chown(struct vfs_file *pFile, u32 u32Uid, u32 u32Gid)
+{
+    if (pFile == NULL) {
+        return;
+    }
+    if (u32Uid != 0xffffffffu) {
+        pFile->u32Uid = u32Uid;
+    }
+    if (u32Gid != 0xffffffffu) {
+        pFile->u32Gid = u32Gid;
+    }
+}
+
+static void
+file_touch(struct vfs_file *pFile)
+{
+    if (pFile == NULL || pFile->u8Used == 0) {
+        return;
+    }
+    pFile->u32Mtime = (u32)(timer_mono_nsec() / 1000000000ull);
+}
+
+/* 0 if parent is a dir (or known virtual). Missing parent -> -ENOENT. */
+static i64
+path_parent_ok(const char *szPath)
+{
+    char szDir[VFS_MAX_PATH];
+    i32 iDir;
+
+    if (szPath == NULL || szPath[0] == '\0' || path_eq(szPath, "/") != 0) {
+        return 0;
+    }
+    if (path_dirname(szDir, szPath) != 0) {
+        return 0;
+    }
+    if (path_is_known_dir(szDir) != 0) {
+        return 0;
+    }
+    iDir = find_file(szDir);
+    if (iDir < 0) {
+        return -2;
+    }
+    if (g_aFiles[iDir].u8IsDir == 0) {
+        return -20;
+    }
+    return 0;
+}
+
 static void
 seed_file(const char *szPath, const char *szData)
 {
@@ -1485,6 +1677,7 @@ seed_file(const char *szPath, const char *szData)
             g_aFiles[i].u32Mode = 0100644u;
             g_aFiles[i].u32Nlink = 1;
             path_copy(g_aFiles[i].szPath, szNorm);
+            path_default_owner(szNorm, &g_aFiles[i].u32Uid, &g_aFiles[i].u32Gid);
             cb = 0;
             if (szData != NULL) {
                 while (szData[cb] != '\0' && cb + 1 < VFS_MAX_DATA) {
@@ -1499,6 +1692,12 @@ seed_file(const char *szPath, const char *szData)
                 path_eq(szNorm, "/dev/urandom") ||
                 path_eq(szNorm, "/dev/random")) {
                 g_aFiles[i].u32Mode = 0020666u;
+                g_aFiles[i].cbData = 0;
+            }
+            if (path_eq(szNorm, "/var/log/dmesg") ||
+                path_eq(szNorm, "/proc/kmsg") ||
+                path_eq(szNorm, "/dev/kmsg")) {
+                g_aFiles[i].u32Mode = 0100444u;
                 g_aFiles[i].cbData = 0;
             }
             return;
@@ -1531,6 +1730,7 @@ seed_dir(const char *szPath, u32 u32Mode)
             g_aFiles[i].u32Mode = 0040000u | u32Perm;
             g_aFiles[i].u32Nlink = 2;
             path_copy(g_aFiles[i].szPath, szNorm);
+            path_default_owner(szNorm, &g_aFiles[i].u32Uid, &g_aFiles[i].u32Gid);
             g_aFiles[i].cbData = 0;
             return;
         }
@@ -1556,6 +1756,121 @@ seed_set_mode(const char *szPath, u32 u32Mode)
             return;
         }
     }
+}
+
+/*
+ * Live sshd_config must carry IPv4 ListenAddress. 209: sshd never started,
+ * so this is not the on-wire hole; still fail-closed if the key is missing.
+ * Do not add UsePAM. Dual DoD B OPEN.
+ */
+static const char g_szSshdListen[] =
+    "Port 22\n"
+    "AddressFamily inet\n"
+    "ListenAddress 0.0.0.0\n";
+
+static int
+sshd_cfg_has_listen(const u8 *pData, u32 cb)
+{
+    u32 i;
+    static const char szNeed[] = "ListenAddress 0.0.0.0";
+    const u32 cbNeed = (u32)(sizeof(szNeed) - 1u);
+
+    if (pData == NULL || cbNeed == 0u || cbNeed > cb) {
+        return 0;
+    }
+    i = 0;
+    while (i < cb) {
+        u32 iLine = i;
+        u8 u8Next;
+
+        while (i < cb && (pData[i] == (u8)' ' || pData[i] == (u8)'\t')) {
+            i++;
+        }
+        if (i < cb && pData[i] != (u8)'#' && (i + cbNeed) <= cb &&
+            memcmp(pData + i, szNeed, (size_t)cbNeed) == 0) {
+            u8Next = ((i + cbNeed) < cb) ? pData[i + cbNeed] : (u8)'\n';
+            if (u8Next == (u8)'\n' || u8Next == (u8)'\r' ||
+                u8Next == (u8)'\0' || u8Next == (u8)' ' ||
+                u8Next == (u8)'\t' || u8Next == (u8)':') {
+                return 1;
+            }
+        }
+        while (iLine < cb && pData[iLine] != (u8)'\n') {
+            iLine++;
+        }
+        i = (iLine < cb) ? (iLine + 1u) : cb;
+    }
+    return 0;
+}
+
+static struct vfs_file *
+sshd_cfg_slot(void)
+{
+    u32 i;
+
+    for (i = 0; i < VFS_MAX_FILES; i++) {
+        if (g_aFiles[i].u8Used &&
+            path_eq(g_aFiles[i].szPath, "/etc/ssh/sshd_config")) {
+            return &g_aFiles[i];
+        }
+    }
+    return NULL;
+}
+
+static void
+sshd_cfg_listen_fail_closed(void)
+{
+    struct vfs_file *pFile;
+    size_t cbHead;
+    u32 cbOld;
+
+    pFile = sshd_cfg_slot();
+    if (pFile == NULL) {
+        seed_file("/etc/ssh/sshd_config", g_szSshdListen);
+        pFile = sshd_cfg_slot();
+        if (pFile == NULL) {
+            kprintf("vfs_ram: sshd_config ListenAddress fail-closed\n");
+            return;
+        }
+    }
+    if (sshd_cfg_has_listen(pFile->aData, pFile->cbData) != 0) {
+        return;
+    }
+    cbHead = 0;
+    while (g_szSshdListen[cbHead] != '\0') {
+        cbHead++;
+    }
+    if (cbHead == 0 || cbHead + 1u >= (size_t)VFS_MAX_DATA) {
+        kprintf("vfs_ram: sshd_config ListenAddress fail-closed\n");
+        return;
+    }
+    cbOld = pFile->cbData;
+    if (((u64)cbHead + (u64)cbOld + 1u) > (u64)VFS_MAX_DATA) {
+        cbOld = 0;
+    }
+    if (cbOld != 0) {
+        memmove(pFile->aData + cbHead, pFile->aData, (size_t)cbOld);
+    }
+    memcpy(pFile->aData, g_szSshdListen, cbHead);
+    pFile->cbData = (u32)cbHead + cbOld;
+    if (sshd_cfg_has_listen(pFile->aData, pFile->cbData) == 0) {
+        kprintf("vfs_ram: sshd_config ListenAddress fail-closed\n");
+    }
+}
+
+/*
+ * OpenSSH later-wall libexec. Embed ELF owns exec (range ~0x4000000).
+ * Do not seed a 1-byte file that could win path lookup. stat/access
+ * still report X_OK so sshd's pre-exec check passes. Dual DoD B OPEN.
+ */
+static int
+path_is_sshd_later_wall(const char *szPath)
+{
+    if (szPath == NULL || szPath[0] == '\0') {
+        return 0;
+    }
+    return path_eq(szPath, "/usr/libexec/sshd-session") ||
+           path_eq(szPath, "/usr/libexec/sshd-auth");
 }
 
 void
@@ -1671,6 +1986,10 @@ vfs_ram_init(void)
     g_u32SoftChmodFail = 0;
     g_u32SoftFchmodOk = 0;
     g_u32SoftFchmodFail = 0;
+    g_u32SoftChownOk = 0;
+    g_u32SoftChownFail = 0;
+    g_u32SoftFchownOk = 0;
+    g_u32SoftFchownFail = 0;
     g_u32SoftUtimensOk = 0;
     g_u32SoftUtimensFail = 0;
     g_u32SoftFallocateOk = 0;
@@ -1721,11 +2040,25 @@ vfs_ram_init(void)
     g_u32SoftScsiLive = 0;
     g_u32SoftPipeLive = 0;
     g_u32SoftSpecialLive = 0;
+    /* Real dirs so getdents of / lists them (sftp ls after REALPATH). */
+    seed_dir("/", 0755u);
+    seed_dir("/tmp", 0755u);
+    seed_dir("/proc", 0755u);
+    seed_dir("/proc/self", 0755u);
+    seed_dir("/proc/self/fd", 0755u);
+    seed_dir("/dev", 0755u);
+    seed_dir("/bin", 0755u);
+    seed_dir("/etc", 0755u);
+    seed_dir("/lib", 0755u);
+    seed_dir("/usr", 0755u);
+    seed_dir("/var", 0755u);
+    seed_dir("/var/tmp", 0755u);
     seed_file("/dev/null", NULL);
     seed_file("/dev/tty", NULL);
     seed_file("/dev/ptmx", NULL);
     seed_file("/dev/urandom", NULL);
     seed_file("/dev/random", NULL);
+    seed_file("/dev/kmsg", NULL);
     seed_dir("/dev/pts", 0755u);
     seed_file("/dev/pts/ptmx", NULL);
     seed_file("/etc/hostname", "greenjade\n");
@@ -1742,12 +2075,16 @@ vfs_ram_init(void)
     /* OpenSSH later-wall seeds; packed rootfs ≠ vfs_ram; Dual DoD B OPEN. */
     seed_dir("/var/empty", 0755u); /* privsep chroot; uid 0, not 022 */
     seed_dir("/var/run", 0755u);   /* PidFile parent (writable by root) */
+    seed_dir("/var/log", 0755u);   /* kprintf ring /var/log/dmesg */
     seed_dir("/etc/ssh", 0755u);
     seed_dir("/usr/libexec", 0755u);
     seed_dir("/usr/sbin", 0755u);
+    seed_dir("/usr/bin", 0755u);
+    /* Keep Port 22 / AddressFamily inet / ListenAddress 0.0.0.0. No UsePAM. */
     seed_file("/etc/ssh/sshd_config",
               "Port 22\n"
               "AddressFamily inet\n"
+              "ListenAddress 0.0.0.0\n"
               "HostKey /etc/ssh/ssh_host_ed25519_key\n"
               "PidFile /var/run/sshd.pid\n"
               "AuthorizedKeysFile .ssh/authorized_keys\n"
@@ -1755,13 +2092,15 @@ vfs_ram_init(void)
               "PubkeyAuthentication yes\n"
               "PasswordAuthentication no\n"
               "KbdInteractiveAuthentication no\n"
-              "UsePAM no\n"
               "UsePrivilegeSeparation yes\n"
               "PermitTTY yes\n"
               "PrintMotd no\n"
               "PrintLastLog no\n"
               "UseDNS no\n"
-              "AcceptEnv LANG LC_*\n");
+              "Ciphers chacha20-poly1305@openssh.com,aes256-ctr,aes128-ctr\n"
+              "AcceptEnv LANG LC_*\n"
+              "Subsystem sftp internal-sftp\n");
+    sshd_cfg_listen_fail_closed();
     seed_file("/etc/ssh/ssh_host_ed25519_key",
               "-----BEGIN OPENSSH PRIVATE KEY-----\n"
               "b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW\n"
@@ -1774,28 +2113,47 @@ vfs_ram_init(void)
     /* Pre-exist so fopen("w") is not ENOSPC if the table is tight. */
     seed_file("/var/run/sshd.pid", NULL);
     seed_set_mode("/var/run/sshd.pid", 0100644u);
-    /* 1-byte X_OK stubs; protonrt embed wins exec (not 11MiB here). */
-    seed_file("/usr/libexec/sshd-session", "\n");
-    seed_file("/usr/libexec/sshd-auth", "\n");
+    /* No 1-byte sshd-session/sshd-auth: those win path lookup. X_OK is virtual. */
     seed_file("/usr/sbin/nologin", "\n");
     seed_file("/bin/sh", "\n");
-    seed_set_mode("/usr/libexec/sshd-session", 0100755u);
-    seed_set_mode("/usr/libexec/sshd-auth", 0100755u);
+    seed_file("/bin/ls", "\n");
+    seed_file("/bin/true", "\n");
+    seed_file("/usr/bin/true", "\n");
+    seed_file("/bin/false", "\n");
+    seed_file("/usr/bin/false", "\n");
     seed_set_mode("/usr/sbin/nologin", 0100755u);
     seed_set_mode("/bin/sh", 0100755u);
+    seed_set_mode("/bin/ls", 0100755u);
+    seed_set_mode("/bin/true", 0100755u);
+    seed_set_mode("/usr/bin/true", 0100755u);
+    seed_set_mode("/bin/false", 0100755u);
+    seed_set_mode("/usr/bin/false", 0100755u);
     /* Lab homes for OpenSSH pubkey; packed rootfs not mounted. Dual DoD B OPEN. */
     seed_dir("/home", 0755u);
     seed_dir("/home/jay", 0755u);
     seed_dir("/home/jay/.ssh", 0700u);
     seed_dir("/root", 0755u);
     seed_dir("/root/.ssh", 0700u);
-    /* build/hwtest-keys/id_ed25519.pub present at write time — skip if absent. */
+    /* Lab host ~/.ssh/id_ed25519 plus build/hwtest-keys. Dual DoD B OPEN. */
     seed_file("/home/jay/.ssh/authorized_keys",
-              "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICyCCjetU1+33s+YtEo5td8zFDgjetsOhUYr3+z1efK9 greenjade-hwtest@lab\n");
+              "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICyCCjetU1+33s+YtEo5td8zFDgjetsOhUYr3+z1efK9 greenjade-hwtest@lab\n"
+              "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOjqkdv7Wvhl7UthtCWmB9qTjrNA6VRvW5EKlKmM+FOg root@logicgeeks.com\n");
     seed_file("/root/.ssh/authorized_keys",
-              "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICyCCjetU1+33s+YtEo5td8zFDgjetsOhUYr3+z1efK9 greenjade-hwtest@lab\n");
+              "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICyCCjetU1+33s+YtEo5td8zFDgjetsOhUYr3+z1efK9 greenjade-hwtest@lab\n"
+              "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOjqkdv7Wvhl7UthtCWmB9qTjrNA6VRvW5EKlKmM+FOg root@logicgeeks.com\n");
     seed_set_mode("/home/jay/.ssh/authorized_keys", 0100600u);
     seed_set_mode("/root/.ssh/authorized_keys", 0100600u);
+    /*
+     * getpwnam("root") uses the synthetic home "/", so OpenSSH
+     * looks up /.ssh/authorized_keys. Dual DoD B OPEN.
+     */
+    seed_dir("/.ssh", 0700u);
+    seed_file("/.ssh/authorized_keys",
+              "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICyCCjetU1+33s+YtEo5td8zFDgjetsOhUYr3+z1efK9 greenjade-hwtest@lab\n"
+              "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOjqkdv7Wvhl7UthtCWmB9qTjrNA6VRvW5EKlKmM+FOg root@logicgeeks.com\n");
+    seed_set_mode("/.ssh/authorized_keys", 0100600u);
+    seed_file("/proc/kmsg", NULL);
+    seed_file("/var/log/dmesg", NULL);
     seed_file("/proc/version", "Linux version 6.0.0-greenjade\n");
     seed_file("/proc/self/maps", "");
     seed_file("/proc/self/cmdline", "init\0");
@@ -1957,6 +2315,11 @@ pty_find_by_pipe(u32 u32Pipe)
 {
     u32 i;
 
+    /* Session pipe() rings are not Unix98, even if a leftover pty index matches. */
+    if (u32Pipe >= VFS_MAX_PIPES || g_aPipes[u32Pipe].u8Used == 0u ||
+        g_aPipes[u32Pipe].u8Pty == 0u) {
+        return -1;
+    }
     for (i = 0; i < VFS_MAX_PTY; i++) {
         if (g_aPty[i].u8Used && g_aPty[i].u32Pipe == u32Pipe) {
             return (i32)i;
@@ -2375,15 +2738,26 @@ pty_in_byte(struct vfs_pty *pPty, u8 u8Ch)
                 }
             }
         }
-        if ((u32L & VFS_TIOS_ISIG) != 0 &&
-            (pty_cc_match(pPty, VFS_VINTR, u8Ch) != 0 ||
-             pty_cc_match(pPty, VFS_VQUIT, u8Ch) != 0 ||
-             pty_cc_match(pPty, VFS_VSUSP, u8Ch) != 0)) {
-            if ((u32L & VFS_TIOS_NOFLSH) == 0) {
-                pty_flush_ring(pPty->u32Pipe, 0);
+        if ((u32L & VFS_TIOS_ISIG) != 0) {
+            u32 u32Sig = 0;
+
+            if (pty_cc_match(pPty, VFS_VINTR, u8Ch) != 0) {
+                u32Sig = GJ_SIGINT;
+            } else if (pty_cc_match(pPty, VFS_VQUIT, u8Ch) != 0) {
+                u32Sig = GJ_SIGQUIT;
+            } else if (pty_cc_match(pPty, VFS_VSUSP, u8Ch) != 0) {
+                u32Sig = GJ_SIGTSTP;
             }
-            /* Signo delivery OPEN (OpenSSH ISIG path). Dual DoD B OPEN. */
-            return 1;
+            if (u32Sig != 0) {
+                u32 u32Pgid;
+
+                if ((u32L & VFS_TIOS_NOFLSH) == 0) {
+                    pty_flush_ring(pPty->u32Pipe, 0);
+                }
+                u32Pgid = (pPty->i32Pgrp > 0) ? (u32)pPty->i32Pgrp : 0u;
+                (void)except_send_sig_pgrp(u32Pgid, u32Sig);
+                return 1;
+            }
         }
         if ((u32L & VFS_TIOS_IEXTEN) != 0) {
             if (pty_cc_match(pPty, VFS_VLNEXT, u8Ch) != 0) {
@@ -2787,6 +3161,7 @@ pty_close_end(u32 u32Pipe, u8 u8End)
         pty_unpublish((u32)iPty);
         pipe_scm_drop(u32Pipe);
         g_aPipes[u32Pipe].u8Used = 0;
+        g_aPipes[u32Pipe].u8Pty = 0;
         memset(pPty, 0, sizeof(*pPty));
     }
 }
@@ -2856,6 +3231,7 @@ pty_open_master(void)
     memset(&g_aPipes[iPipe], 0, sizeof(g_aPipes[iPipe]));
     memset(&g_aPipeScm[iPipe], 0, sizeof(g_aPipeScm[iPipe]));
     g_aPipes[iPipe].u8Used = 1;
+    g_aPipes[iPipe].u8Pty = 1;
     g_aPipes[iPipe].u8Open[0] = 1;
     g_aPipes[iPipe].u8Open[1] = 1; /* hold so master writes buffer pre-slave */
 
@@ -2874,6 +3250,7 @@ pty_open_master(void)
     /* TIOCGPTN+ptsname stat /dev/pts/N while locked. Dual DoD B OPEN. */
     if (pty_publish(iPty) == 0) {
         g_aPipes[iPipe].u8Used = 0;
+        g_aPipes[iPipe].u8Pty = 0;
         memset(&g_aPty[iPty], 0, sizeof(g_aPty[iPty]));
         return soft_out(&g_u32SoftOpenOk, &g_u32SoftOpenFail, -LINUX_ENOSPC);
     }
@@ -2942,29 +3319,30 @@ pty_open_slave(u32 u32N)
 }
 
 /*
- * /dev/tty: TIOCSCTTY slot, else the unique live slave (OpenSSH login_tty
- * when protonrt does not forward TIOCSCTTY). Dual DoD B OPEN.
+ * /dev/tty: TIOCSCTTY slot + sid match only. None -> -ENXIO.
+ * Dual DoD B OPEN.
  */
 static i32
 pty_ctty_slot(void)
 {
-    i32 iFound = -1;
-    u32 i;
+    i32 iPty;
+    struct gj_thread *pThr;
+    struct gj_process *pProc;
 
-    if (g_i32CttyPty >= 0 && (u32)g_i32CttyPty < VFS_MAX_PTY &&
-        g_aPty[g_i32CttyPty].u8Used != 0) {
-        return g_i32CttyPty;
+    iPty = g_i32CttyPty;
+    if (iPty < 0 || (u32)iPty >= VFS_MAX_PTY || g_aPty[iPty].u8Used == 0) {
+        return -1;
     }
-    for (i = 0; i < VFS_MAX_PTY; i++) {
-        if (g_aPty[i].u8Used != 0 &&
-            (g_aPty[i].u8SlaveRefs > 0 || g_aPty[i].i32Sid > 0)) {
-            if (iFound >= 0) {
-                return -1;
-            }
-            iFound = (i32)i;
-        }
+    if (g_aPty[iPty].i32Sid <= 0) {
+        return -1;
     }
-    return iFound;
+    pThr = thread_current();
+    pProc = (pThr != NULL) ? pThr->pProc : NULL;
+    if (pProc != NULL && pProc->u32Sid != 0 &&
+        g_aPty[iPty].i32Sid != (i32)pProc->u32Sid) {
+        return -1;
+    }
+    return iPty;
 }
 
 static i64
@@ -2974,17 +3352,67 @@ pty_open_ctty(void)
 
     iPty = pty_ctty_slot();
     if (iPty < 0) {
-        return -LINUX_ENXIO;
+        return soft_out(&g_u32SoftOpenOk, &g_u32SoftOpenFail, -LINUX_ENXIO);
     }
     return pty_open_slave(g_aPty[iPty].u32N);
 }
 
+static u8
+fd_fl_from_oflags(u32 u32Fl)
+{
+    u8 u8Fl = 0;
+    u32 u32Acc;
+
+    if ((u32Fl & (u32)LINUX_O_CLOEXEC) != 0u) {
+        u8Fl |= (u8)VFS_FD_FL_CLOEXEC;
+    }
+    if ((u32Fl & (u32)LINUX_O_NONBLOCK) != 0u) {
+        u8Fl |= (u8)VFS_FD_FL_NONBLOCK;
+    }
+    u32Acc = u32Fl & (u32)LINUX_O_ACCMODE;
+    if (u32Acc == (u32)LINUX_O_WRONLY) {
+        u8Fl |= (u8)VFS_FD_FL_WRONLY;
+    } else if (u32Acc == (u32)LINUX_O_RDWR) {
+        u8Fl |= (u8)VFS_FD_FL_RDWR;
+    }
+    return u8Fl;
+}
+
+static i64
+fd_open_finish(i64 i64Fd, u32 u32Fl)
+{
+    if (i64Fd >= 0 && i64Fd < (i64)VFS_MAX_FDS) {
+        g_aFds[(u32)i64Fd].u8Fl = fd_fl_from_oflags(u32Fl);
+    }
+    return i64Fd;
+}
+
 i64
-vfs_ram_open(const char *szPath, int fCreate)
+vfs_ram_open(const char *szPath, int nFlags)
+{
+    u32 u32Fl;
+
+    /* 0/1 = historic fCreate. >1 = Linux O_* (O_WRONLY is 1). */
+    if ((u32)nFlags <= 1u) {
+        u32Fl = (nFlags != 0) ? (u32)LINUX_O_CREAT : 0u;
+    } else {
+        u32Fl = (u32)nFlags;
+    }
+    return vfs_ram_open_flags(szPath, (int)u32Fl);
+}
+
+i64
+vfs_ram_open_flags(const char *szPath, int nFlags)
 {
     i32 iFile;
     u32 iFd;
     u32 u32PtsN;
+    u32 u32Fl = (u32)nFlags;
+    int fCreate = (u32Fl & (u32)LINUX_O_CREAT) != 0u;
+    int fTrunc = (u32Fl & (u32)LINUX_O_TRUNC) != 0u;
+    int fNeedDir = (u32Fl & (u32)LINUX_O_DIRECTORY) != 0u;
+    int fExcl = (u32Fl & (u32)LINUX_O_EXCL) != 0u;
+    int fExisted;
     char szResolved[VFS_MAX_PATH];
     i64 st;
 
@@ -2999,55 +3427,75 @@ vfs_ram_open(const char *szPath, int fCreate)
             path_copy(szResolved, szPath);
         }
     }
+    if (fNeedDir != 0 &&
+        (path_eq(szResolved, "/dev/ptmx") != 0 ||
+         path_eq(szResolved, "/dev/pts/ptmx") != 0 ||
+         path_eq(szResolved, "/dev/tty") != 0 ||
+         pty_path_n(szResolved, &u32PtsN) != 0)) {
+        return soft_out(&g_u32SoftOpenOk, &g_u32SoftOpenFail,
+                        -(i64)LINUX_ENOTDIR);
+    }
+    if (path_is_proc_fd_dir(szResolved) != 0) {
+        path_copy(szResolved, "/proc/self/fd");
+    } else if (path_is_proc_pid_dir(szResolved) != 0) {
+        path_copy(szResolved, "/proc/self");
+    }
     /* Unix98 multiplexer: open allocates a pair, not a fd to the node. */
     if (path_eq(szResolved, "/dev/ptmx") ||
         path_eq(szResolved, "/dev/pts/ptmx")) {
-        return pty_open_master();
+        return fd_open_finish(pty_open_master(), u32Fl);
     }
     if (pty_path_n(szResolved, &u32PtsN) != 0) {
-        return pty_open_slave(u32PtsN);
+        return fd_open_finish(pty_open_slave(u32PtsN), u32Fl);
     }
     if (path_eq(szResolved, "/dev/tty")) {
-        i64 i64Ctty;
-
-        i64Ctty = pty_open_ctty();
-        if (i64Ctty != -LINUX_ENXIO) {
-            return i64Ctty;
-        }
-        /* No ctty: seeded char (not ENOENT). Dual DoD B OPEN. */
+        /* No TIOCSCTTY slot / sid: -ENXIO, not a seeded char. */
+        return fd_open_finish(pty_open_ctty(), u32Fl);
     }
-    /* Virtual directory markers (no file slot) */
-    if (path_eq(szResolved, "/") || path_eq(szResolved, "/tmp") ||
-        path_eq(szResolved, "/proc") || path_eq(szResolved, "/dev") ||
-        path_eq(szResolved, "/dev/pts") ||
-        path_eq(szResolved, "/bin") || path_eq(szResolved, "/etc") ||
-        path_eq(szResolved, "/lib") || path_eq(szResolved, "/usr") ||
-        path_eq(szResolved, "/var") || path_eq(szResolved, "/var/tmp")) {
+    /* Embed owns exec; a 1-byte stub must not win path lookup. */
+    if (path_is_sshd_later_wall(szResolved) != 0) {
+        return soft_out(&g_u32SoftOpenOk, &g_u32SoftOpenFail, -2);
+    }
+    /* Virtual directory markers (no file slot until first open). */
+    iFile = find_file(szResolved);
+    fExisted = (iFile >= 0) ? 1 : 0;
+    if (fExisted == 0 && path_is_abs_dir(szResolved) != 0) {
+        fExisted = 1;
+    }
+    if (fExisted != 0 && fCreate != 0 && fExcl != 0) {
+        return soft_out(&g_u32SoftOpenOk, &g_u32SoftOpenFail,
+                        -(i64)LINUX_EEXIST);
+    }
+    if (path_is_abs_dir(szResolved) != 0 && iFile < 0) {
         /* Materialize empty dir marker so getdents/fstat work */
-        iFile = find_file(szResolved);
-        if (iFile < 0) {
-            for (iFile = 0; (u32)iFile < VFS_MAX_FILES; iFile++) {
-                if (!g_aFiles[iFile].u8Used) {
-                    g_aFiles[iFile].u8Used = 1;
-                    g_aFiles[iFile].u8Kind = VFS_KIND_RAM;
-                    g_aFiles[iFile].u8IsDir = 1;
-                    g_aFiles[iFile].u32Mode = 0040755u;
-                    g_aFiles[iFile].u32Nlink = 2;
-                    path_copy(g_aFiles[iFile].szPath, szResolved);
-                    g_aFiles[iFile].cbData = 0;
-                    break;
-                }
-            }
-            if ((u32)iFile >= VFS_MAX_FILES) {
-                return soft_out(&g_u32SoftOpenOk, &g_u32SoftOpenFail, -28);
+        for (iFile = 0; (u32)iFile < VFS_MAX_FILES; iFile++) {
+            if (!g_aFiles[iFile].u8Used) {
+                g_aFiles[iFile].u8Used = 1;
+                g_aFiles[iFile].u8Kind = VFS_KIND_RAM;
+                g_aFiles[iFile].u8IsDir = 1;
+                g_aFiles[iFile].u32Mode = 0040755u;
+                g_aFiles[iFile].u32Nlink = 2;
+                path_copy(g_aFiles[iFile].szPath, szResolved);
+                path_default_owner(szResolved, &g_aFiles[iFile].u32Uid,
+                                   &g_aFiles[iFile].u32Gid);
+                g_aFiles[iFile].cbData = 0;
+                file_touch(&g_aFiles[iFile]);
+                break;
             }
         }
-    } else {
-        iFile = find_file(szResolved);
+        if ((u32)iFile >= VFS_MAX_FILES) {
+            return soft_out(&g_u32SoftOpenOk, &g_u32SoftOpenFail, -28);
+        }
     }
     if (iFile < 0) {
-        if (!fCreate) {
+        i64 i64Par;
+
+        if (!fCreate || fNeedDir != 0) {
             return soft_out(&g_u32SoftOpenOk, &g_u32SoftOpenFail, -2); /* ENOENT */
+        }
+        i64Par = path_parent_ok(szResolved);
+        if (i64Par != 0) {
+            return soft_out(&g_u32SoftOpenOk, &g_u32SoftOpenFail, i64Par);
         }
         for (iFile = 0; (u32)iFile < VFS_MAX_FILES; iFile++) {
             if (!g_aFiles[iFile].u8Used) {
@@ -3058,6 +3506,8 @@ vfs_ram_open(const char *szPath, int fCreate)
                 g_aFiles[iFile].u32Nlink = 1;
                 path_copy(g_aFiles[iFile].szPath, szResolved);
                 g_aFiles[iFile].cbData = 0;
+                file_inherit_owner(&g_aFiles[iFile]);
+                file_touch(&g_aFiles[iFile]);
                 break;
             }
         }
@@ -3065,14 +3515,50 @@ vfs_ram_open(const char *szPath, int fCreate)
             return soft_out(&g_u32SoftOpenOk, &g_u32SoftOpenFail, -28); /* ENOSPC */
         }
     }
+    if (file_is_vfs_dir(&g_aFiles[iFile]) != 0) {
+        g_aFiles[iFile].u8IsDir = 1;
+    } else if (fNeedDir != 0) {
+        return soft_out(&g_u32SoftOpenOk, &g_u32SoftOpenFail,
+                        -(i64)LINUX_ENOTDIR);
+    }
+    if (fTrunc) {
+        struct vfs_file *pTr = &g_aFiles[iFile];
+
+        if (pTr->u8IsDir) {
+            return soft_out(&g_u32SoftOpenOk, &g_u32SoftOpenFail, -21);
+        }
+        if (pTr->u8Kind == VFS_KIND_RAM &&
+            file_is_chr_discard(pTr) == 0 &&
+            file_is_chr_rand(pTr) == 0 &&
+            file_is_klog(pTr) == 0 &&
+            (pTr->u32Mode & 0170000u) != 0010000u) {
+            pTr->cbData = 0;
+            file_touch(pTr);
+        }
+    }
     for (iFd = 3; iFd < VFS_MAX_FDS; iFd++) {
         if (!g_aFds[iFd].u8Used) {
             g_aFds[iFd].u8Used = 1;
             g_aFds[iFd].u8Kind = g_aFiles[iFile].u8Kind;
             g_aFds[iFd].u8End = 0;
-            g_aFds[iFd].u8Fl = 0;
+            g_aFds[iFd].u8Fl = fd_fl_from_oflags(u32Fl);
             g_aFds[iFd].u32File = (u32)iFile;
             g_aFds[iFd].u64Off = 0;
+            /*
+             * execve("/bin/true") opens the image on this PCB. Linux
+             * closes FD_CLOEXEC here; fork already copied the bits.
+             * Image fd has no CLOEXEC. Dual DoD B OPEN.
+             */
+            if (path_eq(szResolved, "/bin/true") ||
+                path_eq(szResolved, "/usr/bin/true") ||
+                path_eq(szResolved, "/bin/false") ||
+                path_eq(szResolved, "/usr/bin/false")) {
+                struct gj_process *pExecProc = fd_calling_proc();
+
+                if (pExecProc != NULL && fd_proc_is_udx(pExecProc) == 0) {
+                    gj_linux_cold_exec_fds(pExecProc);
+                }
+            }
             return soft_out(&g_u32SoftOpenOk, &g_u32SoftOpenFail, (i64)iFd);
         }
     }
@@ -3091,30 +3577,227 @@ fd_calling_proc(void)
     return NULL;
 }
 
+static int
+fd_proc_is_udx(const struct gj_process *pProc)
+{
+    const char *szTag;
+    u32 u32Thr;
+
+    if (pProc == NULL) {
+        return 0;
+    }
+    if (strstr(pProc->szExecPath, "rtl8168_udx") != NULL ||
+        strstr(pProc->szExecPath, "xhci_udx") != NULL ||
+        strstr(pProc->szExecPath, "ddi_host") != NULL) {
+        return 1;
+    }
+    u32Thr = pProc->u32StartThr;
+    if (u32Thr != 0u) {
+        szTag = thread_soft_tag_get(u32Thr);
+        if (szTag != NULL &&
+            (strstr(szTag, "rtl8168_udx") != NULL ||
+             strstr(szTag, "xhci_udx") != NULL ||
+             strstr(szTag, "ddi_host") != NULL)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/*
+ * sshd-session config pipe (fd 4) or sshd-auth monitor (fd 3).
+ * Skip UDX and the unregistered listener. Dual DoD B OPEN.
+ */
+static int
+fd_tab_sshd_privsep(u8 u8T)
+{
+    struct gj_process *pProc;
+
+    if (u8T >= VFS_FD_TABS) {
+        return 0;
+    }
+    pProc = g_apFdProc[u8T];
+    if (pProc == NULL || pProc->u32Alive == 0u) {
+        return 0;
+    }
+    if (fd_proc_is_udx(pProc) != 0) {
+        return 0;
+    }
+    if (process_wait_pid_of(pProc) == 0u) {
+        return 0;
+    }
+    if (g_aFdStore[u8T][3].u8Used != 0u &&
+        g_aFdStore[u8T][3].u8Kind == VFS_KIND_PIPE) {
+        return 1;
+    }
+    if (g_aFdStore[u8T][4].u8Used != 0u &&
+        g_aFdStore[u8T][4].u8Kind == VFS_KIND_PIPE) {
+        return 1;
+    }
+    return 0;
+}
+
+/* Non-PTY pipe on 0/1/2: do_exec_no_pty child after dup2. */
+static int
+fd_tab_has_stdio_pipe(u8 u8T)
+{
+    u32 u32Fd;
+
+    if (u8T >= VFS_FD_TABS) {
+        return 0;
+    }
+    for (u32Fd = 0; u32Fd <= 2u; u32Fd++) {
+        if (g_aFdStore[u8T][u32Fd].u8Used != 0u &&
+            g_aFdStore[u8T][u32Fd].u8Kind == VFS_KIND_PIPE &&
+            pty_find_by_pipe(g_aFdStore[u8T][u32Fd].u32File) < 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static u8
-fd_tab_pick_free(void)
+fd_tab_pick_privsep(u8 u8Skip)
+{
+    u8 u8T;
+    u8 u8Best = 0xFFu;
+    u32 u32BestPid = 0;
+
+    for (u8T = 0; u8T < VFS_FD_TABS; u8T++) {
+        u32 u32Pid;
+
+        if (u8T == u8Skip) {
+            continue;
+        }
+        if (fd_tab_sshd_privsep(u8T) == 0) {
+            continue;
+        }
+        u32Pid = process_wait_pid_of(g_apFdProc[u8T]);
+        if (u32Pid >= u32BestPid) {
+            u32BestPid = u32Pid;
+            u8Best = u8T;
+        }
+    }
+    return u8Best;
+}
+
+static void
+fd_tab_note_user(u8 u8T, struct gj_process *pProc)
+{
+    g_u8FdTab = u8T;
+    if (u8T < VFS_FD_TABS && fd_proc_is_udx(pProc) == 0) {
+        g_u8FdTabLastUser = u8T;
+    }
+}
+
+static u8
+fd_tab_pick_priv(u8 u8Skip)
 {
     u8 u8T;
 
-    for (u8T = 0; u8T < VFS_FD_TABS; u8T++) {
+    for (u8T = 1; u8T < VFS_FD_TABS; u8T++) {
+        if (u8T == u8Skip) {
+            continue;
+        }
         if (g_apFdProc[u8T] == NULL) {
             return u8T;
         }
     }
+    /* Unreaped zombie (u32Alive=0) still bound: steal, never share src. */
     for (u8T = 1; u8T < VFS_FD_TABS; u8T++) {
-        struct gj_process *pProc = g_apFdProc[u8T];
+        struct gj_process *pProc;
 
+        if (u8T == u8Skip) {
+            continue;
+        }
+        pProc = g_apFdProc[u8T];
         if (pProc == NULL) {
             return u8T;
         }
-        if (pProc->u32Alive == 0u &&
-            thread_user_live_count(pProc) == 0u) {
+        if (pProc->u32Alive == 0u) {
+            g_apFdProc[u8T] = NULL;
+            g_au32FdPid[u8T] = 0;
+            return u8T;
+        }
+    }
+    /* Live leftover with no USER thread (boot smoke), never UDX/src. */
+    for (u8T = 1; u8T < VFS_FD_TABS; u8T++) {
+        struct gj_process *pProc;
+
+        if (u8T == u8Skip) {
+            continue;
+        }
+        pProc = g_apFdProc[u8T];
+        if (pProc == NULL) {
+            return u8T;
+        }
+        if (fd_proc_is_udx(pProc) != 0) {
+            continue;
+        }
+        if (fd_tab_sshd_privsep(u8T) != 0) {
+            continue;
+        }
+        if (thread_user_live_count(pProc) == 0u) {
+            g_apFdProc[u8T] = NULL;
+            g_au32FdPid[u8T] = 0;
+            return u8T;
+        }
+    }
+    /* Kernel smoke (no wait pid), never UDX/src/sshd. */
+    for (u8T = 1; u8T < VFS_FD_TABS; u8T++) {
+        struct gj_process *pProc;
+
+        if (u8T == u8Skip) {
+            continue;
+        }
+        pProc = g_apFdProc[u8T];
+        if (pProc == NULL) {
+            return u8T;
+        }
+        if (fd_proc_is_udx(pProc) != 0) {
+            continue;
+        }
+        if (process_wait_pid_of(pProc) == 0u) {
             g_apFdProc[u8T] = NULL;
             g_au32FdPid[u8T] = 0;
             return u8T;
         }
     }
     return 0xFFu;
+}
+
+/*
+ * Newest live USER tab with a non-PTY pipe on 0/1/2. After do_exec_no_pty
+ * dup2, that is the no-exec child. Kthread must not use LastUser parent.
+ */
+static u8
+fd_tab_pick_stdio_pipe(void)
+{
+    u8 u8T;
+    u8 u8Best = 0xFFu;
+    u32 u32BestPid = 0;
+
+    for (u8T = 1; u8T < VFS_FD_TABS; u8T++) {
+        struct gj_process *pProc;
+        u32 u32Pid;
+
+        pProc = g_apFdProc[u8T];
+        if (pProc == NULL || pProc->u32Alive == 0u) {
+            continue;
+        }
+        if (fd_proc_is_udx(pProc) != 0) {
+            continue;
+        }
+        if (fd_tab_has_stdio_pipe(u8T) == 0) {
+            continue;
+        }
+        u32Pid = process_wait_pid_of(pProc);
+        if (u32Pid >= u32BestPid) {
+            u32BestPid = u32Pid;
+            u8Best = u8T;
+        }
+    }
+    return u8Best;
 }
 
 static void
@@ -3135,9 +3818,6 @@ fd_tab_reap(void)
             continue;
         }
         if (pProc->u32Alive != 0u) {
-            continue;
-        }
-        if (thread_user_live_count(pProc) != 0u) {
             continue;
         }
         g_apFdProc[u8T] = NULL;
@@ -3188,9 +3868,11 @@ fd_tab_src(const struct gj_process *pProc)
             return u8T;
         }
     }
-    /* Kernel pProc==NULL selects tab 0; do not inherit that. */
+    /* Kernel pProc==NULL selects tab 0; do not inherit that.
+     * Laptop UDX syscalls must not become the inherit source. */
     if (g_u8FdTabLastUser < VFS_FD_TABS &&
-        g_apFdProc[g_u8FdTabLastUser] != NULL) {
+        g_apFdProc[g_u8FdTabLastUser] != NULL &&
+        fd_proc_is_udx(g_apFdProc[g_u8FdTabLastUser]) == 0) {
         return g_u8FdTabLastUser;
     }
     for (u8T = VFS_FD_TABS; u8T > 0u; ) {
@@ -3226,19 +3908,23 @@ fd_select_tab(void)
     pProc = fd_calling_proc();
     if (pProc == NULL) {
         u8 u8L = g_u8FdTabLastUser;
+        u8 u8Sess;
 
         /*
-         * Kthread after execve sshd-auth: PRIVSEP fd 3 is a pipe on the
-         * USER child's tab. Prefer that over the session /dev/null on 3.
+         * Kthread after execve sshd-auth: PRIVSEP fd 3/4 live on the
+         * USER child's tab. Laptop rtl/xhci vfs must not win LastUser.
+         * LastUser/privsep miss: leave g_u8FdTab (never listener tab 0).
          */
-        if (u8L < VFS_FD_TABS && g_apFdProc[u8L] != NULL &&
-            thread_user_live_count(g_apFdProc[u8L]) != 0u &&
-            g_aFdStore[u8L][3].u8Used != 0u &&
-            g_aFdStore[u8L][3].u8Kind == VFS_KIND_PIPE) {
+        if (u8L < VFS_FD_TABS && fd_tab_sshd_privsep(u8L) != 0 &&
+            thread_user_live_count(g_apFdProc[u8L]) != 0u) {
             g_u8FdTab = u8L;
             goto done;
         }
-        g_u8FdTab = 0;
+        u8Sess = fd_tab_pick_privsep(0xFFu);
+        if (u8Sess < VFS_FD_TABS) {
+            g_u8FdTab = u8Sess;
+            goto done;
+        }
         goto done;
     }
     u32Pid = process_wait_pid_of(pProc);
@@ -3251,16 +3937,14 @@ fd_select_tab(void)
         if (u32Pid != 0u) {
             g_au32FdPid[u8T] = u32Pid;
         }
-        g_u8FdTab = u8T;
-        g_u8FdTabLastUser = u8T;
+        fd_tab_note_user(u8T, pProc);
         goto done;
     }
     if (u32Pid != 0u) {
         u8T = fd_tab_by_pid(u32Pid);
         if (u8T < VFS_FD_TABS) {
             g_apFdProc[u8T] = pProc;
-            g_u8FdTab = u8T;
-            g_u8FdTabLastUser = u8T;
+            fd_tab_note_user(u8T, pProc);
             goto done;
         }
     }
@@ -3269,18 +3953,21 @@ fd_select_tab(void)
         u8T = fd_tab_by_pid(u32Pid);
         if (u8T < VFS_FD_TABS) {
             g_apFdProc[u8T] = pProc;
-            g_u8FdTab = u8T;
-            g_u8FdTabLastUser = u8T;
+            fd_tab_note_user(u8T, pProc);
             goto done;
         }
     }
-    u8Free = fd_tab_pick_free();
+    u8Src = fd_tab_src(pProc);
+    u8Free = fd_tab_pick_priv(u8Src);
     if (u8Free >= VFS_FD_TABS) {
-        g_u8FdTab = fd_tab_src(pProc);
-        g_u8FdTabLastUser = g_u8FdTab;
+        if (g_u8FdTabLastUser < VFS_FD_TABS &&
+            g_apFdProc[g_u8FdTabLastUser] == pProc) {
+            g_u8FdTab = g_u8FdTabLastUser;
+            goto done;
+        }
+        fd_inh_keep(u8Src, pProc->pParent);
         goto done;
     }
-    u8Src = fd_tab_src(pProc);
     if (g_u8FdInhLive != 0u &&
         (g_pFdInhFrom == NULL || g_pFdInhFrom == pProc->pParent ||
          g_pFdInhFrom == g_apFdProc[u8Src])) {
@@ -3291,10 +3978,18 @@ fd_select_tab(void)
         memcpy(g_aFdStore[u8Free], g_aFdStore[u8Src],
                sizeof(g_aFdStore[0]));
     }
+    {
+        u32 u32I;
+
+        for (u32I = 0; u32I < VFS_MAX_FDS; u32I++) {
+            if (g_aFdStore[u8Free][u32I].u8Used != 0u) {
+                g_aFdStore[u8Free][u32I].u8Fl &= (u8)~VFS_FD_FL_PIPEPIN;
+            }
+        }
+    }
     g_apFdProc[u8Free] = pProc;
     g_au32FdPid[u8Free] = u32Pid;
-    g_u8FdTab = u8Free;
-    g_u8FdTabLastUser = u8Free;
+    fd_tab_note_user(u8Free, pProc);
     pipe_open_sync_all();
 done:
     return;
@@ -3310,10 +4005,11 @@ pipe_end_count(u32 u32Pair, u8 u8End)
     if (u32Pair >= VFS_MAX_PIPES || u8End > 1u) {
         return 0;
     }
+    /*
+     * Count every tab, including unbound leftovers. Skip-unbound last-ref'd
+     * do_exec_no_pty pin/pout/perr when the child tab was not yet bound.
+     */
     for (u32T = 0; u32T < VFS_FD_TABS; u32T++) {
-        if (u32T != 0u && g_apFdProc[u32T] == NULL) {
-            continue;
-        }
         for (u32I = 0; u32I < VFS_MAX_FDS; u32I++) {
             if (g_aFdStore[u32T][u32I].u8Used != 0u &&
                 g_aFdStore[u32T][u32I].u8Kind == VFS_KIND_PIPE &&
@@ -3389,7 +4085,7 @@ pipe_scm_drop(u32 u32Pair)
 }
 
 static void
-pipe_open_sync(u32 u32Pair)
+pipe_open_refresh(u32 u32Pair)
 {
     u32 u32C0;
     u32 u32C1;
@@ -3399,12 +4095,58 @@ pipe_open_sync(u32 u32Pair)
     }
     u32C0 = pipe_end_count(u32Pair, 0u);
     u32C1 = pipe_end_count(u32Pair, 1u);
+    u32C0 += (u32)g_aPipes[u32Pair].u8Pin[0];
+    u32C1 += (u32)g_aPipes[u32Pair].u8Pin[1];
     g_aPipes[u32Pair].u8Open[0] = (u32C0 > 255u) ? 255u : (u8)u32C0;
     g_aPipes[u32Pair].u8Open[1] = (u32C1 > 255u) ? 255u : (u8)u32C1;
-    if (u32C0 == 0u && u32C1 == 0u) {
+}
+
+static void
+pipe_open_sync(u32 u32Pair)
+{
+    if (u32Pair >= VFS_MAX_PIPES || g_aPipes[u32Pair].u8Used == 0u) {
+        return;
+    }
+    pipe_open_refresh(u32Pair);
+    if (g_aPipes[u32Pair].u8Open[0] == 0u &&
+        g_aPipes[u32Pair].u8Open[1] == 0u) {
         pipe_scm_drop(u32Pair);
         g_aPipes[u32Pair].u8Used = 0;
+        g_aPipes[u32Pair].u8Pty = 0;
+        g_aPipes[u32Pair].u8Pin[0] = 0;
+        g_aPipes[u32Pair].u8Pin[1] = 0;
     }
+}
+
+static void
+pipe_pin_end(u32 u32Pair, u8 u8End)
+{
+    if (u32Pair >= VFS_MAX_PIPES || u8End > 1u) {
+        return;
+    }
+    if (g_aPipes[u32Pair].u8Used == 0u) {
+        return;
+    }
+    if (pty_find_by_pipe(u32Pair) >= 0) {
+        return;
+    }
+    if (g_aPipes[u32Pair].u8Pin[u8End] < 255u) {
+        g_aPipes[u32Pair].u8Pin[u8End]++;
+    }
+    pipe_open_sync(u32Pair);
+}
+
+static void
+pipe_pin_drop(u32 u32Pair, u8 u8End, u8 u8Fl)
+{
+    if (u32Pair >= VFS_MAX_PIPES) {
+        return;
+    }
+    if ((u8Fl & (u8)VFS_FD_FL_PIPEPIN) != 0u && u8End <= 1u &&
+        g_aPipes[u32Pair].u8Pin[u8End] > 0u) {
+        g_aPipes[u32Pair].u8Pin[u8End]--;
+    }
+    pipe_open_sync(u32Pair);
 }
 
 static int
@@ -3438,6 +4180,15 @@ fd_inh_snap(void)
     if (fd_has_bound_child(pProc) != 0) {
         return;
     }
+    /*
+     * Fork already snapshotted. Parent close(pin[0]) then close(pout[1])
+     * then close(perr[1]) must not replace that table (child would inherit
+     * already-closed ends). Dual DoD B OPEN.
+     */
+    if (g_u8FdInhLive != 0u &&
+        (g_pFdInhFrom == NULL || g_pFdInhFrom == pProc)) {
+        return;
+    }
     u32Pid = process_wait_pid_of(pProc);
     u32Live = process_wait_live_count(u32Pid);
     if (u32Live == 0u) {
@@ -3448,23 +4199,50 @@ fd_inh_snap(void)
     g_pFdInhFrom = pProc;
 }
 
+static void
+fd_tab_copy(u8 u8Dst, u8 u8Src)
+{
+    u32 u32I;
+
+    if (u8Dst >= VFS_FD_TABS || u8Src >= VFS_FD_TABS || u8Dst == u8Src) {
+        return;
+    }
+    /* Linux fork copies CLOEXEC; vfs_ram_exec_fds closes them. */
+    memcpy(g_aFdStore[u8Dst], g_aFdStore[u8Src], sizeof(g_aFdStore[0]));
+    for (u32I = 0; u32I < VFS_MAX_FDS; u32I++) {
+        if (g_aFdStore[u8Dst][u32I].u8Used != 0u) {
+            g_aFdStore[u8Dst][u32I].u8Fl &= (u8)~VFS_FD_FL_PIPEPIN;
+            pty_ref_dup(&g_aFdStore[u8Dst][u32I]);
+        }
+    }
+}
+
+static void
+fd_inh_keep(u8 u8Src, struct gj_process *pFrom)
+{
+    if (u8Src >= VFS_FD_TABS) {
+        return;
+    }
+    memcpy(g_aFdInh, g_aFdStore[u8Src], sizeof(g_aFdInh));
+    g_u8FdInhLive = 1;
+    g_pFdInhFrom = pFrom;
+}
+
 /*
  * Linux copies the fd table at fork. Bind pChild now so parent
- * close(m_recvfd) is not last-ref for the child's copy of that pipe.
+ * close(config_s[1]) then close(newsock) is not last-ref. sshd-session
+ * writes the startup pipe (fd 6 = dup of REEXEC_CONFIG_PASS_FD).
  */
 void
 vfs_ram_fork_dup_fds(struct gj_process *pChild)
 {
     struct gj_process *pParent;
     u8 u8Src;
+    u8 u8Dst;
     u8 u8Free;
-    u32 u32I;
     u32 u32Pid;
 
     if (pChild == NULL) {
-        return;
-    }
-    if (fd_tab_of(pChild) < VFS_FD_TABS) {
         return;
     }
     pParent = pChild->pParent;
@@ -3473,32 +4251,93 @@ vfs_ram_fork_dup_fds(struct gj_process *pChild)
         u8Src = fd_tab_of(pParent);
     }
     if (u8Src >= VFS_FD_TABS) {
-        u8Src = g_u8FdTab;
+        u8Src = fd_tab_src(pChild);
     }
     if (u8Src >= VFS_FD_TABS) {
-        u8Src = fd_tab_src(pChild);
+        u8Src = g_u8FdTab;
     }
     if (u8Src >= VFS_FD_TABS) {
         u8Src = 0;
     }
-    if (pParent != NULL && fd_tab_of(pParent) >= VFS_FD_TABS) {
+    if (pParent != NULL && fd_tab_of(pParent) >= VFS_FD_TABS &&
+        u8Src < VFS_FD_TABS &&
+        (g_apFdProc[u8Src] == NULL || g_apFdProc[u8Src] == pParent)) {
         g_apFdProc[u8Src] = pParent;
         g_au32FdPid[u8Src] = process_wait_pid_of(pParent);
     }
-    fd_tab_reap();
-    u8Free = fd_tab_pick_free();
-    if (u8Free >= VFS_FD_TABS || u8Free == u8Src) {
+    u8Dst = fd_tab_of(pChild);
+    if (u8Dst < VFS_FD_TABS && u8Dst == u8Src) {
+        if (pParent != NULL) {
+            g_apFdProc[u8Src] = pParent;
+            g_au32FdPid[u8Src] = process_wait_pid_of(pParent);
+        } else {
+            g_apFdProc[u8Src] = NULL;
+            g_au32FdPid[u8Src] = 0;
+        }
+        u8Dst = 0xFFu;
+    }
+    if (u8Dst < VFS_FD_TABS && u8Dst != u8Src) {
+        fd_tab_copy(u8Dst, u8Src);
+        u32Pid = process_wait_pid_of(pChild);
+        if (u32Pid != 0u) {
+            g_au32FdPid[u8Dst] = u32Pid;
+        }
+        pipe_open_sync_all();
         return;
     }
-    memcpy(g_aFdStore[u8Free], g_aFdStore[u8Src], sizeof(g_aFdStore[0]));
-    g_apFdProc[u8Free] = pChild;
+    fd_tab_reap();
+    u8Free = fd_tab_pick_priv(u8Src);
+    if (u8Free >= VFS_FD_TABS) {
+        fd_tab_reap();
+        u8Free = fd_tab_pick_priv(u8Src);
+    }
     u32Pid = process_wait_pid_of(pChild);
-    g_au32FdPid[u8Free] = u32Pid;
-    for (u32I = 0; u32I < VFS_MAX_FDS; u32I++) {
-        if (g_aFdStore[u8Free][u32I].u8Used != 0u) {
-            pty_ref_dup(&g_aFdStore[u8Free][u32I]);
+    if (u8Free >= VFS_FD_TABS && u32Pid != 0u) {
+        u8 u8T;
+
+        /* Idle leftover only; never sshd-session/auth with a live USER thread. */
+        for (u8T = 1; u8T < VFS_FD_TABS; u8T++) {
+            struct gj_process *pIdle;
+
+            if (u8T == u8Src) {
+                continue;
+            }
+            pIdle = g_apFdProc[u8T];
+            if (pIdle == NULL) {
+                u8Free = u8T;
+                break;
+            }
+            if (fd_proc_is_udx(pIdle) != 0) {
+                continue;
+            }
+            if (path_is_sshd_later_wall(pIdle->szExecPath) != 0 &&
+                thread_user_live_count(pIdle) != 0u) {
+                continue;
+            }
+            if (fd_tab_sshd_privsep(u8T) != 0 &&
+                thread_user_live_count(pIdle) != 0u) {
+                continue;
+            }
+            if (pIdle->u32Alive == 0u ||
+                thread_user_live_count(pIdle) == 0u) {
+                g_apFdProc[u8T] = NULL;
+                g_au32FdPid[u8T] = 0;
+                u8Free = u8T;
+                break;
+            }
         }
     }
+    if (u8Free >= VFS_FD_TABS) {
+        /* Wait-registered LINUX child never shares the parent tab. */
+        if (u32Pid == 0u) {
+            fd_inh_keep(u8Src, pParent);
+        }
+        pipe_open_sync_all();
+        return;
+    }
+    fd_tab_copy(u8Free, u8Src);
+    g_apFdProc[u8Free] = pChild;
+    g_au32FdPid[u8Free] = u32Pid;
     pipe_open_sync_all();
 }
 
@@ -3527,10 +4366,19 @@ vfs_ram_exit_fds(struct gj_process *pProc)
     for (u32I = 0; u32I < VFS_MAX_FDS; u32I++) {
         if (g_aFdStore[u8Tab][u32I].u8Used != 0u &&
             g_aFdStore[u8Tab][u32I].u8Kind == VFS_KIND_PIPE) {
+            u8 u8End;
+            u8 u8Fl;
+
             u32Pair = g_aFdStore[u8Tab][u32I].u32File;
+            u8End = g_aFdStore[u8Tab][u32I].u8End;
+            u8Fl = g_aFdStore[u8Tab][u32I].u8Fl;
             g_aFdStore[u8Tab][u32I].u8Used = 0;
             g_aFdStore[u8Tab][u32I].u8Fl = 0;
             if (u32Pair < VFS_MAX_PIPES) {
+                if ((u8Fl & (u8)VFS_FD_FL_PIPEPIN) != 0u && u8End <= 1u &&
+                    g_aPipes[u32Pair].u8Pin[u8End] > 0u) {
+                    g_aPipes[u32Pair].u8Pin[u8End]--;
+                }
                 u32Hit |= (1u << u32Pair);
             }
         }
@@ -3546,6 +4394,88 @@ vfs_ram_exit_fds(struct gj_process *pProc)
     }
     g_apFdProc[u8Tab] = NULL;
     g_au32FdPid[u8Tab] = 0;
+    if (u8Tab == g_u8FdTabLastUser) {
+        g_u8FdTabLastUser = 0xFFu;
+    }
+}
+
+/*
+ * Linux execve: drop VFS_FD_FL_CLOEXEC in this PCB's ram tab. Fork
+ * (fd_tab_copy) copies the bits; dup2-cleared fd 3 stays. In-place like
+ * exit_fds: no vfs_ram_close / fd_select_tab (caller tab). Pipe/pty
+ * refs drop via recount; TCP/LCN are not ram kinds, so they are not
+ * last-ref'd. Dual DoD B OPEN.
+ */
+static void
+fd_tab_close_cloexec(u8 u8Tab)
+{
+    u32 u32I;
+    u32 u32Pair;
+    u32 u32Hit = 0;
+
+    if (u8Tab >= VFS_FD_TABS) {
+        return;
+    }
+    for (u32I = 0; u32I < VFS_MAX_FDS; u32I++) {
+        struct vfs_fd *pFd = &g_aFdStore[u8Tab][u32I];
+        u8 u8Kind;
+        u8 u8End;
+        u32 u32File;
+        i32 iPty;
+
+        if (pFd->u8Used == 0u) {
+            continue;
+        }
+        if ((pFd->u8Fl & (u8)VFS_FD_FL_CLOEXEC) == 0u) {
+            continue;
+        }
+        u8Kind = pFd->u8Kind;
+        u8End = pFd->u8End;
+        u32File = pFd->u32File;
+        iPty = -1;
+        if (u8Kind == VFS_KIND_PIPE) {
+            iPty = pty_find_by_pipe(u32File);
+        }
+        if (u8Kind == VFS_KIND_PIPE && iPty < 0 && u32File < VFS_MAX_PIPES &&
+            (pFd->u8Fl & (u8)VFS_FD_FL_PIPEPIN) != 0u && u8End <= 1u &&
+            g_aPipes[u32File].u8Pin[u8End] > 0u) {
+            g_aPipes[u32File].u8Pin[u8End]--;
+        }
+        pFd->u8Used = 0;
+        pFd->u8Fl = 0;
+        if (u8Kind != VFS_KIND_PIPE) {
+            continue;
+        }
+        if (iPty >= 0) {
+            pty_close_end(u32File, u8End);
+        } else if (u32File < VFS_MAX_PIPES) {
+            u32Hit |= (1u << u32File);
+        }
+    }
+    for (u32Pair = 0; u32Pair < VFS_MAX_PIPES; u32Pair++) {
+        if ((u32Hit & (1u << u32Pair)) == 0u) {
+            continue;
+        }
+        pipe_open_sync(u32Pair);
+        (void)thread_wake(&g_aPipes[u32Pair], VFS_PIPE_TAG_RD, 8u);
+        (void)thread_wake(&g_aPipes[u32Pair], VFS_PIPE_TAG_WR, 8u);
+        vfs_ram_poll_kick();
+    }
+}
+
+void
+vfs_ram_exec_fds(struct gj_process *pProc)
+{
+    u8 u8Tab;
+
+    if (pProc == NULL) {
+        return;
+    }
+    u8Tab = fd_tab_of(pProc);
+    if (u8Tab >= VFS_FD_TABS) {
+        return;
+    }
+    fd_tab_close_cloexec(u8Tab);
 }
 
 int
@@ -3571,20 +4501,49 @@ vfs_ram_park_enable(void)
     g_fVfsParkOk = 1u;
 }
 
+void
+vfs_ram_poll_kick_after_nic(void)
+{
+    (void)thread_wake_pipe_after_nic(&g_u32PollWait, VFS_POLL_TAG, 8u);
+}
+
+void
+vfs_ram_poll_kick_after_auth(void)
+{
+    /*
+     * Channel open is already in the socket.
+     * The session ppoll must beat the listener.
+     * Door-pending stays NIC. Dual DoD B OPEN.
+     */
+    (void)thread_wake_pipe_data(&g_u32PollWait, VFS_POLL_TAG, 8u);
+}
+
 static void
 vfs_ram_poll_kick(void)
 {
+    u32 u32N;
+
+    u32N = thread_wake(&g_u32PollWait, VFS_POLL_TAG, 8u);
+    if (u32N == 0u) {
+        return;
+    }
+    /* Same 240 slot: kick before thread_block still arms poll_park. */
     (void)thread_wake(&g_u32PollWait, VFS_POLL_TAG, 8u);
 }
 
 void
 vfs_ram_poll_park(void)
 {
+    struct gj_thread *pThr;
+
     if (g_fVfsParkOk == 0u || thread_current() == NULL) {
         return;
     }
     thread_block(&g_u32PollWait, VFS_POLL_TAG);
-    schedule();
+    pThr = thread_current();
+    if (pThr != NULL && pThr->u32State == GJ_THR_BLOCKED) {
+        schedule();
+    }
 }
 
 int
@@ -3634,7 +4593,8 @@ vfs_ram_dup(i64 i64Fd)
         if (!g_aFds[iFd].u8Used) {
             g_aFds[iFd] = g_aFds[i64Fd];
             g_aFds[iFd].u8Used = 1;
-            g_aFds[iFd].u8Fl &= (u8)~VFS_FD_FL_CLOEXEC;
+            g_aFds[iFd].u8Fl &=
+                (u8)~(VFS_FD_FL_CLOEXEC | VFS_FD_FL_PIPEPIN);
             pty_ref_dup(&g_aFds[iFd]);
             if (g_aFds[iFd].u8Kind == VFS_KIND_PIPE) {
                 pipe_open_sync(g_aFds[iFd].u32File);
@@ -3649,11 +4609,26 @@ i64
 vfs_ram_dup2(i64 i64Old, i64 i64New)
 {
     struct vfs_fd fdOld;
+    struct gj_process *pDupProc;
     u8 u8Src;
     u8 u8Kind;
+    u8 u8DupT = 0xFFu;
 
     /* Linux dup2: return newfd. OpenSSH PRIVSEP_MONITOR_FD=3 / config=4. */
+    pDupProc = fd_calling_proc();
     fd_select_tab();
+    /* USER child dup2 pin/pout/perr onto 0/1/2 must hit this PCB's tab. */
+    if (pDupProc != NULL) {
+        u8DupT = fd_tab_of(pDupProc);
+        if (u8DupT < VFS_FD_TABS) {
+            g_u8FdTab = u8DupT;
+        }
+    } else if (i64New >= 0 && i64New <= 2) {
+        u8DupT = fd_tab_pick_stdio_pipe();
+        if (u8DupT < VFS_FD_TABS) {
+            g_u8FdTab = u8DupT;
+        }
+    }
     if (i64New < 0 || i64New >= (i64)VFS_MAX_FDS) {
         return soft_out(&g_u32SoftDupOk, &g_u32SoftDupFail, -LINUX_EBADF);
     }
@@ -3662,7 +4637,6 @@ vfs_ram_dup2(i64 i64Old, i64 i64New)
     }
     if (g_aFds[i64Old].u8Used == 0u) {
         struct gj_process *pProc = fd_calling_proc();
-        u8 u8T;
         u8 u8Hit = 0;
 
         u8Src = fd_tab_src(pProc);
@@ -3670,14 +4644,10 @@ vfs_ram_dup2(i64 i64Old, i64 i64New)
             g_aFdStore[u8Src][(u32)i64Old].u8Used != 0u) {
             fdOld = g_aFdStore[u8Src][(u32)i64Old];
             u8Hit = 1;
-        } else {
-            for (u8T = 0; u8T < VFS_FD_TABS; u8T++) {
-                if (g_aFdStore[u8T][(u32)i64Old].u8Used != 0u) {
-                    fdOld = g_aFdStore[u8T][(u32)i64Old];
-                    u8Hit = 1;
-                    break;
-                }
-            }
+        } else if (g_u8FdInhLive != 0u &&
+                   g_aFdInh[(u32)i64Old].u8Used != 0u) {
+            fdOld = g_aFdInh[(u32)i64Old];
+            u8Hit = 1;
         }
         if (u8Hit == 0u) {
             return soft_out(&g_u32SoftDupOk, &g_u32SoftDupFail,
@@ -3701,24 +4671,51 @@ vfs_ram_dup2(i64 i64Old, i64 i64New)
 
         if (u8NewK == VFS_KIND_PIPE || u8NewK == VFS_KIND_RAM) {
             u32 u32NewP = g_aFds[i64New].u32File;
+            u8 u8NewE = g_aFds[i64New].u8End;
+            u8 u8NewFl = g_aFds[i64New].u8Fl;
 
             epoll_detach_fd(i64New);
             g_aFds[i64New].u8Used = 0;
             g_aFds[i64New].u8Fl = 0;
             if (u8NewK == VFS_KIND_PIPE) {
-                pipe_open_sync(u32NewP);
+                pipe_pin_drop(u32NewP, u8NewE, u8NewFl);
             }
         } else {
             (void)vfs_ram_close(i64New);
             fd_select_tab();
+            if (pDupProc != NULL) {
+                u8DupT = fd_tab_of(pDupProc);
+                if (u8DupT < VFS_FD_TABS) {
+                    g_u8FdTab = u8DupT;
+                }
+            } else if (i64New <= 2) {
+                u8DupT = fd_tab_pick_stdio_pipe();
+                if (u8DupT < VFS_FD_TABS) {
+                    g_u8FdTab = u8DupT;
+                }
+            }
         }
     }
     g_aFds[i64New] = fdOld;
     g_aFds[i64New].u8Used = 1;
-    g_aFds[i64New].u8Fl &= (u8)~VFS_FD_FL_CLOEXEC;
+    g_aFds[i64New].u8Fl &= (u8)~(VFS_FD_FL_CLOEXEC | VFS_FD_FL_PIPEPIN);
     pty_ref_dup(&g_aFds[i64New]);
     if (g_aFds[i64New].u8Kind == VFS_KIND_PIPE) {
-        pipe_open_sync(g_aFds[i64New].u32File);
+        u32 u32P = g_aFds[i64New].u32File;
+        u8 u8E = g_aFds[i64New].u8End;
+
+        /*
+         * do_exec_no_pty: dup2 pin[0]/pout[1]/perr[1] onto 0/1/2. Pin the
+         * pipe object so parent pin[1] write is readable on child 0 (and
+         * pout the other way) if the child tab is still missing from recount.
+         */
+        if (i64New <= 2 && pty_find_by_pipe(u32P) < 0) {
+            pipe_pin_end(u32P, u8E);
+            g_aFds[i64New].u8Fl |= (u8)VFS_FD_FL_PIPEPIN;
+        } else {
+            pipe_open_sync(u32P);
+        }
+        vfs_ram_poll_kick();
     }
     return soft_out(&g_u32SoftDupOk, &g_u32SoftDupFail, i64New);
 }
@@ -3743,7 +4740,8 @@ vfs_ram_dup_from(i64 i64Fd, i64 i64Min)
         if (!g_aFds[iFd].u8Used) {
             g_aFds[iFd] = g_aFds[i64Fd];
             g_aFds[iFd].u8Used = 1;
-            g_aFds[iFd].u8Fl &= (u8)~VFS_FD_FL_CLOEXEC;
+            g_aFds[iFd].u8Fl &=
+                (u8)~(VFS_FD_FL_CLOEXEC | VFS_FD_FL_PIPEPIN);
             pty_ref_dup(&g_aFds[iFd]);
             if (g_aFds[iFd].u8Kind == VFS_KIND_PIPE) {
                 pipe_open_sync(g_aFds[iFd].u32File);
@@ -3872,9 +4870,13 @@ vfs_ram_utimens(const char *szPath)
             return soft_out(&g_u32SoftUtimensOk, &g_u32SoftUtimensFail, fd);
         }
         (void)vfs_ram_close(fd);
+        iFile = find_file(szResolved);
+        if (iFile >= 0) {
+            file_touch(&g_aFiles[iFile]);
+        }
         return soft_out(&g_u32SoftUtimensOk, &g_u32SoftUtimensFail, 0);
     }
-    (void)iFile;
+    file_touch(&g_aFiles[iFile]);
     return soft_out(&g_u32SoftUtimensOk, &g_u32SoftUtimensFail, 0);
 }
 
@@ -3952,7 +4954,9 @@ vfs_ram_unlink(const char *szPath)
     if (path_eq(szNorm, "/dev/null") || path_eq(szNorm, "/dev/ptmx") ||
         path_eq(szNorm, "/dev/pts/ptmx") ||
         path_eq(szNorm, "/dev/tty") || path_eq(szNorm, "/dev/pts") ||
-        path_eq(szNorm, "/dev/urandom") || path_eq(szNorm, "/dev/random")) {
+        path_eq(szNorm, "/dev/urandom") || path_eq(szNorm, "/dev/random") ||
+        path_eq(szNorm, "/dev/kmsg") || path_eq(szNorm, "/proc/kmsg") ||
+        path_eq(szNorm, "/var/log/dmesg")) {
         return soft_out(&g_u32SoftUnlinkOk, &g_u32SoftUnlinkFail, -22);
     }
     if (pty_path_n(szNorm, NULL) != 0) {
@@ -3987,8 +4991,12 @@ vfs_ram_rmdir(const char *szPath)
         path_copy(szNorm, szPath);
     }
     if (path_eq(szNorm, "/") || path_eq(szNorm, "/tmp") ||
-        path_eq(szNorm, "/proc") || path_eq(szNorm, "/dev") ||
-        path_eq(szNorm, "/dev/pts")) {
+        path_eq(szNorm, "/proc") || path_eq(szNorm, "/proc/self") ||
+        path_eq(szNorm, "/proc/self/fd") || path_eq(szNorm, "/dev") ||
+        path_eq(szNorm, "/dev/pts") || path_eq(szNorm, "/home") ||
+        path_eq(szNorm, "/root") || path_eq(szNorm, "/bin") ||
+        path_eq(szNorm, "/etc") || path_eq(szNorm, "/lib") ||
+        path_eq(szNorm, "/usr") || path_eq(szNorm, "/var")) {
         return soft_out(&g_u32SoftRmdirOk, &g_u32SoftRmdirFail, -16); /* EBUSY */
     }
     iFile = find_file(szNorm);
@@ -4070,6 +5078,7 @@ vfs_ram_mark_dir(i64 i64Fd)
     }
     g_aFiles[pFd->u32File].u8IsDir = 1;
     g_aFiles[pFd->u32File].u32Mode = 0040755u;
+    g_aFiles[pFd->u32File].u32Nlink = 2;
     g_aFiles[pFd->u32File].cbData = 0;
     return soft_out(&g_u32SoftMarkDirOk, &g_u32SoftMarkDirFail, 0);
 }
@@ -4174,6 +5183,32 @@ vfs_ram_fdatasync(i64 i64Fd)
     return vfs_ram_fsync(i64Fd);
 }
 
+/*
+ * Peer-written bytes this end can read. Tab already selected.
+ * End e writes ring[e]; this fd reads ring[1-e] (pipe [1] / dup2 stdout
+ * -> ring[1]; parent [0] reads ring[1]). POLLIN uses this, not EOF.
+ */
+static i64
+pipe_peer_readable(const struct vfs_fd *pFd)
+{
+    u8 u8From;
+    i32 iPtyB;
+    i64 i64N;
+
+    if (pFd == NULL || pFd->u32File >= VFS_MAX_PIPES ||
+        g_aPipes[pFd->u32File].u8Used == 0u) {
+        return 0;
+    }
+    u8From = (u8)(1u - pFd->u8End);
+    i64N = (i64)g_aPipes[pFd->u32File].u32Len[u8From];
+    iPtyB = pty_find_by_pipe(pFd->u32File);
+    if (iPtyB >= 0 && pFd->u8End == 0 && g_aPty[iPtyB].u8Pkt != 0 &&
+        g_aPty[iPtyB].u8PktStat != 0 && i64N == 0) {
+        return 1;
+    }
+    return i64N;
+}
+
 i64
 vfs_ram_bytes_readable(i64 i64Fd)
 {
@@ -4216,28 +5251,20 @@ vfs_ram_bytes_readable(i64 i64Fd)
         return 0;
     }
     if (pFd->u8Kind == VFS_KIND_PIPE) {
-        u8 u8From;
-        i32 iPtyB;
-        i64 i64N;
-
         if (pFd->u32File >= VFS_MAX_PIPES || !g_aPipes[pFd->u32File].u8Used) {
             return -9;
         }
-        u8From = (u8)(1u - pFd->u8End);
-        i64N = (i64)g_aPipes[pFd->u32File].u32Len[u8From];
-        iPtyB = pty_find_by_pipe(pFd->u32File);
-        if (iPtyB >= 0 && pFd->u8End == 0 && g_aPty[iPtyB].u8Pkt != 0 &&
-            g_aPty[iPtyB].u8PktStat != 0 && i64N == 0) {
-            return 1;
-        }
-        return i64N;
+        return pipe_peer_readable(pFd);
     }
     if (pFd->u8Kind == VFS_KIND_RAM && pFd->u32File < VFS_MAX_FILES &&
         g_aFiles[pFd->u32File].u8Used) {
-        if (pFd->u64Off >= g_aFiles[pFd->u32File].cbData) {
+        i64 i64Sz;
+
+        i64Sz = file_klog_size(&g_aFiles[pFd->u32File]);
+        if ((i64)pFd->u64Off >= i64Sz) {
             return 0;
         }
-        return (i64)(g_aFiles[pFd->u32File].cbData - (u32)pFd->u64Off);
+        return i64Sz - (i64)pFd->u64Off;
     }
     return 0;
 }
@@ -4258,6 +5285,14 @@ vfs_ram_mkdir(const char *szPath, u32 u32Mode)
     if (find_file(szNorm) >= 0 || find_symlink(szNorm) >= 0) {
         return soft_out(&g_u32SoftMkdirOk, &g_u32SoftMkdirFail, -17); /* EEXIST */
     }
+    {
+        i64 i64Par;
+
+        i64Par = path_parent_ok(szNorm);
+        if (i64Par != 0) {
+            return soft_out(&g_u32SoftMkdirOk, &g_u32SoftMkdirFail, i64Par);
+        }
+    }
     u32Perm = (u32Mode & 07777u);
     if (u32Perm == 0) {
         u32Perm = 0755u;
@@ -4266,15 +5301,72 @@ vfs_ram_mkdir(const char *szPath, u32 u32Mode)
         if (!g_aFiles[iFile].u8Used) {
             g_aFiles[iFile].u8Used = 1;
             g_aFiles[iFile].u8Kind = VFS_KIND_RAM;
-            g_aFiles[iFile].u8IsDir = 1;
+            g_aFiles[iFile].u8IsDir = 1; /* real dir, not a 0-byte file */
             g_aFiles[iFile].u32Mode = 0040000u | u32Perm;
             g_aFiles[iFile].u32Nlink = 2;
             path_copy(g_aFiles[iFile].szPath, szNorm);
             g_aFiles[iFile].cbData = 0;
+            file_inherit_owner(&g_aFiles[iFile]);
             return soft_out(&g_u32SoftMkdirOk, &g_u32SoftMkdirFail, 0);
         }
     }
     return soft_out(&g_u32SoftMkdirOk, &g_u32SoftMkdirFail, -28);
+}
+
+i64
+vfs_ram_mknod(const char *szPath, u32 u32Mode, u32 u32Dev)
+{
+    i32 iFile;
+    char szNorm[VFS_MAX_PATH];
+    u32 u32Type;
+    u32 u32Perm;
+    i64 i64Par;
+
+    (void)u32Dev;
+    if (szPath == NULL || szPath[0] == '\0') {
+        return soft_out(NULL, NULL, -(i64)LINUX_EFAULT);
+    }
+    if (path_norm(szNorm, szPath) != 0) {
+        path_copy(szNorm, szPath);
+    }
+    if (find_file(szNorm) >= 0 || find_symlink(szNorm) >= 0) {
+        return soft_out(NULL, NULL, -(i64)LINUX_EEXIST);
+    }
+    i64Par = path_parent_ok(szNorm);
+    if (i64Par != 0) {
+        return soft_out(NULL, NULL, i64Par);
+    }
+    u32Type = u32Mode & 0170000u;
+    u32Perm = u32Mode & 07777u;
+    if (u32Type == 0040000u) {
+        return soft_out(NULL, NULL, -(i64)LINUX_EINVAL);
+    }
+    if (u32Type == 0u) {
+        u32Type = 0100000u;
+    }
+    if (u32Type != 0100000u && u32Type != 0010000u &&
+        u32Type != 0020000u && u32Type != 0060000u &&
+        u32Type != 0140000u) {
+        return soft_out(NULL, NULL, -(i64)LINUX_EINVAL);
+    }
+    if (u32Perm == 0u) {
+        u32Perm = 0644u;
+    }
+    for (iFile = 0; (u32)iFile < VFS_MAX_FILES; iFile++) {
+        if (!g_aFiles[iFile].u8Used) {
+            g_aFiles[iFile].u8Used = 1;
+            g_aFiles[iFile].u8Kind = VFS_KIND_RAM;
+            g_aFiles[iFile].u8IsDir = 0;
+            g_aFiles[iFile].u32Mode = u32Type | u32Perm;
+            g_aFiles[iFile].u32Nlink = 1;
+            path_copy(g_aFiles[iFile].szPath, szNorm);
+            g_aFiles[iFile].cbData = 0;
+            file_inherit_owner(&g_aFiles[iFile]);
+            file_touch(&g_aFiles[iFile]);
+            return soft_out(NULL, NULL, 0);
+        }
+    }
+    return soft_out(NULL, NULL, -(i64)LINUX_ENOSPC);
 }
 
 i64
@@ -4307,6 +5399,65 @@ vfs_ram_chmod(const char *szPath, u32 u32Mode)
         g_aFiles[iFile].u32Mode |= 0100000u;
     }
     return soft_out(&g_u32SoftChmodOk, &g_u32SoftChmodFail, 0);
+}
+
+i64
+vfs_ram_chown(const char *szPath, u32 u32Uid, u32 u32Gid)
+{
+    i32 iFile;
+    char szResolved[VFS_MAX_PATH];
+
+    if (szPath == NULL || szPath[0] == '\0') {
+        return soft_out(&g_u32SoftChownOk, &g_u32SoftChownFail, -14);
+    }
+    if (path_resolve(szResolved, szPath) != 0) {
+        if (path_norm(szResolved, szPath) != 0) {
+            path_copy(szResolved, szPath);
+        }
+    }
+    iFile = find_file(szResolved);
+    if (iFile < 0) {
+        return soft_out(&g_u32SoftChownOk, &g_u32SoftChownFail, -2);
+    }
+    if (g_aFiles[iFile].u8Kind != VFS_KIND_RAM) {
+        return soft_out(&g_u32SoftChownOk, &g_u32SoftChownFail, -1);
+    }
+    file_chown(&g_aFiles[iFile], u32Uid, u32Gid);
+    return soft_out(&g_u32SoftChownOk, &g_u32SoftChownFail, 0);
+}
+
+i64
+vfs_ram_fchown(i64 i64Fd, u32 u32Uid, u32 u32Gid)
+{
+    struct vfs_fd *pFd;
+
+    if (!vfs_ram_fd_ok(i64Fd)) {
+        return soft_out(&g_u32SoftFchownOk, &g_u32SoftFchownFail, -9);
+    }
+    pFd = &g_aFds[i64Fd];
+    if (pFd->u8Kind == VFS_KIND_PIPE) {
+        i32 iPty;
+        i32 iFile;
+
+        iPty = pty_find_by_pipe(pFd->u32File);
+        if (iPty < 0) {
+            return soft_out(&g_u32SoftFchownOk, &g_u32SoftFchownFail, 0);
+        }
+        iFile = g_aPty[iPty].i32File;
+        if (pFd->u8End == 1 && iFile >= 0 && (u32)iFile < VFS_MAX_FILES &&
+            g_aFiles[iFile].u8Used != 0) {
+            file_chown(&g_aFiles[iFile], u32Uid, u32Gid);
+        }
+        return soft_out(&g_u32SoftFchownOk, &g_u32SoftFchownFail, 0);
+    }
+    if (pFd->u8Kind != VFS_KIND_RAM || pFd->u32File >= VFS_MAX_FILES) {
+        return soft_out(&g_u32SoftFchownOk, &g_u32SoftFchownFail, 0);
+    }
+    if (g_aFiles[pFd->u32File].u8Used == 0) {
+        return soft_out(&g_u32SoftFchownOk, &g_u32SoftFchownFail, -9);
+    }
+    file_chown(&g_aFiles[pFd->u32File], u32Uid, u32Gid);
+    return soft_out(&g_u32SoftFchownOk, &g_u32SoftFchownFail, 0);
 }
 
 i64
@@ -4405,8 +5556,8 @@ vfs_ram_readlink(const char *szPath, char *pBuf, size_t cb)
     if (szPath == NULL || pBuf == NULL || cb == 0) {
         return soft_out(&g_u32SoftReadlinkOk, &g_u32SoftReadlinkFail, -14);
     }
-    /* Unix98 ttyname: /proc/self/fd/N -> /dev/ptmx or /dev/pts/N */
-    if (path_decimal_suffix(szPath, "/proc/self/fd/", &u32Fd) != 0) {
+    /* Unix98 ttyname / closefrom: /proc/self/fd/N or /proc/<pid>/fd/N */
+    if (path_proc_fd_n(szPath, &u32Fd) != 0) {
         i64Path = vfs_ram_fd_path((i64)u32Fd, szFdPath, sizeof(szFdPath));
         if (i64Path != 0) {
             return soft_out(&g_u32SoftReadlinkOk, &g_u32SoftReadlinkFail,
@@ -4492,15 +5643,18 @@ vfs_ram_access(const char *szPath, int nMode)
         path_copy(szResolved, szNorm);
     }
     /* Known virtual paths */
-    if (path_eq(szResolved, "/proc/self/exe") ||
-        path_eq(szResolved, "/proc/self/cwd") || path_eq(szResolved, "/") ||
-        path_eq(szResolved, "/tmp") || path_eq(szResolved, "/proc") ||
-        path_eq(szResolved, "/dev") || path_eq(szResolved, "/dev/pts") ||
-        path_eq(szResolved, "/bin") ||
-        path_eq(szResolved, "/etc") || path_eq(szResolved, "/lib") ||
+    if (path_is_known_dir(szResolved) != 0 ||
+        path_eq(szResolved, "/proc/self/exe") ||
+        path_eq(szResolved, "/proc/self/cwd") ||
         path_eq(szResolved, "/bin/greenjade")) {
         if (fNeedW && (path_eq(szResolved, "/proc/self/exe") ||
                        path_eq(szResolved, "/proc/self/cwd"))) {
+            return soft_out(&g_u32SoftAccessOk, &g_u32SoftAccessFail, -13);
+        }
+        return soft_out(&g_u32SoftAccessOk, &g_u32SoftAccessFail, 0);
+    }
+    if (path_is_sshd_later_wall(szResolved) != 0) {
+        if (fNeedW) {
             return soft_out(&g_u32SoftAccessOk, &g_u32SoftAccessFail, -13);
         }
         return soft_out(&g_u32SoftAccessOk, &g_u32SoftAccessFail, 0);
@@ -4557,13 +5711,45 @@ fill_stat(struct vfs_stat64 *pSt, u64 ino, u32 mode, i64 size)
     memset(pSt, 0, sizeof(*pSt));
     pSt->st_dev = 1;
     pSt->st_ino = ino;
-    pSt->st_nlink = 1;
+    pSt->st_nlink = ((mode & 0170000u) == 0040000u) ? 2u : 1u;
     pSt->st_mode = mode;
     pSt->st_uid = 0;
     pSt->st_gid = 0;
     pSt->st_size = size;
     pSt->st_blksize = 4096;
     pSt->st_blocks = (size + 511) / 512;
+}
+
+static void
+fill_stat_inode(struct vfs_stat64 *pSt, u64 ino, const struct vfs_file *pFile)
+{
+    u32 mode = 0100644u;
+    i64 size = 0;
+
+    if (pFile == NULL) {
+        fill_stat(pSt, ino, mode, 0);
+        return;
+    }
+    size = file_klog_size(pFile);
+    if (pFile->u32Mode != 0) {
+        mode = pFile->u32Mode;
+    }
+    if (pFile->u8IsDir) {
+        mode = (mode & 07777u) | 0040000u;
+        size = 0;
+    } else if (pFile->u8Kind == VFS_KIND_BLK || pFile->u8Kind == VFS_KIND_SCSI) {
+        mode = 0060644u;
+        size = (i64)g_u64ScsiCapBytes;
+    }
+    fill_stat(pSt, ino, mode, size);
+    pSt->st_uid = pFile->u32Uid;
+    pSt->st_gid = pFile->u32Gid;
+    pSt->st_mtime = (i64)pFile->u32Mtime;
+    pSt->st_ctime = (i64)pFile->u32Mtime;
+    pSt->st_atime = (i64)pFile->u32Mtime;
+    if (pFile->u32Nlink > 0) {
+        pSt->st_nlink = pFile->u32Nlink;
+    }
 }
 
 i64
@@ -4592,21 +5778,22 @@ vfs_ram_fstat(i64 i64Fd, void *pStat, size_t cbStat)
     size = 0;
     iPty = -1;
     if (pFd->u8Kind == VFS_KIND_RAM && pFd->u32File < VFS_MAX_FILES) {
-        size = (i64)g_aFiles[pFd->u32File].cbData;
-        if (g_aFiles[pFd->u32File].u32Mode != 0) {
-            mode = g_aFiles[pFd->u32File].u32Mode;
+        fill_stat_inode(&st, (u64)i64Fd + 100u, &g_aFiles[pFd->u32File]);
+        if (path_eq(g_aFiles[pFd->u32File].szPath, "/dev/tty")) {
+            st.st_rdev = vfs_makedev((u32)LINUX_TTYAUX_MAJOR, 0u);
+        } else if (path_eq(g_aFiles[pFd->u32File].szPath, "/dev/ptmx") ||
+                   path_eq(g_aFiles[pFd->u32File].szPath, "/dev/pts/ptmx")) {
+            st.st_rdev = pty_mux_rdev();
         }
-        if (g_aFiles[pFd->u32File].u8IsDir) {
-            mode = (mode & 07777u) | 0040000u;
-            size = 0;
-        }
+        memcpy(pStat, &st, sizeof(st));
+        return soft_out(&g_u32SoftStatOk, &g_u32SoftStatFail, 0);
     } else if (pFd->u8Kind == VFS_KIND_PIPE) {
         iPty = pty_find_by_pipe(pFd->u32File);
         if (iPty >= 0) {
             /* master 128:N 0666; slave 136:N 0620 (mux node 5:2 is path-only) */
             mode = (pFd->u8End == 0) ? 0020666u : 0020620u;
         } else {
-            mode = 0010644u; /* fifo */
+            mode = 0010644u; /* S_IFIFO — not S_IFREG */
         }
     } else if (pFd->u8Kind == VFS_KIND_BLK || pFd->u8Kind == VFS_KIND_SCSI) {
         mode = 0060644u; /* block */
@@ -4621,22 +5808,23 @@ vfs_ram_fstat(i64 i64Fd, void *pStat, size_t cbStat)
         mode = 0020644u; /* char-device shaped */
     }
     fill_stat(&st, (u64)i64Fd + 100u, mode, size);
-    if (pFd->u8Kind == VFS_KIND_RAM && pFd->u32File < VFS_MAX_FILES &&
-        g_aFiles[pFd->u32File].u32Nlink > 0) {
-        st.st_nlink = g_aFiles[pFd->u32File].u32Nlink;
-        if (path_eq(g_aFiles[pFd->u32File].szPath, "/dev/tty")) {
-            st.st_rdev = vfs_makedev((u32)LINUX_TTYAUX_MAJOR, 0u);
-        } else if (path_eq(g_aFiles[pFd->u32File].szPath, "/dev/ptmx") ||
-                   path_eq(g_aFiles[pFd->u32File].szPath, "/dev/pts/ptmx")) {
-            st.st_rdev = pty_mux_rdev();
-        }
-    }
     if (iPty >= 0 && (u32)iPty < VFS_MAX_PTY) {
+        i32 iFilePty;
+
         /* Open master 128:N (TIOCGPTN minor); slave 136:N. Dual DoD B OPEN. */
         if (pFd->u8End == 0) {
             st.st_rdev = pty_master_rdev(g_aPty[iPty].u32N);
         } else {
             st.st_rdev = pty_slave_rdev(g_aPty[iPty].u32N);
+        }
+        iFilePty = g_aPty[iPty].i32File;
+        if (iFilePty >= 0 && (u32)iFilePty < VFS_MAX_FILES &&
+            g_aFiles[iFilePty].u8Used != 0) {
+            st.st_uid = g_aFiles[iFilePty].u32Uid;
+            st.st_gid = g_aFiles[iFilePty].u32Gid;
+            if (g_aFiles[iFilePty].u32Mode != 0 && pFd->u8End == 1) {
+                st.st_mode = (g_aFiles[iFilePty].u32Mode & 07777u) | 0020000u;
+            }
         }
     }
     memcpy(pStat, &st, sizeof(st));
@@ -4735,6 +5923,171 @@ vfs_ram_rename(const char *szOld, const char *szNew)
     return soft_out(&g_u32SoftRenameOk, &g_u32SoftRenameFail, 0);
 }
 
+/**
+ * /proc/self or /proc/<digits> (not /proc/self/fd or a nested file).
+ * Closefrom / opendir alias onto the seeded /proc/self node.
+ */
+static int
+path_is_proc_pid_dir(const char *szPath)
+{
+    if (szPath == NULL) {
+        return 0;
+    }
+    if (path_eq(szPath, "/proc/self")) {
+        return 1;
+    }
+    return path_decimal_suffix(szPath, "/proc/", NULL);
+}
+
+/**
+ * /proc/self/fd or /proc/<digits>/fd. Listable getdents64 for closefrom.
+ */
+static int
+path_is_proc_fd_dir(const char *szPath)
+{
+    u32 i;
+
+    if (szPath == NULL) {
+        return 0;
+    }
+    if (path_eq(szPath, "/proc/self/fd")) {
+        return 1;
+    }
+    if (szPath[0] != '/' || szPath[1] != 'p' || szPath[2] != 'r' ||
+        szPath[3] != 'o' || szPath[4] != 'c' || szPath[5] != '/') {
+        return 0;
+    }
+    i = 6;
+    if (szPath[i] < '0' || szPath[i] > '9') {
+        return 0;
+    }
+    while (szPath[i] >= '0' && szPath[i] <= '9') {
+        i++;
+    }
+    return szPath[i] == '/' && szPath[i + 1] == 'f' && szPath[i + 2] == 'd' &&
+           szPath[i + 3] == '\0';
+}
+
+/** /proc/self/fd/N or /proc/<pid>/fd/N (ttyname / readlink). */
+static int
+path_proc_fd_n(const char *szPath, u32 *pFd)
+{
+    u32 i;
+    u32 u32N;
+    int fDig;
+
+    if (path_decimal_suffix(szPath, "/proc/self/fd/", pFd) != 0) {
+        return 1;
+    }
+    if (szPath == NULL) {
+        return 0;
+    }
+    if (szPath[0] != '/' || szPath[1] != 'p' || szPath[2] != 'r' ||
+        szPath[3] != 'o' || szPath[4] != 'c' || szPath[5] != '/') {
+        return 0;
+    }
+    i = 6;
+    if (szPath[i] < '0' || szPath[i] > '9') {
+        return 0;
+    }
+    while (szPath[i] >= '0' && szPath[i] <= '9') {
+        i++;
+    }
+    if (szPath[i] != '/' || szPath[i + 1] != 'f' || szPath[i + 2] != 'd' ||
+        szPath[i + 3] != '/') {
+        return 0;
+    }
+    i += 4;
+    u32N = 0;
+    fDig = 0;
+    while (szPath[i] >= '0' && szPath[i] <= '9') {
+        u32N = u32N * 10u + (u32)(szPath[i] - '0');
+        i++;
+        fDig = 1;
+        if (u32N > 9999u) {
+            return 0;
+        }
+    }
+    if (fDig == 0 || szPath[i] != '\0') {
+        return 0;
+    }
+    if (pFd != NULL) {
+        *pFd = u32N;
+    }
+    return 1;
+}
+
+/**
+ * Directories stat/lstat may answer without a table walk. No park.
+ * "." / "./" are init cwd "/" — this TU has no cwd; protonrt joins
+ * other cwd before the call. Other relative names stay unjoined.
+ */
+static int
+path_is_known_dir(const char *szPath)
+{
+    if (szPath == NULL) {
+        return 0;
+    }
+    if (path_eq(szPath, ".") || path_eq(szPath, "./") ||
+        path_eq(szPath, "..") || path_eq(szPath, "../")) {
+        return 1;
+    }
+    if (path_is_proc_pid_dir(szPath) != 0 ||
+        path_is_proc_fd_dir(szPath) != 0) {
+        return 1;
+    }
+    return path_eq(szPath, "/") || path_eq(szPath, "/tmp") ||
+           path_eq(szPath, "/proc") || path_eq(szPath, "/dev") ||
+           path_eq(szPath, "/dev/pts") ||
+           path_eq(szPath, "/bin") || path_eq(szPath, "/etc") ||
+           path_eq(szPath, "/lib") || path_eq(szPath, "/usr") ||
+           path_eq(szPath, "/var") || path_eq(szPath, "/var/tmp") ||
+           path_eq(szPath, "/var/log") ||
+           path_eq(szPath, "/home") || path_eq(szPath, "/home/jay") ||
+           path_eq(szPath, "/home/jay/.ssh") ||
+           path_eq(szPath, "/root") || path_eq(szPath, "/root/.ssh");
+}
+
+/* Absolute known dirs that open() may materialize. "." / "./" stay unjoined. */
+static int
+path_is_abs_dir(const char *szPath)
+{
+    if (szPath == NULL) {
+        return 0;
+    }
+    if (path_eq(szPath, ".") != 0 || path_eq(szPath, "./") != 0 ||
+        path_eq(szPath, "..") != 0 || path_eq(szPath, "../") != 0) {
+        return 0;
+    }
+    return path_is_known_dir(szPath);
+}
+
+static int
+file_is_vfs_dir(const struct vfs_file *pFile)
+{
+    if (pFile == NULL || pFile->u8Used == 0) {
+        return 0;
+    }
+    if (pFile->u8IsDir != 0) {
+        return 1;
+    }
+    return path_is_abs_dir(pFile->szPath) != 0 ||
+           path_is_known_dir(pFile->szPath) != 0;
+}
+
+static int
+path_is_ls_dotent(const char *szPath)
+{
+    const char *szBase;
+
+    if (szPath == NULL || szPath[0] == '\0') {
+        return 0;
+    }
+    szBase = path_basename(szPath);
+    return path_eq(szBase, ".") != 0 || path_eq(szBase, "..") != 0 ||
+           path_eq(szBase, ".ssh") != 0;
+}
+
 i64
 vfs_ram_ftruncate(i64 i64Fd, i64 i64Len)
 {
@@ -4757,7 +6110,8 @@ vfs_ram_ftruncate(i64 i64Fd, i64 i64Len)
     if (!pFile->u8Used) {
         return soft_out(&g_u32SoftFtruncateOk, &g_u32SoftFtruncateFail, -9);
     }
-    if (file_is_chr_discard(pFile) || file_is_chr_rand(pFile)) {
+    if (file_is_chr_discard(pFile) || file_is_chr_rand(pFile) ||
+        file_is_klog(pFile)) {
         return soft_out(&g_u32SoftFtruncateOk, &g_u32SoftFtruncateFail, -22);
     }
     if (pFile->u8IsDir) {
@@ -4779,6 +6133,7 @@ vfs_ram_ftruncate(i64 i64Fd, i64 i64Len)
     if (pFd->u64Off > (u64)u32New) {
         pFd->u64Off = (u64)u32New;
     }
+    file_touch(pFile);
     return soft_out(&g_u32SoftFtruncateOk, &g_u32SoftFtruncateFail, 0);
 }
 
@@ -4787,8 +6142,6 @@ vfs_ram_stat(const char *szPath, void *pStat, size_t cbStat)
 {
     i32 iFile;
     struct vfs_stat64 st;
-    u32 mode = 0100644u;
-    i64 size = 0;
     u32 u32PtsN;
     char szResolved[VFS_MAX_PATH];
 
@@ -4800,13 +6153,23 @@ vfs_ram_stat(const char *szPath, void *pStat, size_t cbStat)
             path_copy(szResolved, szPath);
         }
     }
-    if (path_eq(szResolved, "/") || path_eq(szResolved, "/tmp") ||
-        path_eq(szResolved, "/proc") || path_eq(szResolved, "/dev") ||
-        path_eq(szResolved, "/dev/pts") ||
-        path_eq(szResolved, "/bin") || path_eq(szResolved, "/etc") ||
-        path_eq(szResolved, "/lib") || path_eq(szResolved, "/usr") ||
-        path_eq(szResolved, "/var") || path_eq(szResolved, "/var/tmp")) {
-        fill_stat(&st, 2, 0040755u, 0); /* directory */
+    if (path_is_known_dir(szResolved) != 0 ||
+        path_is_ls_dotent(szResolved) != 0) {
+        /* S_IFDIR; table walk only — never park. Dual DoD B OPEN. */
+        iFile = find_file(szResolved);
+        if (iFile < 0 && path_eq(szResolved, ".ssh") != 0) {
+            iFile = find_file("/home/jay/.ssh");
+        }
+        if (iFile >= 0) {
+            fill_stat_inode(&st, (u64)iFile + 200u, &g_aFiles[iFile]);
+        } else if (path_eq(szResolved, ".ssh") != 0 ||
+                   path_eq(path_basename(szResolved), ".ssh") != 0) {
+            fill_stat(&st, 2, 0040700u, 0);
+            st.st_uid = 1000u;
+            st.st_gid = 1000u;
+        } else {
+            fill_stat(&st, 2, 0040755u, 0);
+        }
         memcpy(pStat, &st, sizeof(st));
         return soft_out(&g_u32SoftStatOk, &g_u32SoftStatFail, 0);
     }
@@ -4818,6 +6181,11 @@ vfs_ram_stat(const char *szPath, void *pStat, size_t cbStat)
     }
     if (path_eq(szResolved, "/proc/self/cwd")) {
         fill_stat(&st, 4, 0040755u, 0);
+        memcpy(pStat, &st, sizeof(st));
+        return soft_out(&g_u32SoftStatOk, &g_u32SoftStatFail, 0);
+    }
+    if (path_is_sshd_later_wall(szResolved) != 0) {
+        fill_stat(&st, 400u, 0100755u, 0);
         memcpy(pStat, &st, sizeof(st));
         return soft_out(&g_u32SoftStatOk, &g_u32SoftStatFail, 0);
     }
@@ -4839,24 +6207,7 @@ vfs_ram_stat(const char *szPath, void *pStat, size_t cbStat)
     if (iFile < 0) {
         return soft_out(&g_u32SoftStatOk, &g_u32SoftStatFail, -2);
     }
-    if (g_aFiles[iFile].u8Kind == VFS_KIND_RAM) {
-        size = (i64)g_aFiles[iFile].cbData;
-        if (g_aFiles[iFile].u32Mode != 0) {
-            mode = g_aFiles[iFile].u32Mode;
-        }
-        if (g_aFiles[iFile].u8IsDir) {
-            mode = (mode & 07777u) | 0040000u;
-            size = 0;
-        }
-    } else if (g_aFiles[iFile].u8Kind == VFS_KIND_BLK ||
-               g_aFiles[iFile].u8Kind == VFS_KIND_SCSI) {
-        mode = 0060644u;
-        size = (i64)g_u64ScsiCapBytes;
-    }
-    fill_stat(&st, (u64)iFile + 200u, mode, size);
-    if (g_aFiles[iFile].u32Nlink > 0) {
-        st.st_nlink = g_aFiles[iFile].u32Nlink;
-    }
+    fill_stat_inode(&st, (u64)iFile + 200u, &g_aFiles[iFile]);
     if (pty_path_n(szResolved, &u32PtsN) != 0) {
         st.st_rdev = pty_slave_rdev(u32PtsN);
     } else if (path_eq(szResolved, "/dev/ptmx") ||
@@ -4885,10 +6236,34 @@ vfs_ram_lstat(const char *szPath, void *pStat, size_t cbStat)
     if (path_norm(szNorm, szPath) != 0) {
         path_copy(szNorm, szPath);
     }
+    if (path_is_known_dir(szNorm) != 0 || path_is_ls_dotent(szNorm) != 0) {
+        /* S_IFDIR; table walk only — never park. Dual DoD B OPEN. */
+        iFile = find_file(szNorm);
+        if (iFile < 0 && path_eq(szNorm, ".ssh") != 0) {
+            iFile = find_file("/home/jay/.ssh");
+        }
+        if (iFile >= 0) {
+            fill_stat_inode(&st, (u64)iFile + 200u, &g_aFiles[iFile]);
+        } else if (path_eq(szNorm, ".ssh") != 0 ||
+                   path_eq(path_basename(szNorm), ".ssh") != 0) {
+            fill_stat(&st, 2, 0040700u, 0);
+            st.st_uid = 1000u;
+            st.st_gid = 1000u;
+        } else {
+            fill_stat(&st, 2, 0040755u, 0);
+        }
+        memcpy(pStat, &st, sizeof(st));
+        return soft_out(&g_u32SoftLstatOk, &g_u32SoftLstatFail, 0);
+    }
     /* Built-in symlinks */
     if (path_eq(szNorm, "/proc/self/exe") || path_eq(szNorm, "/proc/self/cwd")) {
         fill_stat(&st, 5, 0120777u, 0); /* S_IFLNK */
         st.st_size = path_eq(szNorm, "/proc/self/cwd") ? 1 : 13;
+        memcpy(pStat, &st, sizeof(st));
+        return soft_out(&g_u32SoftLstatOk, &g_u32SoftLstatFail, 0);
+    }
+    if (path_is_sshd_later_wall(szNorm) != 0) {
+        fill_stat(&st, 400u, 0100755u, 0);
         memcpy(pStat, &st, sizeof(st));
         return soft_out(&g_u32SoftLstatOk, &g_u32SoftLstatFail, 0);
     }
@@ -4919,34 +6294,10 @@ vfs_ram_lstat(const char *szPath, void *pStat, size_t cbStat)
         }
     }
     if (iFile < 0) {
-        /* Virtual dirs */
-        if (path_eq(szNorm, "/") || path_eq(szNorm, "/tmp") ||
-            path_eq(szNorm, "/proc") || path_eq(szNorm, "/dev") ||
-            path_eq(szNorm, "/dev/pts")) {
-            fill_stat(&st, 2, 0040755u, 0);
-            memcpy(pStat, &st, sizeof(st));
-            return soft_out(&g_u32SoftLstatOk, &g_u32SoftLstatFail, 0);
-        }
         return soft_out(&g_u32SoftLstatOk, &g_u32SoftLstatFail, -2);
     }
     {
-        u32 mode = 0100644u;
-        i64 size = (i64)g_aFiles[iFile].cbData;
-
-        if (g_aFiles[iFile].u32Mode != 0) {
-            mode = g_aFiles[iFile].u32Mode;
-        }
-        if (g_aFiles[iFile].u8IsDir) {
-            mode = (mode & 07777u) | 0040000u;
-            size = 0;
-        } else if (g_aFiles[iFile].u8Kind == VFS_KIND_BLK ||
-                   g_aFiles[iFile].u8Kind == VFS_KIND_SCSI) {
-            mode = 0060644u;
-        }
-        fill_stat(&st, (u64)iFile + 200u, mode, size);
-        if (g_aFiles[iFile].u32Nlink > 0) {
-            st.st_nlink = g_aFiles[iFile].u32Nlink;
-        }
+        fill_stat_inode(&st, (u64)iFile + 200u, &g_aFiles[iFile]);
         if (pty_path_n(szNorm, &u32PtsN) != 0) {
             st.st_rdev = pty_slave_rdev(u32PtsN);
         } else if (path_eq(szNorm, "/dev/ptmx") ||
@@ -4985,9 +6336,30 @@ vfs_ram_read(i64 i64Fd, void *pBuf, size_t cb)
                               &g_u64SoftBytesRead, (i64)u32N);
     }
 
+    if (pFd->u8Kind == VFS_KIND_RAM && file_is_klog(pFile)) {
+        u32Avail = klog_len();
+        if (pFd->u64Off >= (u64)u32Avail) {
+            return vfs_rw_out(&g_u32SoftReadOk, &g_u32SoftReadFail,
+                                  &g_u64SoftBytesRead, 0);
+        }
+        u32N = (u32)cb;
+        if ((u64)u32N > (u64)u32Avail - pFd->u64Off) {
+            u32N = u32Avail - (u32)pFd->u64Off;
+        }
+        u32N = klog_copy((u32)pFd->u64Off, pBuf, u32N);
+        pFd->u64Off += u32N;
+        return vfs_rw_out(&g_u32SoftReadOk, &g_u32SoftReadFail,
+                              &g_u64SoftBytesRead, (i64)u32N);
+    }
+
     if (pFd->u8Kind == VFS_KIND_RAM && file_is_chr_discard(pFile)) {
         return vfs_rw_out(&g_u32SoftReadOk, &g_u32SoftReadFail,
                               &g_u64SoftBytesRead, 0);
+    }
+
+    if (pFd->u8Kind == VFS_KIND_RAM && pFile->u8IsDir) {
+        return vfs_rw_out(&g_u32SoftReadOk, &g_u32SoftReadFail,
+                              &g_u64SoftBytesRead, -21); /* EISDIR */
     }
 
     if (pFd->u8Kind == VFS_KIND_EVENTFD) {
@@ -5133,6 +6505,13 @@ vfs_ram_read(i64 i64Fd, void *pBuf, size_t cb)
                 return vfs_rw_out(&g_u32SoftReadOk, &g_u32SoftReadFail,
                                       &g_u64SoftBytesRead, -9);
             }
+            if (iPtyR < 0) {
+                pipe_open_sync(pFd->u32File);
+                if (!g_aPipes[pFd->u32File].u8Used) {
+                    return vfs_rw_out(&g_u32SoftReadOk, &g_u32SoftReadFail,
+                                          &g_u64SoftBytesRead, -9);
+                }
+            }
             pPair = &g_aPipes[pFd->u32File];
             u8From = (u8)(1u - pFd->u8End);
             if (iPtyR >= 0 && pFd->u8End == 1 &&
@@ -5191,10 +6570,14 @@ vfs_ram_read(i64 i64Fd, void *pBuf, size_t cb)
                                           &g_u64SoftBytesRead, 0);
                 }
             }
+            if (u32Want == 0u) {
+                return vfs_rw_out(&g_u32SoftReadOk, &g_u32SoftReadFail,
+                                      &g_u64SoftBytesRead, 0);
+            }
             if ((pFd->u8Fl & VFS_FD_FL_NONBLOCK) != 0u ||
                 thread_current() == NULL || g_fVfsParkOk == 0u) {
                 return vfs_rw_out(&g_u32SoftReadOk, &g_u32SoftReadFail,
-                                      &g_u64SoftBytesRead, -11);
+                                      &g_u64SoftBytesRead, -LINUX_EAGAIN);
             }
             thread_block(pPair, VFS_PIPE_TAG_RD);
             schedule();
@@ -5225,7 +6608,17 @@ vfs_ram_read(i64 i64Fd, void *pBuf, size_t cb)
             pPair->u32Len[u8From]--;
             u32Done++;
         }
-        (void)thread_wake(pPair, VFS_PIPE_TAG_WR, 8u);
+        /*
+         * The ring was full (2048). A plain wake leaves the
+         * monitor writer runnable while the NIC keeps the vCPU,
+         * so the rest of the userauth blob never leaves.
+         * PTY writers stay on the plain wake. Dual DoD B OPEN.
+         */
+        if (iPtyR < 0) {
+            (void)thread_wake_pipe(pPair, VFS_PIPE_TAG_WR, 8u);
+        } else {
+            (void)thread_wake(pPair, VFS_PIPE_TAG_WR, 8u);
+        }
         vfs_ram_poll_kick();
         return vfs_rw_out(&g_u32SoftReadOk, &g_u32SoftReadFail,
                               &g_u64SoftBytesRead,
@@ -5328,9 +6721,15 @@ vfs_ram_write(i64 i64Fd, const void *pBuf, size_t cb)
     pFile = &g_aFiles[pFd->u32File];
 
     if (pFd->u8Kind == VFS_KIND_RAM &&
-        (file_is_chr_discard(pFile) || file_is_chr_rand(pFile))) {
+        (file_is_chr_discard(pFile) || file_is_chr_rand(pFile) ||
+         file_is_klog(pFile))) {
         return vfs_rw_out(&g_u32SoftWriteOk, &g_u32SoftWriteFail,
                               &g_u64SoftBytesWrite, (i64)cb);
+    }
+
+    if (pFd->u8Kind == VFS_KIND_RAM && pFile->u8IsDir) {
+        return vfs_rw_out(&g_u32SoftWriteOk, &g_u32SoftWriteFail,
+                              &g_u64SoftBytesWrite, -21); /* EISDIR */
     }
 
     if (pFd->u8Kind == VFS_KIND_EVENTFD) {
@@ -5364,8 +6763,9 @@ vfs_ram_write(i64 i64Fd, const void *pBuf, size_t cb)
             return vfs_rw_out(&g_u32SoftWriteOk, &g_u32SoftWriteFail,
                                   &g_u64SoftBytesWrite, i64PtyW);
         }
-        pPair = &g_aPipes[pFd->u32File];
         for (;;) {
+            pipe_open_refresh(pFd->u32File);
+            pPair = &g_aPipes[pFd->u32File];
             if (!pPair->u8Used) {
                 return vfs_rw_out(&g_u32SoftWriteOk, &g_u32SoftWriteFail,
                                       &g_u64SoftBytesWrite, -9);
@@ -5378,18 +6778,17 @@ vfs_ram_write(i64 i64Fd, const void *pBuf, size_t cb)
             if (u32Space != 0u) {
                 break;
             }
+            if (u32Want == 0u) {
+                return vfs_rw_out(&g_u32SoftWriteOk, &g_u32SoftWriteFail,
+                                      &g_u64SoftBytesWrite, 0);
+            }
             if ((pFd->u8Fl & VFS_FD_FL_NONBLOCK) != 0u ||
                 thread_current() == NULL || g_fVfsParkOk == 0u) {
                 return vfs_rw_out(&g_u32SoftWriteOk, &g_u32SoftWriteFail,
-                                      &g_u64SoftBytesWrite, -11);
+                                      &g_u64SoftBytesWrite, -LINUX_EAGAIN);
             }
             thread_block(pPair, VFS_PIPE_TAG_WR);
             schedule();
-            if (pFd->u32File >= VFS_MAX_PIPES) {
-                return vfs_rw_out(&g_u32SoftWriteOk, &g_u32SoftWriteFail,
-                                      &g_u64SoftBytesWrite, -9);
-            }
-            pPair = &g_aPipes[pFd->u32File];
         }
         if (u32Want > u32Space) {
             u32Want = u32Space;
@@ -5401,8 +6800,23 @@ vfs_ram_write(i64 i64Fd, const void *pBuf, size_t cb)
             pPair->u32Len[u8To]++;
             u32Done++;
         }
-        (void)thread_wake(pPair, VFS_PIPE_TAG_RD, 8u);
-        vfs_ram_poll_kick();
+        /* Peer (end 1-u8To) reads ring[u8To]; len>0 => bytes_readable>0. */
+        if (u32Done == 0u && cb != 0u) {
+            return vfs_rw_out(&g_u32SoftWriteOk, &g_u32SoftWriteFail,
+                              &g_u64SoftBytesWrite, -LINUX_EAGAIN);
+        }
+        if (u32Done != 0u) {
+            /*
+             * KEYVERIFY is a 5-byte header plus a 421-byte
+             * body. Flag 3 on the 256-byte chunk left the
+             * monitor poll blocked on 0.1.422. Flag 1 woke
+             * that same poll for the 71-byte KEYALLOWED
+             * request. No yield in this write.
+             * Door-pending stays NIC. Dual DoD B OPEN.
+             */
+            (void)thread_wake_pipe(pPair, VFS_PIPE_TAG_RD, 8u);
+            (void)thread_wake_pipe(&g_u32PollWait, VFS_POLL_TAG, 8u);
+        }
         return vfs_rw_out(&g_u32SoftWriteOk, &g_u32SoftWriteFail, &g_u64SoftBytesWrite, (i64)u32Done);
     }
 
@@ -5469,6 +6883,9 @@ vfs_ram_write(i64 i64Fd, const void *pBuf, size_t cb)
     if ((u32)pFd->u64Off > pFile->cbData) {
         pFile->cbData = (u32)pFd->u64Off;
     }
+    if (u32N != 0u) {
+        file_touch(pFile);
+    }
     return vfs_rw_out(&g_u32SoftWriteOk, &g_u32SoftWriteFail, &g_u64SoftBytesWrite, (i64)u32N);
 }
 
@@ -5476,6 +6893,7 @@ i64
 vfs_ram_close(i64 i64Fd)
 {
     u8 u8Kind;
+    u8 u8Fl = 0;
     u32 u32Pair = 0;
     u8 u8End = 0;
     i32 iPty = -1;
@@ -5486,6 +6904,7 @@ vfs_ram_close(i64 i64Fd)
     /* Drop this fd from every epoll interest list before releasing */
     epoll_detach_fd(i64Fd);
     u8Kind = g_aFds[i64Fd].u8Kind;
+    u8Fl = g_aFds[i64Fd].u8Fl;
     if (u8Kind == VFS_KIND_PIPE) {
         u32Pair = g_aFds[i64Fd].u32File;
         u8End = g_aFds[i64Fd].u8End;
@@ -5539,7 +6958,7 @@ vfs_ram_close(i64 i64Fd)
     g_aFds[i64Fd].u8Used = 0;
     g_aFds[i64Fd].u8Fl = 0;
     if (u8Kind == VFS_KIND_PIPE && iPty < 0) {
-        pipe_open_sync(u32Pair);
+        pipe_pin_drop(u32Pair, u8End, u8Fl);
         if (u32Pair < VFS_MAX_PIPES) {
             (void)thread_wake(&g_aPipes[u32Pair], VFS_PIPE_TAG_RD, 8u);
             (void)thread_wake(&g_aPipes[u32Pair], VFS_PIPE_TAG_WR, 8u);
@@ -5566,6 +6985,11 @@ vfs_ram_ioctl(i64 i64Fd, u32 u32Cmd, void *pArg)
     if (u32Cmd == (u32)LINUX_FIONCLEX) {
         pFd->u8Fl &= (u8)~VFS_FD_FL_CLOEXEC;
         return 0;
+    }
+    if (pFd->u8Kind == VFS_KIND_RAM && pFd->u32File < VFS_MAX_FILES &&
+        g_aFiles[pFd->u32File].u8Used != 0 &&
+        path_eq(g_aFiles[pFd->u32File].szPath, "/dev/tty")) {
+        return -LINUX_ENXIO;
     }
     if (pFd->u8Kind != VFS_KIND_PIPE) {
         return -LINUX_ENOTTY;
@@ -5600,6 +7024,13 @@ vfs_ram_ioctl(i64 i64Fd, u32 u32Cmd, void *pArg)
         g_aPty[iPty].u16Xpixel = aWs[2];
         g_aPty[iPty].u16Ypixel = aWs[3];
         pty_pkt_note(&g_aPty[iPty], (u8)LINUX_TIOCPKT_IOCTL);
+        {
+            u32 u32Pgid;
+
+            u32Pgid = (g_aPty[iPty].i32Pgrp > 0) ?
+                      (u32)g_aPty[iPty].i32Pgrp : 0u;
+            (void)except_send_sig_pgrp(u32Pgid, GJ_SIGWINCH);
+        }
         return 0;
     }
     if (u32Cmd == (u32)LINUX_TCGETS) {
@@ -5734,12 +7165,18 @@ vfs_ram_ioctl(i64 i64Fd, u32 u32Cmd, void *pArg)
     }
     if (u32Cmd == (u32)LINUX_TIOCSCTTY) {
         i32 i32Steal = 0;
+        struct gj_thread *pThr;
+        struct gj_process *pProc;
 
         (void)pty_arg_i32(pArg, &i32Steal);
         if (g_i32CttyPty >= 0 && g_i32CttyPty != iPty && i32Steal != 1) {
             return -LINUX_EPERM;
         }
-        if (g_aPty[iPty].i32Sid <= 0) {
+        pThr = thread_current();
+        pProc = (pThr != NULL) ? pThr->pProc : NULL;
+        if (pProc != NULL && pProc->u32Sid != 0) {
+            g_aPty[iPty].i32Sid = (i32)pProc->u32Sid;
+        } else if (g_aPty[iPty].i32Sid <= 0) {
             g_aPty[iPty].i32Sid =
                 (g_aPty[iPty].i32Pgrp > 0) ? g_aPty[iPty].i32Pgrp : 1;
         }
@@ -5751,9 +7188,7 @@ vfs_ram_ioctl(i64 i64Fd, u32 u32Cmd, void *pArg)
     }
     if (u32Cmd == (u32)LINUX_TIOCNOTTY) {
         g_aPty[iPty].i32Sid = 0;
-        if (g_i32CttyPty == iPty) {
-            g_i32CttyPty = -1;
-        }
+        g_i32CttyPty = -1;
         return 0;
     }
     if (u32Cmd == (u32)LINUX_TCFLSH) {
@@ -6072,12 +7507,7 @@ vfs_ram_ioctl(i64 i64Fd, u32 u32Cmd, void *pArg)
             (void)vfs_ram_close(i64Slave);
             return -LINUX_EMFILE;
         }
-        if ((i32Flags & (i32)LINUX_O_CLOEXEC) != 0) {
-            u8Fl |= VFS_FD_FL_CLOEXEC;
-        }
-        if ((i32Flags & (i32)LINUX_O_NONBLOCK) != 0) {
-            u8Fl |= VFS_FD_FL_NONBLOCK;
-        }
+        u8Fl = fd_fl_from_oflags((u32)i32Flags);
         g_aFds[(u32)i64Slave].u8Fl = u8Fl;
         return i64Slave;
     }
@@ -6104,12 +7534,20 @@ vfs_ram_ioctl(i64 i64Fd, u32 u32Cmd, void *pArg)
     }
     if (u32Cmd == (u32)LINUX_TIOCSIG ||
         pty_cmd_nr_is(u32Cmd, 0x36u)) {
-        i32 i32Sig = (i32)(uintptr_t)pArg;
+        i32 i32Sig = 0;
+        u32 u32Pgid;
 
-        /* Linux pty_signal: SIGINT/QUIT/TSTP only. Delivery OPEN. */
-        if (i32Sig != 2 && i32Sig != 3 && i32Sig != 20) {
+        if (pArg == NULL) {
+            return -LINUX_EFAULT;
+        }
+        memcpy(&i32Sig, pArg, sizeof(i32Sig));
+        if (i32Sig != (i32)GJ_SIGINT && i32Sig != (i32)GJ_SIGQUIT &&
+            i32Sig != (i32)GJ_SIGTSTP) {
             return -LINUX_EINVAL;
         }
+        u32Pgid = (g_aPty[iPty].i32Pgrp > 0) ?
+                  (u32)g_aPty[iPty].i32Pgrp : 0u;
+        (void)except_send_sig_pgrp(u32Pgid, (u32)i32Sig);
         return 0;
     }
     return -LINUX_ENOTTY;
@@ -6134,6 +7572,14 @@ pipe_alloc_pair(i32 *pFds)
     }
     if (iPair >= VFS_MAX_PIPES) {
         return -24; /* EMFILE */
+    }
+    for (i = 0; i < VFS_MAX_PTY; i++) {
+        if (g_aPty[i].u8Used != 0u && g_aPty[i].u32Pipe == iPair) {
+            if (g_i32CttyPty == (i32)i) {
+                g_i32CttyPty = -1;
+            }
+            memset(&g_aPty[i], 0, sizeof(g_aPty[i]));
+        }
     }
     for (i = 3; i < VFS_MAX_FDS; i++) {
         if (!g_aFds[i].u8Used) {
@@ -6393,7 +7839,9 @@ epoll_ready_mask(i32 i32Fd, u32 u32Want)
     if (u32Req == 0) {
         u32Req = VFS_EPOLLIN | VFS_EPOLLOUT;
     }
-    if (i32Fd < 0 || !vfs_ram_fd_ok((i64)i32Fd)) {
+    /* Already-selected tab. vfs_ram_fd_ok would fd_select_tab again. */
+    if (i32Fd < 0 || i32Fd >= (i32)VFS_MAX_FDS ||
+        g_aFds[i32Fd].u8Used == 0u) {
         return VFS_EPOLLERR | VFS_EPOLLHUP;
     }
     pFd = &g_aFds[i32Fd];
@@ -6444,28 +7892,30 @@ epoll_ready_mask(i32 i32Fd, u32 u32Want)
         if (pFd->u32File >= VFS_MAX_PIPES || !g_aPipes[pFd->u32File].u8Used) {
             return VFS_EPOLLERR;
         }
-        pPair = &g_aPipes[pFd->u32File];
-        u8From = (u8)(1u - pFd->u8End);
-        u8To = pFd->u8End;
         {
             i32 iPtyE = pty_find_by_pipe(pFd->u32File);
-            int fHung = (iPtyE >= 0 && g_aPty[iPtyE].u8Hung != 0) ? 1 : 0;
+            int fHung;
 
-            if ((u32Req & VFS_EPOLLIN) && pPair->u32Len[u8From] > 0) {
+            if (iPtyE < 0) {
+                pipe_open_refresh(pFd->u32File);
+                if (!g_aPipes[pFd->u32File].u8Used) {
+                    return VFS_EPOLLERR;
+                }
+            }
+            pPair = &g_aPipes[pFd->u32File];
+            u8From = (u8)(1u - pFd->u8End);
+            u8To = pFd->u8End;
+            fHung = (iPtyE >= 0 && g_aPty[iPtyE].u8Hung != 0) ? 1 : 0;
+
+            /* POLLIN iff pipe_peer_readable > 0 (not empty-pipe EOF). */
+            if ((u32Req & VFS_EPOLLIN) && pipe_peer_readable(pFd) > 0) {
                 u32Got |= VFS_EPOLLIN;
             }
             if (iPtyE >= 0 && pFd->u8End == 0 && g_aPty[iPtyE].u8Pkt != 0 &&
                 g_aPty[iPtyE].u8PktStat != 0) {
-                if (u32Req & VFS_EPOLLIN) {
-                    u32Got |= VFS_EPOLLIN;
-                }
                 if (u32Req & VFS_EPOLLPRI) {
                     u32Got |= VFS_EPOLLPRI;
                 }
-            }
-            if (iPtyE >= 0 && pFd->u8End == 1 &&
-                g_aPty[iPtyE].u8SlaveEof != 0 && (u32Req & VFS_EPOLLIN)) {
-                u32Got |= VFS_EPOLLIN;
             }
             /* Peer closed / hangup: HUP when no more data; RDHUP when gone */
             if (!pPair->u8Open[u8From] || fHung != 0) {
@@ -6473,9 +7923,6 @@ epoll_ready_mask(i32 i32Fd, u32 u32Want)
                     u32Got |= VFS_EPOLLHUP;
                 }
                 u32Got |= VFS_EPOLLRDHUP;
-                if ((u32Req & VFS_EPOLLIN) && pPair->u32Len[u8From] == 0) {
-                    u32Got |= VFS_EPOLLIN; /* EOF readable */
-                }
             }
             if (!pPair->u8Open[1u - u8To] || fHung != 0) {
                 /* Writer-side peer gone / hung: writes fail */
@@ -6485,6 +7932,7 @@ epoll_ready_mask(i32 i32Fd, u32 u32Want)
                 ;
             } else if ((u32Req & VFS_EPOLLOUT) &&
                        pPair->u32Len[u8To] < VFS_PIPE_BUF) {
+                /* Peer in poll(-1) on the empty read end is still open. */
                 u32Got |= VFS_EPOLLOUT;
             }
             if (!pPair->u8Open[1u - u8To] &&
@@ -6559,7 +8007,7 @@ vfs_ram_poll_mask(i64 i64Fd, u32 u32Want)
             /* Grep: vfs_ram: soft poll net route PASS */
             if (!g_u8NetRoutePassOnce) {
                 g_u8NetRoutePassOnce = 1;
-                kprintf("vfs_ram: soft poll net route PASS via=tcp fd=%lld "
+                kprintf_inv("vfs_ram: soft poll net route PASS via=tcp fd=%lld "
                         "ready=0x%x want=0x%x\n",
                         (long long)i64Fd, (unsigned)u32Got,
                         (unsigned)u32Want);
@@ -6571,7 +8019,7 @@ vfs_ram_poll_mask(i64 i64Fd, u32 u32Want)
             /* Grep: vfs_ram: soft poll net route PASS */
             if (!g_u8NetRoutePassOnce) {
                 g_u8NetRoutePassOnce = 1;
-                kprintf("vfs_ram: soft poll net route PASS via=lo fd=%lld "
+                kprintf_inv("vfs_ram: soft poll net route PASS via=lo fd=%lld "
                         "ready=0x%x want=0x%x\n",
                         (long long)i64Fd, (unsigned)u32Got,
                         (unsigned)u32Want);
@@ -7205,7 +8653,7 @@ vfs_ram_lseek(i64 i64Fd, i64 i64Off, int nWhence)
     } else if (pFd->u8Kind == VFS_KIND_SCSI) {
         i64End = (i64)g_u64ScsiCapBytes;
     } else {
-        i64End = (i64)pFile->cbData;
+        i64End = file_klog_size(pFile);
     }
     if (nWhence == 0) {
         i64New = i64Off;
@@ -7258,22 +8706,126 @@ vfs_ram_pwrite(i64 i64Fd, const void *pBuf, size_t cb, u64 u64Off)
 }
 
 /*
- * linux_dirent64 (packed):
- *   u64 d_ino; i64 d_off; u16 d_reclen; u8 d_type; char d_name[];
- * When the fd is a directory path, only direct children are listed.
- * Cursor is an ordinal among the filtered set (stored in fd offset).
+ * linux_dirent64: u64 d_ino; i64 d_off; u16 d_reclen; u8 d_type; char d_name[]
+ * linux_dirent:   u64 d_ino; u64 d_off; u16 d_reclen; char d_name[]; d_type last
+ * Cursor is an ordinal: 0=".", 1="..", then direct children (files + symlinks).
  */
-i64
-vfs_ram_getdents64(i64 i64Fd, void *pBuf, size_t cb)
+#define VFS_DT_FIFO 1u
+#define VFS_DT_CHR  2u
+#define VFS_DT_DIR  4u
+#define VFS_DT_BLK  6u
+#define VFS_DT_REG  8u
+#define VFS_DT_LNK  10u
+
+static void
+fmt_u32_dec(char *szOut, u32 u32V)
+{
+    char aDig[12];
+    u32 cDig = 0;
+    u32 i = 0;
+
+    if (szOut == NULL) {
+        return;
+    }
+    if (u32V == 0u) {
+        szOut[0] = '0';
+        szOut[1] = '\0';
+        return;
+    }
+    while (u32V != 0u && cDig < 11u) {
+        aDig[cDig++] = (char)('0' + (u32V % 10u));
+        u32V /= 10u;
+    }
+    while (cDig > 0u) {
+        szOut[i++] = aDig[--cDig];
+    }
+    szOut[i] = '\0';
+}
+
+static u32
+dent_pack(u8 *pOut, size_t cbLeft, u64 u64Ino, u32 u32Next, u8 u8Type,
+          const char *szName, int fD64)
+{
+    u32 nName = 0;
+    u32 u32Reclen;
+    u32 j;
+    u64 u64Off;
+
+    if (pOut == NULL || szName == NULL) {
+        return 0;
+    }
+    while (szName[nName] != '\0' && nName < 64u) {
+        nName++;
+    }
+    if (fD64 != 0) {
+        u32Reclen = 19u + nName + 1u;
+    } else {
+        u32Reclen = 18u + nName + 1u + 1u; /* name + NUL + d_type */
+    }
+    u32Reclen = (u32Reclen + 7u) & ~7u;
+    if (u32Reclen < 24u || (u32Reclen & 7u) != 0u || u32Reclen > cbLeft) {
+        return 0;
+    }
+    for (j = 0; j < u32Reclen; j++) {
+        pOut[j] = 0;
+    }
+    memcpy(pOut, &u64Ino, 8);
+    u64Off = (u64)u32Next;
+    memcpy(pOut + 8, &u64Off, 8);
+    if (fD64 != 0) {
+        pOut[18] = u8Type;
+        for (j = 0; j < nName; j++) {
+            pOut[19 + j] = (u8)szName[j];
+        }
+        pOut[19 + nName] = 0;
+    } else {
+        for (j = 0; j < nName; j++) {
+            pOut[18 + j] = (u8)szName[j];
+        }
+        pOut[18 + nName] = 0;
+        pOut[u32Reclen - 1u] = u8Type;
+    }
+    pOut[16] = (u8)(u32Reclen & 0xffu);
+    pOut[17] = (u8)((u32Reclen >> 8) & 0xffu);
+    return u32Reclen;
+}
+
+static u8
+file_dtype(const struct vfs_file *pFile)
+{
+    if (pFile == NULL) {
+        return VFS_DT_REG;
+    }
+    if (pFile->u8IsDir) {
+        return VFS_DT_DIR;
+    }
+    if (pFile->u8Kind == VFS_KIND_BLK || pFile->u8Kind == VFS_KIND_SCSI) {
+        return VFS_DT_BLK;
+    }
+    if ((pFile->u32Mode & 0170000u) == 0020000u) {
+        return VFS_DT_CHR;
+    }
+    if ((pFile->u32Mode & 0170000u) == 0010000u) {
+        return VFS_DT_FIFO;
+    }
+    return VFS_DT_REG;
+}
+
+static i64
+getdents_fill(i64 i64Fd, void *pBuf, size_t cb, int fD64)
 {
     struct vfs_fd *pFd;
     u8 *pOut;
     u32 idx;
-    u32 written = 0;
+    size_t cbWritten = 0;
     u32 iFile;
     u32 u32Ord;
+    u32 u32DirIno;
+    u32 u32ParIno;
     const char *szDir;
-    int fFilter;
+    char szPar[VFS_MAX_PATH];
+    i32 iPar;
+    u32 u32Reclen;
 
     if (!vfs_ram_fd_ok(i64Fd) || pBuf == NULL) {
         return soft_out(&g_u32SoftGetdentsOk, &g_u32SoftGetdentsFail, -9);
@@ -7282,116 +8834,186 @@ vfs_ram_getdents64(i64 i64Fd, void *pBuf, size_t cb)
         return soft_out(&g_u32SoftGetdentsOk, &g_u32SoftGetdentsFail, -22);
     }
     pFd = &g_aFds[i64Fd];
-    if (pFd->u8Kind != VFS_KIND_RAM && pFd->u8Kind != VFS_KIND_BLK &&
-        pFd->u8Kind != VFS_KIND_SCSI) {
+    if (pFd->u8Kind != VFS_KIND_RAM || pFd->u32File >= VFS_MAX_FILES ||
+        g_aFiles[pFd->u32File].u8Used == 0) {
         return soft_out(&g_u32SoftGetdentsOk, &g_u32SoftGetdentsFail, -20);
     }
+    szDir = g_aFiles[pFd->u32File].szPath;
+    if (file_is_vfs_dir(&g_aFiles[pFd->u32File]) == 0) {
+        return soft_out(&g_u32SoftGetdentsOk, &g_u32SoftGetdentsFail, -20);
+    }
+    g_aFiles[pFd->u32File].u8IsDir = 1;
     pOut = (u8 *)pBuf;
     idx = (u32)pFd->u64Off;
-    szDir = NULL;
-    fFilter = 0;
-    if (pFd->u8Kind == VFS_KIND_RAM && pFd->u32File < VFS_MAX_FILES &&
-        g_aFiles[pFd->u32File].u8Used) {
-        szDir = g_aFiles[pFd->u32File].szPath;
-        if (g_aFiles[pFd->u32File].u8IsDir || path_eq(szDir, "/") ||
-            path_eq(szDir, "/tmp") || path_eq(szDir, "/proc") ||
-            path_eq(szDir, "/dev") || path_eq(szDir, "/dev/pts") ||
-            path_eq(szDir, "/bin") ||
-            path_eq(szDir, "/etc") || path_eq(szDir, "/lib") ||
-            path_eq(szDir, "/usr") || path_eq(szDir, "/var") ||
-            path_eq(szDir, "/var/tmp")) {
-            fFilter = 1;
+    u32DirIno = pFd->u32File + 1u;
+    u32ParIno = 1;
+    if (path_dirname(szPar, szDir) == 0) {
+        iPar = find_file(szPar);
+        if (iPar >= 0) {
+            u32ParIno = (u32)iPar + 1u;
         }
     }
+    if (path_eq(szDir, "/") != 0) {
+        u32ParIno = u32DirIno;
+    }
     u32Ord = 0;
+
+    /* "." */
+    if (u32Ord >= idx) {
+        if (cbWritten >= cb) {
+            return soft_out(&g_u32SoftGetdentsOk, &g_u32SoftGetdentsFail,
+                            (i64)cbWritten);
+        }
+        u32Reclen = dent_pack(pOut + cbWritten, cb - cbWritten,
+                              (u64)u32DirIno, u32Ord + 1u, VFS_DT_DIR, ".",
+                              fD64);
+        if (u32Reclen == 0) {
+            return soft_out(&g_u32SoftGetdentsOk, &g_u32SoftGetdentsFail,
+                            (i64)cbWritten);
+        }
+        cbWritten += (size_t)u32Reclen;
+        idx = u32Ord + 1u;
+        pFd->u64Off = idx;
+    }
+    u32Ord++;
+
+    /* ".." */
+    if (u32Ord >= idx) {
+        if (cbWritten >= cb) {
+            return soft_out(&g_u32SoftGetdentsOk, &g_u32SoftGetdentsFail,
+                            (i64)cbWritten);
+        }
+        u32Reclen = dent_pack(pOut + cbWritten, cb - cbWritten,
+                              (u64)u32ParIno, u32Ord + 1u, VFS_DT_DIR, "..",
+                              fD64);
+        if (u32Reclen == 0) {
+            return soft_out(&g_u32SoftGetdentsOk, &g_u32SoftGetdentsFail,
+                            (i64)cbWritten);
+        }
+        cbWritten += (size_t)u32Reclen;
+        idx = u32Ord + 1u;
+        pFd->u64Off = idx;
+    }
+    u32Ord++;
+
+    /* closefrom: /proc/self/fd and /proc/<pid>/fd list live fds as DT_LNK. */
+    if (path_is_proc_fd_dir(szDir) != 0) {
+        u32 iFd;
+        char szName[12];
+
+        for (iFd = 0; iFd < VFS_MAX_FDS; iFd++) {
+            if (g_aFds[iFd].u8Used == 0) {
+                continue;
+            }
+            if (u32Ord < idx) {
+                u32Ord++;
+                continue;
+            }
+            fmt_u32_dec(szName, iFd);
+            if (cbWritten >= cb) {
+                return soft_out(&g_u32SoftGetdentsOk, &g_u32SoftGetdentsFail,
+                                (i64)cbWritten);
+            }
+            u32Reclen = dent_pack(pOut + cbWritten, cb - cbWritten,
+                                  (u64)iFd + 500u, u32Ord + 1u, VFS_DT_LNK,
+                                  szName, fD64);
+            if (u32Reclen == 0) {
+                return soft_out(&g_u32SoftGetdentsOk, &g_u32SoftGetdentsFail,
+                                (i64)cbWritten);
+            }
+            cbWritten += (size_t)u32Reclen;
+            idx = u32Ord + 1u;
+            u32Ord++;
+            pFd->u64Off = idx;
+        }
+        return soft_out(&g_u32SoftGetdentsOk, &g_u32SoftGetdentsFail,
+                        (i64)cbWritten);
+    }
+
     for (iFile = 0; iFile < VFS_MAX_FILES; iFile++) {
-        const char *sz;
         const char *szBase;
-        u32 nameLen;
-        u32 reclen;
-        u32 j;
         u8 u8Type;
 
         if (!g_aFiles[iFile].u8Used) {
             continue;
         }
-        if (fFilter && szDir != NULL) {
-            if (!path_is_child_of(szDir, g_aFiles[iFile].szPath)) {
-                continue;
-            }
+        if (!path_is_child_of(szDir, g_aFiles[iFile].szPath)) {
+            continue;
         }
         if (u32Ord < idx) {
             u32Ord++;
             continue;
         }
-        if (u32Ord > idx) {
-            break;
+        szBase = path_basename(g_aFiles[iFile].szPath);
+        if (szBase[0] == '\0') {
+            u32Ord++;
+            continue;
         }
-        sz = g_aFiles[iFile].szPath;
-        szBase = sz;
-        {
-            u32 k;
-
-            for (k = 0; sz[k] != '\0'; k++) {
-                if (sz[k] == '/' && sz[k + 1] != '\0') {
-                    szBase = sz + k + 1;
-                }
-            }
+        u8Type = file_dtype(&g_aFiles[iFile]);
+        if (cbWritten >= cb) {
+            return soft_out(&g_u32SoftGetdentsOk, &g_u32SoftGetdentsFail,
+                            (i64)cbWritten);
         }
-        nameLen = 0;
-        while (szBase[nameLen] != '\0' && nameLen < 64) {
-            nameLen++;
+        u32Reclen = dent_pack(pOut + cbWritten, cb - cbWritten,
+                              (u64)iFile + 1u, u32Ord + 1u, u8Type, szBase,
+                              fD64);
+        if (u32Reclen == 0) {
+            return soft_out(&g_u32SoftGetdentsOk, &g_u32SoftGetdentsFail,
+                            (i64)cbWritten);
         }
-        reclen = (u32)(19u + nameLen + 1u);
-        reclen = (reclen + 7u) & ~7u;
-        if (written + reclen > cb) {
-            break;
-        }
-        /* d_type: DT_DIR=4 DT_REG=8 DT_BLK=6 DT_LNK=10 DT_UNKNOWN=0 */
-        if (g_aFiles[iFile].u8IsDir) {
-            u8Type = 4;
-        } else if (g_aFiles[iFile].u8Kind == VFS_KIND_BLK ||
-                   g_aFiles[iFile].u8Kind == VFS_KIND_SCSI) {
-            u8Type = 6;
-        } else if ((g_aFiles[iFile].u32Mode & 0170000u) == 0020000u) {
-            u8Type = 2; /* DT_CHR: /dev/null, /dev/tty, /dev/ptmx, /dev/pts/N */
-        } else {
-            u8Type = 8;
-        }
-        pOut[written + 0] = (u8)(iFile + 1);
-        pOut[written + 1] = 0;
-        pOut[written + 2] = 0;
-        pOut[written + 3] = 0;
-        pOut[written + 4] = 0;
-        pOut[written + 5] = 0;
-        pOut[written + 6] = 0;
-        pOut[written + 7] = 0;
-        {
-            u32 next = idx + 1;
-
-            pOut[written + 8] = (u8)(next & 0xffu);
-            pOut[written + 9] = (u8)((next >> 8) & 0xffu);
-            pOut[written + 10] = 0;
-            pOut[written + 11] = 0;
-            pOut[written + 12] = 0;
-            pOut[written + 13] = 0;
-            pOut[written + 14] = 0;
-            pOut[written + 15] = 0;
-        }
-        pOut[written + 16] = (u8)(reclen & 0xffu);
-        pOut[written + 17] = (u8)((reclen >> 8) & 0xffu);
-        pOut[written + 18] = u8Type;
-        for (j = 0; j < nameLen; j++) {
-            pOut[written + 19 + j] = (u8)szBase[j];
-        }
-        pOut[written + 19 + nameLen] = 0;
-        for (j = 20 + nameLen; j < reclen; j++) {
-            pOut[written + j] = 0;
-        }
-        written += reclen;
-        idx++;
+        cbWritten += (size_t)u32Reclen;
+        idx = u32Ord + 1u;
         u32Ord++;
         pFd->u64Off = idx;
     }
-    return soft_out(&g_u32SoftGetdentsOk, &g_u32SoftGetdentsFail, (i64)written);
+    {
+        u32 iSym;
+
+        for (iSym = 0; iSym < VFS_MAX_SYMLINKS; iSym++) {
+            const char *szBase;
+
+            if (g_aSym[iSym].u8Used == 0) {
+                continue;
+            }
+            if (!path_is_child_of(szDir, g_aSym[iSym].szLink)) {
+                continue;
+            }
+            if (u32Ord < idx) {
+                u32Ord++;
+                continue;
+            }
+            szBase = path_basename(g_aSym[iSym].szLink);
+            if (szBase[0] == '\0') {
+                u32Ord++;
+                continue;
+            }
+            if (cbWritten >= cb) {
+                break;
+            }
+            u32Reclen = dent_pack(pOut + cbWritten, cb - cbWritten,
+                                  (u64)iSym + 300u, u32Ord + 1u, VFS_DT_LNK,
+                                  szBase, fD64);
+            if (u32Reclen == 0) {
+                break;
+            }
+            cbWritten += (size_t)u32Reclen;
+            idx = u32Ord + 1u;
+            u32Ord++;
+            pFd->u64Off = idx;
+        }
+    }
+    return soft_out(&g_u32SoftGetdentsOk, &g_u32SoftGetdentsFail,
+                    (i64)cbWritten);
+}
+
+i64
+vfs_ram_getdents64(i64 i64Fd, void *pBuf, size_t cb)
+{
+    return getdents_fill(i64Fd, pBuf, cb, 1);
+}
+
+i64
+vfs_ram_getdents(i64 i64Fd, void *pBuf, size_t cb)
+{
+    return getdents_fill(i64Fd, pBuf, cb, 0);
 }

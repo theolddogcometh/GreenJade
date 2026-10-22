@@ -105,7 +105,11 @@
  *   make sessiond-gj → build/user/sessiond.elf
  */
 #include <gj/string.h>
-#include <gj/syscalls.h>
+#include <gj/syscalls.h> /* native gj_exit → GJ_SYS_EXIT=485 (not Linux open=2) */
+
+#if GJ_SYS_EXIT != 485
+#error "sessiond is native; gj/syscalls.h gj_exit must use GJ_SYS_EXIT=485"
+#endif
 
 /* Prefer libgj GJ_SESS_OP_*; local aliases keep the file self-describing. */
 #ifndef GJ_SESS_OP_PRESENT
@@ -780,6 +784,11 @@ soft_inventory_log(void)
         "ko_product=0 freestanding_class_skip=1 product_kernel=OPEN\n");
 }
 
+/*
+ * Hard fail: best-effort RELEASE if still owned, then header gj_exit(1).
+ * Native EXIT is GJ_SYS_EXIT=485. Claim fail still gj_exit (token is 0).
+ * No user hlt — ring-3 hlt #GP (0.1.188 THR=69 RIP=fail_exit).
+ */
 static void
 fail_exit(const char *szWhy)
 {
@@ -1220,5 +1229,5 @@ _start(void)
 
     /* Required by scripts/smoke-all.sh — do not rename */
     msg("sessiond-gj: ownership path PASS\n");
-    gj_exit(0);
+    gj_exit(0); /* header gj_exit; GJ_SYS_EXIT=485; no user hlt */
 }

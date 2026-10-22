@@ -2,7 +2,7 @@
  * SPDX-License-Identifier: MIT OR Apache-2.0
  * Copyright (c) 2026 Project GreenJade contributors
  *
- * Physical page freelist PMM (P-MEM-3) - dual low/high + hierarchical free.
+ * Physical page freelist PMM (P-MEM-3) - id/low/high + hierarchical free.
  *
  * Pure C11 freestanding. Dual license: MIT OR Apache-2.0.
  * Implementation: kernel/mm/pmm.c (x86_64 product hierarchical path).
@@ -11,8 +11,8 @@
  * Scope
  * -----
  * Frame allocator for product RAM: 4 KiB base order, hierarchical free nodes
- * for power-of-two contiguous blocks, dual freelists split at 4 GiB so early
- * identity-only bring-up can free low RAM while high frames wait for HHDM.
+ * for power-of-two contiguous blocks. Identity [0, 1 GiB) is a DMA reserve;
+ * mid-low [1 GiB, 4 GiB) is ordinary-alloc first; high (>= 4 GiB) waits for HHDM.
  *
  * Design anchors
  * --------------
@@ -23,7 +23,10 @@
  *
  * Zone model
  * ----------
- *   Low  : PA < 4 GiB  - available after pmm_init (identity-mapped)
+ *   Id   : PA < 1 GiB  - VT-d identity. Ordinary pmm_alloc uses this after
+ *          mid-low and before high (186: never HIGH while ID remains).
+ *          pmm_alloc_low prefers this zone.
+ *   Low  : 1 GiB <= PA < 4 GiB  - ordinary-alloc first (identity-mapped)
  *   High : PA >= 4 GiB  - parked until vmm_hhdm_init + pmm_release_high
  *
  * Hierarchical orders
@@ -44,23 +47,20 @@
  *
  * Lean DMA residual (Soft!=product; UDX rings eng / force32)
  * ---------------------------------------------------------
- *   pmm_alloc / pmm_alloc_pages exhaust the *entire* low-zone hierarchy
- *   (exact order, then split higher low orders) before any high-zone
- *   (PA >= 4 GiB) pop. Keeps DMA-capable pages (PA < 4 GiB) available for
- *   rtl8168 TX/RX rings via dma_buf force32 / VT-d identity [0, 1 GiB) and
- *   UDX ring eng (rtl8168_udx / xhci_udx OPEN_UDX over dual MIT/Apache).
+ *   pmm_alloc / pmm_alloc_pages: low [1 GiB, 4 GiB), then identity
+ *   [0, 1 GiB), then high. Do not hand HIGH while a 4 GiB identity-walked
+ *   frame exists (186: as_create CR3 in high RAM, memset #PF vec=14).
  *
- *   pmm_alloc_low / pmm_alloc_pages_low: low-zone *only* (never high
- *   fallback) - DMA page-alloc foundation for force32 / UDX rings when
- *   callers must not accept PA >= 4 GiB. Soft tallies only - never product
- *   close. G-AC-1: soft residual != product AC; dual MIT OR Apache-2.0.
+ *   pmm_alloc_low / pmm_alloc_pages_low: identity first, then other PA
+ *   < 4 GiB; never high. DMA foundation for force32 / UDX when callers
+ *   must not accept PA >= 4 GiB. Soft tallies only - never product close.
+ *   G-AC-1: soft residual != product AC; dual MIT OR Apache-2.0.
  *
  *   Force32 residual deepen (Soft!=product; not product AC):
- *     - Low zone = PA < 4 GiB (this API contract; never high hand-out).
- *     - VT-d bring-up identity = [0, 1 GiB) subset of low (dma_buf /
- *       iommu force32 filter still required for TE-safe bus=PA).
- *     - pmm_alloc_low is the PMM foundation; force32 identity preference
- *       lives in dma_buf / UDX host eng - Soft residual != product close.
+ *     - Low-only API contract: success PA always < 4 GiB (never high).
+ *     - Prefers VT-d bring-up identity [0, 1 GiB); may still return
+ *       [1 GiB, 4 GiB) if identity is empty. dma_buf / iommu force32
+ *       filter still required for TE-safe bus=PA.
  *     Soft residual lamps: pmm: soft residual lean | force32 | alloc_low.
  *   No version stamp. Soft!=product. Soft residual != product dual-license
  *   driver path (userspace UDX).
@@ -70,7 +70,7 @@
  *   Boot hands gj_mem_region[] -> pmm_init
  *   vmm_hhdm_init -> pmm_release_high
  *   vmm / memobj / kheap / drivers call pmm_alloc* / pmm_free*
- *   dma_buf / UDX ring eng: pmm_alloc*_low or pmm_alloc* low-first
+ *   dma_buf / UDX ring eng: pmm_alloc*_low (identity prefer)
  *
  * Greppable serial markers (kernel/mm/pmm.c)
  * ------------------------------------------
@@ -137,7 +137,7 @@ void pmm_release_high(void);
 
 /**
  * Allocate one 4 KiB frame (order 0). Returns physical address, or 0 if empty.
- * Prefer low freelist unless product path uses pmm_alloc_high.
+ * Prefer [1 GiB, 4 GiB), then [0, 1 GiB), then high.
  */
 gj_paddr_t pmm_alloc(void);
 
@@ -149,28 +149,24 @@ gj_paddr_t pmm_alloc(void);
 gj_paddr_t pmm_alloc_pages(u32 cPages);
 
 /**
- * DMA foundation: one 4 KiB frame from low-zone hierarchy only (PA < 4 GiB).
- * Exhausts exact order-0 then splits higher *low* orders; never hands high.
- * Returns 0 if low free is empty (even if high still has frames).
+ * DMA foundation: one 4 KiB frame from PA < 4 GiB only (never high).
+ * Prefers VT-d identity [0, 1 GiB), then [1 GiB, 4 GiB). Returns 0 if
+ * those zones are empty (even if high still has frames).
  *
  * Soft residual deepen (Soft!=product; dual MIT OR Apache-2.0):
  *   Force32 / UDX ring eng foundation - PA always < 4 GiB on success.
- *   VT-d identity force32-safe window is [0, 1 GiB) (subset of low); this
- *   API does not filter identity - callers (dma_buf force32 / UDX host)
- *   still prefer or require PA in identity under TE. Soft tallies
- *   api_alloc_low ok/fail; never product AC close. G-AC-1.
+ *   Identity preference is here so rings/RX can land under TE after
+ *   bring-up has chewed mid-low; dma_buf / UDX may still filter. Soft
+ *   tallies api_alloc_low ok/fail; never product AC close. G-AC-1.
  * Grep: pmm_alloc_low | pmm: soft residual alloc_low | force32
  */
 gj_paddr_t pmm_alloc_low(void);
 
 /**
- * DMA foundation: contiguous low-zone pages only (PA < 4 GiB).
- * Power-of-two <= 512 via low hierarchical split; else low order-0 scan.
- * Never returns PA >= 4 GiB; 0 if low cannot satisfy. Soft!=product.
- *
- * Soft residual: multi-page force32 / UDX ring eng foundation (desc +
- * slot arrays). Same force32 identity note as pmm_alloc_low - identity
- * filter remains at dma_buf / UDX layer. Grep: pmm_alloc_pages_low
+ * DMA foundation: contiguous pages with PA < 4 GiB only.
+ * Prefers [0, 1 GiB) hierarchical split, then [1 GiB, 4 GiB).
+ * Never returns PA >= 4 GiB; 0 if those zones cannot satisfy.
+ * Soft!=product. Grep: pmm_alloc_pages_low
  */
 gj_paddr_t pmm_alloc_pages_low(u32 cPages);
 

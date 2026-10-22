@@ -38,6 +38,7 @@
  * greppable: SMEP_HARDEN_STATS
  * greppable: Soft!=product | G-AC-1 | C3 residual | Dual_DoD_A=OPEN Dual_DoD_B=OPEN
  */
+#include <gj/boot_info.h>
 #include <gj/config.h>
 #include <gj/klog.h>
 #include <gj/smep.h>
@@ -48,9 +49,13 @@
 #define PTE_P   (1ull << 0)
 #define PTE_W   (1ull << 1)
 #define PTE_U   (1ull << 2)
+#define PTE_PWT (1ull << 3)
+#define PTE_PCD (1ull << 4)
 #define PTE_PS  (1ull << 7)
 #define PTE_NX  (1ull << 63)
 #define PTE_ADDR_MASK 0x000ffffffffff000ull
+#define SMEP_GOP_CB_MAX (64ull * 1024ull * 1024ull)
+#define SMEP_PS_PA_MASK 0x000fffffffe00000ull
 
 /*
  * Soft residual C3 access-bit lamps (first residual leaf).
@@ -110,6 +115,10 @@
 static struct gj_smep_stats g_stats;
 static int                  g_fSmepOn;
 static int                  g_fSmapOn;
+
+/* boot_info GOP/FB identity span (VA=PA). Harden always clears U here. */
+static u64 g_u64GopPa;
+static u64 g_u64GopCb;
 
 /*
  * Soft map inventory axes (file-local).
@@ -307,9 +316,34 @@ va_wholly_inside_user(u64 u64Va, u64 u64Cb)
     return 0;
 }
 
+/** Non-zero if [va, va+cb) overlaps boot_info GOP/FB (identity VA=PA). */
+static int
+va_overlaps_gop(u64 u64Va, u64 u64Cb)
+{
+    u64 u64End;
+    u64 u64GopEnd;
+
+    if (g_u64GopCb == 0 || u64Cb == 0) {
+        return 0;
+    }
+    u64End = u64Va + u64Cb;
+    if (u64End < u64Va) {
+        return 0;
+    }
+    u64GopEnd = g_u64GopPa + g_u64GopCb;
+    if (u64GopEnd < g_u64GopPa) {
+        return 0;
+    }
+    if (u64Va < u64GopEnd && u64End > g_u64GopPa) {
+        return 1;
+    }
+    return 0;
+}
+
 /**
  * Decide whether a present leaf at [va, va+cb) must lose U.
  * Kernel half (high canonical / PML4 ≥ 256): always clear U (G-MAP-1).
+ * GOP/FB MMIO: always clear U (SMAP-safe; may sit in the user VA band).
  * Low half: clear when wholly outside user band; leave wholly inside;
  * straddle large pages counted soft residual (cannot partial-clear PS).
  */
@@ -318,6 +352,9 @@ leaf_must_clear_u(u64 u64Va, u64 u64Cb, int fKernelHalf, int *pStraddle)
 {
     if (pStraddle != NULL) {
         *pStraddle = 0;
+    }
+    if (va_overlaps_gop(u64Va, u64Cb) != 0) {
+        return 1;
     }
     if (fKernelHalf != 0) {
         return 1;
@@ -515,7 +552,7 @@ smep_soft_residual_deepen_log(const char *szWhere)
         szWhere = "path";
     }
     /* Grep: smep: soft residual deepen | Dual_DoD_A=OPEN Dual_DoD_B=OPEN */
-    kprintf("smep: soft residual deepen via=%s "
+    kprintf_inv("smep: soft residual deepen via=%s "
             "base_va=0x%llx last_va=0x%llx first_pages=%lu first_size=%d "
             "leaves=%lu pages=%lu ux=%lu nx=%lu w=%lu "
             "straddle=%lu kernel=%lu low=%lu leaf4k=%lu leaf2m=%lu leaf1g=%lu "
@@ -589,7 +626,7 @@ smep_soft_residual_lean_once(const char *szWhere)
                  g_stats.u64Cleared1g;
 
     /* Grep: smep: soft residual lean | Dual_DoD_A=OPEN Dual_DoD_B=OPEN */
-    kprintf("smep: soft residual lean via=%s "
+    kprintf_inv("smep: soft residual lean via=%s "
             "harden=%lu audit=%lu residual_u=%lu last_remain=%lu "
             "cleared=%lu walked=%lu straddle=%lu ux=%lu "
             "base_va=0x%llx last_va=0x%llx first_pages=%lu first_size=%d "
@@ -679,14 +716,14 @@ smep_soft_inventory(const char *szWhere)
      * Honesty first: freestanding soft inventory is NOT product G-MAP close.
      * Grep: smep: soft honesty
      */
-    kprintf("smep: soft honesty not-product-GMAP not-full-P-MEM-6 "
+    kprintf_inv("smep: soft honesty not-product-GMAP not-full-P-MEM-6 "
             "g_map=soft p_mem6=soft product_gmap=OPEN product_pmem6=OPEN "
             "straddle_split=OPEN soft_ne_product=1 "
             "(soft inventory only; never hard-gates boot)\n");
     u32Areas++;
 
     /* Grep: smep: soft inventory */
-    kprintf("smep: soft inventory via=%s harden=%lu audit=%lu "
+    kprintf_inv("smep: soft inventory via=%s harden=%lu audit=%lu "
             "pass=%lu fail=%lu residual_u=%lu logs=%lu "
             "g_map=1..4 p_mem6=smep+smap user_band=[0x%llx,0x%llx) "
             "(soft; not product G-MAP; Soft!=product)\n",
@@ -702,7 +739,7 @@ smep_soft_inventory(const char *szWhere)
     u32Areas++;
 
     /* Grep: smep: soft map */
-    kprintf("smep: soft map present=%lu leaf4k=%lu leaf2m=%lu leaf1g=%lu "
+    kprintf_inv("smep: soft map present=%lu leaf4k=%lu leaf2m=%lu leaf1g=%lu "
             "u_kernel=%lu u_low_out=%lu u_user=%lu u_straddle=%lu "
             "already_super=%lu cleared=%lu (4k=%lu 2m=%lu 1g=%lu) "
             "ux=%lu residual_u=%lu walked=%lu skip_user=%lu "
@@ -728,7 +765,7 @@ smep_soft_inventory(const char *szWhere)
     u32Areas++;
 
     /* Grep: smep: soft cr4 */
-    kprintf("smep: soft cr4 cr4=0x%lx smep_bit=%d smap_bit=%d "
+    kprintf_inv("smep: soft cr4 cr4=0x%lx smep_bit=%d smap_bit=%d "
             "smep_on=%d smap_on=%d cpuid7_smep=%d cpuid7_smap=%d "
             "skip_smep=%lu skip_smap=%lu\n",
             (unsigned long)u64Cr4, fSmepBit, fSmapBit,
@@ -738,7 +775,7 @@ smep_soft_inventory(const char *szWhere)
     u32Areas++;
 
     /* Grep: smep: soft residual | Dual_DoD_A=OPEN Dual_DoD_B=OPEN */
-    kprintf("smep: soft residual last_remain=%lu audit_remain=%lu "
+    kprintf_inv("smep: soft residual last_remain=%lu audit_remain=%lu "
             "straddle_large=%lu ux_cleared=%lu skip_user=%lu "
             "harden_null=%lu soft_pass=%lu soft_fail=%lu "
             "base_va=0x%llx last_va=0x%llx first_pages=%lu first_size=%d "
@@ -775,7 +812,7 @@ smep_soft_inventory(const char *szWhere)
     smep_soft_residual_deepen_once(szWhere);
 
     /* Grep: smep: soft enable */
-    kprintf("smep: soft enable smep_ok=%lu smep_fail=%lu smep_skip=%lu "
+    kprintf_inv("smep: soft enable smep_ok=%lu smep_fail=%lu smep_skip=%lu "
             "smap_ok=%lu smap_fail=%lu smap_skip=%lu "
             "cpuid7_smep=%d cpuid7_smap=%d "
             "(CPUID-gated CR4; soft path only)\n",
@@ -792,7 +829,7 @@ smep_soft_inventory(const char *szWhere)
      * Soft path honesty: surface catalog + explicit non-claims.
      * Grep: smep: soft path
      */
-    kprintf("smep: soft path via=%s "
+    kprintf_inv("smep: soft path via=%s "
             "harden_walk->clear_U->reload_cr3->audit->enable_smep->enable_smap "
             "leaf=4k|2m|1g g_map=1..4 p_mem6=soft "
             "straddle_split=OPEN product_gmap=OPEN "
@@ -801,7 +838,7 @@ smep_soft_inventory(const char *szWhere)
     u32Areas++;
 
     /* Grep: smep: soft stats */
-    kprintf("smep: soft stats harden=%lu audit=%lu cleared=%lu "
+    kprintf_inv("smep: soft stats harden=%lu audit=%lu cleared=%lu "
             "walked=%lu ux=%lu residual_u=%lu soft_pass=%lu soft_fail=%lu "
             "smep_on=%lu smap_on=%lu inv_logs=%lu inv_emitted=%u\n",
             (unsigned long)g_stats.u64HardenCalls,
@@ -819,7 +856,7 @@ smep_soft_inventory(const char *szWhere)
     u32Areas++;
 
     /* Grep: smep: soft lamps */
-    kprintf("smep: soft lamps smep_bit=%d smap_bit=%d "
+    kprintf_inv("smep: soft lamps smep_bit=%d smap_bit=%d "
             "cpuid7_smep=%d cpuid7_smap=%d smep_on=%d smap_on=%d "
             "harden_calls=%lu residual_u=%lu "
             "(soft readiness; not product gate)\n",
@@ -830,7 +867,7 @@ smep_soft_inventory(const char *szWhere)
     u32Areas++;
 
     /* Grep: smep: soft band (user-band geometry) */
-    kprintf("smep: soft band user_base=0x%llx user_end=0x%llx "
+    kprintf_inv("smep: soft band user_base=0x%llx user_end=0x%llx "
             "cr4_smep_bit=%d cr4_smap_bit=%d leaf=4k|2m|1g "
             "u_kernel=%lu u_user=%lu u_straddle=%lu\n",
             (unsigned long long)GJ_USER_VA_BASE,
@@ -842,14 +879,14 @@ smep_soft_inventory(const char *szWhere)
     u32Areas++;
 
     /* Grep: smep: soft surfaces */
-    kprintf("smep: soft surfaces surf=0x%x catalog=%u areas_live=%u "
+    kprintf_inv("smep: soft surfaces surf=0x%x catalog=%u areas_live=%u "
             "map=1 cr4=1 residual=1 enable=1 walk=1 gmap=1 open=1 "
             "(return surfaces; soft only; not product G-MAP)\n",
             (unsigned)u32Surf, (unsigned)SMEP_SOFT_AREAS, u32Areas + 4u);
     u32Areas++;
 
     /* Grep: smep: soft walk */
-    kprintf("smep: soft walk walked=%lu present=%lu cleared=%lu "
+    kprintf_inv("smep: soft walk walked=%lu present=%lu cleared=%lu "
             "skip_user=%lu leaf4k=%lu leaf2m=%lu leaf1g=%lu "
             "straddle_large=%lu "
             "(soft walk; not product G-MAP)\n",
@@ -864,13 +901,13 @@ smep_soft_inventory(const char *szWhere)
     u32Areas++;
 
     /* Grep: smep: soft OPEN | Dual_DoD_A=OPEN Dual_DoD_B=OPEN */
-    kprintf("smep: soft OPEN product_gmap=OPEN product_pmem6=OPEN "
+    kprintf_inv("smep: soft OPEN product_gmap=OPEN product_pmem6=OPEN "
             "straddle_split=OPEN Dual_DoD_A=OPEN Dual_DoD_B=OPEN "
             "(soft honesty; Soft!=product; Dual DoD residual OPEN)\n");
     u32Areas++;
 
     /* Grep: smep: soft gmap */
-    kprintf("smep: soft gmap g1_clear_u=1 g2_user_band=1 g3_smep=1 "
+    kprintf_inv("smep: soft gmap g1_clear_u=1 g2_user_band=1 g3_smep=1 "
             "g4_ux_nx=1 u_kernel=%lu u_user=%lu u_straddle=%lu "
             "ux_cleared=%lu residual_u=%lu "
             "(G-MAP soft axes; not product complete)\n",
@@ -885,7 +922,7 @@ smep_soft_inventory(const char *szWhere)
      * Grep: smep: soft deepen
      * areas = prior soft lines this emission (honesty..gmap). No version stamp.
      */
-    kprintf("smep: soft deepen areas=%u via=%s logs=%lu "
+    kprintf_inv("smep: soft deepen areas=%u via=%s logs=%lu "
             "catalog=%u residual_u=%lu surf=0x%x inv_cap=%u "
             "(lean exclusive; not product G-MAP; soft!=product)\n",
             (unsigned)u32Areas,
@@ -903,12 +940,12 @@ smep_soft_inventory(const char *szWhere)
     fSoftPass = (g_stats.u64AuditCalls != 0 &&
                  g_stats.u64AuditRemainU == 0) ? 1 : 0;
     if (fSoftPass != 0) {
-        kprintf("smep: soft PASS via=%s residual_u=0 harden=%lu "
+        kprintf_inv("smep: soft PASS via=%s residual_u=0 harden=%lu "
                 "(soft inventory only; not product gate)\n",
                 szWhere,
                 (unsigned long)g_stats.u64HardenCalls);
     } else if (g_stats.u64AuditCalls != 0) {
-        kprintf("smep: soft FAIL via=%s residual_u=%lu "
+        kprintf_inv("smep: soft FAIL via=%s residual_u=%lu "
                 "(soft inventory only; not product gate)\n",
                 szWhere,
                 (unsigned long)g_stats.u64AuditRemainU);
@@ -1119,6 +1156,155 @@ harden_pml4_base(void)
     return phys_to_virt(u64Cr3);
 }
 
+static void
+smep_gop_set_uc_leaf(u64 *pEntry, int fPs)
+{
+    u64 u64Pa;
+
+    if (pEntry == NULL || (*pEntry & PTE_P) == 0) {
+        return;
+    }
+    if (fPs != 0) {
+        u64Pa = *pEntry & SMEP_PS_PA_MASK;
+        *pEntry = u64Pa | PTE_P | PTE_W | PTE_PS | PTE_NX | PTE_PCD | PTE_PWT;
+    } else {
+        u64Pa = *pEntry & PTE_ADDR_MASK;
+        *pEntry = u64Pa | PTE_P | PTE_W | PTE_NX | PTE_PCD | PTE_PWT;
+    }
+}
+
+/**
+ * Overlay one 2 MiB-aligned GOP PA as supervisor UC+NX. Does not convert
+ * a 1 GiB PS leaf (would UC RAM). Returns 1 if a covering leaf was set.
+ */
+static u32
+smep_gop_overlay_2m(u64 *pPml4, u64 paLeaf)
+{
+    u32 u32I4;
+    u32 u32I3;
+    u32 u32I2;
+    u32 u32I1;
+    u64 *pPdpt;
+    u64 *pPd;
+    u64 *pPt;
+
+    if (pPml4 == NULL) {
+        return 0;
+    }
+    u32I4 = (u32)((paLeaf >> 39) & 0x1ffu);
+    u32I3 = (u32)((paLeaf >> 30) & 0x1ffu);
+    u32I2 = (u32)((paLeaf >> 21) & 0x1ffu);
+    if ((pPml4[u32I4] & PTE_P) == 0) {
+        return 0;
+    }
+    pPdpt = phys_to_virt(pPml4[u32I4] & PTE_ADDR_MASK);
+    if (pPdpt == NULL) {
+        return 0;
+    }
+    if ((pPdpt[u32I3] & PTE_P) == 0) {
+        return 0;
+    }
+    if ((pPdpt[u32I3] & PTE_PS) != 0) {
+        return 0;
+    }
+    pPd = phys_to_virt(pPdpt[u32I3] & PTE_ADDR_MASK);
+    if (pPd == NULL) {
+        return 0;
+    }
+    if ((pPd[u32I2] & PTE_P) == 0) {
+        return 0;
+    }
+    if ((pPd[u32I2] & PTE_PS) != 0) {
+        smep_gop_set_uc_leaf(&pPd[u32I2], 1);
+        return 1;
+    }
+    pPt = phys_to_virt(pPd[u32I2] & PTE_ADDR_MASK);
+    if (pPt == NULL) {
+        return 0;
+    }
+    {
+        u32 cPresent;
+
+        cPresent = 0;
+        for (u32I1 = 0; u32I1 < 512u; u32I1++) {
+            if ((pPt[u32I1] & PTE_P) != 0) {
+                smep_gop_set_uc_leaf(&pPt[u32I1], 0);
+                cPresent++;
+            }
+        }
+        return (cPresent != 0u) ? 1u : 0u;
+    }
+}
+
+/**
+ * Map boot_info GOP/FB identity (vmm_map_device for missing leaves) and
+ * force UC+NX+!U on covering leaves so fb_console VA=PA writes cannot
+ * #PF/SMAP after harden. Skip is kprinted; does not hang.
+ */
+static void
+smep_ensure_gop_fb(u64 *pPml4)
+{
+    const struct gj_boot_info *pBi;
+    extern char __kernel_start[];
+    extern char __kernel_end[];
+    u64 paBase;
+    u64 cbFb;
+    u64 paLo;
+    u64 paHi;
+    u64 paLeaf;
+    u64 paKer0;
+    u64 paKer1;
+    u32 cOk;
+    u32 cMiss;
+
+    g_u64GopPa = 0;
+    g_u64GopCb = 0;
+    pBi = boot_info_get();
+    if (pBi == NULL || pBi->u64FbBase == 0 || pBi->u32FbPitch == 0 ||
+        pBi->u32FbHeight == 0) {
+        return;
+    }
+    paBase = pBi->u64FbBase;
+    if ((u64)pBi->u32FbPitch > (SMEP_GOP_CB_MAX / (u64)pBi->u32FbHeight)) {
+        cbFb = SMEP_GOP_CB_MAX;
+    } else {
+        cbFb = (u64)pBi->u32FbPitch * (u64)pBi->u32FbHeight;
+    }
+    if (cbFb == 0 || paBase + cbFb < paBase) {
+        kprintf("smep: GOP fb=0x%lx skip (size)\n", (unsigned long)paBase);
+        return;
+    }
+    paKer0 = (u64)(gj_vaddr_t)__kernel_start;
+    paKer1 = (u64)(gj_vaddr_t)__kernel_end;
+    if (paBase < paKer1 && (paBase + cbFb) > paKer0) {
+        kprintf("smep: GOP fb=0x%lx skip (kernel)\n", (unsigned long)paBase);
+        return;
+    }
+    g_u64GopPa = paBase;
+    g_u64GopCb = cbFb;
+    paLo = paBase & ~((1ull << 21) - 1ull);
+    paHi = (paBase + cbFb + ((1ull << 21) - 1ull)) & ~((1ull << 21) - 1ull);
+    if (paHi <= paLo) {
+        kprintf("smep: GOP fb=0x%lx skip (size)\n", (unsigned long)paBase);
+        g_u64GopPa = 0;
+        g_u64GopCb = 0;
+        return;
+    }
+    (void)vmm_map_device((gj_paddr_t)paLo, paHi - paLo);
+    cOk = 0;
+    cMiss = 0;
+    for (paLeaf = paLo; paLeaf < paHi; paLeaf += (1ull << 21)) {
+        if (smep_gop_overlay_2m(pPml4, paLeaf) != 0) {
+            cOk++;
+        } else {
+            cMiss++;
+        }
+    }
+    reload_cr3();
+    kprintf("smep: GOP fb=0x%lx mapped=%u skip=%u\n",
+            (unsigned long)paBase, (unsigned)cOk, (unsigned)cMiss);
+}
+
 void
 cpu_enable_smep(void)
 {
@@ -1290,6 +1476,7 @@ vmm_harden_kernel_maps(void)
         smep_soft_inventory("harden_null");
         return;
     }
+    smep_ensure_gop_fb(pPml4);
     if ((pPml4[0] & PTE_P) == 0 && (pPml4[256] & PTE_P) == 0) {
         /* No low identity and no HHDM - still soft-walk for any slots. */
         kprintf("smep: harden: no PML4[0]/PML4[256] (walk all soft)\n");

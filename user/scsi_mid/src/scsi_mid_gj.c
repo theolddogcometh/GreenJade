@@ -32,6 +32,7 @@
  *   Dual DoD A/B remain OPEN (A until host USB path; B until interactive SSH login).
  *   H1/H2/H3 honesty: no net_eth_poll; lean once-lamps (no stamp storm);
  *   thr-exit death order stays kernel door residual (daemon exits clean).
+ *   gj_exit via EXIT=485 (not old nr=2). No user hlt (ring-3 #GP).
  *   Soft!=product. G-AC-1 (no Linux .ko product AC). Dual MIT OR Apache-2.0.
  *   No version stamp. No GPL. Stamp-free residual (not GJ_IMAGE_VERSION).
  *   greppable: scsi_mid-gj: soft residual lean
@@ -49,6 +50,10 @@
  * link objects.
  */
 #include <gj/syscalls.h>
+
+#if !defined(GJ_SYS_EXIT) || (GJ_SYS_EXIT != 485)
+#error "scsi_mid_gj: GJ_SYS_EXIT must be 485 from current syscalls.h"
+#endif
 
 /* Soft LUN geometry — match include/scsi_mid.h product soft constants. */
 #define SOFT_SECTORS  64u
@@ -101,6 +106,21 @@
 #define SCSI_SK_ILLEGAL_REQUEST 0x5u
 
 /* ---- freestanding helpers ----------------------------------------------- */
+
+/*
+ * RING3 terminate via GJ_SYS_EXIT=485. Do not call libgj gj_exit: its
+ * fallback hlt is #GP in user if EXIT returns (188 sessiond). Pause-spin
+ * if the kernel returns. Dual DoD A/B OPEN. No stamp.
+ */
+static void scsi_mid_exit(int nCode) __attribute__((noreturn));
+static void
+scsi_mid_exit(int nCode)
+{
+    (void)gj_syscall1(GJ_SYS_EXIT, (long)nCode);
+    for (;;) {
+        __asm__ volatile("pause" ::: "memory");
+    }
+}
 
 static void
 msg(const char *sz)
@@ -1147,7 +1167,7 @@ run_door_path(void)
     n = gj_scsi(GJ_SCSI_OP_INQUIRY, (long)(unsigned long)aInq, 36, 0);
     if (n < 0) {
         msg("scsi_mid-gj: INQUIRY FAIL\n");
-        gj_exit(1);
+        scsi_mid_exit(1);
     }
     g_uSoftProductInq = 1;
     soft_door_note(SOFT_D_INQ, 1);
@@ -1237,9 +1257,9 @@ _start(void)
     n = gj_scsi(GJ_SCSI_OP_READY, 0, 0, 0);
     if (n != 1) {
         run_soft_path();
-        gj_exit(0);
+        scsi_mid_exit(0);
     }
 
     run_door_path();
-    gj_exit(0);
+    scsi_mid_exit(0);
 }

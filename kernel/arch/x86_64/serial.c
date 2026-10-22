@@ -548,7 +548,7 @@ serial_soft_residual_lean_emit(const char *szVia)
      * via=init|panel|inv distinguishes residual path (C0 deepen).
      * greppable: g752_no_com1= panel_path= com1_absent= thre_dead= float=
      */
-    kprintf("serial: soft residual lean via=%s reenter_safe=1 busy_guard=1 "
+    kprintf_inv("serial: soft residual lean via=%s reenter_safe=1 busy_guard=1 "
             "tx_nonrecurs=1 crlf_tx=1 fcr_shadow=1 never_reprog=1 "
             "log_max=%u busy_skip=%u cap_skip=%u thre_dead=%u "
             "g752_no_com1=%u panel_path=%u com1_absent=%u float=%u "
@@ -608,36 +608,36 @@ serial_init(void)
      * stack during bring-up kprintf frames (lean reentrancy; Soft!=product).
      */
     g_fSoftLogBusy = 1;
-    kprintf("serial: soft program port=0x%x div=0x%x lcr=0x%x mcr=0x%x "
+    kprintf_inv("serial: soft program port=0x%x div=0x%x lcr=0x%x mcr=0x%x "
             "fcr=0x%x ier=0x%x\n",
             (unsigned)uPort,
             (unsigned)(UART_SOFT_DIV_LO | ((unsigned)UART_SOFT_DIV_HI << 8)),
             (unsigned)UART_SOFT_LCR, (unsigned)UART_MCR_SOFT,
             (unsigned)UART_FCR_SOFT, (unsigned)UART_IER_SOFT_NONE);
-    kprintf("serial: soft status port=0x%x ier=0x%x lcr=0x%x mcr=0x%x "
+    kprintf_inv("serial: soft status port=0x%x ier=0x%x lcr=0x%x mcr=0x%x "
             "lsr=0x%x msr=0x%x iir=0x%x div=0x%x\n",
             (unsigned)g_SoftSnap.u16Port, (unsigned)g_SoftSnap.u8Ier,
             (unsigned)g_SoftSnap.u8Lcr, (unsigned)g_SoftSnap.u8Mcr,
             (unsigned)g_SoftSnap.u8Lsr, (unsigned)g_SoftSnap.u8Msr,
             (unsigned)g_SoftSnap.u8Iir, (unsigned)g_SoftSnap.u16Div);
-    kprintf("serial: soft lamps thre=%u temt=%u dr=%u dlab=%u "
+    kprintf_inv("serial: soft lamps thre=%u temt=%u dr=%u dlab=%u "
             "oe=%u pe=%u fe=%u bi=%u err=%u float=%u\n",
             (unsigned)g_SoftSnap.u8Thre, (unsigned)g_SoftSnap.u8Temt,
             (unsigned)g_SoftSnap.u8Dr, (unsigned)g_SoftSnap.u8Dlab,
             (unsigned)g_SoftSnap.u8Oe, (unsigned)g_SoftSnap.u8Pe,
             (unsigned)g_SoftSnap.u8Fe, (unsigned)g_SoftSnap.u8Bi,
             (unsigned)g_SoftSnap.u8Err, (unsigned)g_SoftSnap.u8Float);
-    kprintf("serial: soft path polled=1 irq=0 fcr=0x%x spin_cap=%u "
+    kprintf_inv("serial: soft path polled=1 irq=0 fcr=0x%x spin_cap=%u "
             "ready=%u live=%u noint=%u\n",
             (unsigned)g_SoftSnap.u8FcrProg, (unsigned)UART_SOFT_SPIN_MAX,
             (unsigned)g_fSerialReady, (unsigned)g_SoftSnap.u8LiveOk,
             (unsigned)g_SoftSnap.u8Noint);
 
     if (serial_soft_verify_inner()) {
-        kprintf("serial: soft verify PASS inits=%u\n",
+        kprintf_inv("serial: soft verify PASS inits=%u\n",
                 (unsigned)g_u32SoftInits);
     } else {
-        kprintf("serial: soft verify FAIL inits=%u\n",
+        kprintf_inv("serial: soft verify FAIL inits=%u\n",
                 (unsigned)g_u32SoftInits);
     }
     /* C0 residual lean once at bring-up (via=init; Soft!=product). */
@@ -720,6 +720,7 @@ serial_putchar(char chOut)
     if (g_u32SoftPutcharN < 0xffffffffu) {
         g_u32SoftPutcharN++;
     }
+    klog_putc(chOut);
     /*
      * Non-recursive CRLF: emit CR then LF via serial_tx_byte only.
      * Prior self-call doubled putchar frames on every newline (stack tax
@@ -771,15 +772,23 @@ void
 console_putchar(char chOut)
 {
     serial_putchar(chOut);
-    /* Panel path: also paint GOP so DUTs without COM1 get a *nix-style log. */
-    fb_console_putchar(chOut);
+    /*
+     * GOP of kprintf stalled VFIO park (273-283: last line already on
+     * COM1, hold4 TX=0). Holds still paint via fb_console_hold. Panel
+     * DUT with dead THRE keeps GOP log. Dual DoD B OPEN.
+     */
+    if (serial_thre_dead() != 0u) {
+        fb_console_putchar(chOut);
+    }
 }
 
 void
 console_write(const char *szText)
 {
     serial_write(szText);
-    fb_console_write(szText);
+    if (serial_thre_dead() != 0u) {
+        fb_console_write(szText);
+    }
 }
 
 int
@@ -1005,7 +1014,7 @@ serial_soft_log(void)
          * G752 / no COM1 panel path - multi-line inventory is stack/time tax
          * via kprintf -> fb_console only. Soft!=product; no multi-KiB flood.
          */
-        kprintf("serial: soft log SKIP thre_dead=1 g752_no_com1=1 "
+        kprintf_inv("serial: soft log SKIP thre_dead=1 g752_no_com1=1 "
                 "panel_path=1 com1_absent=1 log_n=%u cap=%u wave=%u "
                 "(no multi-line flood; G752 no COM1; Soft!=product; "
                 "fb_console_path=1)\n",
@@ -1029,7 +1038,7 @@ serial_soft_log(void)
      * One catalog line; densifies counters without boot spam.
      * Soft inventory wave stamp only; no product version stamp.
      */
-    kprintf("serial: soft inventory wave=%u ready=%u live=%u float=%u "
+    kprintf_inv("serial: soft inventory wave=%u ready=%u live=%u float=%u "
             "inits=%u verify_n=%u refresh_n=%u log_n=%u "
             "ok=%u bad=%u match=%u\n",
             (unsigned)UART_SOFT_WAVE,
@@ -1044,7 +1053,7 @@ serial_soft_log(void)
      * Grep: serial: soft program - expected product shape (constants).
      * Shadow only; never reprograms UART from this path.
      */
-    kprintf("serial: soft program port=0x%x div=0x%x div_lo=0x%x "
+    kprintf_inv("serial: soft program port=0x%x div=0x%x div_lo=0x%x "
             "div_hi=0x%x lcr=0x%x mcr=0x%x fcr=0x%x ier=0x%x "
             "baud=%u spin_cap=%u\n",
             (unsigned)serial_port(),
@@ -1055,7 +1064,7 @@ serial_soft_log(void)
             (unsigned)UART_SOFT_BAUD, (unsigned)UART_SOFT_SPIN_MAX);
 
     /* Grep: serial: soft inits=... */
-    kprintf("serial: soft inits=%u chars=%u spinmax=%u thrwait=%u "
+    kprintf_inv("serial: soft inits=%u chars=%u spinmax=%u thrwait=%u "
             "txfull=%u poll=%u getc=%u log_n=%u refresh_n=%u "
             "verify_n=%u\n",
             (unsigned)g_u32SoftInits, (unsigned)g_u32SoftChars,
@@ -1064,14 +1073,14 @@ serial_soft_log(void)
             (unsigned)g_u32SoftGetcs, (unsigned)g_u32SoftLogN,
             (unsigned)g_u32SoftRefreshN, (unsigned)g_u32SoftVerifyN);
     /* Grep: serial: soft port=... */
-    kprintf("serial: soft port=0x%x ier=0x%x lcr=0x%x mcr=0x%x "
+    kprintf_inv("serial: soft port=0x%x ier=0x%x lcr=0x%x mcr=0x%x "
             "lsr=0x%x msr=0x%x iir=0x%x scr=0x%x\n",
             (unsigned)g_SoftSnap.u16Port, (unsigned)g_SoftSnap.u8Ier,
             (unsigned)g_SoftSnap.u8Lcr, (unsigned)g_SoftSnap.u8Mcr,
             (unsigned)g_SoftSnap.u8Lsr, (unsigned)g_SoftSnap.u8Msr,
             (unsigned)g_SoftSnap.u8Iir, (unsigned)g_SoftSnap.u8Scr);
     /* Grep: serial: soft div=... */
-    kprintf("serial: soft div=0x%x div_lo=0x%x div_hi=0x%x "
+    kprintf_inv("serial: soft div=0x%x div_lo=0x%x div_hi=0x%x "
             "thre=%u temt=%u dr=%u dlab=%u oe=%u pe=%u fe=%u bi=%u "
             "err=%u\n",
             (unsigned)g_SoftSnap.u16Div, (unsigned)g_SoftSnap.u8DivLo,
@@ -1081,21 +1090,21 @@ serial_soft_log(void)
             (unsigned)g_SoftSnap.u8Pe, (unsigned)g_SoftSnap.u8Fe,
             (unsigned)g_SoftSnap.u8Bi, (unsigned)g_SoftSnap.u8Err);
     /* Grep: serial: soft msr ... - modem lamps (was define-only). */
-    kprintf("serial: soft msr cts=%u dsr=%u ri=%u dcd=%u "
+    kprintf_inv("serial: soft msr cts=%u dsr=%u ri=%u dcd=%u "
             "dcts=%u ddsr=%u teri=%u ddcd=%u\n",
             (unsigned)g_SoftSnap.u8Cts, (unsigned)g_SoftSnap.u8Dsr,
             (unsigned)g_SoftSnap.u8Ri, (unsigned)g_SoftSnap.u8Dcd,
             (unsigned)g_SoftSnap.u8Dcts, (unsigned)g_SoftSnap.u8Ddsr,
             (unsigned)g_SoftSnap.u8Teri, (unsigned)g_SoftSnap.u8Ddcd);
     /* Grep: serial: soft thr ... - TX spin telemetry (Wave 13). */
-    kprintf("serial: soft thr wait=%u spinmax=%u txfull=%u "
+    kprintf_inv("serial: soft thr wait=%u spinmax=%u txfull=%u "
             "spin_cap=%u chars=%u thre_ok=%u temt=%u\n",
             (unsigned)g_u32SoftThrWaits, (unsigned)g_u32SoftSpinMax,
             (unsigned)g_u32SoftTxFullHits, (unsigned)UART_SOFT_SPIN_MAX,
             (unsigned)g_u32SoftChars, (unsigned)g_SoftSnap.u8ThreOk,
             (unsigned)g_SoftSnap.u8Temt);
     /* Grep: serial: soft iir ... - polled IIR + SCR (Wave 13). */
-    kprintf("serial: soft iir noint=%u id=%u noint_ok=%u scr=0x%x "
+    kprintf_inv("serial: soft iir noint=%u id=%u noint_ok=%u scr=0x%x "
             "ier=0x%x\n",
             (unsigned)g_SoftSnap.u8Noint, (unsigned)g_SoftSnap.u8IirId,
             (unsigned)g_SoftSnap.u8NointOk, (unsigned)g_SoftSnap.u8Scr,
@@ -1104,7 +1113,7 @@ serial_soft_log(void)
      * Grep: serial: soft path ... - polled policy + honesty non-claim.
      * Soft inventory != IRQ console, != product TTY.
      */
-    kprintf("serial: soft path polled=1 irq=0 fcr=0x%x spin_cap=%u "
+    kprintf_inv("serial: soft path polled=1 irq=0 fcr=0x%x spin_cap=%u "
             "ready=%u live=%u float=%u noint=%u iir_id=%u "
             "dtr=%u rts=%u out2=%u hard_gate=0 irq_claim=0 "
             "wave=%u\n",
@@ -1118,7 +1127,7 @@ serial_soft_log(void)
      * Grep: serial: soft expect ... - per-field verify subflags.
      * Wave 10 gates + Wave 13 lamps + Wave 15 lamps (suffix only).
      */
-    kprintf("serial: soft expect ier_ok=%u lcr_ok=%u mcr_ok=%u "
+    kprintf_inv("serial: soft expect ier_ok=%u lcr_ok=%u mcr_ok=%u "
             "div_ok=%u live_ok=%u noint_ok=%u dlab_ok=%u fcr_ok=%u "
             "thre_ok=%u temt_ok=%u out2_ok=%u float_ok=%u scr_ok=%u "
             "match=%u\n",
@@ -1134,7 +1143,7 @@ serial_soft_log(void)
      * Wave 15 complementary sub-lines (kept; never reshape primary).
      */
     /* Grep: serial: soft lamps */
-    kprintf("serial: soft lamps ready=%u live=%u float=%u thre=%u "
+    kprintf_inv("serial: soft lamps ready=%u live=%u float=%u thre=%u "
             "temt=%u dr=%u dlab=%u noint=%u dtr=%u rts=%u out2=%u "
             "match=%u\n",
             (unsigned)(g_fSerialReady ? 1u : 0u),
@@ -1146,7 +1155,7 @@ serial_soft_log(void)
             (unsigned)g_SoftSnap.u8VerifyOk);
 
     /* Grep: serial: soft stats */
-    kprintf("serial: soft stats putchar=%u write=%u write_null=%u "
+    kprintf_inv("serial: soft stats putchar=%u write=%u write_null=%u "
             "cr_expand=%u spin_cap_hit=%u poll_hit=%u poll_miss=%u "
             "chars=%u thrwait=%u txfull=%u getc=%u "
             "inits=%u verify_n=%u refresh_n=%u log_n=%u wave=%u\n",
@@ -1160,7 +1169,7 @@ serial_soft_log(void)
             (unsigned)g_u32SoftLogN, (unsigned)UART_SOFT_WAVE);
 
     /* Grep: serial: soft mcr ... - DTR|RTS|OUT2 path lamps */
-    kprintf("serial: soft mcr dtr=%u rts=%u out2=%u raw=0x%x "
+    kprintf_inv("serial: soft mcr dtr=%u rts=%u out2=%u raw=0x%x "
             "expect=0x%x mcr_ok=%u out2_ok=%u\n",
             (unsigned)g_SoftSnap.u8Dtr, (unsigned)g_SoftSnap.u8Rts,
             (unsigned)g_SoftSnap.u8Out2, (unsigned)g_SoftSnap.u8Mcr,
@@ -1168,7 +1177,7 @@ serial_soft_log(void)
             (unsigned)g_SoftSnap.u8Out2Ok);
 
     /* Grep: serial: soft float ... - float/live presence axis */
-    kprintf("serial: soft float float=%u live_ok=%u float_ok=%u "
+    kprintf_inv("serial: soft float float=%u live_ok=%u float_ok=%u "
             "lsr=0x%x msr=0x%x scr=0x%x scr_ok=%u\n",
             (unsigned)g_SoftSnap.u8Float, (unsigned)g_SoftSnap.u8LiveOk,
             (unsigned)g_SoftSnap.u8FloatOk, (unsigned)g_SoftSnap.u8Lsr,
@@ -1180,7 +1189,7 @@ serial_soft_log(void)
      * Soft inventory != IRQ console, != product TTY. Dual-license soft only.
      * G752 no COM1: thre_dead / panel_path lamps; fb_console is operator log.
      */
-    kprintf("serial: soft honesty polled=1 irq_console=0 "
+    kprintf_inv("serial: soft honesty polled=1 irq_console=0 "
             "product_tty=0 hard_gate=0 irq_claim=0 "
             "soft_ne_product_tty=1 dual_license=1 "
             "thre_dead=%u g752_no_com1=%u panel_path=%u com1_absent=%u "
@@ -1201,13 +1210,13 @@ serial_soft_log(void)
      * Wave 16 complementary sub-lines (kept; never reshape primary).
      */
     /* Grep: serial: soft exclusive */
-    kprintf("serial: soft exclusive wave=%u exclusive=1 soft=1 "
+    kprintf_inv("serial: soft exclusive wave=%u exclusive=1 soft=1 "
             "unit=serial.c hard_gate=0 irq_console=0 "
             "product_tty=0 soft_ne_product_tty=1\n",
             (unsigned)UART_SOFT_WAVE);
 
     /* Grep: serial: soft claim - polled console product bounds */
-    kprintf("serial: soft claim polled=1 irq=0 baud=%u div=0x%x "
+    kprintf_inv("serial: soft claim polled=1 irq=0 baud=%u div=0x%x "
             "lcr=8n1 mcr=dtr|rts|out2 fcr_shadow=1 ier=0 "
             "spin_cap=%u irq_console=0 product_tty=0 wave=%u\n",
             (unsigned)UART_SOFT_BAUD,
@@ -1216,7 +1225,7 @@ serial_soft_log(void)
             (unsigned)UART_SOFT_WAVE);
 
     /* Grep: serial: soft ratio - ok/bad + poll/thr path ratios */
-    kprintf("serial: soft ratio ok=%u bad=%u match=%u "
+    kprintf_inv("serial: soft ratio ok=%u bad=%u match=%u "
             "poll_hit=%u poll_miss=%u thrwait=%u txfull=%u "
             "spin_cap_hit=%u putchar=%u write=%u cr_expand=%u "
             "chars=%u wave=%u\n",
@@ -1229,7 +1238,7 @@ serial_soft_log(void)
             (unsigned)g_u32SoftChars, (unsigned)UART_SOFT_WAVE);
 
     /* Grep: serial: soft err - LSR error lamp rollup */
-    kprintf("serial: soft err oe=%u pe=%u fe=%u bi=%u err=%u "
+    kprintf_inv("serial: soft err oe=%u pe=%u fe=%u bi=%u err=%u "
             "lsr=0x%x any=%u wave=%u\n",
             (unsigned)g_SoftSnap.u8Oe, (unsigned)g_SoftSnap.u8Pe,
             (unsigned)g_SoftSnap.u8Fe, (unsigned)g_SoftSnap.u8Bi,
@@ -1245,7 +1254,7 @@ serial_soft_log(void)
      * residual_lean covers reentrancy honesty (busy + non-recursive TX)
      * plus C0 via=init|panel|inv residual path inventory.
      */
-    kprintf("serial: soft deepen wave=%u "
+    kprintf_inv("serial: soft deepen wave=%u "
             "areas=inventory,program,inits,port,div,msr,thr,iir,"
             "path,expect,verify,lamps,stats,mcr,float,honesty,"
             "exclusive,claim,ratio,err,budget,residual_lean,"
@@ -1272,18 +1281,18 @@ serial_soft_log(void)
 
     /* Grep: serial: soft verify PASS|FAIL|idle - smoke scripts stable. */
     if (!g_fSoftSnapLive) {
-        kprintf("serial: soft verify idle (ok=%u bad=%u)\n",
+        kprintf_inv("serial: soft verify idle (ok=%u bad=%u)\n",
                 (unsigned)g_u32SoftVerifyOk, (unsigned)g_u32SoftVerifyBad);
     } else if (g_SoftSnap.u8VerifyOk != 0u) {
-        kprintf("serial: soft verify PASS (ok=%u bad=%u)\n",
+        kprintf_inv("serial: soft verify PASS (ok=%u bad=%u)\n",
                 (unsigned)g_u32SoftVerifyOk, (unsigned)g_u32SoftVerifyBad);
     } else {
-        kprintf("serial: soft verify FAIL (ok=%u bad=%u)\n",
+        kprintf_inv("serial: soft verify FAIL (ok=%u bad=%u)\n",
                 (unsigned)g_u32SoftVerifyOk, (unsigned)g_u32SoftVerifyBad);
     }
 
     /* Grep: serial: soft budget - emission geometry (hard-cap honesty). */
-    kprintf("serial: soft budget log_max=%u log_n=%u cap_skip=%u "
+    kprintf_inv("serial: soft budget log_max=%u log_n=%u cap_skip=%u "
             "busy_skip=%u thre_dead=%u lean_n=%u lean_init=%u "
             "lean_panel=%u lean_inv=%u wave=%u\n",
             (unsigned)UART_SOFT_LOG_MAX, (unsigned)g_u32SoftLogN,

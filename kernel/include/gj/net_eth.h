@@ -81,6 +81,14 @@ void net_eth_apply_l2_identity(void);
  */
 void net_eth_poll(void);
 
+/*
+ * Interface MTU for re0. Default ETH payload 1500.
+ * ifconfig sets it with the FreeBSD SIOCSIFMTU number.
+ * Dual DoD B OPEN.
+ */
+int net_if_mtu_get(void);
+int net_if_mtu_set(int nMtu);
+
 /**
  * Inject one L2 frame into demux (UDX host thr-poll RX residual).
  * Same demux as net_l2_rx path (ARP/ICMP/UDP7/TCP:22). Soft!=product.

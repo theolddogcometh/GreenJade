@@ -507,7 +507,7 @@ virtio_net_soft_inventory_once(const char *szVia)
      * Dual DoD A/B OPEN: residual != laptop Dual DoD close.
      * G-AC-1 honesty: no .ko product AC from this residual.
      */
-    kprintf("virtio-net: soft inventory via=%s ready=%u bus=%x slot=%x "
+    kprintf_inv("virtio-net: soft inventory via=%s ready=%u bus=%x slot=%x "
             "posted=%u rx_n=%u mac=%u link=%u bounce_n=%u eth_min=%u "
             "t0_product=1 qemu=1 multi_buf=1 tx_chain=2desc "
             "udx_real_hw=0 freestanding_rtl=SKIP claim_class=C2 "
@@ -561,7 +561,7 @@ virtio_net_soft_residual_lean_once(const char *szVia)
      * Fold functional residual lean tallies + silent lean_ok self-check.
      * t0_product=1 qemu=1: C2 T0 QEMU residual until UDX owns real-HW NIC.
      */
-    kprintf("virtio-net: soft residual lean via=%s ready=%u "
+    kprintf_inv("virtio-net: soft residual lean via=%s ready=%u "
             "tx=%u rx=%u multi=%u single=%u pad=%u busy=%u to=%u "
             "drop=%u posted=%u refill=%u free_tx_min=%u free_rx_min=%u "
             "merge=%u merge_segs=%u claim_miss=%u bounce_full=%u "
@@ -602,7 +602,7 @@ virtio_net_soft_residual_lean_once(const char *szVia)
 
     if (u32Ok == u32Checks) {
         /* Grep: virtio-net: soft residual lean PASS */
-        kprintf("virtio-net: soft residual lean PASS "
+        kprintf_inv("virtio-net: soft residual lean PASS "
                 "checks=%u ok=%u t0_product=1 qemu=1 multi_buf=1 "
                 "tx_chain=2desc freestanding_rtl=SKIP claim_class=C2 "
                 "product_net=virtio_t0 product_dir=UDX+ABI_later "

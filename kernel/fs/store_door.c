@@ -281,7 +281,7 @@ store_soft_residual_once(void)
      * greppable: handoff=storaged|UDX | map_ring | product_store=UDX
      * greppable: udx_host_stack=claim|export|map_ring|kick|ring_state
      */
-    kprintf("store_door: soft residual path=claim|rw|map_ring "
+    kprintf_inv("store_door: soft residual path=claim|rw|map_ring "
             "handoff=storaged|UDX map_ring residual "
             "backend=blk|scsi product_store=UDX "
             "not_freestanding_store_product freestanding_store_product=0 "
@@ -684,7 +684,7 @@ store_soft_residual_lean_once(void)
      * greppable: udx_host_stack=claim|export|map_ring|kick|ring_state
      * greppable: dual_dod_ab=OPEN | freestanding_store_product=0 | G-AC-1
      */
-    kprintf("store_door: soft residual lean "
+    kprintf_inv("store_door: soft residual lean "
             "ops=%u claim_op=%u ring_op=%u map_ring_op=%u sector_path_op=%u "
             "geom=%u map_pages3=%u own=%u wire=%u lic=%u "
             "claim_inval=%u map_inval=%u sector_mult=%u dual_dod_open=%u "
@@ -731,7 +731,7 @@ store_soft_residual_lean_once(void)
      * Grep: store_door: soft residual lean udx
      * STRONGER UDX storage host residual lamp (stamp-free).
      */
-    kprintf("store_door: soft residual lean udx "
+    kprintf_inv("store_door: soft residual lean udx "
             "claim_inval=%u map_inval=%u sector_mult=%u dual_dod_open=%u "
             "ops=%u map_ring=%u own=%u wire=%u lic=%u "
             "udx_handoff_ok=%u ok=%u/%u "
@@ -749,7 +749,7 @@ store_soft_residual_lean_once(void)
         u32UdxOk >= 3u && u32MapNotes >= 3u && u32Own != 0u &&
         u32Wire != 0u && u32Lic != 0u && u32DualDod != 0u) {
         /* Grep: store_door: soft residual lean PASS */
-        kprintf("store_door: soft residual lean PASS "
+        kprintf_inv("store_door: soft residual lean PASS "
                 "checks=%u ok=%u ops=%u claim=%u ring=%u map_ring=%u "
                 "sector=%u geom=%u map_pages3=%u own=%u wire=%u lic=%u "
                 "claim_inval=%u map_inval=%u sector_mult=%u dual_dod_open=%u "
@@ -770,7 +770,7 @@ store_soft_residual_lean_once(void)
     } else {
         g_soft.u32LeanFail = g_soft.u32LeanFail + 1u;
         /* Grep: store_door: soft residual lean FAIL */
-        kprintf("store_door: soft residual lean FAIL "
+        kprintf_inv("store_door: soft residual lean FAIL "
                 "ok=%u/%u ops=%u claim=%u ring=%u map_ring=%u sector=%u "
                 "geom=%u map_pages3=%u own=%u wire=%u lic=%u "
                 "claim_inval=%u map_inval=%u sector_mult=%u dual_dod_open=%u "
@@ -879,7 +879,7 @@ store_door_init(void)
             STORE_XFER_MAX, virtio_blk_ready() ? 1 : 0,
             scsi_mid_ready() ? 1 : 0);
     /* Grep: store_door: soft residual (init lamp; sparse) */
-    kprintf("store_door: soft residual init xfer_max=%u sector=%u page=%u "
+    kprintf_inv("store_door: soft residual init xfer_max=%u sector=%u page=%u "
             "lean_arms=%u path=claim|rw|map_ring backend=blk|scsi "
             "handoff=storaged|UDX product_store=UDX "
             "not_freestanding_store_product freestanding_store_product=0 "
@@ -889,7 +889,7 @@ store_door_init(void)
             (u32)STORE_XFER_MAX, (u32)GJ_VIRTIO_BLK_SECTOR,
             (u32)STORE_DOOR_PAGE_SIZE, (u32)GJ_STORE_LEAN_CHECKS);
     /* Grep: store_door: soft residual lean (init lean; sparse) */
-    kprintf("store_door: soft residual lean init "
+    kprintf_inv("store_door: soft residual lean init "
             "claim_op=%u export=%u kick=%u ring_state=%u map_ring=%u "
             "stats=%u cap=%u read=%u write=%u queue=%u flush=%u "
             "stats_words=%u queue_words=%u ring_state_words=%u lean_arms=%u "

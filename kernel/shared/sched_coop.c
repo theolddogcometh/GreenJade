@@ -45,6 +45,7 @@
  * No GPL. G-AC-1: no Linux .ko product AC from this unit.
  * BAR stamp-free residual; NEVER bump GJ_IMAGE_VERSION from this unit.
  */
+#include <gj/arch.h>
 #include <gj/klog.h>
 #include <gj/sched_coop.h>
 #include <gj/string.h>
@@ -294,13 +295,7 @@ gj_coop_exit(void)
              * Arch-portable brief wait: aarch64 WFE / x86 PAUSE.
              * Soft!=product; never net_eth_poll from this path.
              */
-#if defined(__aarch64__)
-            __asm__ volatile("wfe");
-#elif defined(__x86_64__) || defined(__i386__)
-            __asm__ volatile("pause" ::: "memory");
-#else
-            __asm__ volatile("" ::: "memory");
-#endif
+            gj_arch_cpu_wait();
             continue;
         }
         g_u32Cur = n;
@@ -387,7 +382,7 @@ coop_soft_inventory(int fPass, unsigned cAreas, u32 u32Surf)
      * Dual DoD OPEN; freestanding class SKIP; product UDX later.
      * greppable: coop: soft honesty
      */
-    kprintf("coop: soft honesty cooperative=1 preemptive=0 smp=0 "
+    kprintf_inv("coop: soft honesty cooperative=1 preemptive=0 smp=0 "
             "multi_server=0 confine=0 product_kernel=OPEN "
             "no_net_eth_poll=1 net_eth_irq=0 net_eth_poll=run_loop_only "
             "dual_dod=OPEN freestanding_class=SKIP product=UDX "
@@ -398,14 +393,14 @@ coop_soft_inventory(int fPass, unsigned cAreas, u32 u32Surf)
             (unsigned)GJ_COOP_MAX_THR, (unsigned)GJ_COOP_STACK);
 
     /* Grep: coop: soft exclusive */
-    kprintf("coop: soft exclusive multi_server=0 confine=0 "
+    kprintf_inv("coop: soft exclusive multi_server=0 confine=0 "
             "dual_dod=OPEN C0=1 soft_ne_product=1\n");
 
     /* Grep: coop: soft open */
-    kprintf("coop: soft open multi_server=0 confine=0 dual_dod=OPEN\n");
+    kprintf_inv("coop: soft open multi_server=0 confine=0 dual_dod=OPEN\n");
 
     /* Grep: coop: soft inventory */
-    kprintf("coop: soft inventory inited=%u cur=%u cur_id=%u next_id=%u "
+    kprintf_inv("coop: soft inventory inited=%u cur=%u cur_id=%u next_id=%u "
             "max_thr=%u stack=%u unused=%u runnable=%u running=%u "
             "exited=%u logs=%u surf=0x%x\n",
             g_fInited ? 1u : 0u, g_u32Cur,
@@ -415,20 +410,20 @@ coop_soft_inventory(int fPass, unsigned cAreas, u32 u32Surf)
             g_cSoftInvLogs, u32Surf);
 
     /* Grep: coop: soft slots */
-    kprintf("coop: soft slots unused=%u runnable=%u running=%u "
+    kprintf_inv("coop: soft slots unused=%u runnable=%u running=%u "
             "exited=%u max=%u sum=%u\n",
             cUnused, cRunnable, cRunning, cExited,
             (unsigned)GJ_COOP_MAX_THR,
             cUnused + cRunnable + cRunning + cExited);
 
     /* Grep: coop: soft path - surface catalog + non-claims + H1 no-eth */
-    kprintf("coop: soft path init=1 create=1 yield=1 exit=1 "
+    kprintf_inv("coop: soft path init=1 create=1 yield=1 exit=1 "
             "current_id=1 selftest=1 preemptive=0 smp=0 "
             "net_eth_poll=0 no_net_eth_poll=1 net_eth_irq=0 "
             "dual_dod=OPEN C0=1\n");
 
     /* Grep: coop: soft geom */
-    kprintf("coop: soft geom max_thr=%u stack=%u frame_words=12 "
+    kprintf_inv("coop: soft geom max_thr=%u stack=%u frame_words=12 "
             "sp_align=16 thr_bytes=%u boot_id=0\n",
             (unsigned)GJ_COOP_MAX_THR, (unsigned)GJ_COOP_STACK,
             (unsigned)sizeof(struct gj_coop_thr));
@@ -444,7 +439,7 @@ coop_soft_inventory(int fPass, unsigned cAreas, u32 u32Surf)
      *            owner=scheduler_run | stack=thr | poll_own=thr_stack
      *            dual_dod=OPEN | freestanding_class=SKIP | product=UDX
      */
-    kprintf("coop: soft eth net_eth_poll=run_loop_only net_eth_irq=0 "
+    kprintf_inv("coop: soft eth net_eth_poll=run_loop_only net_eth_irq=0 "
             "no_net_eth_poll=1 owner=scheduler_run stack=thr "
             "poll_own=thr_stack irq_path=0 ap_poll=0 "
             "coop_yield_eth=0 coop_exit_eth=0 coop_switch_eth=0 "
@@ -466,7 +461,7 @@ coop_soft_inventory(int fPass, unsigned cAreas, u32 u32Surf)
     (void)g_szCoopH1Contract[0];
 
     /* Grep: coop: soft deepen - lean rollup only (no stamp storm). */
-    kprintf("coop: soft deepen areas=%u max_thr=%u stack=%u "
+    kprintf_inv("coop: soft deepen areas=%u max_thr=%u stack=%u "
             "logs=%u surf=0x%x dual_dod=OPEN C0=1\n",
             cAreas,
             (unsigned)GJ_COOP_MAX_THR, (unsigned)GJ_COOP_STACK,
@@ -479,7 +474,7 @@ coop_soft_inventory(int fPass, unsigned cAreas, u32 u32Surf)
      * H1 eth poll thr/run-loop only; this TU no_net_eth_poll.
      * Dual DoD OPEN; freestanding class SKIP; product UDX later.
      */
-    kprintf("coop: soft residual lean %s areas=%u surf=0x%x "
+    kprintf_inv("coop: soft residual lean %s areas=%u surf=0x%x "
             "max_thr=%u stack=%u frame_words=12 "
             "soft_ne_product=1 dual=MIT_OR_Apache-2.0 "
             "preemptive=0 smp=0 multi_server=0 confine=0 "
@@ -494,9 +489,9 @@ coop_soft_inventory(int fPass, unsigned cAreas, u32 u32Surf)
             (unsigned)GJ_COOP_MAX_THR, (unsigned)GJ_COOP_STACK);
 
     /* Grep: coop: soft inventory PASS|FAIL / coop: soft PASS|FAIL */
-    kprintf("coop: soft inventory %s cur_id=%u next_id=%u\n",
+    kprintf_inv("coop: soft inventory %s cur_id=%u next_id=%u\n",
             szVerdict, (unsigned)gj_coop_current_id(), g_u32NextId);
-    kprintf("coop: soft %s areas=%u surf=0x%x dual_dod=OPEN C0=1\n",
+    kprintf_inv("coop: soft %s areas=%u surf=0x%x dual_dod=OPEN C0=1\n",
             szVerdict, cAreas, u32Surf);
 }
 
@@ -827,43 +822,43 @@ soft_out:
 
     /* Grep: per-surface soft PASS lamps (only surfaces that actually ran). */
     if ((u32Surf & SURF_BOOT) != 0u) {
-        kprintf("coop: soft boot soft PASS id=0\n");
+        kprintf_inv("coop: soft boot soft PASS id=0\n");
     }
     if ((u32Surf & SURF_NULL) != 0u) {
-        kprintf("coop: soft null soft PASS\n");
+        kprintf_inv("coop: soft null soft PASS\n");
     }
     if ((u32Surf & SURF_SOLO) != 0u) {
-        kprintf("coop: soft solo soft PASS\n");
+        kprintf_inv("coop: soft solo soft PASS\n");
     }
     if ((u32Surf & SURF_SLOTS) != 0u) {
-        kprintf("coop: soft slots soft PASS\n");
+        kprintf_inv("coop: soft slots soft PASS\n");
     }
     if ((u32Surf & SURF_CREATE) != 0u) {
-        kprintf("coop: soft create soft PASS\n");
+        kprintf_inv("coop: soft create soft PASS\n");
     }
     if ((u32Surf & SURF_REUSE) != 0u) {
-        kprintf("coop: soft reuse soft PASS\n");
+        kprintf_inv("coop: soft reuse soft PASS\n");
     }
     if ((u32Surf & SURF_RR) != 0u) {
-        kprintf("coop: soft rr soft PASS order=7\n");
+        kprintf_inv("coop: soft rr soft PASS order=7\n");
     }
     if ((u32Surf & SURF_CAP) != 0u) {
-        kprintf("coop: soft cap soft PASS max_thr=%u\n",
+        kprintf_inv("coop: soft cap soft PASS max_thr=%u\n",
                 (unsigned)GJ_COOP_MAX_THR);
     }
     if ((u32Surf & SURF_RECLAIM) != 0u) {
-        kprintf("coop: soft reclaim soft PASS\n");
+        kprintf_inv("coop: soft reclaim soft PASS\n");
     }
     if ((u32Surf & SURF_MONO) != 0u) {
-        kprintf("coop: soft mono soft PASS next_id=%u\n",
+        kprintf_inv("coop: soft mono soft PASS next_id=%u\n",
                 g_u32NextId);
     }
     if ((u32Surf & SURF_ALIGN) != 0u) {
-        kprintf("coop: soft align soft PASS sp16=1\n");
+        kprintf_inv("coop: soft align soft PASS sp16=1\n");
     }
     if ((u32Surf & SURF_ETH) != 0u) {
         /* Grep: coop: soft eth soft PASS | net_eth_poll=run_loop_only */
-        kprintf("coop: soft eth soft PASS "
+        kprintf_inv("coop: soft eth soft PASS "
                 "net_eth_poll=run_loop_only net_eth_irq=0 "
                 "no_net_eth_poll=1 owner=scheduler_run "
                 "poll_own=thr_stack freestanding_class=SKIP product=UDX "

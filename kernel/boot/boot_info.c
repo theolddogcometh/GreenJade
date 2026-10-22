@@ -696,24 +696,24 @@ boot_info_soft_mb2_log(const struct gj_boot_info *pInfo)
 
     if (!softInv.fPresent) {
         /* Grep: boot: soft mb2 SKIP | boot: soft mb2 path | inventory */
-        kprintf("boot: soft mb2 SKIP pa=0 source=%u flags_mb2=%d "
+        kprintf_inv("boot: soft mb2 SKIP pa=0 source=%u flags_mb2=%d "
                 "inv_calls=%u path=p_boot_2_dev_only product=uefi "
                 "reason=no_mb2_phys Soft!=product\n",
                 (unsigned)u32Source,
                 (u32Flags & GJ_BOOT_F_MB2_INFO) != 0,
                 (unsigned)g_cSoftMb2InvCalls);
-        kprintf("boot_info: soft mb2 inventory SKIP present=0\n");
+        kprintf_inv("boot_info: soft mb2 inventory SKIP present=0\n");
         return;
     }
 
     if (softInv.fReject) {
         /* Grep: boot: soft mb2 REJECT */
-        kprintf("boot: soft mb2 REJECT pa=0x%x total_size=%u source=%u "
+        kprintf_inv("boot: soft mb2 REJECT pa=0x%x total_size=%u source=%u "
                 "floor=%u ceil=%u Soft!=product\n",
                 (unsigned)u32Pa, (unsigned)softInv.u32TotalSize,
                 (unsigned)u32Source, (unsigned)BI_MB2_TOTAL_MIN,
                 (unsigned)BI_MB2_TOTAL_MAX);
-        kprintf("boot_info: soft mb2 inventory REJECT pa=0x%x total=%u\n",
+        kprintf_inv("boot_info: soft mb2 inventory REJECT pa=0x%x total=%u\n",
                 (unsigned)u32Pa, (unsigned)softInv.u32TotalSize);
         return;
     }
@@ -746,7 +746,7 @@ boot_info_soft_mb2_log(const struct gj_boot_info *pInfo)
     }
 
     /* Grep: boot: soft mb2 PASS|PARTIAL */
-    kprintf("boot: soft mb2 %s pa=0x%x total=%u tags=%u end=%u "
+    kprintf_inv("boot: soft mb2 %s pa=0x%x total=%u tags=%u end=%u "
             "mmap=%u fb=%u acpi=%u/%u modules=%u cmdline=%u elf=%u "
             "other=%u bad=%u overrun=%u source=%u Soft!=product\n",
             szVerdict, (unsigned)u32Pa, (unsigned)softInv.u32TotalSize,
@@ -759,7 +759,7 @@ boot_info_soft_mb2_log(const struct gj_boot_info *pInfo)
             (unsigned)u32Source);
 
     /* Grep: boot: soft mb2 path */
-    kprintf("boot: soft mb2 path %s verdict=%s ok=%u partial=%u "
+    kprintf_inv("boot: soft mb2 path %s verdict=%s ok=%u partial=%u "
             "walk_steps=%u tags_max=%u tag_cap=%u bad=%u overrun=%u\n",
             szPath, szVerdict, (unsigned)softInv.fOk,
             (unsigned)softInv.fPartial, (unsigned)softInv.cWalkSteps,
@@ -767,7 +767,7 @@ boot_info_soft_mb2_log(const struct gj_boot_info *pInfo)
             (unsigned)softInv.cBadSize, (unsigned)softInv.cOverrun);
 
     /* Compact tag + payload rollup (present fields only; no SKIP storm). */
-    kprintf("boot: soft mb2 tag meminfo=%u bootdev=%u vbe=%u "
+    kprintf_inv("boot: soft mb2 tag meminfo=%u bootdev=%u vbe=%u "
             "efi32=%u efi64=%u efi_mmap=%u efi_bs=%u efi_ih=%u efi_surf=%u "
             "smbios=%u apm=%u network=%u load_base=%u boot_loader=%u "
             "lower_kib=%u upper_kib=%u load_base_addr=0x%x\n",
@@ -784,7 +784,7 @@ boot_info_soft_mb2_log(const struct gj_boot_info *pInfo)
 
     if (softInv.cMmap > 0) {
         /* Grep: boot: soft mb2 mmap */
-        kprintf("boot: soft mb2 mmap tags=%u entries=%u avail=%u "
+        kprintf_inv("boot: soft mb2 mmap tags=%u entries=%u avail=%u "
                 "reserved=%u avail_mib=%lu total_mib=%lu entry_size=%u "
                 "entry_ver=%u\n",
                 (unsigned)softInv.cMmap, (unsigned)softInv.cMmapEntries,
@@ -798,7 +798,7 @@ boot_info_soft_mb2_log(const struct gj_boot_info *pInfo)
 
     if (softInv.cFb > 0) {
         /* Grep: boot: soft mb2 fb */
-        kprintf("boot: soft mb2 fb tags=%u addr=0x%lx %ux%u pitch=%u "
+        kprintf_inv("boot: soft mb2 fb tags=%u addr=0x%lx %ux%u pitch=%u "
                 "bpp=%u type=%u\n",
                 (unsigned)softInv.cFb,
                 (unsigned long)softInv.u64FirstFbAddr,
@@ -811,7 +811,7 @@ boot_info_soft_mb2_log(const struct gj_boot_info *pInfo)
 
     if (cAcpi > 0) {
         /* Grep: boot: soft mb2 acpi */
-        kprintf("boot: soft mb2 acpi old=%u new=%u\n",
+        kprintf_inv("boot: soft mb2 acpi old=%u new=%u\n",
                 (unsigned)softInv.cAcpiOld, (unsigned)softInv.cAcpiNew);
     }
 
@@ -819,7 +819,7 @@ boot_info_soft_mb2_log(const struct gj_boot_info *pInfo)
      * Aggregate inventory line for soft product scripts.
      * Grep: boot_info: soft mb2 inventory
      */
-    kprintf("boot_info: soft mb2 inventory %s pa=0x%x total=%u tags=%u "
+    kprintf_inv("boot_info: soft mb2 inventory %s pa=0x%x total=%u tags=%u "
             "end=%u mmap=%u avail_mib=%lu fb=%u acpi=%u modules=%u "
             "flags_mb2=%d inv_calls=%u\n",
             szVerdict, (unsigned)u32Pa, (unsigned)softInv.u32TotalSize,
@@ -998,7 +998,7 @@ boot_info_soft_wave_log(const struct gj_boot_info *pInfo,
      * Dual DoD A/B OPEN; bar3 OPEN; class=C0; product path = UDX+ABI.
      * greppable: boot: soft honesty | Dual DoD | Soft!=product | G-AC-1
      */
-    kprintf("boot: soft honesty never_gates_ebs=1 never_gates_product=1 "
+    kprintf_inv("boot: soft honesty never_gates_ebs=1 never_gates_product=1 "
             "higher_half_product=OPEN identity_bridge=separate "
             "p_boot_1=uefi p_boot_2=mb2_dev soft_only=1 class=C0 "
             "dual_dod_a=OPEN dual_dod_b=OPEN Dual DoD A/B OPEN "
@@ -1009,7 +1009,7 @@ boot_info_soft_wave_log(const struct gj_boot_info *pInfo,
      * Grep: boot: soft residual
      * One-line residual surface - lean, no per-area stamp storm.
      */
-    kprintf("boot: soft residual handoff=%s source=%u src=%s path=%s "
+    kprintf_inv("boot: soft residual handoff=%s source=%u src=%s path=%s "
             "magic_ok=%u version_ok=%u valid=%d memmap=%s gop=%s "
             "flags=0x%x cap_bits=%u check=%s mismatch=%u set=%u log=%u "
             "uefi_pub=%u mb2_pub=%u media=%u "
@@ -1028,7 +1028,7 @@ boot_info_soft_wave_log(const struct gj_boot_info *pInfo,
      * Grep: boot: soft residual lean PASS
      * Cover lamp only - never claims Dual DoD / bar3 / product AC.
      */
-    kprintf("boot: soft residual lean PASS handoff=%s memmap=%s gop=%s "
+    kprintf_inv("boot: soft residual lean PASS handoff=%s memmap=%s gop=%s "
             "check=%s cap_bits=%u media=%u class=C0 soft=1 product=0 "
             "dual_dod_a=OPEN dual_dod_b=OPEN Dual DoD A/B OPEN bar3=OPEN "
             "product_path=UDX+ABI Soft!=product dual=MIT_OR_Apache-2.0 "
@@ -1037,7 +1037,7 @@ boot_info_soft_wave_log(const struct gj_boot_info *pInfo,
             (unsigned)fMediaBit);
 
     /* Grep: boot: soft inventory */
-    kprintf("boot: soft inventory handoff=%s source=%u src=%s path=%s "
+    kprintf_inv("boot: soft inventory handoff=%s source=%u src=%s path=%s "
             "magic_ok=%d memmap=%s gop=%s set=%u log=%u mb2_inv=%u "
             "memmap_calls=%u gop_calls=%u cap_bits=%u check=%s "
             "class=C0 dual_dod_a=OPEN dual_dod_b=OPEN Dual DoD A/B OPEN "
@@ -1049,7 +1049,7 @@ boot_info_soft_wave_log(const struct gj_boot_info *pInfo,
             (unsigned)cCapBits, szCheck);
 
     /* Grep: boot: soft path */
-    kprintf("boot: soft path claim=%s p_boot_1=uefi_product "
+    kprintf_inv("boot: soft path claim=%s p_boot_1=uefi_product "
             "p_boot_2=mb2_dev_only p_boot_3=efi_memmap_after_ebs "
             "p_boot_4=acpi_rsdp source=%u flags=0x%x soft_never_gates=1 "
             "class=C0 product_path=UDX+ABI Soft!=product\n",
@@ -1057,10 +1057,10 @@ boot_info_soft_wave_log(const struct gj_boot_info *pInfo,
 
     /* Grep: boot: soft handoff */
     if (pInfo == NULL) {
-        kprintf("boot: soft handoff STUB pInfo=NULL magic=0 version=0 "
+        kprintf_inv("boot: soft handoff STUB pInfo=NULL magic=0 version=0 "
                 "source=0 flags=0x0 Soft!=product\n");
     } else {
-        kprintf("boot: soft handoff %s magic=0x%x version=%u source=%u "
+        kprintf_inv("boot: soft handoff %s magic=0x%x version=%u source=%u "
                 "flags=0x%x magic_ok=%d kernel=0x%lx+0x%lx rsdp=0x%lx "
                 "mb2=0x%x map=0x%lx map_bytes=%lu desc_size=%lu "
                 "fb=0x%lx media=0x%lx+%lu Soft!=product\n",
@@ -1081,12 +1081,12 @@ boot_info_soft_wave_log(const struct gj_boot_info *pInfo,
 
     /* Grep: boot: soft memmap */
     if (pDeep == NULL || !pDeep->base.fPresent) {
-        kprintf("boot: soft memmap SKIP present=0 descs=0 usable=0 "
+        kprintf_inv("boot: soft memmap SKIP present=0 descs=0 usable=0 "
                 "flags_memmap=%u stride_fb=%u Soft!=product\n",
                 (unsigned)fMemmapBit,
                 (unsigned)(pDeep != NULL ? pDeep->fStrideFallback : 0));
     } else {
-        kprintf("boot: soft memmap %s descs=%lu usable_descs=%lu "
+        kprintf_inv("boot: soft memmap %s descs=%lu usable_descs=%lu "
                 "usable_pages=%lu usable_mib=%lu conv_pages=%lu "
                 "loader_pages=%lu bs_pages=%lu acpi_rec_pages=%lu "
                 "rt_pages=%lu mmio_pages=%lu other_pages=%lu "
@@ -1111,11 +1111,11 @@ boot_info_soft_wave_log(const struct gj_boot_info *pInfo,
 
     /* Grep: boot: soft gop */
     if (pInfo == NULL || pInfo->u64FbBase == 0) {
-        kprintf("boot: soft gop SKIP base=0 flags_fb=%u ok=%d "
+        kprintf_inv("boot: soft gop SKIP base=0 flags_fb=%u ok=%d "
                 "Soft!=product\n",
                 (unsigned)fFbBit, fGop);
     } else {
-        kprintf("boot: soft gop %s base=0x%lx %ux%u pitch=%u bpp=%u "
+        kprintf_inv("boot: soft gop %s base=0x%lx %ux%u pitch=%u bpp=%u "
                 "flags_fb=%u ok=%d Soft!=product\n",
                 szGop, (unsigned long)pInfo->u64FbBase, pInfo->u32FbWidth,
                 pInfo->u32FbHeight, pInfo->u32FbPitch, pInfo->u32FbBpp,
@@ -1123,7 +1123,7 @@ boot_info_soft_wave_log(const struct gj_boot_info *pInfo,
     }
 
     /* Grep: boot: soft flags */
-    kprintf("boot: soft flags raw=0x%x memmap=%u rsdp=%u fb=%u "
+    kprintf_inv("boot: soft flags raw=0x%x memmap=%u rsdp=%u fb=%u "
             "kernel_img=%u mb2_info=%u soft_media=%u "
             "derive_memmap=%u derive_rsdp=%u derive_fb=%u "
             "derive_kernel=%u derive_mb2=%u derive_media=%u Soft!=product\n",
@@ -1135,14 +1135,14 @@ boot_info_soft_wave_log(const struct gj_boot_info *pInfo,
             (unsigned)g_cSoftDeriveMedia);
 
     /* Grep: boot: soft caps - compact presence rollup (one line). */
-    kprintf("boot: soft caps pop=%u memmap=%u rsdp=%u fb=%u "
+    kprintf_inv("boot: soft caps pop=%u memmap=%u rsdp=%u fb=%u "
             "kernel_img=%u mb2_info=%u soft_media=%u Soft!=product\n",
             (unsigned)cCapBits, (unsigned)fMemmapBit, (unsigned)fRsdpBit,
             (unsigned)fFbBit, (unsigned)fKernelBit, (unsigned)fMb2Bit,
             (unsigned)fMediaBit);
 
     /* Grep: boot: soft source */
-    kprintf("boot: soft source id=%u name=%s uefi_publish=%u "
+    kprintf_inv("boot: soft source id=%u name=%s uefi_publish=%u "
             "mb2_publish=%u unknown_publish=%u set_global=%u clear=%u "
             "Soft!=product\n",
             (unsigned)u32Source, szSrcName, (unsigned)g_cSoftUefiPublish,
@@ -1151,11 +1151,11 @@ boot_info_soft_wave_log(const struct gj_boot_info *pInfo,
 
     /* Grep: boot: soft kernel */
     if (fKernelSpan == 0) {
-        kprintf("boot: soft kernel SKIP span=0 flags_kernel=%u "
+        kprintf_inv("boot: soft kernel SKIP span=0 flags_kernel=%u "
                 "Soft!=product\n",
                 (unsigned)fKernelBit);
     } else {
-        kprintf("boot: soft kernel PASS phys=0x%lx bytes=%lu mib=%lu "
+        kprintf_inv("boot: soft kernel PASS phys=0x%lx bytes=%lu mib=%lu "
                 "flags_kernel=%u Soft!=product\n",
                 (unsigned long)pInfo->u64KernelPhys,
                 (unsigned long)pInfo->u64KernelBytes,
@@ -1165,16 +1165,16 @@ boot_info_soft_wave_log(const struct gj_boot_info *pInfo,
 
     /* Grep: boot: soft rsdp */
     if (fRsdp == 0) {
-        kprintf("boot: soft rsdp SKIP phys=0 flags_rsdp=%u Soft!=product\n",
+        kprintf_inv("boot: soft rsdp SKIP phys=0 flags_rsdp=%u Soft!=product\n",
                 (unsigned)fRsdpBit);
     } else {
-        kprintf("boot: soft rsdp PASS phys=0x%lx flags_rsdp=%u "
+        kprintf_inv("boot: soft rsdp PASS phys=0x%lx flags_rsdp=%u "
                 "p_boot_4=acpi_rsdp Soft!=product\n",
                 (unsigned long)pInfo->u64Rsdp, (unsigned)fRsdpBit);
     }
 
     /* Grep: boot: soft contract */
-    kprintf("boot: soft contract magic_ok=%u version_ok=%u "
+    kprintf_inv("boot: soft contract magic_ok=%u version_ok=%u "
             "magic_expect=0x%x version_expect=%u struct_bytes=%u "
             "src_unknown=%u src_mb2=%u src_uefi=%u soft %s Soft!=product\n",
             (unsigned)fMagicOk, (unsigned)fVersionOk,
@@ -1184,7 +1184,7 @@ boot_info_soft_wave_log(const struct gj_boot_info *pInfo,
             (unsigned)GJ_BOOT_SRC_UEFI, fValid ? "PASS" : "STUB");
 
     /* Grep: boot: soft fields */
-    kprintf("boot: soft fields map_ptr=%u map_bytes=%u desc_size=%u "
+    kprintf_inv("boot: soft fields map_ptr=%u map_bytes=%u desc_size=%u "
             "rsdp=%u fb=%u kernel_span=%u mb2_phys=%u media_span=%u "
             "flags=0x%x source=%u Soft!=product\n",
             (unsigned)fMapPtr, (unsigned)fMapBytes, (unsigned)fDescSize,
@@ -1194,10 +1194,10 @@ boot_info_soft_wave_log(const struct gj_boot_info *pInfo,
 
     /* Grep: boot: soft geometry */
     if (pInfo == NULL || pInfo->u64FbBase == 0) {
-        kprintf("boot: soft geometry SKIP fb=0 bpp_bytes=0 min_pitch=0 "
+        kprintf_inv("boot: soft geometry SKIP fb=0 bpp_bytes=0 min_pitch=0 "
                 "pitch_ok=0 Soft!=product\n");
     } else {
-        kprintf("boot: soft geometry %s w=%u h=%u pitch=%u bpp=%u "
+        kprintf_inv("boot: soft geometry %s w=%u h=%u pitch=%u bpp=%u "
                 "bpp_bytes=%u min_pitch=%u pitch_ok=%u px=%lu Soft!=product\n",
                 szGop, pInfo->u32FbWidth, pInfo->u32FbHeight,
                 pInfo->u32FbPitch, pInfo->u32FbBpp, (unsigned)u32BppBytes,
@@ -1207,7 +1207,7 @@ boot_info_soft_wave_log(const struct gj_boot_info *pInfo,
     }
 
     /* Grep: boot: soft publish */
-    kprintf("boot: soft publish set=%u uefi=%u mb2=%u unknown=%u "
+    kprintf_inv("boot: soft publish set=%u uefi=%u mb2=%u unknown=%u "
             "clear=%u valid_ok=%u valid_fail=%u log=%u Soft!=product\n",
             (unsigned)g_cSoftSetGlobal, (unsigned)g_cSoftUefiPublish,
             (unsigned)g_cSoftMb2Publish, (unsigned)g_cSoftUnknownPublish,
@@ -1215,7 +1215,7 @@ boot_info_soft_wave_log(const struct gj_boot_info *pInfo,
             (unsigned)g_cSoftValidFail, (unsigned)g_cSoftLogCalls);
 
     /* Grep: boot: soft stats */
-    kprintf("boot: soft stats set=%u uefi=%u mb2_src=%u unknown=%u "
+    kprintf_inv("boot: soft stats set=%u uefi=%u mb2_src=%u unknown=%u "
             "log=%u mb2_inv=%u memmap=%u gop=%u valid_ok=%u valid_fail=%u "
             "clear=%u Soft!=product\n",
             (unsigned)g_cSoftSetGlobal, (unsigned)g_cSoftUefiPublish,
@@ -1226,7 +1226,7 @@ boot_info_soft_wave_log(const struct gj_boot_info *pInfo,
             (unsigned)g_cSoftClearCalls);
 
     /* Grep: boot: soft validate */
-    kprintf("boot: soft validate handoff=%s magic_ok=%u version_ok=%u "
+    kprintf_inv("boot: soft validate handoff=%s magic_ok=%u version_ok=%u "
             "valid=%d valid_ok=%u valid_fail=%u source=%u soft %s "
             "Soft!=product\n",
             szHandoff, (unsigned)fMagicOk, (unsigned)fVersionOk, fValid,
@@ -1237,7 +1237,7 @@ boot_info_soft_wave_log(const struct gj_boot_info *pInfo,
      * Grep: boot: soft check - flags vs field presence consistency.
      * Soft only; never gates product / ExitBootServices.
      */
-    kprintf("boot: soft check %s mismatch=%u "
+    kprintf_inv("boot: soft check %s mismatch=%u "
             "memmap_flag=%u map_fields=%u rsdp_flag=%u rsdp_field=%u "
             "fb_flag=%u fb_field=%u kernel_flag=%u kernel_span=%u "
             "mb2_flag=%u mb2_phys=%u media_flag=%u media_span=%u "
@@ -1252,13 +1252,13 @@ boot_info_soft_wave_log(const struct gj_boot_info *pInfo,
      * Grep: boot: soft identity - bridge note only; install is identity_map.c.
      * Never claims higher-half product / Dual DoD / bar3 from this unit.
      */
-    kprintf("boot: soft identity bridge=separate unit=identity_map.c "
+    kprintf_inv("boot: soft identity bridge=separate unit=identity_map.c "
             "cover_gib=4 higher_half_product=OPEN soft_note=1 "
             "bar3=OPEN dual_dod_a=OPEN dual_dod_b=OPEN "
             "Dual DoD A/B OPEN class=C0 Soft!=product\n");
 
     /* Grep: boot: soft PASS */
-    kprintf("boot: soft PASS handoff=%s memmap=%s gop=%s check=%s "
+    kprintf_inv("boot: soft PASS handoff=%s memmap=%s gop=%s check=%s "
             "residual=lean storm=0 class=C0 dual_dod_a=OPEN "
             "dual_dod_b=OPEN Dual DoD A/B OPEN bar3=OPEN "
             "Soft!=product G-AC-1\n",
@@ -1398,9 +1398,9 @@ boot_info_soft_log(const struct gj_boot_info *pInfo)
         kprintf("boot: memmap soft SKIP present=0\n");
         kprintf("boot: GOP soft SKIP base=0\n");
         /* Grep: boot: soft mb2 SKIP (null handoff) */
-        kprintf("boot: soft mb2 SKIP pa=0 reason=null_info log=%u\n",
+        kprintf_inv("boot: soft mb2 SKIP pa=0 reason=null_info log=%u\n",
                 (unsigned)g_cSoftLogCalls);
-        kprintf("boot_info: soft mb2 inventory SKIP present=0\n");
+        kprintf_inv("boot_info: soft mb2 inventory SKIP present=0\n");
         /* Lean residual null path under boot: soft ... */
         boot_info_soft_wave_log(NULL, NULL, 0, 0, "STUB");
         return;
@@ -1482,14 +1482,14 @@ boot_info_soft_log(const struct gj_boot_info *pInfo)
      * greppable: boot: soft media PASS|SKIP | Soft!=product | G-AC-1
      */
     if (pInfo->u64SoftMediaPhys != 0 && pInfo->u64SoftMediaBytes != 0) {
-        kprintf("boot: soft media PASS phys=0x%lx bytes=%lu flags_media=%d "
+        kprintf_inv("boot: soft media PASS phys=0x%lx bytes=%lu flags_media=%d "
                 "product_ac=0 G-AC-1 no_ko_product_ac=1 product=UDX+ABI "
                 "Soft!=product (ESP UEFI handoff; D4 soft only)\n",
                 (unsigned long)pInfo->u64SoftMediaPhys,
                 (unsigned long)pInfo->u64SoftMediaBytes,
                 (u32Flags & GJ_BOOT_F_SOFT_MEDIA) != 0);
     } else {
-        kprintf("boot: soft media SKIP phys=0 bytes=0 product_ac=0 "
+        kprintf_inv("boot: soft media SKIP phys=0 bytes=0 product_ac=0 "
                 "G-AC-1 product=UDX+ABI Soft!=product "
                 "(no UEFI ESP .ko handoff)\n");
     }

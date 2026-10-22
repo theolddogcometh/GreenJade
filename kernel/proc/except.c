@@ -35,6 +35,7 @@
 #include <gj/process.h>
 #include <gj/string.h>
 #include <gj/thread.h>
+#include <gj/vfs_ram.h>
 
 /* ---- lean soft residual inventory (greppable "except: soft ...") ---------- */
 
@@ -136,28 +137,28 @@ soft_inventory_log(void)
     except_soft_inc(&g_u32SoftLogN);
 
     /* Grep: except: soft inventory - single rollup lamp */
-    kprintf("except: soft inventory logs=%u wake_max=%u slot=1 "
+    kprintf_inv("except: soft inventory logs=%u wake_max=%u slot=1 "
             "tags=HANDLER+FAULT soft=EXCEPT_PORT_SOFT areas=%u "
             "log_cap=%u (sparse; Soft!=product)\n",
             g_u32SoftLogN, EXCEPT_SOFT_WAKE_MAX, (unsigned)EXCEPT_SOFT_AREAS,
             (unsigned)EXCEPT_SOFT_LOG_CAP);
 
     /* Grep: except: soft register */
-    kprintf("except: soft register enter=%u bind=%u thr0=%u dead=%u "
+    kprintf_inv("except: soft register enter=%u bind=%u thr0=%u dead=%u "
             "null=%u unreg=%u init=%u rebind=%u dead_race=%u\n",
             g_u32SoftRegEnter, g_u32SoftRegBind, g_u32SoftRegThr0,
             g_u32SoftRegDead, g_u32SoftRegNull, g_u32SoftUnreg,
             g_u32SoftInit, g_u32SoftRegRebind, g_u32SoftRegDeadRace);
 
     /* Grep: except: soft deliver */
-    kprintf("except: soft deliver enter=%u ok=%u nlive=%u dead=%u "
+    kprintf_inv("except: soft deliver enter=%u ok=%u nlive=%u dead=%u "
             "null=%u overwrite=%u dead_race=%u\n",
             g_u32SoftDelEnter, g_u32SoftDelOk, g_u32SoftDelNlive,
             g_u32SoftDelDead, g_u32SoftDelNull, g_u32SoftDelOverwrite,
             g_u32SoftDelDeadRace);
 
     /* Grep: except: soft take_drop - claim + decline residual (one line) */
-    kprintf("except: soft take_drop take_enter=%u take_hit=%u take_empty=%u "
+    kprintf_inv("except: soft take_drop take_enter=%u take_hit=%u take_empty=%u "
             "take_inval=%u take_dead=%u drop_enter=%u drop_hit=%u "
             "drop_empty=%u drop_inval=%u\n",
             g_u32SoftTakeEnter, g_u32SoftTakeHit, g_u32SoftTakeEmpty,
@@ -165,7 +166,7 @@ soft_inventory_log(void)
             g_u32SoftDropHit, g_u32SoftDropEmpty, g_u32SoftDropInval);
 
     /* Grep: except: soft wait - park/resume residual (one line) */
-    kprintf("except: soft wait enter=%u pending=%u nlive=%u dead=%u block=%u "
+    kprintf_inv("except: soft wait enter=%u pending=%u nlive=%u dead=%u block=%u "
             "null=%u wake_call=%u race=%u resume_enter=%u resume_wake=%u "
             "resume_null=%u resume_dead=%u def_max=%u "
             "query_live=%u query_pend=%u query_handler=%u query_count=%u "
@@ -182,7 +183,7 @@ soft_inventory_log(void)
      * Grep: except: soft path
      * Honesty: one-slot soft port != product SEH queue / dual-license product.
      */
-    kprintf("except: soft path one_slot=1 coalesce_overwrite=1 "
+    kprintf_inv("except: soft path one_slot=1 coalesce_overwrite=1 "
             "fail_closed=1 thr0_unreg=1 c3_death=1 c3=%u tags=HANDLER+FAULT "
             "wake_max=%u soft_ne_product=1 soft_ne_seh=1 G-AC-1=1 "
             "(soft inventory; not SEH product; dual MIT OR Apache-2.0)\n",
@@ -193,7 +194,7 @@ soft_inventory_log(void)
      * Lean residual honesty - Soft!=product dual license; no version stamp.
      * C3: del_dead_race + wait_dead + take_dead + resume_dead fail-closed.
      */
-    kprintf("except: soft residual lean "
+    kprintf_inv("except: soft residual lean "
             "bind=%u del_ok=%u take=%u drop=%u overwrite=%u thr0=%u "
             "rebind=%u race=%u wait_dead=%u del_dead_race=%u take_dead=%u "
             "resume_dead=%u reg_dead_race=%u logs=%u "
@@ -210,12 +211,12 @@ soft_inventory_log(void)
     /* Grep: except: soft PASS (inventory lamp; never hard-gates product) */
     if (g_u32SoftRegBind != 0u || g_u32SoftDelOk != 0u ||
         g_u32SoftTakeHit != 0u) {
-        kprintf("except: soft PASS logs=%u bind=%u del=%u take=%u "
+        kprintf_inv("except: soft PASS logs=%u bind=%u del=%u take=%u "
                 "areas=%u (sparse; Soft!=product)\n",
                 g_u32SoftLogN, g_u32SoftRegBind, g_u32SoftDelOk,
                 g_u32SoftTakeHit, (unsigned)EXCEPT_SOFT_AREAS);
     } else {
-        kprintf("except: soft PARTIAL logs=%u areas=%u "
+        kprintf_inv("except: soft PARTIAL logs=%u areas=%u "
                 "(no bind/del/take yet; soft inventory only; Soft!=product)\n",
                 g_u32SoftLogN, (unsigned)EXCEPT_SOFT_AREAS);
     }
@@ -945,7 +946,7 @@ except_port_smoke(struct gj_process *pProc)
         g_u32SoftDelDead == 0 || g_u32SoftTakeDead == 0 ||
         g_u32SoftResumeDead == 0 || g_u32SoftWaitDead == 0) {
         except_soft_inc(&g_u32SoftSmokeFail);
-        kprintf("except: soft inventory tallies FAIL "
+        kprintf_inv("except: soft inventory tallies FAIL "
                 "bind=%u del=%u take=%u drop=%u ow=%u thr0=%u dead=%u "
                 "take_dead=%u resume_dead=%u wait_dead=%u\n",
                 g_u32SoftRegBind, g_u32SoftDelOk, g_u32SoftTakeHit,
@@ -956,7 +957,7 @@ except_port_smoke(struct gj_process *pProc)
     }
     except_soft_inc(&g_u32SoftSmokePass);
     /* Grep: except: soft smoke */
-    kprintf("except: soft smoke PASS bind=%u del=%u take=%u drop=%u "
+    kprintf_inv("except: soft smoke PASS bind=%u del=%u take=%u drop=%u "
             "overwrite=%u thr0=%u rebind=%u del_dead=%u take_dead=%u "
             "resume_dead=%u wait_dead=%u logs=%u areas=%u "
             "(Soft!=product; dual MIT OR Apache-2.0; C3 death residual)\n",
@@ -970,4 +971,218 @@ except_port_smoke(struct gj_process *pProc)
             "areas=%u c3=EXCEPT_PORT_C3\n",
             except_port_count(pProc), (unsigned)EXCEPT_SOFT_AREAS);
     return 0;
+}
+
+/* ---- POSIX send (ssh -t ISIG / SIGWINCH; not SEH port) ---------------- */
+
+_Static_assert(GJ_SIGINT == 2u, "linux SIGINT");
+_Static_assert(GJ_SIGQUIT == 3u, "linux SIGQUIT");
+_Static_assert(GJ_SIGTSTP == 20u, "linux SIGTSTP");
+_Static_assert(GJ_SIGWINCH == 28u, "linux SIGWINCH");
+_Static_assert(GJ_SIGCHLD == 17u, "linux SIGCHLD");
+
+#define EXCEPT_SIG_PGRP_SEEN 32u
+
+/*
+ * USER ring-3 thr: USER*_ENTRY, mid-syscall, or wait-registered pfn=NULL.
+ * pfnEntry set is a doors/UDX kthread - never a SIGCHLD / ISIG sink.
+ */
+static int
+except_thr_is_user(const struct gj_thread *pThr)
+{
+    u32 u32UserFl = GJ_THR_F_USER_ENTRY | GJ_THR_F_USER32_ENTRY;
+
+    if (pThr == NULL || pThr->pProc == NULL) {
+        return 0;
+    }
+    if ((pThr->u32Flags & u32UserFl) != 0) {
+        return 1;
+    }
+    if (pThr->u32SysUserValid != 0) {
+        return 1;
+    }
+    if (pThr->pfnEntry != NULL) {
+        return 0;
+    }
+    if (pThr->u64UserRip != 0) {
+        return 1;
+    }
+    if (pThr->pProc->u32Alive != 0 &&
+        process_wait_pid_of(pThr->pProc) != 0) {
+        return 1;
+    }
+    return 0;
+}
+
+static void
+except_sig_wake_user(struct gj_process *pProc)
+{
+    struct gj_thread *pThr;
+    struct gj_thread *pCur;
+
+    if (pProc == NULL) {
+        return;
+    }
+    pCur = thread_current();
+    pThr = pProc->pUserThr;
+    /* Parent USER TCB only. Child LastUser / kthread pUserThr is not this PCB. */
+    if (pThr == NULL || pThr->pProc != pProc) {
+        return;
+    }
+    if (except_thr_is_user(pThr) == 0) {
+        return;
+    }
+    if (pThr == pCur) {
+        return;
+    }
+    if (pThr->u32State != GJ_THR_BLOCKED) {
+        return;
+    }
+    if (pThr->pBlockObj != NULL) {
+        (void)thread_wake(pThr->pBlockObj, pThr->u32BlockTag, 1u);
+    }
+    if (pThr->u32State == GJ_THR_BLOCKED) {
+        pThr->pBlockObj = NULL;
+        pThr->u32BlockTag = 0;
+        pThr->u32State = GJ_THR_RUNNABLE;
+    }
+}
+
+int
+except_send_sig(struct gj_process *pProc, u32 u32Sig)
+{
+    if (pProc == NULL || u32Sig == 0u || u32Sig >= GJ_PROC_NSIG) {
+        return 0;
+    }
+    if (pProc->u32Alive == 0u) {
+        return 0;
+    }
+    /* SIG_IGN: same skip as process_wait_pend_sigchld. Do not clear pending. */
+    if (pProc->aSigHandler[u32Sig] == 1ull) {
+        return 0;
+    }
+    pProc->u64SigPending |= (1ull << u32Sig);
+    vfs_ram_signalfd_inject(u32Sig);
+    except_sig_wake_user(pProc);
+    return 1;
+}
+
+static int
+except_sig_pgrp_match(struct gj_process *pProc, u32 u32Pgid)
+{
+    u32 u32Have;
+
+    if (pProc == NULL || u32Pgid == 0u) {
+        return 0;
+    }
+    u32Have = pProc->u32Pgid;
+    if (u32Have == 0u) {
+        u32Have = process_wait_pid_of(pProc);
+    }
+    return (u32Have == u32Pgid) ? 1 : 0;
+}
+
+static int
+except_sig_pgrp_seen(struct gj_process **ppSeen, u32 cSeen,
+                     struct gj_process *pProc)
+{
+    u32 i;
+
+    if (ppSeen == NULL || pProc == NULL) {
+        return 1;
+    }
+    for (i = 0; i < cSeen; i++) {
+        if (ppSeen[i] == pProc) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static u32
+except_sig_pgrp_one(struct gj_process *pProc, u32 u32Pgid, u32 u32Sig,
+                    struct gj_process **ppSeen, u32 *pCSeen)
+{
+    u32 u32N = 0;
+
+    if (pProc == NULL || pCSeen == NULL || ppSeen == NULL) {
+        return 0;
+    }
+    if (except_sig_pgrp_seen(ppSeen, *pCSeen, pProc) != 0) {
+        return 0;
+    }
+    if (*pCSeen < EXCEPT_SIG_PGRP_SEEN) {
+        ppSeen[*pCSeen] = pProc;
+        (*pCSeen)++;
+    }
+    if (except_sig_pgrp_match(pProc, u32Pgid) != 0 &&
+        except_send_sig(pProc, u32Sig) > 0) {
+        u32N++;
+    }
+    if (pProc->pParent != NULL && pProc->pParent != pProc) {
+        u32N += except_sig_pgrp_one(pProc->pParent, u32Pgid, u32Sig, ppSeen,
+                                    pCSeen);
+    }
+    return u32N;
+}
+
+u32
+except_send_sig_pgrp(u32 u32Pgid, u32 u32Sig)
+{
+    struct gj_process *apSeen[EXCEPT_SIG_PGRP_SEEN];
+    struct gj_process *pCurProc = NULL;
+    struct gj_process *pHit;
+    struct gj_thread *pCur;
+    u32 u32Seen = 0;
+    u32 u32N = 0;
+    u32 iSlot;
+
+    if (u32Sig == 0u || u32Sig >= GJ_PROC_NSIG) {
+        return 0;
+    }
+    pCur = thread_current();
+    /* Kthread pProc is LINUX-default / tab 0. Seed only a USER caller. */
+    if (pCur != NULL && except_thr_is_user(pCur) != 0) {
+        pCurProc = pCur->pProc;
+    }
+    if (u32Pgid == 0u && pCurProc != NULL) {
+        u32Pgid = pCurProc->u32Pgid;
+        if (u32Pgid == 0u) {
+            u32Pgid = process_wait_pid_of(pCurProc);
+        }
+    }
+    pHit = process_linux_live_user_child(0, 0);
+    /* Kthread has no USER pgrp: LastUser child's parent (sshd-session). */
+    if (u32Pgid == 0u && pHit != NULL) {
+        struct gj_process *pPar = pHit->pParent;
+
+        if (pPar != NULL && pPar != pHit) {
+            u32Pgid = pPar->u32Pgid;
+            if (u32Pgid == 0u) {
+                u32Pgid = process_wait_pid_of(pPar);
+            }
+        }
+        if (u32Pgid == 0u) {
+            u32Pgid = pHit->u32Pgid;
+            if (u32Pgid == 0u) {
+                u32Pgid = process_wait_pid_of(pHit);
+            }
+        }
+    }
+    if (u32Pgid == 0u) {
+        return 0;
+    }
+    u32N += except_sig_pgrp_one(pCurProc, u32Pgid, u32Sig, apSeen, &u32Seen);
+    /* Unique child is often LastUser internal-sftp; parent sshd-session first. */
+    if (pHit != NULL && pHit->pParent != NULL && pHit->pParent != pHit) {
+        u32N += except_sig_pgrp_one(pHit->pParent, u32Pgid, u32Sig, apSeen,
+                                    &u32Seen);
+    }
+    u32N += except_sig_pgrp_one(pHit, u32Pgid, u32Sig, apSeen, &u32Seen);
+    /* Wait-table live USER: unique-child misses sshd-session's shell. */
+    for (iSlot = 0; iSlot < GJ_WAIT_SLOTS; iSlot++) {
+        pHit = process_wait_slot_proc(iSlot);
+        u32N += except_sig_pgrp_one(pHit, u32Pgid, u32Sig, apSeen, &u32Seen);
+    }
+    return u32N;
 }

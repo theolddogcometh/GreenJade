@@ -179,7 +179,7 @@ soft_inventory_log(void)
     }
 
     /* Grep: wow64: soft inventory - single rollup */
-    kprintf("wow64: soft inventory enabled=%u calls=%u map=%u identity=%u "
+    kprintf_inv("wow64: soft inventory enabled=%u calls=%u map=%u identity=%u "
             "thunk=%u mmap2=%u socketcall=%u ipc=%u "
             "tr_enter=%u th_ok=%u adj_enter=%u adj_active=%u "
             "map_bp=%u log_n=%u areas=%u wave=%u "
@@ -193,7 +193,7 @@ soft_inventory_log(void)
             (unsigned)GJ_WOW64_SOFT_WAVE);
 
     /* Grep: wow64: soft residual lean */
-    kprintf("wow64: soft residual lean "
+    kprintf_inv("wow64: soft residual lean "
             "map=%u thunk=%u mmap2=%u socket=%u ipc=%u llseek=%u "
             "lean_runs=%u lean_ok=%u soft_ne_product=1 G-AC-1=1 "
             "dual=MIT_OR_Apache-2.0 "
@@ -209,7 +209,7 @@ soft_inventory_log(void)
      * Grep: wow64: soft residual tls | time64
      * Catalog only - never closes Dual DoD A/B; Soft!=product.
      */
-    kprintf("wow64: soft residual catalog "
+    kprintf_inv("wow64: soft residual catalog "
             "families=nr_map,arg_zx,mmap2_pgoff,socketcall,ipc,llseek,"
             "old_mmap,cred32,tls,socket_direct,time64,ptr32,"
             "pe32_companion "
@@ -217,23 +217,23 @@ soft_inventory_log(void)
             "(Soft!=product; G-AC-1; dual MIT OR Apache-2.0; "
             "Dual_DoD_A_B=OPEN; freestanding_rtl_usb=SKIP; not bar3)\n",
             (unsigned)GJ_WOW64_SOFT_AREAS);
-    kprintf("wow64: soft residual socket_direct "
+    kprintf_inv("wow64: soft residual socket_direct "
             "i386_nr=%u..%u map=x86_64_native hits=%u "
             "(soft residual; Soft!=product; never hard-gates)\n",
             (unsigned)GJ_WOW64_SOCK_DIRECT_LO,
             (unsigned)GJ_WOW64_SOCK_DIRECT_HI,
             g_u32SoftSockDirectMap);
-    kprintf("wow64: soft residual cred32 "
+    kprintf_inv("wow64: soft residual cred32 "
             "getgroups32,setgroups32,getresuid32,getresgid32,"
             "setuid32,setgid32,setfsuid32,setfsgid32,"
             "umask,times,capget,capset,truncate64,setfsuid,setfsgid "
             "(soft residual; Soft!=product)\n");
-    kprintf("wow64: soft residual tls "
+    kprintf_inv("wow64: soft residual tls "
             "modify_ldt=123->154 set_thread_area=243->158 "
             "get_thread_area=244->158 set_tid_address=258->218 "
             "set_robust_list=311->273 "
             "(PE32 int80 TLS companion; Soft!=product)\n");
-    kprintf("wow64: soft residual time64 "
+    kprintf_inv("wow64: soft residual time64 "
             "i386_nr=403..414,422 soft_alias=non_time64_x86_64 "
             "(struct layout cold-path; Soft!=product)\n");
     /*
@@ -241,7 +241,7 @@ soft_inventory_log(void)
      * Hybrid NR companion for PE32 int80 / CS32 soft path (trap owns
      * product enter; this module is NR/arg thunk residual only).
      */
-    kprintf("wow64: soft residual pe32_companion "
+    kprintf_inv("wow64: soft residual pe32_companion "
             "int80_map=1 tls=1 mmap2=1 socketcall=1 socket_direct=1 "
             "cred32=1 exit_group=1 gettid=1 clock_gettime=1 "
             "ptr32_canon=%u lean_pe32_ok=%u "
@@ -251,24 +251,24 @@ soft_inventory_log(void)
             g_u32SoftPtr32Canon, g_u32SoftPe32CompOk);
 
     /* Grep: wow64: soft path | wow64: soft honesty */
-    kprintf("wow64: soft path claim=nr_map+arg_zx+mmap2_pgoff+"
+    kprintf_inv("wow64: soft path claim=nr_map+arg_zx+mmap2_pgoff+"
             "socketcall_demux+ipc_demux+llseek_compose+"
             "socket_direct+cred32+tls+ptr32+pe32_companion "
             "hybrid=SYSCALL+int80 areas=%u "
             "(soft residual; never hard-gates; G-AC-1)\n",
             (unsigned)GJ_WOW64_SOFT_AREAS);
-    kprintf("wow64: soft honesty hybrid=OptionC open=1 "
+    kprintf_inv("wow64: soft honesty hybrid=OptionC open=1 "
             "product_pe32=userspace soft_only=1 pe32_int80=trap "
             "soft_ne_product=1 G-AC-1=1 dual=MIT_OR_Apache-2.0 "
             "Dual_DoD_A_B=OPEN product=UDX_DDI "
             "(Soft!=product; never closes hybrid; not bar3)\n");
 
     /* Grep: wow64: soft inventory PASS / soft PASS */
-    kprintf("wow64: soft inventory PASS logs=%u calls=%u map=%u thunk=%u "
+    kprintf_inv("wow64: soft inventory PASS logs=%u calls=%u map=%u thunk=%u "
             "lean_ok=%u pe32_comp_ok=%u (soft only; Soft!=product)\n",
             g_u32SoftLogN, g_u32Calls, g_u32MapHits, g_u32ThunkHits,
             g_u32SoftLeanOk, g_u32SoftPe32CompOk);
-    kprintf("wow64: soft PASS logs=%u lean_ok=%u pe32_comp_ok=%u\n",
+    kprintf_inv("wow64: soft PASS logs=%u lean_ok=%u pe32_comp_ok=%u\n",
             g_u32SoftLogN, g_u32SoftLeanOk, g_u32SoftPe32CompOk);
 }
 
@@ -430,7 +430,7 @@ soft_residual_lean_once(void)
     }
 
     /* Grep: wow64: soft residual lean PASS / WOW64_LEAN_RESIDUAL */
-    kprintf("wow64: soft residual lean PASS ok=%u/%u pe32_ok=%u "
+    kprintf_inv("wow64: soft residual lean PASS ok=%u/%u pe32_ok=%u "
             "mmap2_pgoff=1 socketcall=1 ipc=1 llseek=1 "
             "modify_ldt=1 umask=1 socket_direct=1 old_mmap=1 "
             "utimes=1 setuid32=1 set_thread_area=1 gettid=1 "
@@ -443,7 +443,7 @@ soft_residual_lean_once(void)
             (unsigned)u32Ok, (unsigned)GJ_WOW64_LEAN_SLOTS,
             (unsigned)u32Pe32Ok);
     /* Grep: wow64: soft residual pe32_companion PASS */
-    kprintf("wow64: soft residual pe32_companion PASS "
+    kprintf_inv("wow64: soft residual pe32_companion PASS "
             "ok=%u tls=1 mmap2=1 socket=1 gettid=1 exit_group=1 "
             "clock_gettime=1 ptr32=1 "
             "WOW64_PE32_COMPANION=1 WOW64_C2_RESIDUAL=1 "

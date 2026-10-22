@@ -1674,7 +1674,7 @@ door_soft_residual_lean_once(void)
      * Once-lamp: service host control-RPC foundation (channel A). Soft!=product.
      * G-AC-1: not Linux .ko product; mint OPEN stays on facade doors/caps.
      */
-    kprintf("door: soft residual lean foundation "
+    kprintf_inv("door: soft residual lean foundation "
             "tags=%u slots=%u hdr=%u found=%u serve=%u su=%u stale=%u "
             "eio=%u cancel=%u thr_cli=%u thr_bound=%u ok=%u/%u lean_found=%lu "
             "single_flight=1 multi_server=0 "
@@ -1695,7 +1695,7 @@ door_soft_residual_lean_once(void)
      * Soft!=product; dual MIT OR Apache-2.0; G-AC-1.
      * greppable: product_hosts=UDX | dual_dod=OPEN | Soft!=product
      */
-    kprintf("door: soft residual lean service "
+    kprintf_inv("door: soft residual lean service "
             "rights=%u ep=%u badge=%u svc=%u svc_pass=%u/%u lean_svc=%lu "
             "def_rights=0x%x single_flight=1 multi_server=0 "
             "cnode_mig_reply=0 channel=A thr_exit_bound=1 "
@@ -1714,7 +1714,7 @@ door_soft_residual_lean_once(void)
      * Once-lamp: C2 thr-exit residual (client arm + soft-REPLY-bound walk).
      * Soft!=product; Dual DoD OPEN; G-AC-1; no version stamp.
      */
-    kprintf("door: soft residual lean thr "
+    kprintf_inv("door: soft residual lean thr "
             "eio=%u cancel=%u thr_cli=%u thr_bound=%u thr_null=%u "
             "lean_eio=%lu lean_cancel=%lu lean_thr_cli=%lu lean_thr_bound=%lu "
             "lean_thr_null=%lu "
@@ -1746,7 +1746,7 @@ door_soft_residual_lean_once(void)
      * greppable: product_hosts=UDX | dual_dod=OPEN | Soft!=product
      * greppable: POLL/ACCEPT/CALL | poll_ready | accept_recv | call_dead
      */
-    kprintf("door: soft residual lean udx "
+    kprintf_inv("door: soft residual lean udx "
             "null_miss=%u badge_or=%u install_null=%u thr_null=%u "
             "call_null=%u dead_eio=%u "
             "poll_ready=%u accept_recv=%u call_dead=%u dual_dod_open=%u "
@@ -1796,7 +1796,7 @@ door_soft_residual_lean_once(void)
      * greppable: POLL/ACCEPT/CALL denser | poll_idle | poll_shape |
      *            accept_take | call_mark_dead
      */
-    kprintf("door: soft residual denser "
+    kprintf_inv("door: soft residual denser "
             "poll_idle=%u poll_shape=%u poll_both=%u poll_null=%u "
             "accept_inval=%u accept_peer=%u accept_take=%u accept_rel=%u "
             "call_nr=%u call_md=%u denser=%u denser2=%u "
@@ -1848,7 +1848,7 @@ door_soft_residual_lean_once(void)
      * greppable: denser poll_reply | denser poll_flip | denser accept_null
      * greppable: denser accept_idle | denser=2 | Soft!=product dual_dod=OPEN
      */
-    kprintf("door: soft residual denser poll_accept "
+    kprintf_inv("door: soft residual denser poll_accept "
             "poll_ready=%u poll_idle=%u poll_shape=%u poll_both=%u "
             "poll_null=%u poll_reply=%u poll_flip=%u "
             "accept_recv=%u accept_inval=%u accept_peer=%u "
@@ -1885,7 +1885,7 @@ door_soft_residual_lean_once(void)
      * Soft!=product; Dual DoD A/B OPEN; product_hosts=UDX.
      * greppable: denser dual_dod residual | Soft!=product dual_dod=OPEN
      */
-    kprintf("door: soft residual denser dual_dod "
+    kprintf_inv("door: soft residual denser dual_dod "
             "dual_dod=OPEN dual_dod_a=OPEN dual_dod_b=OPEN "
             "dual_dod_open=%u denser=%u denser2=%u denser=2 "
             "poll_accept=1 POLL/ACCEPT/CALL=1 product_hosts=UDX "
@@ -1909,7 +1909,7 @@ door_soft_residual_lean_once(void)
      * greppable: product_hosts=UDX | dual_dod=OPEN | Soft!=product
      */
     if (g_u64SoftLeanOk != 0) {
-        kprintf("door: soft residual lean PASS "
+        kprintf_inv("door: soft residual lean PASS "
                 "serve=%u su=%u stale=%u eio=%u cancel=%u thr_cli=%u "
                 "thr_bound=%u found=%u svc=%u "
                 "null_miss=%u badge_or=%u install_null=%u thr_null=%u "
@@ -2050,7 +2050,7 @@ door_soft_inventory_log(const struct gj_door *pDoor)
     }
 
     /* Grep: door: soft inventory - single rollup lamp */
-    kprintf("door: soft inventory cold_init=%u ready=%u live=%u "
+    kprintf_inv("door: soft inventory cold_init=%u ready=%u live=%u "
             "call_enter=%lu claim=%lu reply_ok=%lu recv_ok=%lu "
             "eio=%lu etimedout=%lu enosys=%lu "
             "reply_su_create=%lu reply_su_consume=%lu reply_su_second=%lu "
@@ -2078,7 +2078,7 @@ door_soft_inventory_log(const struct gj_door *pDoor)
      * Call/reply residual: serve_hold through reply, thr_srv_eio on server
      * death mid-serve, atomic HasReq/HasReply. multi_server=0. Soft != product.
      */
-    kprintf("door: soft call_reply serve_hold=%lu serve_release=%lu "
+    kprintf_inv("door: soft call_reply serve_hold=%lu serve_release=%lu "
             "thr_srv_eio=%lu thr_cli=%lu thr_srv=%lu thr_exit_bound=%lu "
             "has_atomic=1 multi_server=0 single_flight=1 reply_su=1 "
             "soft_ne_product=1 dual=MIT_OR_Apache-2.0 "
@@ -2097,7 +2097,7 @@ door_soft_inventory_log(const struct gj_door *pDoor)
      * foundation + service + thr). Soft!=product dual license; no version
      * stamp; storm=0. G-AC-1 service host foundation. C2 eio/cancel/thr arms.
      */
-    kprintf("door: soft residual lean "
+    kprintf_inv("door: soft residual lean "
             "serve_hold=%lu serve_release=%lu thr_srv_eio=%lu "
             "lean_runs=%lu lean_ok=%lu lean_serve=%lu lean_su=%lu "
             "lean_stale=%lu lean_found=%lu lean_svc=%lu "
@@ -2135,14 +2135,14 @@ door_soft_inventory_log(const struct gj_door *pDoor)
             (unsigned long)g_u64SoftThrExitBound);
 
     /* Grep: door: soft cold - personality snap (one line) */
-    kprintf("door: soft cold ready=%u live=%u peer_dead=%u calls=%lu "
+    kprintf_inv("door: soft cold ready=%u live=%u peer_dead=%u calls=%lu "
             "replies=%lu aborts=%lu timeouts=%lu badge=0x%x last_badge=0x%x\n",
             u32Ready, u32Live, u32PeerDead, (unsigned long)u64Calls,
             (unsigned long)u64Replies, (unsigned long)u64Aborts,
             (unsigned long)u64Timeouts, u32Badge, u32LastBadge);
 
     /* Grep: door: soft reply_su - ephemeral single-use REPLY tallies */
-    kprintf("door: soft reply_su create=%lu consume=%lu second_fail=%lu "
+    kprintf_inv("door: soft reply_su create=%lu consume=%lu second_fail=%lu "
             "inval=%lu drop=%lu live=%u bound=%u peak=%u self_pass=%u "
             "cnode_mig_reply=0 soft_ne_mig_reply=1\n",
             (unsigned long)g_u64ReplySuCreate,
@@ -2153,7 +2153,7 @@ door_soft_inventory_log(const struct gj_door *pDoor)
             g_u32ReplySuLivePeak, g_fReplySoftSelfPass ? 1u : 0u);
 
     /* Grep: door: soft badge */
-    kprintf("door: soft badge grant=%lu move=%lu fail=%lu "
+    kprintf_inv("door: soft badge grant=%lu move=%lu fail=%lu "
             "badge=0x%x last_badge=0x%x server_auth=1\n",
             (unsigned long)g_u64BadgeXferGrant,
             (unsigned long)g_u64BadgeXferMove,
@@ -2164,7 +2164,7 @@ door_soft_inventory_log(const struct gj_door *pDoor)
      * Soft != product - Soft != MIG REPLY product. Dual MIT OR Apache-2.0.
      * Grep: door: soft path
      */
-    kprintf("door: soft path single_flight=1 reply=soft_ephemeral "
+    kprintf_inv("door: soft path single_flight=1 reply=soft_ephemeral "
             "cnode_mig_reply=0 badge=server_auth cold=endpoint "
             "cap_transfer_small_k=0 multi_server=0 residual_lean=1 "
             "host=svc|vfsd|storaged|netstackd|sessiond|sshd|scsi_mid|ddi_udx "
@@ -2202,7 +2202,7 @@ door_soft_inventory_log(const struct gj_door *pDoor)
                     ? 1
                     : 0;
     if (fSoftPass != 0) {
-        kprintf("door: soft inventory PASS ready=%u live=%u "
+        kprintf_inv("door: soft inventory PASS ready=%u live=%u "
                 "logs=%lu su_self_pass=1 lean_ok=%lu lean_found=%lu "
                 "lean_svc=%lu lean_eio=%lu lean_cancel=%lu "
                 "lean_thr_cli=%lu lean_thr_bound=%lu "
@@ -2229,7 +2229,7 @@ door_soft_inventory_log(const struct gj_door *pDoor)
                 (unsigned long)g_u64SoftLeanDenseOk,
                 (unsigned long)g_u64SoftLeanDenseFail,
                 (unsigned)DOOR_SOFT_AREAS);
-        kprintf("door: soft PASS logs=%lu areas=%u lean_ok=%lu lean_found=%lu "
+        kprintf_inv("door: soft PASS logs=%lu areas=%u lean_ok=%lu lean_found=%lu "
                 "lean_svc=%lu lean_eio=%lu lean_cancel=%lu "
                 "lean_thr_cli=%lu lean_thr_bound=%lu "
                 "lean_poll_ready=%lu lean_accept_recv=%lu lean_call_dead=%lu "
@@ -2253,7 +2253,7 @@ door_soft_inventory_log(const struct gj_door *pDoor)
                 (unsigned long)g_u64SoftLeanDenseFail);
         /* residual lean PASS is once-lamp from door_soft_residual_lean_once */
     } else {
-        kprintf("door: soft FAIL cold_init=%u ready=%u su_self_pass=%u "
+        kprintf_inv("door: soft FAIL cold_init=%u ready=%u su_self_pass=%u "
                 "lean_ok=%lu lean_svc=%lu lean_thr_cli=%lu lean_thr_bound=%lu "
                 "(soft inventory only; not product gate; "
                 "not MIG REPLY; Soft!=product)\n",

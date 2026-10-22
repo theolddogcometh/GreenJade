@@ -563,7 +563,7 @@ virtio_input_soft_inventory_once(const char *szVia)
      * event_q0=1 multi_slot=1: event virtqueue only + parallel slots.
      * handoff=session|input_hub: product direction honesty (G-AC-1).
      */
-    kprintf("virtio-input: soft inventory via=%s ready=%u bus=%x slot=%x "
+    kprintf_inv("virtio-input: soft inventory via=%s ready=%u bus=%x slot=%x "
             "posted=%u slots=%u ring=%u q_size=%u caps=0x%x "
             "t0_input=1 event_q0=1 multi_slot=1 path=poll|rel|abs "
             "handoff=session|input_hub product_input=virtio "
@@ -613,7 +613,7 @@ virtio_input_soft_residual_lean_once(const char *szVia)
      * t0_input=1 product_input=virtio: T0 freestanding residual until
      * session input hub owns fan-in (lamp != Dual DoD close).
      */
-    kprintf("virtio-input: soft residual lean via=%s ready=%u bus=%x slot=%x "
+    kprintf_inv("virtio-input: soft residual lean via=%s ready=%u bus=%x slot=%x "
             "posted=%u slots=%u ring=%u q_size=%u "
             "drained=%u reap=%u dropped=%u short=%u unk=%u repost_fail=%u "
             "poll_api=%u pending_api=%u rel_api=%u abs_api=%u pending=%u "
@@ -653,7 +653,7 @@ virtio_input_soft_residual_lean_once(const char *szVia)
 
     if (u32Ok == u32Checks) {
         /* Grep: virtio-input: soft residual lean PASS */
-        kprintf("virtio-input: soft residual lean PASS "
+        kprintf_inv("virtio-input: soft residual lean PASS "
                 "checks=%u ok=%u t0_input=1 event_q0=1 multi_slot=1 "
                 "product_input=virtio handoff=session|input_hub "
                 "dual=MIT_OR_Apache-2.0 stamp_storm=0 no_version_stamp=1 "

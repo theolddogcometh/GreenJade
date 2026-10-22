@@ -488,7 +488,7 @@ ioring_soft_log(void)
     ioring_soft_lean_once();
 
     /* Grep: io_uring: soft inventory - single rollup lamp */
-    kprintf("io_uring: soft inventory min_rings=1 full_game_io=0 "
+    kprintf_inv("io_uring: soft inventory min_rings=1 full_game_io=0 "
             "pool=%u depth<=%u reg_files<=%u reg_bufs<=%u io_max=%u "
             "init=%lu setup_ok=%lu enter_ok=%lu reg_ok=%lu mmap_ok=%lu "
             "sqe_exec=%lu logs=%lu areas=%u lean_checks=%u lean_ok=%u "
@@ -517,7 +517,7 @@ ioring_soft_log(void)
      * Dual DoD A/B OPEN (agent != close). freestanding rtl/USB SKIP.
      * product=hot_cold_ABI (Linux ABI scaffold; not UDX Dual DoD close).
      */
-    kprintf("io_uring: soft residual lean setup_ok=%lu setup_enomem=%lu "
+    kprintf_inv("io_uring: soft residual lean setup_ok=%lu setup_enomem=%lu "
             "enter_ok=%lu enter_inject=%lu enter_submit=%lu enter_eagain=%lu "
             "sqe_exec=%lu sqe_rw=%lu sqe_fs=%lu sqe_poll=%lu sqe_nop=%lu "
             "sqe_enosys=%lu sqe_einval=%lu "
@@ -565,7 +565,7 @@ ioring_soft_log(void)
      * C2 Dual DoD residual deepen: chain + fixed-miss + lean arms + overflow
      * honesty. Soft!=product; agent != close; not product AC.
      */
-    kprintf("io_uring: soft residual deepen "
+    kprintf_inv("io_uring: soft residual deepen "
             "chain=SETUP_INJECT_ENTER_CQE chain_ok=%lu chain_fail=%lu "
             "chain_skip=%lu chain_once=%u "
             "fixed_file_miss=%lu fixed_buf_miss=%lu "
@@ -595,7 +595,7 @@ ioring_soft_log(void)
             g_u32LeanStormOk, g_u32LeanFreeOk);
 
     /* Grep: io_uring: soft pool */
-    kprintf("io_uring: soft pool max=%u used=%u free=%u mapped=%u "
+    kprintf_inv("io_uring: soft pool max=%u used=%u free=%u mapped=%u "
             "reg_files_sum=%u reg_bufs_sum=%u eventfd_live=%u pers_live=%u "
             "sq_pend=%u cq_pend=%u samples=%lu soft_ne_product=1\n",
             GJ_IORING_MAX, g_u32SoftUsed, g_u32SoftFree, g_u32SoftMapped,
@@ -609,7 +609,7 @@ ioring_soft_log(void)
      * Dual DoD A/B OPEN; freestanding SKIP; product=hot_cold_ABI.
      * Grep: io_uring: soft honesty
      */
-    kprintf("io_uring: soft honesty min_rings=1 full_game_io=0 async_title=0 "
+    kprintf_inv("io_uring: soft honesty min_rings=1 full_game_io=0 async_title=0 "
             "iopoll=0 deck_top50=0 accept_connect=ENOSYS "
             "product=hot_cold_ABI freestanding_class=SKIP "
             "dual_dod_a=OPEN dual_dod_b=OPEN agent_ne_close=1 "
@@ -619,7 +619,7 @@ ioring_soft_log(void)
             "C2 Dual DoD residual; Dual DoD OPEN; not freestanding rtl/USB)\n");
 
     /* Grep: io_uring: soft path */
-    kprintf("io_uring: soft path setup=vfs_ram_fd enter=drain_sq "
+    kprintf_inv("io_uring: soft path setup=vfs_ram_fd enter=drain_sq "
             "register=soft_tables mmap=single_pkg_3p "
             "sqe=vfs_ram_sync inject=empty_sq_advance "
             "chain=SETUP_INJECT_ENTER_CQE residual_lean=1 residual_deepen=1 "
@@ -635,7 +635,7 @@ ioring_soft_log(void)
      * Functional honesty for Dual DoD / soft residual - not stamp storm.
      * Grep: io_uring: soft catalog
      */
-    kprintf("io_uring: soft catalog "
+    kprintf_inv("io_uring: soft catalog "
             "setup=1 enter=1 register=1 mmap=1 inject=1 cqe_peek=1 "
             "sqe_nop=1 sqe_rw=1 sqe_fs=1 sqe_poll=1 sqe_reg=1 "
             "sqe_fixed=1 sqe_timeout_soft0=1 sqe_accept=ENOSYS "
@@ -655,7 +655,7 @@ ioring_soft_log(void)
      * Soft surface list (lean residual areas; greppable rollup).
      * Grep: io_uring: soft surface
      */
-    kprintf("io_uring: soft surface "
+    kprintf_inv("io_uring: soft surface "
             "inventory,residual_lean,residual_deepen,pool,honesty,path,"
             "catalog,surface,chain,dual_dod,PASS "
             "areas=%u soft_ne_product=1 dual=MIT_OR_Apache-2.0 g_ac1=1 "
@@ -672,7 +672,7 @@ ioring_soft_log(void)
      */
     fSoftPass = (g_fInited != 0) ? 1 : 0;
     if (fSoftPass != 0) {
-        kprintf("io_uring: soft inventory PASS logs=%lu "
+        kprintf_inv("io_uring: soft inventory PASS logs=%lu "
                 "setup_ok=%lu enter_ok=%lu sqe_exec=%lu areas=%u "
                 "soft_ne_product=1 dual=MIT_OR_Apache-2.0 "
                 "dual_dod_a=OPEN dual_dod_b=OPEN "
@@ -683,7 +683,7 @@ ioring_soft_log(void)
                 (unsigned long)g_soft.u64EnterOk,
                 (unsigned long)g_soft.u64SqeExec,
                 (unsigned)GJ_IORING_SOFT_AREAS);
-        kprintf("io_uring: soft residual lean PASS logs=%lu "
+        kprintf_inv("io_uring: soft residual lean PASS logs=%lu "
                 "setup_ok=%lu enter_ok=%lu enter_inject=%lu sqe_exec=%lu "
                 "chain_ok=%lu areas=%u soft_ne_product=1 "
                 "dual=MIT_OR_Apache-2.0 g_ac1=1 "
@@ -699,13 +699,13 @@ ioring_soft_log(void)
                 (unsigned long)g_soft.u64SqeExec,
                 (unsigned long)g_soft.u64SoftChainOk,
                 (unsigned)GJ_IORING_SOFT_AREAS);
-        kprintf("io_uring: soft PASS logs=%lu areas=%u "
+        kprintf_inv("io_uring: soft PASS logs=%lu areas=%u "
                 "soft_ne_product=1 dual_dod_a=OPEN dual_dod_b=OPEN "
                 "residual_deepen=1\n",
                 (unsigned long)g_soft.u64SoftLog,
                 (unsigned)GJ_IORING_SOFT_AREAS);
     } else {
-        kprintf("io_uring: soft FAIL init=%u "
+        kprintf_inv("io_uring: soft FAIL init=%u "
                 "(soft inventory only; not product gate; Soft!=product)\n",
                 g_fInited ? 1u : 0u);
     }
@@ -851,7 +851,7 @@ ioring_soft_dual_dod_once(void)
     }
     g_fSoftDualDodOnce = 1;
     /* Grep: io_uring: soft dual_dod OPEN | C2 Dual DoD residual */
-    kprintf("io_uring: soft dual_dod OPEN "
+    kprintf_inv("io_uring: soft dual_dod OPEN "
             "dual_dod_a=OPEN dual_dod_b=OPEN "
             "product=hot_cold_ABI freestanding_class=SKIP "
             "g_ac1=1 Soft!=product dual=MIT_OR_Apache-2.0 "
@@ -2038,7 +2038,7 @@ ioring_soft_chain_once(void)
     if (i64Sub < 0) {
         ioring_soft_inc(&g_soft.u64SoftChainFail);
         /* Grep: io_uring: soft chain FAIL | C2 Dual DoD residual */
-        kprintf("io_uring: soft chain FAIL enter rc=%ld fd=%ld "
+        kprintf_inv("io_uring: soft chain FAIL enter rc=%ld fd=%ld "
                 "(C2 Dual DoD residual; Soft!=product Dual DoD OPEN)\n",
                 (long)i64Sub, (long)i64Fd);
         return;
@@ -2048,7 +2048,7 @@ ioring_soft_chain_once(void)
     i64Peek = gj_io_uring_cqe_peek(i64Fd, &u64Ud, &i32Res);
     if (i64Peek != 0) {
         ioring_soft_inc(&g_soft.u64SoftChainFail);
-        kprintf("io_uring: soft chain FAIL cqe_peek rc=%ld fd=%ld "
+        kprintf_inv("io_uring: soft chain FAIL cqe_peek rc=%ld fd=%ld "
                 "submitted=%ld "
                 "(C2 Dual DoD residual; Soft!=product Dual DoD OPEN)\n",
                 (long)i64Peek, (long)i64Fd, (long)i64Sub);
@@ -2058,7 +2058,7 @@ ioring_soft_chain_once(void)
     (void)gj_io_uring_cqe_advance(i64Fd);
     ioring_soft_inc(&g_soft.u64SoftChainOk);
     /* Grep: io_uring: soft chain | C2 Dual DoD residual */
-    kprintf("io_uring: soft chain ok path=SETUP_INJECT_ENTER_CQE "
+    kprintf_inv("io_uring: soft chain ok path=SETUP_INJECT_ENTER_CQE "
             "fd=%ld submitted=%ld cqe_res=%d user_data=0x%lx "
             "C2 Dual DoD residual Dual_DoD_A=OPEN Dual_DoD_B=OPEN "
             "Soft!=product G-AC-1 dual=MIT|Apache-2.0 "

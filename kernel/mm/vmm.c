@@ -79,7 +79,6 @@
  *   Soft residual != product DDI MAP_BAR CNode mint (Soft!=product).
  *   C2 residual != Dual DoD A/B close != bar3 (Soft!=product).
  */
-#include <gj/apic.h>
 #include <gj/config.h>
 #include <gj/cpu.h>
 #include <gj/error.h>
@@ -450,7 +449,7 @@ soft_user_dma_residual_log(void)
      * Grep: vmm: soft residual user_dma
      * Compact device/user map path tallies (Soft!=product dual license).
      */
-    kprintf("vmm: soft residual user_dma user_map_ok=%u map_ok=%u "
+    kprintf_inv("vmm: soft residual user_dma user_map_ok=%u map_ok=%u "
             "user_mmio_call=%u user_mmio_ok=%u user_mmio_ok_ops=%u "
             "user_mmio_reject=%u user_mmio_nomem=%u user_mmio_partial=%u "
             "user_mmio_pass=%u dev_uc=%u dev_uc_pages=%u "
@@ -469,7 +468,7 @@ soft_user_dma_residual_log(void)
      * user_device = preferred UDX ioremap under private AS (MAP_BAR);
      * kernel_uc  = high UC window fallback (soft CAP / MAP_BAR).
      */
-    kprintf("vmm: soft residual device_uc udx_mmio=%u "
+    kprintf_inv("vmm: soft residual device_uc udx_mmio=%u "
             "user_mmio_call=%u user_mmio_ok=%u user_mmio_ok_ops=%u "
             "user_mmio_reject=%u user_mmio_nomem=%u user_mmio_partial=%u "
             "user_mmio_as_fail=%u user_mmio_write=%u user_mmio_pass=%u "
@@ -496,7 +495,7 @@ soft_user_dma_residual_log(void)
      * Soft grant note only - mmio_frame_cap remains OPEN (not CNode mint).
      * G-AC-1: userspace UDX hosts; no Linux .ko product AC. C2 scaffold.
      */
-    kprintf("vmm: soft residual map_bar "
+    kprintf_inv("vmm: soft residual map_bar "
             "preferred=vmm_map_user_device fallback=vmm_map_device_uc "
             "user_pref=%u kernel_fallback=%u udx_mmio=%u "
             "user_mmio_call=%u user_mmio_ok_ops=%u user_mmio_ok_pages=%u "
@@ -530,7 +529,7 @@ soft_user_dma_residual_log(void)
      * C2 eng residual: refuse-class breakdown for UDX host MAP_BAR diagnosis.
      * Soft tallies only - never hard-gates product path; Dual DoD A/B OPEN.
      */
-    kprintf("vmm: soft residual map_bar eng "
+    kprintf_inv("vmm: soft residual map_bar eng "
             "claim_class=C2 "
             "preferred=vmm_map_user_device fallback=vmm_map_device_uc "
             "user_pref=%u kernel_fallback=%u udx_mmio=%u "
@@ -566,7 +565,7 @@ soft_user_dma_residual_log(void)
      * rewritten; UC leaf attrs on both paths; product caps remain OPEN.
      * Soft!=product dual license; no version stamp; no stamp storms.
      */
-    kprintf("vmm: soft residual lean device_uc_maps=1 udx_mmio=%u "
+    kprintf_inv("vmm: soft residual lean device_uc_maps=1 udx_mmio=%u "
             "map_bar_user_pref=%u map_bar_fallback=%u "
             "user_mmio_ok=%u user_mmio_ok_ops=%u user_mmio_pass=%u "
             "dev_uc=%u dev_uc_pages=%u user_map_ok=%u "
@@ -593,7 +592,7 @@ soft_user_dma_residual_log(void)
      * Soft readiness lamp only - never product AC / Dual DoD / bar3.
      */
     if (u32LeanOk != 0u) {
-        kprintf("vmm: soft residual lean PASS "
+        kprintf_inv("vmm: soft residual lean PASS "
                 "template=%u hhdm=%u udx_mmio=%u user_pref=%u "
                 "fallback=%u user_mmio_pass=%u resid_logs=%u "
                 "claim_class=C2 c2=1 dual_dod_a=OPEN dual_dod_b=OPEN "
@@ -825,7 +824,7 @@ soft_user_dma_residual_log(void)
      * Grep: vmm: soft c2 product path
      * Two lean residual lines max for C2 (summary + PASS/FAIL). Stamp-free.
      */
-    kprintf("vmm: soft residual C2 product path "
+    kprintf_inv("vmm: soft residual C2 product path "
             "claim_class=C2 "
             "product=UDX+ABI "
             "direction=userspace_udx_map_bar_user_as_uc "
@@ -866,7 +865,7 @@ soft_user_dma_residual_log(void)
 
     /* Grep: vmm: soft residual C2 PASS | FAIL */
     if (u32C2Ok == u32C2Checks && u32C2Checks == GJ_VMM_SOFT_C2_CHECKS) {
-        kprintf("vmm: soft residual C2 PASS "
+        kprintf_inv("vmm: soft residual C2 PASS "
                 "ok=%u/%u claim_class=C2 "
                 "path=as_ensure|map_user_device|map_device_uc|refuse_class "
                 "null_miss=%u band_rej=%u unalign_rej=%u dual_dod_open=%u "
@@ -881,7 +880,7 @@ soft_user_dma_residual_log(void)
                 (unsigned)u32C2NullMiss, (unsigned)u32C2BandRej,
                 (unsigned)u32C2Unalign, (unsigned)u32C2DualDod);
         /* Grep: vmm: soft c2 product path */
-        kprintf("vmm: soft c2 product path "
+        kprintf_inv("vmm: soft c2 product path "
                 "claim_class=C2 product=UDX+ABI "
                 "userspace_udx=1 map_bar_user_as_uc=1 "
                 "preferred=vmm_map_user_device fallback=vmm_map_device_uc "
@@ -894,7 +893,7 @@ soft_user_dma_residual_log(void)
                 (unsigned)u32C2NullMiss, (unsigned)u32C2BandRej,
                 (unsigned)u32C2Unalign, (unsigned)u32C2DualDod);
     } else {
-        kprintf("vmm: soft residual C2 FAIL "
+        kprintf_inv("vmm: soft residual C2 FAIL "
                 "ok=%u/%u claim_class=C2 "
                 "page=%u prot=%u window=%u device_uc=%u pte_uc=%u "
                 "map_bar_path=%u refuse_class=%u policy=%u "
@@ -914,7 +913,7 @@ soft_user_dma_residual_log(void)
      * Grep: vmm: soft residual lean c2
      * Twin C2 honesty lamp (compact; Soft!=product; Dual DoD OPEN).
      */
-    kprintf("vmm: soft residual lean c2 class=C2 "
+    kprintf_inv("vmm: soft residual lean c2 class=C2 "
             "product_dir=UDX+ABI host_map_bar=userspace_udx "
             "preferred=vmm_map_user_device fallback=vmm_map_device_uc "
             "ko_product=0 G-AC-1=1 "
@@ -951,7 +950,8 @@ read_cr3(void)
 
 /*
  * COW data-frame refcount. Sole owner frames are not tracked (implicit ref 1).
- * First share registers ref=2; further forks/inc; drop free at 0.
+ * Fork clone installs a private W copy in the child (no new share). Drop
+ * frees at 0 when a remaining COW leaf is broken or the AS is destroyed.
  */
 static int
 cow_ref_find(gj_paddr_t pa)
@@ -965,38 +965,6 @@ cow_ref_find(gj_paddr_t pa)
         }
     }
     return -1;
-}
-
-/* Establish shared ownership: parent was sole -> ref 2; else +1. */
-static int
-cow_ref_share(gj_paddr_t pa)
-{
-    int iSlot;
-    u32 i;
-
-    pa &= PTE_ADDR_MASK;
-    if (pa == 0) {
-        return -1;
-    }
-    iSlot = cow_ref_find(pa);
-    if (iSlot >= 0) {
-        g_aCowRef[iSlot].cRef++;
-        g_cCowShareOk++;
-        return 0;
-    }
-    for (i = 0; i < GJ_COW_REF_MAX; i++) {
-        if (!g_aCowRef[i].u8Used) {
-            g_aCowRef[i].u8Used = 1;
-            g_aCowRef[i].pa = pa;
-            g_aCowRef[i].cRef = 2; /* parent + child */
-            g_cCowLive++;
-            vmm_soft_note_peaks();
-            g_cCowShareOk++;
-            return 0;
-        }
-    }
-    g_cCowShareFull++;
-    return -1; /* table full: caller must private-copy, not share untracked */
 }
 
 /*
@@ -1141,7 +1109,7 @@ higher_half_soft_inventory(void)
     vmm_soft_inc(&g_cHhSoftGoalSnap0);
 
     /* Grep: vmm: higher-half soft inventory */
-    kprintf("vmm: higher-half soft inventory hhdm_base=0x%lx mapped=0x%lx "
+    kprintf_inv("vmm: higher-half soft inventory hhdm_base=0x%lx mapped=0x%lx "
             "hhdm_ready=%d ker_cr3=0x%lx soft_kernel_hh=0x%lx "
             "anon_next=0x%lx as_live=%u logs=%u hhdm_2mib=%u "
             "template=%d wave=%u "
@@ -1156,14 +1124,14 @@ higher_half_soft_inventory(void)
      * Grep: vmm: higher-half soft lamps
      * Lamps: hhdm_ready, identity_bridge, user_half_empty_goal=0/1 soft
      */
-    kprintf("vmm: higher-half soft lamps hhdm_ready=%d identity_bridge=%d "
+    kprintf_inv("vmm: higher-half soft lamps hhdm_ready=%d identity_bridge=%d "
             "user_half_empty_goal=%d soft template=%d "
             "kernel_image_hh=0 move=OPEN "
             "(0=goal open; 1=empty user half without identity share)\n",
             fHhdmReady, fIdentityBridge, fUserHalfEmptyGoal, fTemplate);
 
     /* Grep: vmm: higher-half soft residual */
-    kprintf("vmm: higher-half soft residual identity_bridge=%d "
+    kprintf_inv("vmm: higher-half soft residual identity_bridge=%d "
             "low_pml4_present=%u high_pml4_present=%u "
             "first_low=%u last_low=%u first_high=%u last_high=%u "
             "hhdm_slot=%u as_share_id=%u ensure_id_calls=%u "
@@ -1176,7 +1144,7 @@ higher_half_soft_inventory(void)
      * Soft geometry catalog (observe-only targets + split constants).
      * Grep: vmm: higher-half soft geometry
      */
-    kprintf("vmm: higher-half soft geometry soft_kernel_hh=0x%lx "
+    kprintf_inv("vmm: higher-half soft geometry soft_kernel_hh=0x%lx "
             "hhdm_base=0x%lx device_mmio=0x%lx device_span=0x%lx "
             "pml4_user_slots=%u pml4_slots=%u page=%u user_floor=0x%lx "
             "anon_band=[0x%lx,0x%lx) wave=%u\n",
@@ -1193,7 +1161,7 @@ higher_half_soft_inventory(void)
      * Soft bridge residual: as_create still shares identity into private AS.
      * Grep: vmm: higher-half soft bridge
      */
-    kprintf("vmm: higher-half soft bridge residual=%d low_present=%u "
+    kprintf_inv("vmm: higher-half soft bridge residual=%d low_present=%u "
             "as_share_id=%u share_slots_last=%u ensure_id=%u/%u "
             "as_create=%u as_destroy=%u "
             "(bring-up identity still shared into private AS; soft only)\n",
@@ -1205,7 +1173,7 @@ higher_half_soft_inventory(void)
      * Product debt checklist - all remain OPEN until real higher-half work.
      * Grep: vmm: higher-half soft debt
      */
-    kprintf("vmm: higher-half soft debt kernel_reloc=OPEN "
+    kprintf_inv("vmm: higher-half soft debt kernel_reloc=OPEN "
             "pml4_empty_user=OPEN stop_as_share_id=OPEN "
             "identity_bridge_clear=OPEN user_half_empty_goal=OPEN "
             "kernel_image_hh=OPEN as_share_id=%u goal_snap0=%u "
@@ -1217,7 +1185,7 @@ higher_half_soft_inventory(void)
      * Soft goal lamp snap (always 0 while product empty half OPEN).
      * Grep: vmm: higher-half soft goal
      */
-    kprintf("vmm: higher-half soft goal "
+    kprintf_inv("vmm: higher-half soft goal "
             "empty_user_half_without_id_share=%d soft "
             "product=OPEN snap0=%u as_share_id=%u identity_bridge=%d "
             "hhdm_ready=%d (1 only when product empty user half; soft)\n",
@@ -1229,7 +1197,7 @@ higher_half_soft_inventory(void)
      * Progress counters only - does not implement G-AS-2 product empty half.
      * Grep: vmm: higher-half soft path
      */
-    kprintf("vmm: higher-half soft path empty_user_half_without_id_share=OPEN "
+    kprintf_inv("vmm: higher-half soft path empty_user_half_without_id_share=OPEN "
             "as_share_id=%u goal_snap0=%u notes=%u as_create=%u "
             "as_destroy=%u hhdm_ready=%d identity_bridge=%d "
             "wave=%u (progress counters only; not product empty user half)\n",
@@ -1241,7 +1209,7 @@ higher_half_soft_inventory(void)
      * Honesty close: higher-half kernel move remains OPEN (deepen Wave 15).
      * Grep: vmm: higher-half soft OPEN
      */
-    kprintf("vmm: higher-half soft OPEN move=OPEN inventory_only=1 "
+    kprintf_inv("vmm: higher-half soft OPEN move=OPEN inventory_only=1 "
             "hhdm_ready=%d identity_bridge=%d user_half_empty_goal=%d soft "
             "kernel_image_hh=0 empty_user_half=OPEN identity_share=OPEN "
             "soft_kernel_hh=0x%lx open_logs=%u debt_notes=%u wave=%u "
@@ -1314,7 +1282,7 @@ soft_inventory_log(void)
     extern u32 serial_thre_dead(void);
 
     if (serial_thre_dead() != 0u) {
-        kprintf("vmm: soft inventory SKIP (no COM1; panel path)\n");
+        kprintf_inv("vmm: soft inventory SKIP (no COM1; panel path)\n");
         return;
     }
     vmm_soft_inc(&g_cSoftInvLogs);
@@ -1336,7 +1304,7 @@ soft_inventory_log(void)
      * Honesty first: freestanding soft inventory is NOT product AS/COW complete,
      *, not 1TiB product. greppable: vmm: soft honesty
      */
-    kprintf("vmm: soft honesty not-product-AS not-1TiB-product "
+    kprintf_inv("vmm: soft honesty not-product-AS not-1TiB-product "
             "higher_half_move=OPEN user_half_empty=OPEN product_tib=0 "
             " wave=%u "
             "\n",
@@ -1344,7 +1312,7 @@ soft_inventory_log(void)
     cAreas++;
 
     /* Grep: vmm: soft inventory */
-    kprintf("vmm: soft inventory hhdm=%d as_live=%u as_peak=%u cow_live=%u "
+    kprintf_inv("vmm: soft inventory hhdm=%d as_live=%u as_peak=%u cow_live=%u "
             "cow_slots=%u cow_refs=%u logs=%u template=%d wave=%u "
             "(soft; not product AS complete; not 1TiB product)\n",
             fHhdm, g_cAsLive, g_cAsLivePeak, g_cCowLive, cCowSlots, cCowRefs,
@@ -1352,7 +1320,7 @@ soft_inventory_log(void)
     cAreas++;
 
     /* Grep: vmm: soft as */
-    kprintf("vmm: soft as create=%u destroy=%u live=%u peak=%u "
+    kprintf_inv("vmm: soft as create=%u destroy=%u live=%u peak=%u "
             "create_fail=%u destroy_reject=%u "
             "ker_cr3=0x%lx anon_next=0x%lx band=[0x%lx,0x%lx) "
             "share_id=%u share_slots_last=%u wave=%u\n",
@@ -1365,7 +1333,7 @@ soft_inventory_log(void)
     cAreas++;
 
     /* Grep: vmm: soft cow */
-    kprintf("vmm: soft cow break=%u share_ok=%u share_full=%u tbl_cow=%u "
+    kprintf_inv("vmm: soft cow break=%u share_ok=%u share_full=%u tbl_cow=%u "
             "live=%u peak=%u frees=%u free_old=%u break_nomem=%u "
             "slots_used=%u slots_max=%u refsum=%u wave=%u\n",
             g_cCowBreak, g_cCowShareOk, g_cCowShareFull, g_cCowTable,
@@ -1375,7 +1343,7 @@ soft_inventory_log(void)
     cAreas++;
 
     /* Grep: vmm: soft hhdm */
-    kprintf("vmm: soft hhdm ready=%d base=0x%lx mapped=0x%lx "
+    kprintf_inv("vmm: soft hhdm ready=%d base=0x%lx mapped=0x%lx "
             "pages_2mib=%u p_mem5=1 wave=%u "
             "(soft inventory; not 1TiB product)\n",
             fHhdm, (unsigned long)GJ_HHDM_BASE,
@@ -1384,7 +1352,7 @@ soft_inventory_log(void)
     cAreas++;
 
     /* Grep: vmm: soft device_uc (incl. user-AS MMIO / MAP_BAR path tallies) */
-    kprintf("vmm: soft device_uc maps=%u pages=%u pages_peak=%u "
+    kprintf_inv("vmm: soft device_uc maps=%u pages=%u pages_peak=%u "
             "reject=%u nomem=%u map_dev_reject=%u "
             "user_mmio_call=%u user_mmio_ok_pages=%u user_mmio_ok_ops=%u "
             "user_mmio_reject=%u user_mmio_nomem=%u user_mmio_partial=%u "
@@ -1404,14 +1372,14 @@ soft_inventory_log(void)
     cAreas++;
 
     /* Grep: vmm: soft ensure_id */
-    kprintf("vmm: soft ensure_id calls=%u fixed=%u reject=%u nomem=%u "
+    kprintf_inv("vmm: soft ensure_id calls=%u fixed=%u reject=%u nomem=%u "
             "wave=%u\n",
             g_cEnsureIdCall, g_cEnsureIdFix, g_cSoftEnsureReject,
             g_cSoftEnsureNomem, (unsigned)GJ_VMM_SOFT_WAVE);
     cAreas++;
 
     /* Grep: vmm: soft clone */
-    kprintf("vmm: soft clone call=%u ok=%u reject=%u nomem=%u "
+    kprintf_inv("vmm: soft clone call=%u ok=%u reject=%u nomem=%u "
             "pages=%u cow=%u ro=%u wave=%u\n",
             g_cSoftCloneCall, g_cSoftCloneOk, g_cSoftCloneReject,
             g_cSoftCloneNomem, g_cSoftClonePages, g_cSoftCloneCow,
@@ -1419,27 +1387,27 @@ soft_inventory_log(void)
     cAreas++;
 
     /* Grep: vmm: soft map (user_map_ok = PROT_USER residual) */
-    kprintf("vmm: soft map ok=%u user_map_ok=%u inval=%u perm=%u nomem=%u "
+    kprintf_inv("vmm: soft map ok=%u user_map_ok=%u inval=%u perm=%u nomem=%u "
             "wave=%u\n",
             g_cSoftMapOk, g_cSoftUserMapOk, g_cSoftMapInval, g_cSoftMapPerm,
             g_cSoftMapNomem, (unsigned)GJ_VMM_SOFT_WAVE);
     cAreas++;
 
     /* Grep: vmm: soft unmap (Wave 15 split from map surface) */
-    kprintf("vmm: soft unmap ok=%u miss=%u wave=%u "
+    kprintf_inv("vmm: soft unmap ok=%u miss=%u wave=%u "
             "(soft path tallies; not product gate)\n",
             g_cSoftUnmapOk, g_cSoftUnmapMiss, (unsigned)GJ_VMM_SOFT_WAVE);
     cAreas++;
 
     /* Grep: vmm: soft prot (Wave 15 split from map surface) */
-    kprintf("vmm: soft prot ok=%u miss=%u perm=%u wave=%u "
+    kprintf_inv("vmm: soft prot ok=%u miss=%u perm=%u wave=%u "
             "(soft path tallies; not product gate)\n",
             g_cSoftProtOk, g_cSoftProtMiss, g_cSoftProtPerm,
             (unsigned)GJ_VMM_SOFT_WAVE);
     cAreas++;
 
     /* Grep: vmm: soft destroy */
-    kprintf("vmm: soft destroy calls=%u leaf=%u priv=%u cow_drop=%u "
+    kprintf_inv("vmm: soft destroy calls=%u leaf=%u priv=%u cow_drop=%u "
             "tables=%u shared_skip=%u reject=%u live=%u wave=%u\n",
             g_cAsDestroy, g_cSoftDestroyLeaf, g_cSoftDestroyPriv,
             g_cSoftDestroyCowDrop, g_cSoftDestroyTables, g_cSoftDestroySkip,
@@ -1447,7 +1415,7 @@ soft_inventory_log(void)
     cAreas++;
 
     /* Grep: vmm: soft reject */
-    kprintf("vmm: soft reject as_create=%u as_destroy=%u dev_uc=%u "
+    kprintf_inv("vmm: soft reject as_create=%u as_destroy=%u dev_uc=%u "
             "dev_uc_nomem=%u map_dev=%u ensure=%u ensure_nomem=%u "
             "map_inval=%u map_perm=%u map_nomem=%u clone=%u "
             "clone_nomem=%u cow_break_nomem=%u wave=%u\n",
@@ -1459,14 +1427,14 @@ soft_inventory_log(void)
     cAreas++;
 
     /* Grep: vmm: soft peak */
-    kprintf("vmm: soft peak as_live=%u cow_live=%u device_uc_pages=%u "
+    kprintf_inv("vmm: soft peak as_live=%u cow_live=%u device_uc_pages=%u "
             "logs=%u hh_logs=%u wave=%u\n",
             g_cAsLivePeak, g_cCowLivePeak, g_cMapDeviceUcPagesPeak,
             g_cSoftInvLogs, g_cHhSoftLogs, (unsigned)GJ_VMM_SOFT_WAVE);
     cAreas++;
 
     /* Grep: vmm: soft layout */
-    kprintf("vmm: soft layout page=%u cow_ref_max=%u pml4_user=%u "
+    kprintf_inv("vmm: soft layout page=%u cow_ref_max=%u pml4_user=%u "
             "pml4_slots=%u soft_kernel_hh=0x%lx hhdm_base=0x%lx "
             "device_base=0x%lx user_floor=0x%lx anon=[0x%lx,0x%lx) "
             "wave=%u\n",
@@ -1484,7 +1452,7 @@ soft_inventory_log(void)
      * Wave 15: PTE software-bit catalog (observe-only).
      * Grep: vmm: soft pte
      */
-    kprintf("vmm: soft pte p=0 w=1 u=2 ps=7 cow_sw=9 nx=63 "
+    kprintf_inv("vmm: soft pte p=0 w=1 u=2 ps=7 cow_sw=9 nx=63 "
             "addr_mask=0x%lx cow_ref_max=%u wave=%u "
             "(soft bit catalog; not product PTE policy)\n",
             (unsigned long)PTE_ADDR_MASK, (unsigned)GJ_COW_REF_MAX,
@@ -1495,7 +1463,7 @@ soft_inventory_log(void)
      * Honesty: soft inventory != product higher-half move / 1TiB.
      * Grep: vmm: soft path
      */
-    kprintf("vmm: soft path as=private_pml4+shared_kernel_half "
+    kprintf_inv("vmm: soft path as=private_pml4+shared_kernel_half "
             "cow=ro+soft_bit hhdm=p_mem5_2mib device_uc=high_window "
             "ensure_id=repair_identity higher_half_move=OPEN "
             "user_half_empty=OPEN identity_bridge=%u product_tib=0 "
@@ -1506,7 +1474,7 @@ soft_inventory_log(void)
     cAreas++;
 
     /* Grep: vmm: soft lamps */
-    kprintf("vmm: soft lamps hhdm_ready=%d template=%d as_live=%u "
+    kprintf_inv("vmm: soft lamps hhdm_ready=%d template=%d as_live=%u "
             "cow_live=%u identity_bridge=%u user_half_empty_goal=0 soft "
             "higher_half_move=OPEN product_tib=0 wave=%u\n",
             fHhdm, fTemplate, g_cAsLive, g_cCowLive,
@@ -1515,7 +1483,7 @@ soft_inventory_log(void)
     cAreas++;
 
     /* Grep: vmm: soft stats - rollup for agent greps (Wave 15). */
-    kprintf("vmm: soft stats as_create=%u as_destroy=%u as_live=%u "
+    kprintf_inv("vmm: soft stats as_create=%u as_destroy=%u as_live=%u "
             "cow_break=%u cow_live=%u map_ok=%u unmap_ok=%u prot_ok=%u "
             "clone_ok=%u dev_uc=%u ensure_fix=%u logs=%u hh_logs=%u "
             "wave=%u\n",
@@ -1529,7 +1497,7 @@ soft_inventory_log(void)
      * Wave 15 honesty close: product AS/COW/HHDM move remain OPEN.
      * Grep: vmm: soft OPEN
      */
-    kprintf("vmm: soft OPEN higher_half_move=OPEN as_product=OPEN "
+    kprintf_inv("vmm: soft OPEN higher_half_move=OPEN as_product=OPEN "
             "cow_product=OPEN hhdm_data_ok=%d user_half_empty=OPEN "
             "product_tib=0 wave=%u "
             "(soft inventory; not product AS complete; "
@@ -1541,7 +1509,7 @@ soft_inventory_log(void)
      * Wave 19: return-surface catalog (surf bitmask; soft != product).
      * Grep: vmm: soft surfaces
      */
-    kprintf("vmm: soft surfaces surf=0x%x catalog=%u areas_live=%u "
+    kprintf_inv("vmm: soft surfaces surf=0x%x catalog=%u areas_live=%u "
             "as=1 cow=1 hhdm=1 map=1 unmap=1 prot=1 clone=1 destroy=1 "
             "tlb=1 anon=1 share=1 open=1 wave=%u\n",
             (unsigned)u32Surf, (unsigned)GJ_VMM_SOFT_AREAS, cAreas + 4u,
@@ -1552,7 +1520,7 @@ soft_inventory_log(void)
      * Wave 19: TLB invalidate honesty (product shootdown remains OPEN).
      * Grep: vmm: soft tlb
      */
-    kprintf("vmm: soft tlb invlpg=soft_local shootdown=OPEN "
+    kprintf_inv("vmm: soft tlb invlpg=soft_local shootdown=OPEN "
             "remote_ipi=OPEN full_flush=OPEN hhdm=%d as_live=%u "
             "wave=%u (soft TLB surface; not product)\n",
             fHhdm, g_cAsLive, (unsigned)GJ_VMM_SOFT_WAVE);
@@ -1562,7 +1530,7 @@ soft_inventory_log(void)
      * Wave 19: anon cursor surface (user VA bump allocator soft).
      * Grep: vmm: soft anon
      */
-    kprintf("vmm: soft anon next=0x%lx base=0x%lx end=0x%lx "
+    kprintf_inv("vmm: soft anon next=0x%lx base=0x%lx end=0x%lx "
             "band_open=%u cursor=%u wave=%u "
             "(soft anon surface; not product VA policy)\n",
             (unsigned long)u64Anon,
@@ -1577,7 +1545,7 @@ soft_inventory_log(void)
      * Wave 19: kernel-half share surface (identity bridge residual).
      * Grep: vmm: soft share
      */
-    kprintf("vmm: soft share kernel_half=1 user_half_private=1 "
+    kprintf_inv("vmm: soft share kernel_half=1 user_half_private=1 "
             "identity_bridge=%u share_id=%u share_slots_last=%u "
             "user_half_empty_goal=0 higher_half_move=OPEN wave=%u "
             "(soft share surface; not product)\n",
@@ -1602,7 +1570,7 @@ soft_inventory_log(void)
      * Grep: vmm: soft deepen wave (areas = prior soft lines; not image stamp).
      * Soft!=product dual license honesty - not a version stamp claim.
      */
-    kprintf("vmm: soft deepen wave=%u areas=%u catalog=%u logs=%u "
+    kprintf_inv("vmm: soft deepen wave=%u areas=%u catalog=%u logs=%u "
             "hhdm=%d template=%d as_live=%u cow_live=%u surf=0x%x "
             "user_map_ok=%u user_mmio_ok=%u user_mmio_ok_ops=%u "
             "dev_uc=%u resid=%u "
@@ -1647,15 +1615,15 @@ soft_inventory_log(void)
      */
     fSoftPass = fTemplate;
     if (fSoftPass != 0) {
-        kprintf("vmm: soft inventory PASS hhdm=%d as_live=%u logs=%u "
+        kprintf_inv("vmm: soft inventory PASS hhdm=%d as_live=%u logs=%u "
                 "wave=%u\n",
                 fHhdm, g_cAsLive, g_cSoftInvLogs,
                 (unsigned)GJ_VMM_SOFT_WAVE);
-        kprintf("vmm: soft PASS template=1 hhdm=%d wave=%u "
+        kprintf_inv("vmm: soft PASS template=1 hhdm=%d wave=%u "
                 "(soft inventory; not product)\n",
                 fHhdm, (unsigned)GJ_VMM_SOFT_WAVE);
     } else {
-        kprintf("vmm: soft FAIL template=0 wave=%u "
+        kprintf_inv("vmm: soft FAIL template=0 wave=%u "
                 "(soft inventory only; not product gate)\n",
                 (unsigned)GJ_VMM_SOFT_WAVE);
     }
@@ -1696,20 +1664,38 @@ soft_inventory_maybe_once(void)
 void
 vmm_tlb_flush_page(gj_vaddr_t va)
 {
-    /* G-AS-4: multi-CPU shootdown when more than one CPU online */
-    tlb_shootdown(va);
+    /*
+     * Local invlpg (or CR3 reload if va==0). Do not IPI-wait here.
+     * tlb_shootdown spins up to 10M pause/CPU for AP ack; each vmm_map_page
+     * in an ~8 MiB ET_EXEC (OpenSSH @ 0x4000000, ~2048 leaves) would not
+     * return before `elf: loaded`. kmain maps under a private CR3 APs are
+     * not running. Product remote shootdown remains OPEN (G-AS-4).
+     */
+    if (va != 0) {
+        __asm__ volatile("invlpg (%0)" : : "r"(va) : "memory");
+        return;
+    }
+    {
+        u64 u64Cr3;
+
+        __asm__ volatile("mov %%cr3, %0" : "=r"(u64Cr3));
+        __asm__ volatile("mov %0, %%cr3" : : "r"(u64Cr3) : "memory");
+    }
 }
 
 static u64 *
 phys_to_virt(gj_paddr_t pa)
 {
+    if (pa == 0) {
+        return NULL;
+    }
     if (g_fHhdmReady) {
         return (u64 *)(gj_vaddr_t)(GJ_HHDM_BASE + (u64)pa);
     }
-    /*
-     * Identity map for low memory (boot only). High PA before HHDM must not
-     * be walked here - PMM holds high regions pending until vmm_hhdm_init.
-     */
+    /* Identity is first 4 GiB. 186: HIGH PA as VA #PF. */
+    if (pa >= (gj_paddr_t)(1ull << 32)) {
+        return NULL;
+    }
     return (u64 *)(gj_vaddr_t)pa;
 }
 
@@ -1718,6 +1704,10 @@ hhdm_to_virt(gj_paddr_t pa)
 {
     if (g_fHhdmReady) {
         return (gj_vaddr_t)(GJ_HHDM_BASE + (u64)pa);
+    }
+    /* Identity [0, 4GiB). HIGH without HHDM is unmapped (186). */
+    if (pa >= (gj_paddr_t)(1ull << 32)) {
+        return 0;
     }
     return (gj_vaddr_t)pa;
 }
@@ -1740,12 +1730,24 @@ hhdm_ready(void)
 static gj_paddr_t
 alloc_table(void)
 {
-    gj_paddr_t pa = pmm_alloc();
+    gj_paddr_t pa;
+    u64 *pVirt;
 
+    /*
+     * Ordinary pmm_alloc (LOW then ID, then HIGH). Not pmm_alloc_low —
+     * that would chew VT-d identity DMA. 186: never memset HIGH as
+     * identity. HIGH tables only when HHDM can back the walk.
+     */
+    pa = pmm_alloc();
     if (pa == 0) {
         return 0;
     }
-    memset(phys_to_virt(pa), 0, GJ_PAGE_SIZE);
+    pVirt = phys_to_virt(pa);
+    if (pVirt == NULL) {
+        pmm_free(pa);
+        return 0;
+    }
+    memset(pVirt, 0, GJ_PAGE_SIZE);
     return pa;
 }
 
@@ -1968,14 +1970,14 @@ vmm_map_device_uc(gj_paddr_t pa, u64 cb, gj_vaddr_t *pVaOut)
 
     if (g_pKernelPml4 == NULL || cb == 0 || pVaOut == NULL) {
         vmm_soft_inc(&g_cSoftDevUcReject);
-        kprintf("vmm: map_device_uc soft reject inval pa=0x%lx cb=0x%lx\n",
+        kprintf_inv("vmm: map_device_uc soft reject inval pa=0x%lx cb=0x%lx\n",
                 (unsigned long)pa, (unsigned long)cb);
         return GJ_ERR_INVAL;
     }
     if ((u64)pa >= GJ_DEVICE_MMIO_SPAN ||
         (u64)pa + cb > GJ_DEVICE_MMIO_SPAN) {
         vmm_soft_inc(&g_cSoftDevUcReject);
-        kprintf("vmm: map_device_uc soft reject span pa=0x%lx cb=0x%lx\n",
+        kprintf_inv("vmm: map_device_uc soft reject span pa=0x%lx cb=0x%lx\n",
                 (unsigned long)pa, (unsigned long)cb);
         return GJ_ERR_INVAL;
     }
@@ -1994,7 +1996,7 @@ vmm_map_device_uc(gj_paddr_t pa, u64 cb, gj_vaddr_t *pVaOut)
             paTbl = alloc_table();
             if (paTbl == 0) {
                 vmm_soft_inc(&g_cSoftDevUcNomem);
-                kprintf("vmm: map_device_uc soft nomem pa=0x%lx\n",
+                kprintf_inv("vmm: map_device_uc soft nomem pa=0x%lx\n",
                         (unsigned long)pa);
                 return GJ_ERR_NOMEM;
             }
@@ -2008,7 +2010,7 @@ vmm_map_device_uc(gj_paddr_t pa, u64 cb, gj_vaddr_t *pVaOut)
             paTbl = alloc_table();
             if (paTbl == 0) {
                 vmm_soft_inc(&g_cSoftDevUcNomem);
-                kprintf("vmm: map_device_uc soft nomem pa=0x%lx\n",
+                kprintf_inv("vmm: map_device_uc soft nomem pa=0x%lx\n",
                         (unsigned long)pa);
                 return GJ_ERR_NOMEM;
             }
@@ -2039,7 +2041,7 @@ vmm_map_device_uc(gj_paddr_t pa, u64 cb, gj_vaddr_t *pVaOut)
     g_cMapDeviceUcPages += cNew;
     vmm_soft_note_peaks();
     /* Soft CAP greppable (AHCI/NVMe BAR probes). */
-    kprintf("vmm: map_device_uc pa=0x%lx va=0x%lx cb=0x%lx pages=%u had=%u "
+    kprintf_inv("vmm: map_device_uc pa=0x%lx va=0x%lx cb=0x%lx pages=%u had=%u "
             "total=%u soft PASS\n",
             (unsigned long)pa, (unsigned long)*pVaOut, (unsigned long)cb, cNew,
             cHad, g_cMapDeviceUc);
@@ -2090,6 +2092,11 @@ vmm_as_create(void)
         return 0;
     }
     pDst = phys_to_virt(paPml4);
+    if (pDst == NULL) {
+        pmm_free(paPml4);
+        vmm_soft_inc(&g_cSoftAsCreateFail);
+        return 0;
+    }
     pSrc = g_pKernelPml4;
 
     for (u32I4 = 0; u32I4 < 512; u32I4++) {
@@ -2109,7 +2116,7 @@ vmm_as_create(void)
      */
     vmm_soft_inc(&g_cHhAsShareIdentity);
     g_cHhAsShareSlotsLast = cShared;
-    kprintf("vmm: as_create cr3=0x%lx shared_slots=%u live=%u total=%u "
+    kprintf_inv("vmm: as_create cr3=0x%lx shared_slots=%u live=%u total=%u "
             "(shared lower, COW on map) PASS\n",
             (unsigned long)paPml4, cShared, g_cAsLive, g_cAsCreate);
     soft_inventory_maybe_once();
@@ -2151,6 +2158,10 @@ cow_table_entry(u64 *pEntry, u64 u64KerEntry)
     }
     pSrc = phys_to_virt(*pEntry & PTE_ADDR_MASK);
     pDst = phys_to_virt(paNew);
+    if (pSrc == NULL || pDst == NULL) {
+        pmm_free(paNew);
+        return GJ_ERR_NOMEM;
+    }
     memcpy(pDst, pSrc, GJ_PAGE_SIZE);
     /* keep flags from original entry; new physical table */
     *pEntry = (paNew & PTE_ADDR_MASK) | (*pEntry & ~PTE_ADDR_MASK);
@@ -2192,6 +2203,10 @@ vmm_as_destroy(u64 u64Cr3)
     }
     pPml4 = phys_to_virt(u64Cr3 & PTE_ADDR_MASK);
     pKer = g_pKernelPml4;
+    if (pPml4 == NULL) {
+        vmm_soft_inc(&g_cSoftAsDestroyReject);
+        return GJ_ERR_INVAL;
+    }
 
     for (u32I4 = 0; u32I4 < 512; u32I4++) {
         if ((pPml4[u32I4] & PTE_P) == 0) {
@@ -2202,6 +2217,9 @@ vmm_as_destroy(u64 u64Cr3)
             continue; /* shared */
         }
         pPdpt = phys_to_virt(pPml4[u32I4] & PTE_ADDR_MASK);
+        if (pPdpt == NULL) {
+            continue;
+        }
         for (u32I3 = 0; u32I3 < 512; u32I3++) {
             u64 *pKerPd = NULL;
 
@@ -2212,6 +2230,9 @@ vmm_as_destroy(u64 u64Cr3)
             if (pKer != NULL && (pKer[u32I4] & PTE_P) != 0) {
                 u64 *pKerPdpt = phys_to_virt(pKer[u32I4] & PTE_ADDR_MASK);
 
+                if (pKerPdpt == NULL) {
+                    continue;
+                }
                 if (pPdpt[u32I3] == pKerPdpt[u32I3]) {
                     cSharedSkip++;
                     continue;
@@ -2222,6 +2243,9 @@ vmm_as_destroy(u64 u64Cr3)
                 }
             }
             pPd = phys_to_virt(pPdpt[u32I3] & PTE_ADDR_MASK);
+            if (pPd == NULL) {
+                continue;
+            }
             for (u32I2 = 0; u32I2 < 512; u32I2++) {
                 u64 u64KerPdEnt = 0;
                 u64 *pKerPt = NULL;
@@ -2246,6 +2270,9 @@ vmm_as_destroy(u64 u64Cr3)
                     pKerPt = phys_to_virt(u64KerPdEnt & PTE_ADDR_MASK);
                 }
                 pPt = phys_to_virt(pPd[u32I2] & PTE_ADDR_MASK);
+                if (pPt == NULL) {
+                    continue;
+                }
                 for (u32I1 = 0; u32I1 < 512u; u32I1++) {
                     u64 u64Pte = pPt[u32I1];
                     gj_paddr_t pa;
@@ -2309,7 +2336,7 @@ vmm_as_destroy(u64 u64Cr3)
     g_cSoftDestroySkip += cSharedSkip;
     vmm_soft_note_peaks();
     /* Always greppable (leaf may be 0 for empty smoke AS). */
-    kprintf("vmm: as_destroy leaf=%u priv=%u cow_drop=%u tables=%u "
+    kprintf_inv("vmm: as_destroy leaf=%u priv=%u cow_drop=%u tables=%u "
             "shared_skip=%u live=%u frees=%u as_live=%u tbl_cow=%u "
             "cr3=0x%lx PASS\n",
             cLeaf, cPrivFree, cCowDrop, cTables, cSharedSkip, g_cCowLive,
@@ -2362,6 +2389,9 @@ walk_pd_entry(gj_vaddr_t va, int fCreate)
     gj_paddr_t pa;
     int fCow = fCreate && as_is_private();
 
+    if (pPml4 == NULL) {
+        return NULL;
+    }
     pPml4e = &pPml4[u64I4];
     if ((*pPml4e & PTE_P) == 0) {
         if (!fCreate) {
@@ -2381,6 +2411,9 @@ walk_pd_entry(gj_vaddr_t va, int fCreate)
         ensure_user_flag(pPml4e);
     }
     pPdpt = phys_to_virt(*pPml4e & PTE_ADDR_MASK);
+    if (pPdpt == NULL) {
+        return NULL;
+    }
     pPdpte = &pPdpt[u64I3];
     if ((*pPdpte & PTE_P) == 0) {
         if (!fCreate) {
@@ -2395,10 +2428,16 @@ walk_pd_entry(gj_vaddr_t va, int fCreate)
                (g_pKernelPml4[u64I4] & PTE_P) != 0) {
         u64 *pKerPdpt = phys_to_virt(g_pKernelPml4[u64I4] & PTE_ADDR_MASK);
 
+        if (pKerPdpt == NULL) {
+            return NULL;
+        }
         if (cow_table_entry(pPdpte, pKerPdpt[u64I3]) != GJ_OK) {
             return NULL;
         }
         pPdpt = phys_to_virt(*pPml4e & PTE_ADDR_MASK);
+        if (pPdpt == NULL) {
+            return NULL;
+        }
         pPdpte = &pPdpt[u64I3];
     }
     if (fCreate) {
@@ -2409,6 +2448,9 @@ walk_pd_entry(gj_vaddr_t va, int fCreate)
         return NULL;
     }
     pPd = phys_to_virt(*pPdpte & PTE_ADDR_MASK);
+    if (pPd == NULL) {
+        return NULL;
+    }
     return &pPd[u64I2];
 }
 
@@ -2435,6 +2477,10 @@ split_large_pde(u64 *pPde, gj_vaddr_t va)
         return GJ_ERR_NOMEM;
     }
     pPt = phys_to_virt(paPt);
+    if (pPt == NULL) {
+        pmm_free(paPt);
+        return GJ_ERR_NOMEM;
+    }
     for (i = 0; i < 512; i++) {
         pPt[i] = (paLarge + (u64)i * GJ_PAGE_SIZE) | PTE_P | u64Flags;
     }
@@ -2469,9 +2515,15 @@ walk_pte(gj_vaddr_t va, int fCreate)
     if (fCow && g_pKernelPml4 != NULL && (g_pKernelPml4[u64I4] & PTE_P) != 0) {
         u64 *pKerPdpt = phys_to_virt(g_pKernelPml4[u64I4] & PTE_ADDR_MASK);
 
-        if ((pKerPdpt[u64I3] & PTE_P) != 0 && (pKerPdpt[u64I3] & PTE_PS) == 0) {
+        if (pKerPdpt != NULL && (pKerPdpt[u64I3] & PTE_P) != 0 &&
+            (pKerPdpt[u64I3] & PTE_PS) == 0) {
             u64 *pKerPd = phys_to_virt(pKerPdpt[u64I3] & PTE_ADDR_MASK);
-            u64 u64KerPde = pKerPd[u64I2];
+            u64 u64KerPde;
+
+            if (pKerPd == NULL) {
+                return NULL;
+            }
+            u64KerPde = pKerPd[u64I2];
 
             if ((*pPde & PTE_P) != 0 && *pPde == u64KerPde) {
                 if ((u64KerPde & PTE_PS) != 0) {
@@ -2494,6 +2546,10 @@ walk_pte(gj_vaddr_t va, int fCreate)
         }
     }
     if ((*pPde & PTE_P) != 0 && (*pPde & PTE_PS) != 0) {
+        /* Read walk must not split: virt_to_phys / UDX FORCE32 DMA. */
+        if (!fCreate) {
+            return NULL;
+        }
         /* Split large page into private PT (always private after split) */
         st = split_large_pde(pPde, va);
         if (st != GJ_OK) {
@@ -2512,9 +2568,13 @@ walk_pte(gj_vaddr_t va, int fCreate)
     } else if (fCow && g_pKernelPml4 != NULL && (g_pKernelPml4[u64I4] & PTE_P)) {
         u64 *pKerPdpt = phys_to_virt(g_pKernelPml4[u64I4] & PTE_ADDR_MASK);
 
-        if ((pKerPdpt[u64I3] & PTE_P) != 0 && (pKerPdpt[u64I3] & PTE_PS) == 0) {
+        if (pKerPdpt != NULL && (pKerPdpt[u64I3] & PTE_P) != 0 &&
+            (pKerPdpt[u64I3] & PTE_PS) == 0) {
             u64 *pKerPd = phys_to_virt(pKerPdpt[u64I3] & PTE_ADDR_MASK);
 
+            if (pKerPd == NULL) {
+                return NULL;
+            }
             if (cow_table_entry(pPde, pKerPd[u64I2]) != GJ_OK) {
                 return NULL;
             }
@@ -2524,6 +2584,9 @@ walk_pte(gj_vaddr_t va, int fCreate)
         ensure_user_flag(pPde);
     }
     pPt = phys_to_virt(*pPde & PTE_ADDR_MASK);
+    if (pPt == NULL) {
+        return NULL;
+    }
     u64I1 = (va >> 12) & 0x1ff;
     return &pPt[u64I1];
 }
@@ -2736,9 +2799,26 @@ vmm_map_user_device(struct gj_process *pProc, u64 u64UserVa, gj_paddr_t pa,
         soft_user_dma_residual_log();
         return st;
     }
+    /* MAP_BAR user VA must land in the UDX private CR3, not the kernel template. */
+    if ((pProc->u64Cr3 & PTE_ADDR_MASK) == 0 ||
+        (pProc->u64Cr3 & PTE_ADDR_MASK) ==
+            (g_u64KernelCr3 & PTE_ADDR_MASK)) {
+        vmm_soft_inc(&g_cSoftUserMmioReject);
+        vmm_soft_inc(&g_cSoftUserMmioAsFail);
+        soft_user_dma_residual_log();
+        return GJ_ERR_PERM;
+    }
 
     u64SavedCr3 = cpu_read_cr3();
     process_as_activate(pProc);
+    if ((cpu_read_cr3() & PTE_ADDR_MASK) !=
+        (pProc->u64Cr3 & PTE_ADDR_MASK)) {
+        vmm_soft_inc(&g_cSoftUserMmioReject);
+        vmm_soft_inc(&g_cSoftUserMmioAsFail);
+        cpu_load_cr3(u64SavedCr3);
+        soft_user_dma_residual_log();
+        return GJ_ERR_FAULT;
+    }
 
     for (iPage = 0; iPage < u64Pages; iPage++) {
         st = vmm_map_page_user_device_uc(
@@ -2792,7 +2872,7 @@ vmm_map_user_device(struct gj_process *pProc, u64 u64UserVa, gj_paddr_t pa,
     /* Soft greppable once: UDX ioremap / DDI MAP_BAR user-AS UC path under GJ. */
     if (g_fSoftUserMmioPass == 0) {
         g_fSoftUserMmioPass = 1;
-        kprintf("vmm: soft user mmio map PASS va=0x%lx pa=0x%lx pages=%lu "
+        kprintf_inv("vmm: soft user mmio map PASS va=0x%lx pa=0x%lx pages=%lu "
                 "prot=0x%x map_bar=1 soft_ne_product=1 "
                 "dual=MIT_OR_Apache-2.0\n",
                 (unsigned long)u64Va, (unsigned long)u64Pa,
@@ -2804,6 +2884,64 @@ vmm_map_user_device(struct gj_process *pProc, u64 u64UserVa, gj_paddr_t pa,
      */
     soft_user_dma_residual_log();
     soft_inventory_maybe_once();
+    return GJ_OK;
+}
+
+gj_status_t
+vmm_unmap_user_device(struct gj_process *pProc, u64 u64UserVa, u64 cb)
+{
+    u64 u64Va;
+    u64 u64EndVa;
+    u64 u64Pages;
+    u64 iPage;
+    u64 u64SavedCr3;
+    u64 u64Ker;
+
+    if (pProc == NULL || cb == 0) {
+        return GJ_ERR_INVAL;
+    }
+    if ((u64UserVa & (u64)(GJ_PAGE_SIZE - 1)) != 0) {
+        return GJ_ERR_INVAL;
+    }
+    u64Pages = (cb + (u64)GJ_PAGE_SIZE - 1ull) / (u64)GJ_PAGE_SIZE;
+    if (u64Pages == 0) {
+        return GJ_ERR_INVAL;
+    }
+    if (u64UserVa + u64Pages * (u64)GJ_PAGE_SIZE < u64UserVa) {
+        return GJ_ERR_INVAL;
+    }
+    u64Va = u64UserVa;
+    u64EndVa = u64Va + u64Pages * (u64)GJ_PAGE_SIZE;
+    if (u64Va < GJ_USER_VA_BASE || u64EndVa > GJ_USER_VA_END ||
+        u64EndVa < u64Va) {
+        return GJ_ERR_INVAL;
+    }
+    if ((pProc->u64Cr3 & PTE_ADDR_MASK) == 0) {
+        return GJ_ERR_INVAL;
+    }
+    u64Ker = vmm_kernel_cr3();
+    if ((pProc->u64Cr3 & PTE_ADDR_MASK) == (u64Ker & PTE_ADDR_MASK)) {
+        return GJ_ERR_PERM;
+    }
+
+    u64SavedCr3 = cpu_read_cr3();
+    process_as_activate(pProc);
+    if ((cpu_read_cr3() & PTE_ADDR_MASK) !=
+        (pProc->u64Cr3 & PTE_ADDR_MASK)) {
+        cpu_load_cr3(u64SavedCr3);
+        return GJ_ERR_FAULT;
+    }
+
+    for (iPage = 0; iPage < u64Pages; iPage++) {
+        (void)vmm_unmap_page(
+            (gj_vaddr_t)(u64Va + iPage * (u64)GJ_PAGE_SIZE));
+    }
+
+    if ((u64SavedCr3 & ~0xfffull) == (pProc->u64Cr3 & ~0xfffull)) {
+        process_as_activate(pProc);
+    } else {
+        cpu_load_cr3(u64SavedCr3);
+    }
     return GJ_OK;
 }
 
@@ -2921,7 +3059,7 @@ vmm_ensure_identity_rw(gj_vaddr_t va, size_t cb)
 
     if (g_u64KernelCr3 == 0 || cb == 0) {
         vmm_soft_inc(&g_cSoftEnsureReject);
-        kprintf("vmm: ensure_identity_rw soft reject va=0x%lx cb=%lu\n",
+        kprintf_inv("vmm: ensure_identity_rw soft reject va=0x%lx cb=%lu\n",
                 (unsigned long)va, (unsigned long)cb);
         return GJ_ERR_INVAL;
     }
@@ -2933,7 +3071,7 @@ vmm_ensure_identity_rw(gj_vaddr_t va, size_t cb)
     if (st != GJ_OK) {
         __asm__ volatile("mov %0, %%cr3" : : "r"(u64Saved) : "memory");
         vmm_soft_inc(&g_cSoftEnsureNomem);
-        kprintf("vmm: ensure_identity_rw soft nomem va=0x%lx cb=%lu\n",
+        kprintf_inv("vmm: ensure_identity_rw soft nomem va=0x%lx cb=%lu\n",
                 (unsigned long)va, (unsigned long)cb);
         return st;
     }
@@ -2944,7 +3082,7 @@ vmm_ensure_identity_rw(gj_vaddr_t va, size_t cb)
         st = ensure_identity_rw_active(va, cb, &cFixAct);
         if (st != GJ_OK) {
             vmm_soft_inc(&g_cSoftEnsureNomem);
-            kprintf("vmm: ensure_identity_rw soft nomem dual va=0x%lx "
+            kprintf_inv("vmm: ensure_identity_rw soft nomem dual va=0x%lx "
                     "cb=%lu\n",
                     (unsigned long)va, (unsigned long)cb);
             return st;
@@ -2954,7 +3092,7 @@ vmm_ensure_identity_rw(gj_vaddr_t va, size_t cb)
     }
     g_cEnsureIdFix += cFixKer + cFixAct;
     /* Soft greppable always (fixed may be 0). */
-    kprintf("vmm: ensure_identity_rw va=0x%lx cb=%lu fixed=%u ker=%u act=%u "
+    kprintf_inv("vmm: ensure_identity_rw va=0x%lx cb=%lu fixed=%u ker=%u act=%u "
             "dual=%d total_fix=%u calls=%u soft PASS\n",
             (unsigned long)va, (unsigned long)cb, cFixKer + cFixAct, cFixKer,
             cFixAct, fDual, g_cEnsureIdFix, g_cEnsureIdCall);
@@ -2965,13 +3103,28 @@ vmm_ensure_identity_rw(gj_vaddr_t va, size_t cb)
 gj_paddr_t
 vmm_virt_to_phys(gj_vaddr_t va)
 {
+    u64 *pPde;
     u64 *pPte;
+    u64 u64Pde;
+    u64 u64Pte;
 
+    /* 2MiB identity leaf (boot.S / UEFI twin). Do not split on a read. */
+    pPde = walk_pd_entry(va, 0);
+    if (pPde != NULL) {
+        u64Pde = *pPde;
+        if ((u64Pde & PTE_P) != 0 && (u64Pde & PTE_PS) != 0) {
+            return (u64Pde & 0x000fffffffe00000ull) | (va & 0x1fffffull);
+        }
+    }
     pPte = walk_pte(va, 0);
-    if (pPte == NULL || (*pPte & PTE_P) == 0) {
+    if (pPte == NULL) {
         return 0;
     }
-    return (*pPte & PTE_ADDR_MASK) | (va & (GJ_PAGE_SIZE - 1));
+    u64Pte = *pPte;
+    if ((u64Pte & PTE_P) == 0) {
+        return 0;
+    }
+    return (u64Pte & PTE_ADDR_MASK) | (va & (GJ_PAGE_SIZE - 1));
 }
 
 u64
@@ -3025,35 +3178,37 @@ vmm_mmap_anon(u64 u64Hint, size_t cbLen, u32 u32Prot, int fFixed)
     }
 
     for (iPage = 0; iPage < cPages; iPage++) {
+        u64 *pK;
+
         pa = pmm_alloc();
         if (pa == 0) {
-            while (iPage > 0) {
-                iPage--;
-                pa = vmm_virt_to_phys(vaBase + iPage * GJ_PAGE_SIZE);
-                (void)vmm_unmap_page(vaBase + iPage * GJ_PAGE_SIZE);
-                if (pa) {
-                    pmm_free(pa & ~(gj_paddr_t)(GJ_PAGE_SIZE - 1));
-                }
-            }
-            return 0;
+            goto fail_unmap;
         }
+        pK = phys_to_virt(pa);
+        if (pK == NULL) {
+            pmm_free(pa);
+            goto fail_unmap;
+        }
+        memset(pK, 0, GJ_PAGE_SIZE);
         st = vmm_map_page(vaBase + iPage * GJ_PAGE_SIZE, pa,
                           u32Prot | GJ_VMM_PROT_USER);
         if (st != GJ_OK) {
             pmm_free(pa);
-            while (iPage > 0) {
-                iPage--;
-                pa = vmm_virt_to_phys(vaBase + iPage * GJ_PAGE_SIZE);
-                (void)vmm_unmap_page(vaBase + iPage * GJ_PAGE_SIZE);
-                if (pa) {
-                    pmm_free(pa & ~(gj_paddr_t)(GJ_PAGE_SIZE - 1));
-                }
-            }
-            return 0;
+            goto fail_unmap;
         }
-        memset((void *)(vaBase + iPage * GJ_PAGE_SIZE), 0, GJ_PAGE_SIZE);
     }
     return vaBase;
+
+fail_unmap:
+    while (iPage > 0) {
+        iPage--;
+        pa = vmm_virt_to_phys(vaBase + iPage * GJ_PAGE_SIZE);
+        (void)vmm_unmap_page(vaBase + iPage * GJ_PAGE_SIZE);
+        if (pa) {
+            pmm_free(pa & ~(gj_paddr_t)(GJ_PAGE_SIZE - 1));
+        }
+    }
+    return 0;
 }
 
 gj_status_t
@@ -3101,7 +3256,12 @@ vmm_cow_break_page(gj_vaddr_t va)
     if ((va & (GJ_PAGE_SIZE - 1)) != 0) {
         return GJ_ERR_INVAL;
     }
-    pPte = walk_pte(va, 0);
+    /*
+     * fCreate so a still-shared PT is cloned before the leaf store.
+     * walk_pte(va, 0) can retarget a kernel/parent table; the faulting
+     * CR3 would keep the RO+COW leaf and #PF again after RESUME.
+     */
+    pPte = walk_pte(va, 1);
     if (pPte == NULL) {
         return GJ_ERR_NOENT;
     }
@@ -3121,10 +3281,16 @@ vmm_cow_break_page(gj_vaddr_t va)
     __asm__ volatile("mov %0, %%cr3" : : "r"(g_u64KernelCr3) : "memory");
     pSrc = phys_to_virt(paSrc);
     pDst = phys_to_virt(paDst);
+    if (pSrc == NULL || pDst == NULL) {
+        __asm__ volatile("mov %0, %%cr3" : : "r"(u64Saved) : "memory");
+        pmm_free(paDst);
+        vmm_soft_inc(&g_cSoftCowBreakNomem);
+        return GJ_ERR_NOMEM;
+    }
     memcpy(pDst, pSrc, GJ_PAGE_SIZE);
     __asm__ volatile("mov %0, %%cr3" : : "r"(u64Saved) : "memory");
-    /* Keep U/NX; drop COW; grant W for the private frame */
-    u64Flags = (u64Pte & ~(PTE_ADDR_MASK | PTE_COW)) | PTE_W | PTE_P;
+    /* Keep NX; drop COW; grant U|W for the private frame (user store). */
+    u64Flags = (u64Pte & ~(PTE_ADDR_MASK | PTE_COW)) | PTE_W | PTE_P | PTE_U;
     *pPte = (paDst & PTE_ADDR_MASK) | u64Flags;
     vmm_tlb_flush_page(va);
     g_cCowBreak++;
@@ -3137,13 +3303,13 @@ vmm_cow_break_page(gj_vaddr_t va)
             pmm_free(paSrc);
             fFreeOld = 1;
             vmm_soft_inc(&g_cSoftCowFreeOld);
-            kprintf("vmm: COW break va=0x%lx pa=0x%lx old=0x%lx free_old "
+            kprintf_inv("vmm: COW break va=0x%lx pa=0x%lx old=0x%lx free_old "
                     "rem=%u live=%u frees=%u breaks=%u PASS\n",
                     (unsigned long)va, (unsigned long)paDst,
                     (unsigned long)paSrc, u32Rem, g_cCowLive, g_cCowFrees,
                     g_cCowBreak);
         } else {
-            kprintf("vmm: COW break va=0x%lx pa=0x%lx old=0x%lx rem=%u "
+            kprintf_inv("vmm: COW break va=0x%lx pa=0x%lx old=0x%lx rem=%u "
                     "live=%u frees=%u breaks=%u PASS\n",
                     (unsigned long)va, (unsigned long)paDst,
                     (unsigned long)paSrc, u32Rem, g_cCowLive, g_cCowFrees,
@@ -3158,10 +3324,11 @@ vmm_cow_break_page(gj_vaddr_t va)
 
 /*
  * Clone private user 4K pages from src AS into dst AS (fork).
- * Writable pages: share frame RO+COW in both AS when the ref table has a
- * slot; table-full pages get a private writable copy (never untracked share).
+ * Writable / already-COW: private writable copy in the child so stack/heap
+ * stores (sshd-session banner) do not depend on a later #PF COW break.
+ * Parent leaves stay as-is (not demoted, not shared).
  * Read-only / non-W: private copy so exec/RO mappings stay undemoted.
- * Skips fully-shared kernel subtrees and identity (PA == page VA) frames.
+ * Skips fully-shared kernel subtrees and kernel-image VA.
  */
 gj_status_t
 vmm_as_clone_user_pages(u64 u64SrcCr3, u64 u64DstCr3, u32 u32Max, u32 *pCopied)
@@ -3198,6 +3365,10 @@ vmm_as_clone_user_pages(u64 u64SrcCr3, u64 u64DstCr3, u32 u32Max, u32 *pCopied)
     u64Saved = read_cr3();
     pSrcPml4 = phys_to_virt(u64SrcCr3 & PTE_ADDR_MASK);
     pKer = g_pKernelPml4;
+    if (pSrcPml4 == NULL) {
+        vmm_soft_inc(&g_cSoftCloneReject);
+        return GJ_ERR_INVAL;
+    }
 
     /* User canonical half: PML4[0..255] */
     for (u32I4 = 0; u32I4 < 256u && cCopy < u32Limit; u32I4++) {
@@ -3217,6 +3388,9 @@ vmm_as_clone_user_pages(u64 u64SrcCr3, u64 u64DstCr3, u32 u32Max, u32 *pCopied)
             pKerPdpt = phys_to_virt(pKer[u32I4] & PTE_ADDR_MASK);
         }
         pPdpt = phys_to_virt(pSrcPml4[u32I4] & PTE_ADDR_MASK);
+        if (pPdpt == NULL) {
+            continue;
+        }
 
         for (u32I3 = 0; u32I3 < 512u && cCopy < u32Limit; u32I3++) {
             u64 *pPd;
@@ -3233,6 +3407,9 @@ vmm_as_clone_user_pages(u64 u64SrcCr3, u64 u64DstCr3, u32 u32Max, u32 *pCopied)
                 pKerPd = phys_to_virt(pKerPdpt[u32I3] & PTE_ADDR_MASK);
             }
             pPd = phys_to_virt(pPdpt[u32I3] & PTE_ADDR_MASK);
+            if (pPd == NULL) {
+                continue;
+            }
 
             for (u32I2 = 0; u32I2 < 512u && cCopy < u32Limit; u32I2++) {
                 u64 *pPt;
@@ -3249,6 +3426,9 @@ vmm_as_clone_user_pages(u64 u64SrcCr3, u64 u64DstCr3, u32 u32Max, u32 *pCopied)
                     pKerPt = phys_to_virt(pKerPd[u32I2] & PTE_ADDR_MASK);
                 }
                 pPt = phys_to_virt(pPd[u32I2] & PTE_ADDR_MASK);
+                if (pPt == NULL) {
+                    continue;
+                }
 
                 for (u32I1 = 0; u32I1 < 512u && cCopy < u32Limit; u32I1++) {
                     u64 u64Pte = pPt[u32I1];
@@ -3281,84 +3461,17 @@ vmm_as_clone_user_pages(u64 u64SrcCr3, u64 u64DstCr3, u32 u32Max, u32 *pCopied)
                         continue;
                     }
                     paSrc = u64Pte & PTE_ADDR_MASK;
-                    /* Identity leftovers after large-page split */
-                    if (paSrc == (gj_paddr_t)va) {
+                    /* Kernel image/BSS only - U=1 identity leftovers are user. */
+                    if (va_in_kernel_identity(va)) {
                         continue;
                     }
 
                     /*
-                     * Writable / already-COW: share RO+COW only if tracked.
-                     * Table full -> private writable copy (parent stays as-is).
-                     * Read-only / non-W: private copy (keep parent RO alone).
-                     * Never demote kernel identity/BSS (belt + product floor).
+                     * Writable / already-COW: private W copy in the child.
+                     * RO+COW share left the child unable to store (banner)
+                     * unless a later #PF break actually retargeted its PT.
+                     * Parent is not demoted. Read-only: private RO copy.
                      */
-                    if (va_in_kernel_identity(va) ||
-                        paSrc == (gj_paddr_t)va) {
-                        continue;
-                    }
-                    if ((u64Pte & PTE_W) != 0 || (u64Pte & PTE_COW) != 0) {
-                        if (cow_ref_share(paSrc) == 0) {
-                            u64 *pSrcPte;
-                            u64 u64New;
-
-                            /* Demote parent leaf under src CR3 */
-                            __asm__ volatile("mov %0, %%cr3"
-                                             :
-                                             : "r"(u64SrcCr3)
-                                             : "memory");
-                            pSrcPte = walk_pte(va, 0);
-                            if (pSrcPte != NULL && (*pSrcPte & PTE_P) != 0 &&
-                                (*pSrcPte & PTE_U) != 0 &&
-                                !va_in_kernel_identity(va)) {
-                                u64New = (*pSrcPte | PTE_COW | PTE_P | PTE_U) &
-                                         ~PTE_W;
-                                *pSrcPte = u64New;
-                                vmm_tlb_flush_page(va);
-                            }
-                            /* Child: same frame, RO+COW */
-                            __asm__ volatile("mov %0, %%cr3"
-                                             :
-                                             : "r"(u64DstCr3)
-                                             : "memory");
-                            u32Prot = GJ_VMM_PROT_READ | GJ_VMM_PROT_USER;
-                            if ((u64Pte & PTE_NX) == 0) {
-                                u32Prot |= GJ_VMM_PROT_EXEC;
-                            }
-                            if (vmm_map_page(va, paSrc, u32Prot) != GJ_OK) {
-                                /* Undo child share only; never free (parent holds) */
-                                (void)cow_ref_drop(paSrc, 1);
-                                __asm__ volatile("mov %0, %%cr3"
-                                                 :
-                                                 : "r"(u64Saved)
-                                                 : "memory");
-                                if (pCopied != NULL) {
-                                    *pCopied = cCopy;
-                                }
-                                vmm_soft_inc(&g_cSoftCloneNomem);
-                                return GJ_ERR_NOMEM;
-                            }
-                            {
-                                u64 *pDstPte = walk_pte(va, 0);
-
-                                if (pDstPte != NULL) {
-                                    *pDstPte =
-                                        (*pDstPte | PTE_COW | PTE_P | PTE_U) &
-                                        ~PTE_W;
-                                    vmm_tlb_flush_page(va);
-                                }
-                            }
-                            cCopy++;
-                            cCow++;
-                            /* Back to src walk CR3 for next PTE via phys tables */
-                            __asm__ volatile("mov %0, %%cr3"
-                                             :
-                                             : "r"(u64SrcCr3)
-                                             : "memory");
-                            continue;
-                        }
-                        /* share_full: fall through to private writable copy */
-                    }
-
                     paDst = pmm_alloc();
                     if (paDst == 0) {
                         __asm__ volatile("mov %0, %%cr3"
@@ -3381,6 +3494,18 @@ vmm_as_clone_user_pages(u64 u64SrcCr3, u64 u64DstCr3, u32 u32Max, u32 *pCopied)
                                      : "memory");
                     pSrcPage = phys_to_virt(paSrc);
                     pDstPage = phys_to_virt(paDst);
+                    if (pSrcPage == NULL || pDstPage == NULL) {
+                        pmm_free(paDst);
+                        __asm__ volatile("mov %0, %%cr3"
+                                         :
+                                         : "r"(u64Saved)
+                                         : "memory");
+                        if (pCopied != NULL) {
+                            *pCopied = cCopy;
+                        }
+                        vmm_soft_inc(&g_cSoftCloneNomem);
+                        return GJ_ERR_NOMEM;
+                    }
                     memcpy(pDstPage, pSrcPage, GJ_PAGE_SIZE);
 
                     u32Prot = GJ_VMM_PROT_READ | GJ_VMM_PROT_USER;
@@ -3433,7 +3558,7 @@ vmm_as_clone_user_pages(u64 u64SrcCr3, u64 u64DstCr3, u32 u32Max, u32 *pCopied)
     g_cSoftCloneCow += cCow;
     g_cSoftCloneRo += cRoCopy;
     vmm_soft_note_peaks();
-    kprintf("vmm: as_clone_user src=0x%lx dst=0x%lx pages=%u cow=%u rocopy=%u "
+    kprintf_inv("vmm: as_clone_user src=0x%lx dst=0x%lx pages=%u cow=%u rocopy=%u "
             "cow_live=%u share_ok=%u share_full=%u tbl_cow=%u PASS\n",
             (unsigned long)u64SrcCr3, (unsigned long)u64DstCr3, cCopy, cCow,
             cRoCopy, g_cCowLive, g_cCowShareOk, g_cCowShareFull, g_cCowTable);

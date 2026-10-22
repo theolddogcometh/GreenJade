@@ -253,14 +253,23 @@ pci_bar_mem(u8 u8Bus, u8 u8Slot, u8 u8Func, u8 u8Bir)
 
         u64Bar |= ((u64)u32Hi << 32);
     }
+    /* Leftover VFIO/Linux ioremap GPA (BAR4 0xfffffffffebf1000 class). */
+    if ((u64Bar >> 47) != 0) {
+        return 0;
+    }
     return u64Bar;
 }
 
-static volatile u32 *
-msix_table_mmio(u64 u64Pa)
+/*
+ * 1 iff the MSI-X table GPA is identity-mappable. Fail-closed for empty,
+ * I/O, leftover non-canonical, or vmm_map_device miss — Enable into an
+ * unmapped table BAR arms MSI-X with no IRQ/RX (VFIO x-no-mmap leftover).
+ */
+static int
+msix_table_bar_mapped(u64 u64Pa)
 {
-    if (u64Pa == 0) {
-        return NULL;
+    if (u64Pa == 0 || (u64Pa >> 47) != 0) {
+        return 0;
     }
     /*
      * MSI-X tables live in device MMIO BARs (often >=0xf0000000). Never use
@@ -269,10 +278,22 @@ msix_table_mmio(u64 u64Pa)
     if (u64Pa >= 0xf0000000ull || u64Pa >= 0x100000000ull) {
         if (vmm_map_device((gj_paddr_t)u64Pa, 2ull * 1024ull * 1024ull) !=
             GJ_OK) {
-            kprintf("pci: MSI-X map table pa=0x%lx failed\n",
-                    (unsigned long)u64Pa);
-            return NULL;
+            return 0;
         }
+    }
+    return 1;
+}
+
+static volatile u32 *
+msix_table_mmio(u64 u64Pa)
+{
+    if (u64Pa == 0 || (u64Pa >> 47) != 0) {
+        return NULL;
+    }
+    if (!msix_table_bar_mapped(u64Pa)) {
+        kprintf("pci: MSI-X map table pa=0x%lx failed\n",
+                (unsigned long)u64Pa);
+        return NULL;
     }
     return (volatile u32 *)(gj_vaddr_t)u64Pa;
 }
@@ -1191,7 +1212,7 @@ pci_msix_soft_dual_dod_stronger_once(const char *szVia)
      * Grep: Soft!=product soft residual dual_dod OPEN product_hosts=UDX
      * H2 once; Dual DoD A/B remain OPEN (not product DoD close).
      */
-    kprintf("pci: soft residual dual_dod OPEN product_hosts=UDX "
+    kprintf_inv("pci: soft residual dual_dod OPEN product_hosts=UDX "
             "Soft!=product soft residual dual_dod OPEN product_hosts=UDX "
             "dual_dod_A=OPEN dual_dod_B=OPEN "
             "A_usb=xhci_udx B_nic=rtl8168_udx "
@@ -1216,7 +1237,7 @@ pci_msix_soft_dual_dod_stronger_once(const char *szVia)
             (unsigned)GJ_MSIX_SOFT_TBL, (unsigned)g_u32SoftProg,
             (unsigned)g_u32SoftFire, (unsigned)g_u32SoftUnmaskPend,
             (unsigned long)u64Badge0, (unsigned long)u64BadgeMask, szViaSafe);
-    kprintf("msix: soft residual dual_dod OPEN product_hosts=UDX "
+    kprintf_inv("msix: soft residual dual_dod OPEN product_hosts=UDX "
             "Soft!=product soft residual dual_dod OPEN product_hosts=UDX "
             "dual_dod_A=OPEN dual_dod_B=OPEN "
             "table_ready=%u irq_ready=%u badge0_ok=%u "
@@ -1234,7 +1255,7 @@ pci_msix_soft_dual_dod_stronger_once(const char *szVia)
      * Grep: msix: soft residual table_ready STRONGER
      * Table readiness used by DDI IRQ_BIND for UDX rtl/xhci hosts.
      */
-    kprintf("pci: soft residual table_ready STRONGER "
+    kprintf_inv("pci: soft residual table_ready STRONGER "
             "table_ready=%u soft_ready=%u irq_ready=%u badge0_ok=%u "
             "denser=%u denser_arms=%u denser_ok=%u "
             "prog_e0=%u prog_e1=%u badge_mask_cov=%u readback_e0=%u "
@@ -1261,7 +1282,7 @@ pci_msix_soft_dual_dod_stronger_once(const char *szVia)
             (unsigned)fDualDodOpen, (unsigned)g_u32SoftProg,
             (unsigned)g_u32SoftFire, (unsigned)g_u32SoftUnmaskPend,
             (unsigned)g_u32Programmed, (unsigned long)u64Badge0);
-    kprintf("msix: soft residual table_ready STRONGER "
+    kprintf_inv("msix: soft residual table_ready STRONGER "
             "table_ready=%u denser=%u denser_arms=%u denser_ok=%u "
             "product_hosts=UDX "
             "hosts=rtl8168_udx,xhci_udx ddi_irq_bind=1 "
@@ -1277,7 +1298,7 @@ pci_msix_soft_dual_dod_stronger_once(const char *szVia)
      * Grep: table_ready denser denser_arms= denser_ok=
      * denser multi-arm residual for DDI IRQ_BIND soft table seed (24 arms).
      */
-    kprintf("pci: soft residual table_ready denser %s denser=1 denser++=1 denser+++=1 denser++++=1 "
+    kprintf_inv("pci: soft residual table_ready denser %s denser=1 denser++=1 denser+++=1 denser++++=1 "
             "denser_arms=%u denser_ok=%u denser_min=%u denser_fail=%u "
             "soft_ready=%u badge0_seed=%u prog_e0=%u prog_e1=%u "
             "badge_mask_cov=%u readback_e0=%u h1_locks=%u dual_dod_open=%u "
@@ -1322,7 +1343,7 @@ pci_msix_soft_dual_dod_stronger_once(const char *szVia)
             (unsigned)PCI_MSIX_NET_ETH_IRQ,
             (unsigned)PCI_MSIX_NET_ETH_POLL_FROM,
             (unsigned)PCI_MSIX_HW_FORCE_RTL, szViaSafe);
-    kprintf("msix: soft residual table_ready denser %s denser=1 denser++=1 denser+++=1 denser++++=1 "
+    kprintf_inv("msix: soft residual table_ready denser %s denser=1 denser++=1 denser+++=1 denser++++=1 "
             "denser_arms=%u denser_ok=%u denser_min=%u "
             "soft_ready=%u badge0_seed=%u prog_e0=%u prog_e1=%u "
             "badge_mask_cov=%u readback_e0=%u h1_locks=%u dual_dod_open=%u "
@@ -1354,7 +1375,7 @@ pci_msix_soft_dual_dod_stronger_once(const char *szVia)
      * W16 denser++ residual: dual_host_indep + badge distinct + depth +
      * inject_chain for concurrent UDX IRQ_BIND (rtl + xhci). Soft!=product.
      */
-    kprintf("pci: soft residual table_ready denser++ %s denser++=1 denser=1 "
+    kprintf_inv("pci: soft residual table_ready denser++ %s denser++=1 denser=1 "
             "denser_arms=%u denser_ok=%u "
             "dual_host_indep=%u badge_tbl_distinct=%u soft_tbl_depth=%u "
             "inject_chain=%u product_open=%u dual_dod_open=%u "
@@ -1371,7 +1392,7 @@ pci_msix_soft_dual_dod_stronger_once(const char *szVia)
             (unsigned)fDualHostIndep, (unsigned)fBadgeTblDistinct,
             (unsigned)fSoftTblDepth, (unsigned)fInjectChain,
             (unsigned)fProductOpen, (unsigned)fDualDodOpen);
-    kprintf("msix: soft residual table_ready denser++ %s denser++=1 "
+    kprintf_inv("msix: soft residual table_ready denser++ %s denser++=1 "
             "denser_arms=%u denser_ok=%u "
             "dual_host_indep=%u badge_tbl_distinct=%u soft_tbl_depth=%u "
             "inject_chain=%u "
@@ -1388,7 +1409,7 @@ pci_msix_soft_dual_dod_stronger_once(const char *szVia)
      * dod_open_full composites for concurrent UDX IRQ_BIND (rtl + xhci).
      * Soft!=product; Dual DoD A/B remain OPEN; denser+++ residual != close.
      */
-    kprintf("pci: soft residual table_ready denser+++ %s denser+++=1 denser++=1 denser=1 "
+    kprintf_inv("pci: soft residual table_ready denser+++ %s denser+++=1 denser++=1 denser=1 "
             "denser_arms=%u denser_ok=%u denser_min=%u "
             "host_pair_seed=%u latch_cycle=%u dual_host_chain=%u dod_open_full=%u "
             "dual_host_indep=%u badge_tbl_distinct=%u soft_tbl_depth=%u "
@@ -1409,7 +1430,7 @@ pci_msix_soft_dual_dod_stronger_once(const char *szVia)
             (unsigned)fDualHostIndep, (unsigned)fBadgeTblDistinct,
             (unsigned)fSoftTblDepth, (unsigned)fInjectChain,
             (unsigned)fProductOpen, (unsigned)fDualDodOpen);
-    kprintf("msix: soft residual table_ready denser+++ %s denser+++=1 "
+    kprintf_inv("msix: soft residual table_ready denser+++ %s denser+++=1 "
             "denser_arms=%u denser_ok=%u "
             "host_pair_seed=%u latch_cycle=%u dual_host_chain=%u dod_open_full=%u "
             "dual_dod OPEN dual_dod_A=OPEN dual_dod_B=OPEN "
@@ -1428,7 +1449,7 @@ pci_msix_soft_dual_dod_stronger_once(const char *szVia)
      * Bar honesty v2026.08.04.75 stamp-free — never invent .76.
      * ASCII Soft!=product only (no unicode Soft inequality glyph).
      */
-    kprintf("pci: soft residual table_ready denser++++ %s denser++++=1 denser+++=1 denser++=1 denser=1 "
+    kprintf_inv("pci: soft residual table_ready denser++++ %s denser++++=1 denser+++=1 denser++=1 denser=1 "
             "denser_arms=%u denser_ok=%u denser_min=%u "
             "pba_drain=%u dual_latch=%u sticky_reissue=%u order_residual_full=%u "
             "host_pair_seed=%u latch_cycle=%u dual_host_chain=%u dod_open_full=%u "
@@ -1450,7 +1471,7 @@ pci_msix_soft_dual_dod_stronger_once(const char *szVia)
             (unsigned)fDualHostChain, (unsigned)fDodOpenFull,
             (unsigned)fDualHostIndep, (unsigned)fInjectChain,
             (unsigned)fProductOpen, (unsigned)fDualDodOpen);
-    kprintf("msix: soft residual table_ready denser++++ %s denser++++=1 "
+    kprintf_inv("msix: soft residual table_ready denser++++ %s denser++++=1 "
             "denser_arms=%u denser_ok=%u "
             "pba_drain=%u dual_latch=%u sticky_reissue=%u order_residual_full=%u "
             "dual_dod OPEN dual_dod_A=OPEN dual_dod_B=OPEN "
@@ -1470,7 +1491,7 @@ pci_msix_soft_dual_dod_stronger_once(const char *szVia)
      * Bar honesty v2026.08.04.75 stamp-free — never invent .76.
      * ASCII Soft!=product only (no unicode Soft inequality glyph).
      */
-    kprintf("pci: soft residual table_ready denser+++++ %s denser+++++=1 denser++++=1 denser+++=1 denser++=1 denser=1 "
+    kprintf_inv("pci: soft residual table_ready denser+++++ %s denser+++++=1 denser++++=1 denser+++=1 denser++=1 denser=1 "
             "denser_arms=%u denser_ok=%u denser_min=%u "
             "fn_pba_drain=%u vec_remask_hold=%u order_fn_full=%u product_path_full=%u "
             "pba_drain=%u dual_latch=%u sticky_reissue=%u order_residual_full=%u "
@@ -1495,7 +1516,7 @@ pci_msix_soft_dual_dod_stronger_once(const char *szVia)
             (unsigned)fDualHostChain, (unsigned)fDodOpenFull,
             (unsigned)fDualHostIndep, (unsigned)fInjectChain,
             (unsigned)fProductOpen, (unsigned)fDualDodOpen);
-    kprintf("msix: soft residual table_ready denser+++++ %s denser+++++=1 "
+    kprintf_inv("msix: soft residual table_ready denser+++++ %s denser+++++=1 "
             "denser_arms=%u denser_ok=%u "
             "fn_pba_drain=%u vec_remask_hold=%u order_fn_full=%u product_path_full=%u "
             "dual_dod OPEN dual_dod_A=OPEN dual_dod_B=OPEN "
@@ -1517,7 +1538,7 @@ pci_msix_soft_dual_dod_stronger_once(const char *szVia)
      * greppable: denser residual bar
      * greppable: bar=v2026.08.04.75
      */
-    kprintf("pci: soft residual denser VERDICT %s denser=1 denser++=1 "
+    kprintf_inv("pci: soft residual denser VERDICT %s denser=1 denser++=1 "
             "denser+++=1 denser++++=1 denser+++++=1 denser_ok=%u denser_arms=%u denser_min=%u "
             "fn_pba_drain=%u vec_remask_hold=%u order_fn_full=%u product_path_full=%u "
             "pba_drain=%u dual_latch=%u sticky_reissue=%u order_residual_full=%u "
@@ -1553,7 +1574,7 @@ pci_msix_soft_dual_dod_stronger_once(const char *szVia)
             (unsigned)fH1Locks, (unsigned)fTableReady,
             (unsigned)(g_fSoftReady ? 1 : 0), (unsigned)fIrqReady,
             (unsigned)fBadge0Ok, szViaSafe);
-    kprintf("msix: soft residual denser VERDICT %s denser+++++=1 denser_ok=%u "
+    kprintf_inv("msix: soft residual denser VERDICT %s denser+++++=1 denser_ok=%u "
             "denser_arms=%u denser_min=%u "
             "fn_pba_drain=%u vec_remask_hold=%u order_fn_full=%u product_path_full=%u "
             "pba_drain=%u dual_latch=%u sticky_reissue=%u order_residual_full=%u "
@@ -1627,7 +1648,7 @@ pci_msix_soft_inventory(const char *szVia)
      * Table Size. greppable: pci: soft inventory / msix: soft inventory
      * greppable: pci: soft inventory PASS / msix: soft inventory PASS
      */
-    kprintf("pci: soft inventory %s via=%s ready=%u depth=%u prog=%u "
+    kprintf_inv("pci: soft inventory %s via=%s ready=%u depth=%u prog=%u "
             "prog_live=%u masked=%u fire=%u fired_live=%u pba=0x%lx "
             "hw_prog=%u irq_ready=%u unmask_pend=%u logs=%u Soft!=product\n",
             szVerdict, szViaSafe, (unsigned)(g_fSoftReady ? 1 : 0),
@@ -1636,7 +1657,7 @@ pci_msix_soft_inventory(const char *szVia)
             (unsigned)cFired, (unsigned long)g_u64SoftPba,
             (unsigned)g_u32Programmed, (unsigned)fIrqReady,
             (unsigned)g_u32SoftUnmaskPend, (unsigned)g_u32SoftInvLogs);
-    kprintf("msix: soft inventory %s via=%s ready=%u depth=%u prog=%u "
+    kprintf_inv("msix: soft inventory %s via=%s ready=%u depth=%u prog=%u "
             "fire=%u pba=0x%lx unmask_pend=%u logs=%u Soft!=product\n",
             szVerdict, szViaSafe, (unsigned)(g_fSoftReady ? 1 : 0),
             (unsigned)GJ_MSIX_SOFT_TBL, (unsigned)g_u32SoftProg,
@@ -1663,7 +1684,7 @@ pci_msix_soft_inventory(const char *szVia)
      * Badge scaffold: GJ_MSIX_BADGE_TBL(i); UDX freestanding bit_N->line_N
      * is independent. Never forces freestanding rtl off poll-mode.
      */
-    kprintf("pci: soft residual lean PASS udx_irq=1 "
+    kprintf_inv("pci: soft residual lean PASS udx_irq=1 "
             "poll_mode_first=%u force_irq_eth_poll=%u hw_force_rtl=%u "
             "net_eth_irq=%u net_eth_poll_from_msix=%u "
             "net_eth_poll=run_loop_only freestanding_rtl_poll=1 "
@@ -1685,7 +1706,7 @@ pci_msix_soft_inventory(const char *szVia)
             (unsigned)g_fSoftFnMask, (unsigned)g_u32SoftUnmaskPend,
             (unsigned long)u64BadgeMask, (unsigned)fPend0, (unsigned)fPend1,
             (unsigned long)pci_msix_soft_entry_badge(0));
-    kprintf("msix: soft residual lean PASS udx_irq=1 "
+    kprintf_inv("msix: soft residual lean PASS udx_irq=1 "
             "poll_mode_first=%u force_irq_eth_poll=%u hw_force_rtl=%u "
             "net_eth_irq=%u net_eth_poll_from_msix=%u "
             "net_eth_poll=run_loop_only fn_mask=%u unmask_pend=%u "
@@ -2069,7 +2090,7 @@ pci_msix_soft_table_exercise(void)
          * greppable: poll_mode_first force_irq_eth_poll hw_force_rtl
          */
         /* Contiguous greppable: msix: soft residual lean PASS */
-        kprintf("msix: soft residual lean PASS exercise unmask_pend=%u "
+        kprintf_inv("msix: soft residual lean PASS exercise unmask_pend=%u "
                 "fn_mask=0 fn_clear_delivers=1 "
                 "pba_drain=1 dual_latch=1 sticky_reissue=1 "
                 "fn_pba_drain=1 vec_remask_hold=1 order_residual=1 "
@@ -2202,7 +2223,13 @@ pci_msix_enable_first(u32 u32Max)
             u8 u8CapId = pci_cfg_read8(u8Bus, u8Slot, u8Func, u8Cap);
 
             if (u8CapId == PCI_CAP_ID_MSIX) {
-                u16 u16MsgCtl =
+                u16 u16MsgCtl;
+
+                if (aInfo[iDev].u16TableSize == 0 ||
+                    !msix_table_bar_mapped(aInfo[iDev].u64TablePa)) {
+                    break;
+                }
+                u16MsgCtl =
                     pci_cfg_read16(u8Bus, u8Slot, u8Func, u8Cap + 2);
 
                 /* MSI-X Enable (bit 15); clear Function Mask (bit 14) */

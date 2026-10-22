@@ -336,6 +336,10 @@ soft_note_peak(u32 *pu32Peak, u32 u32Val)
 static void
 soft_emit(const char *szFmt, ...)
 {
+    /* Inventory: do not write. Failures use udx_printk. */
+    (void)szFmt;
+    return;
+#if 0
     if (szFmt == NULL) {
         return;
     }
@@ -361,6 +365,7 @@ soft_emit(const char *szFmt, ...)
         }
         (void)gj_debug_log(aBuf, (long)n);
     }
+#endif
 #endif
 }
 
@@ -1388,7 +1393,19 @@ int
 udx_core_ddi_prep(long nNr, long a0, long *pa1)
 {
     long i64H;
+    long nNotifyWait;
 
+    /* Skip NOTIFY_WAIT → empty 0. Poll must return; park kills l2_poll. */
+#if defined(UDX_GJ_SYS_NOTIFY_WAIT)
+    nNotifyWait = (long)UDX_GJ_SYS_NOTIFY_WAIT;
+#elif defined(GJ_SYS_NOTIFY_WAIT)
+    nNotifyWait = (long)GJ_SYS_NOTIFY_WAIT;
+#else
+    nNotifyWait = 482L;
+#endif
+    if (nNr == nNotifyWait) {
+        return 1;
+    }
     if (nNr != UDX_GJ_SYS_DDI || pa1 == NULL) {
         return 0;
     }
@@ -1530,19 +1547,25 @@ udx_run(void)
         }
 #if !defined(UDX_HOST_LIBC)
         {
-            long badge = udx_gj_notify_wait_poll();
+            long i64Badge;
 
+            /* One-shot poll. Empty/timeout/error → 0 so keep_live can yield. */
+            i64Badge = udx_gj_notify_wait_poll();
+            if (i64Badge < 0) {
+                i64Badge = 0;
+            }
             soft_inc(&g_u32SoftBadgePoll);
-            if (badge > 0) {
+            if (i64Badge > 0) {
                 int nIrq;
                 u32 u32Lines;
 
                 soft_inc(&g_u32SoftBadgePos);
                 soft_inc(&g_u32SoftIrqBadge);
-                g_u32SoftLastBadge = (u32)((unsigned long)badge & 0xfffffffful);
+                g_u32SoftLastBadge =
+                    (u32)((unsigned long)i64Badge & 0xfffffffful);
                 u32Lines = 0;
                 for (nIrq = 0; nIrq < 64; nIrq++) {
-                    if (((unsigned long)badge >> (unsigned)nIrq) & 1ul) {
+                    if (((unsigned long)i64Badge >> (unsigned)nIrq) & 1ul) {
                         soft_inc(&g_u32SoftIrqLine);
                         if (u32Lines < 0xffffffffu) {
                             u32Lines++;
@@ -1562,14 +1585,13 @@ udx_run(void)
         udx_work_flush();
         u32IdleSpins++;
         /*
-         * Host demo: stop after a few empty iterations so skeleton
-         * mains do not hang forever. Long-running hosts should call
-         * udx_request_stop from a handler/thread.
+         * Caller polls TX after return (r8169 napi).
+         * Staying here while a badge is hot skipped
+         * that poll, so queued :22 waited for the next
+         * RX. One pass, then return. Dual DoD B OPEN.
          */
-        if (u32IdleSpins > UDX_SOFT_IDLE_BUDGET) {
-            fIdleBreak = 1;
-            break;
-        }
+        fIdleBreak = 1;
+        break;
     }
     g_u32SoftLastIdle = u32IdleSpins;
     soft_note_peak(&g_u32SoftPeakIdle, u32IdleSpins);
@@ -1587,6 +1609,45 @@ udx_run(void)
     soft_inventory_log();
 }
 
+static int
+printk_fmt_starts(const char *szFmt, const char *szPre)
+{
+    if (szFmt == NULL || szPre == NULL) {
+        return 0;
+    }
+    while (*szPre != '\0') {
+        if (*szFmt != *szPre) {
+            return 0;
+        }
+        szFmt++;
+        szPre++;
+    }
+    return 1;
+}
+
+static int
+printk_fmt_has(const char *szFmt, const char *szNeedle)
+{
+    const char *pHay;
+
+    if (szFmt == NULL || szNeedle == NULL || *szNeedle == '\0') {
+        return 0;
+    }
+    for (pHay = szFmt; *pHay != '\0'; pHay++) {
+        const char *pH = pHay;
+        const char *pN = szNeedle;
+
+        while (*pN != '\0' && *pH == *pN) {
+            pH++;
+            pN++;
+        }
+        if (*pN == '\0') {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 void
 udx_printk(const char *szFmt, ...)
 {
@@ -1595,6 +1656,34 @@ udx_printk(const char *szFmt, ...)
         return;
     }
     soft_inc(&g_u32SoftPrintk);
+    /* Inventory/PASS lamps stay off the log. FAIL is needed.
+     * Product-host prefixes reach serial so VFIO can grep entry.
+     * Soft residual/inventory stay dropped (GOP stall). Dual DoD B OPEN. */
+    {
+        int fNeed = 0;
+
+        /* Case-sensitive FAIL only. fail_n / bind_fail leaked PASS lamps
+         * (VFIO 280 last=iommu_grant PASS, GOP stall). Dual DoD B OPEN. */
+        if (printk_fmt_has(szFmt, "FAIL") != 0) {
+            fNeed = 1;
+        } else if (printk_fmt_starts(szFmt, "rtl8168_udx:") != 0 ||
+                   printk_fmt_starts(szFmt, "xhci_udx:") != 0 ||
+                   printk_fmt_starts(szFmt, "udx: skeleton") != 0 ||
+                   printk_fmt_starts(szFmt, "linux: register_netdev") != 0 ||
+                   printk_fmt_starts(szFmt, "linux: r8169:") != 0) {
+            if (printk_fmt_has(szFmt, "soft residual") == 0 &&
+                printk_fmt_has(szFmt, "soft inventory") == 0) {
+                fNeed = 1;
+            }
+            /* After prefix allow: drop park-loop "product l2 poll". */
+            if (printk_fmt_has(szFmt, "product l2 poll") != 0) {
+                fNeed = 0;
+            }
+        }
+        if (fNeed == 0) {
+            return;
+        }
+    }
 #if defined(UDX_HOST_LIBC)
     {
         va_list apArgs;

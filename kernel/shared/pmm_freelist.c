@@ -192,21 +192,21 @@ pmm_core_soft_inventory(int fPass, unsigned cAreas, unsigned cChain,
 	 * Soft!=product: order-0 freelist only - not hierarchical / HHDM / 1 TiB.
 	 * greppable: pmm_core: soft honesty
 	 */
-	kprintf("pmm_core: soft honesty order0=1 hierarchical=0 hhdm=0 "
+	kprintf_inv("pmm_core: soft honesty order0=1 hierarchical=0 hhdm=0 "
 	        "zones=0 product_tib=0 pmem3=OPEN DualDoD=OPEN "
 	        "(soft inventory only; Soft!=product; G-AC-1)\n");
 
 	/* Grep: pmm_core: soft exclusive */
-	kprintf("pmm_core: soft exclusive multi_server=0 confine=0 "
+	kprintf_inv("pmm_core: soft exclusive multi_server=0 confine=0 "
 	        "product_kernel=OPEN soft_only=1 order0=1 DualDoD=OPEN "
 	        "stamp_storm=0\n");
 
 	/* Grep: pmm_core: soft open */
-	kprintf("pmm_core: soft open multi_server=0 confine=0 "
+	kprintf_inv("pmm_core: soft open multi_server=0 confine=0 "
 	        "product_kernel=OPEN soft_only=1 DualDoD=OPEN\n");
 
 	/* Grep: pmm_core: soft inventory */
-	kprintf("pmm_core: soft inventory free=%u total=%u base=0x%lx "
+	kprintf_inv("pmm_core: soft inventory free=%u total=%u base=0x%lx "
 	        "limit=0x%lx page_size=%lu page_shift=%u head=%u "
 	        "span=0x%lx chain=%u areas=%u logs=%u surf=0x%x\n",
 	        cFreeSnap, cTotalSnap,
@@ -216,25 +216,25 @@ pmm_core_soft_inventory(int fPass, unsigned cAreas, unsigned cChain,
 	        g_cSoftInvLogs, u32Surf);
 
 	/* Grep: pmm_core: soft pool */
-	kprintf("pmm_core: soft pool free=%u total=%u free_le_total=%u "
+	kprintf_inv("pmm_core: soft pool free=%u total=%u free_le_total=%u "
 	        "head=%u span_pages=%u empty=%u\n",
 	        cFreeSnap, cTotalSnap, u32FreeLeTotal, u32Head,
 	        (cTotalSnap > 0u) ? cTotalSnap : 0u,
 	        (cFreeSnap == 0u) ? 1u : 0u);
 
 	/* Grep: pmm_core: soft chain */
-	kprintf("pmm_core: soft chain walk=%u free=%u match=%u bound=%u\n",
+	kprintf_inv("pmm_core: soft chain walk=%u free=%u match=%u bound=%u\n",
 	        cChain, cFreeSnap,
 	        (cChain == cFreeSnap) ? 1u : 0u,
 	        cTotalSnap + 1u);
 
 	/* Grep: pmm_core: soft path - surface catalog + non-claims */
-	kprintf("pmm_core: soft path init=1 alloc=1 free=1 free_count=1 "
+	kprintf_inv("pmm_core: soft path init=1 alloc=1 free=1 free_count=1 "
 	        "total_count=1 selftest=1 hierarchical=0 hhdm=0 "
 	        "order_max=0 product_tib=0\n");
 
 	/* Grep: pmm_core: soft geom */
-	kprintf("pmm_core: soft geom page_size=%lu page_shift=%u "
+	kprintf_inv("pmm_core: soft geom page_size=%lu page_shift=%u "
 	        "span=0x%lx span_pages=%u base=0x%lx limit=0x%lx "
 	        "node_bytes=%u\n",
 	        (unsigned long)GJ_PMM_CORE_PAGE_SIZE, u32PageShift,
@@ -244,7 +244,7 @@ pmm_core_soft_inventory(int fPass, unsigned cAreas, unsigned cChain,
 	        (unsigned)sizeof(struct pmm_core_node));
 
 	/* Grep: pmm_core: soft return */
-	kprintf("pmm_core: soft return alloc_pa=1 free_void=1 free_count=1 "
+	kprintf_inv("pmm_core: soft return alloc_pa=1 free_void=1 free_count=1 "
 	        "total_count=1 selftest_bool=1 inv_ret=%u "
 	        "product_kernel=OPEN DualDoD=OPEN\n",
 	        (fPass != 0) ? 1u : 0u);
@@ -253,7 +253,7 @@ pmm_core_soft_inventory(int fPass, unsigned cAreas, unsigned cChain,
 	 * Grep: pmm_core: soft retclass
 	 * Soft return-class taxonomy only - never product gate / never stamp storm.
 	 */
-	kprintf("pmm_core: soft retclass ok|fail|inval|nomem soft_only=1 "
+	kprintf_inv("pmm_core: soft retclass ok|fail|inval|nomem soft_only=1 "
 	        "product_gate=0 hard_gate=0 stamp_storm=0 "
 	        "(retclass taxonomy; Soft!=product)\n");
 
@@ -261,14 +261,14 @@ pmm_core_soft_inventory(int fPass, unsigned cAreas, unsigned cChain,
 	 * Grep: pmm_core: soft law
 	 * Law rollup: Soft!=product · G-AC-1 · Dual DoD OPEN · no GPL · stamp-free.
 	 */
-	kprintf("pmm_core: soft law Soft!=product G-AC-1=1 DualDoD=OPEN "
+	kprintf_inv("pmm_core: soft law Soft!=product G-AC-1=1 DualDoD=OPEN "
 	        "no_gpl=1 dual=MIT_OR_Apache-2.0 stamp_storm=0 "
 	        "version_stamp=0 product_kernel=OPEN order0=1 "
 	        "hierarchical=0 hhdm=0 zones=0 product_tib=0 "
 	        "(C0 residual only; not Dual DoD close; not hierarchical pmm)\n");
 
 	/* Grep: pmm_core: soft deepen - lean rollup only (no stamp storm). */
-	kprintf("pmm_core: soft deepen areas=%u free=%u total=%u "
+	kprintf_inv("pmm_core: soft deepen areas=%u free=%u total=%u "
 	        "logs=%u surf=0x%x stamp_storm=0\n",
 	        cAreas, cFreeSnap, cTotalSnap, g_cSoftInvLogs, u32Surf);
 
@@ -278,7 +278,7 @@ pmm_core_soft_inventory(int fPass, unsigned cAreas, unsigned cChain,
 	 * Not hierarchical product pmm; order-0 soft only. G-AC-1.
 	 * Dual DoD A/B remain OPEN. stamp_storm=0. No GPL.
 	 */
-	kprintf("pmm_core: soft residual lean %s areas=%u surf=0x%x "
+	kprintf_inv("pmm_core: soft residual lean %s areas=%u surf=0x%x "
 	        "free=%u total=%u order0=1 hierarchical=0 hhdm=0 "
 	        "soft_ne_product=1 dual=MIT_OR_Apache-2.0 "
 	        "product_kernel=OPEN G-AC-1=1 DualDoD=OPEN "
@@ -293,7 +293,7 @@ pmm_core_soft_inventory(int fPass, unsigned cAreas, unsigned cChain,
 	 * Once-style PASS lamp when inventory verdict is PASS (soft only).
 	 */
 	if (fPass != 0) {
-		kprintf("pmm_core: soft residual lean PASS areas=%u surf=0x%x "
+		kprintf_inv("pmm_core: soft residual lean PASS areas=%u surf=0x%x "
 		        "free=%u total=%u order0=1 soft_ne_product=1 "
 		        "dual=MIT_OR_Apache-2.0 G-AC-1=1 DualDoD=OPEN "
 		        "stamp_storm=0 no_gpl=1 "
@@ -303,9 +303,9 @@ pmm_core_soft_inventory(int fPass, unsigned cAreas, unsigned cChain,
 	}
 
 	/* Grep: pmm_core: soft inventory PASS|FAIL / pmm_core: soft PASS|FAIL */
-	kprintf("pmm_core: soft inventory %s free=%u total=%u\n",
+	kprintf_inv("pmm_core: soft inventory %s free=%u total=%u\n",
 	        szVerdict, cFreeSnap, cTotalSnap);
-	kprintf("pmm_core: soft %s free=%u total=%u areas=%u surf=0x%x\n",
+	kprintf_inv("pmm_core: soft %s free=%u total=%u areas=%u surf=0x%x\n",
 	        szVerdict, cFreeSnap, cTotalSnap, cAreas, u32Surf);
 }
 
@@ -731,49 +731,49 @@ soft_out:
 
 	/* Grep: per-surface soft PASS lamps (only surfaces that actually ran). */
 	if ((u32Surf & SURF_API) != 0u) {
-		kprintf("pmm_core: soft api soft PASS free=%u total=%u\n",
+		kprintf_inv("pmm_core: soft api soft PASS free=%u total=%u\n",
 		        g_cFree, g_cTotal);
 	}
 	if ((u32Surf & SURF_REJECT) != 0u) {
-		kprintf("pmm_core: soft reject soft PASS\n");
+		kprintf_inv("pmm_core: soft reject soft PASS\n");
 	}
 	if ((u32Surf & SURF_ALIGN) != 0u) {
-		kprintf("pmm_core: soft align soft PASS\n");
+		kprintf_inv("pmm_core: soft align soft PASS\n");
 	}
 	if ((u32Surf & SURF_COUNTS) != 0u) {
-		kprintf("pmm_core: soft counts soft PASS\n");
+		kprintf_inv("pmm_core: soft counts soft PASS\n");
 	}
 	if ((u32Surf & SURF_SCRUB) != 0u) {
-		kprintf("pmm_core: soft scrub soft PASS\n");
+		kprintf_inv("pmm_core: soft scrub soft PASS\n");
 	}
 	if ((u32Surf & SURF_HEAD) != 0u) {
-		kprintf("pmm_core: soft head soft PASS\n");
+		kprintf_inv("pmm_core: soft head soft PASS\n");
 	}
 	if ((u32Surf & SURF_LIFO) != 0u) {
-		kprintf("pmm_core: soft lifo soft PASS\n");
+		kprintf_inv("pmm_core: soft lifo soft PASS\n");
 	}
 	if ((u32Surf & SURF_DOUBLE) != 0u) {
-		kprintf("pmm_core: soft double soft PASS\n");
+		kprintf_inv("pmm_core: soft double soft PASS\n");
 	}
 	if ((u32Surf & SURF_PAYLOAD) != 0u) {
-		kprintf("pmm_core: soft payload soft PASS\n");
+		kprintf_inv("pmm_core: soft payload soft PASS\n");
 	}
 	if ((u32Surf & SURF_EMPTY) != 0u) {
-		kprintf("pmm_core: soft empty soft PASS\n");
+		kprintf_inv("pmm_core: soft empty soft PASS\n");
 	}
 	if ((u32Surf & SURF_CHAIN) != 0u) {
-		kprintf("pmm_core: soft chain soft PASS\n");
+		kprintf_inv("pmm_core: soft chain soft PASS\n");
 	}
 	if ((u32Surf & SURF_TOTAL) != 0u) {
-		kprintf("pmm_core: soft total soft PASS\n");
+		kprintf_inv("pmm_core: soft total soft PASS\n");
 	}
 	if ((u32Surf & SURF_RESTORE) != 0u) {
-		kprintf("pmm_core: soft restore soft PASS free=%u total=%u\n",
+		kprintf_inv("pmm_core: soft restore soft PASS free=%u total=%u\n",
 		        g_cFree, g_cTotal);
 	}
 
 	/* Grep: pmm_core: soft return selftest — terminal return surface */
-	kprintf("pmm_core: soft return selftest_ret=%d surf=0x%x areas=%u "
+	kprintf_inv("pmm_core: soft return selftest_ret=%d surf=0x%x areas=%u "
 	        "product_kernel=OPEN DualDoD=OPEN G-AC-1=1\n",
 	        fOk, u32Surf, cAreas);
 

@@ -36,7 +36,9 @@ _start:
     call    main
     movl    %eax, %edi
     call    exit
-    hlt
+2:
+    pause
+    jmp 2b
     .size _start, .-_start
 
     .section .note.GNU-stack,"",@progbits

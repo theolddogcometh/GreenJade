@@ -182,6 +182,7 @@
 #include <gj/string.h>
 #include <gj/syscall.h>
 #include <gj/thread.h>
+#include <gj/dma_buf.h>
 #include <gj/user_access.h>
 #include <gj/virtio_gpu.h>
 #include <gj/vmm.h>
@@ -3278,6 +3279,9 @@ gj_native_syscall_dispatch(struct gj_syscall_regs *pRegs)
             }
             pa = vmm_virt_to_phys(va);
             if (pa == 0) {
+                kprintf("PLATFORM_INFO op6 virt_to_phys FAIL va=0x%lx "
+                        "Soft!=product dual_dod_b=OPEN\n",
+                        (unsigned long)va);
                 pRegs->i64Ret = GJ_ERR_FAULT;
             } else {
                 pRegs->i64Ret = (i64)pa;
@@ -3322,8 +3326,9 @@ gj_native_syscall_dispatch(struct gj_syscall_regs *pRegs)
             if (fId != 0) {
                 u32Pack |= 16u;
             }
-            /* greppable: PLATFORM_INFO op7 bus3_te */
-            kprintf("PLATFORM_INFO op7 bus3_te te=%d hw=%d ready=%d "
+            /* greppable: PLATFORM_INFO op7 bus3_te
+             * VFIO 277: last serial line; GOP stall blocked park. */
+            kprintf_inv("PLATFORM_INFO op7 bus3_te te=%d hw=%d ready=%d "
                     "bus3=%d id1g=%d pack=0x%x tt=multi_level "
                     "Soft!=product dual_dod_b=OPEN "
                     "(Own-stuck dig under TE; identity SLPT for NIC DMA)\n",
@@ -3338,27 +3343,35 @@ gj_native_syscall_dispatch(struct gj_syscall_regs *pRegs)
              */
             native_soft_inc(&g_nativeDeep.u64PlatIommuWin);
             __asm__ volatile("wbinvd" ::: "memory");
-            kprintf("PLATFORM_INFO op8 wbinvd PASS Soft!=product "
+            kprintf_inv("PLATFORM_INFO op8 wbinvd PASS Soft!=product "
                     "dual_dod_b=OPEN\n");
             pRegs->i64Ret = 0;
         } else if (u32Op == 9) {
             /*
              * PLATFORM_INFO op9: TE disarm dig for rtl8168 Own-stuck.
-             * iommu_vtd_te_disarm once-updates persist hold2 (te_disarm
-             * tes=0) — does not fight UDX hold14 te_disarm fovw|wire.
+             * Product UDX L2 armed: do not clear DRHD TES.
+             * Else residual disarm (hold2 tes=0). Soft!=product Dual DoD B.
              * greppable: PLATFORM_INFO op9 te_disarm
              * greppable: iommu: vtd TE hold2
              */
             int fOff;
 
             native_soft_inc(&g_nativeDeep.u64PlatIommuEnf);
-            fOff = iommu_vtd_te_disarm();
-            /* greppable: PLATFORM_INFO op9 te_disarm */
-            kprintf("PLATFORM_INFO op9 te_disarm result=%d Soft!=product "
-                    "dual_dod_b=OPEN "
-                    "(clears DRHD TES even under soft-arm/firmware)\n",
-                    fOff);
-            pRegs->i64Ret = fOff ? 0 : GJ_ERR_INVAL;
+            if (net_door_udx_ready() != 0) {
+                kprintf_inv("PLATFORM_INFO op9 te_disarm skip udx_ready "
+                        "Soft!=product dual_dod_b=OPEN\n");
+                pRegs->i64Ret = GJ_ERR_BUSY;
+            } else {
+                fOff = iommu_vtd_te_disarm();
+                /* greppable: PLATFORM_INFO op9 te_disarm */
+                /* VFIO 274–276: op9 kprintf last on serial; GOP stall blocked
+                 * park. Hold2 already pinned. kprintf_inv. Dual DoD B OPEN. */
+                kprintf_inv("PLATFORM_INFO op9 te_disarm result=%d Soft!=product "
+                        "dual_dod_b=OPEN "
+                        "(clears DRHD TES even under soft-arm/firmware)\n",
+                        fOff);
+                pRegs->i64Ret = fOff ? 0 : GJ_ERR_INVAL;
+            }
         } else if (u32Op == 10) {
             /*
              * PLATFORM_INFO op10: kernel read u32 at physical address.
@@ -3424,6 +3437,36 @@ gj_native_syscall_dispatch(struct gj_syscall_regs *pRegs)
                     fb_console_hold(u32Line, aHold);
                     pRegs->i64Ret = 0;
                 }
+            }
+        } else if (u32Op == 12) {
+            /*
+             * PLATFORM_INFO op12: contiguous force32 pages mapped into
+             * the caller. arg1 = page count (power of two, 1..16).
+             * Returns the user VA. r8169 RX is 16 KiB and must be one
+             * physical run. Soft!=product. Dual DoD B OPEN.
+             * greppable: PLATFORM_INFO op12 dma_user_map
+             */
+            u32 cPages = (u32)pRegs->u64Arg1;
+            gj_vaddr_t va;
+
+            va = dma_buf_user_map(cPages);
+            if (va == 0) {
+                pRegs->i64Ret = GJ_ERR_NOMEM;
+            } else {
+                pRegs->i64Ret = (i64)va;
+            }
+        } else if (u32Op == 13) {
+            /*
+             * PLATFORM_INFO op13: undo op12. arg1 = user VA, arg2 = pages.
+             * greppable: PLATFORM_INFO op13 dma_user_unmap
+             */
+            gj_vaddr_t va = (gj_vaddr_t)pRegs->u64Arg1;
+            u32 cPages = (u32)pRegs->u64Arg2;
+
+            if (dma_buf_user_unmap(va, cPages) != 0) {
+                pRegs->i64Ret = GJ_ERR_NOENT;
+            } else {
+                pRegs->i64Ret = 0;
             }
         } else {
             native_soft_inc(&g_nativeDeep.u64PlatInval);

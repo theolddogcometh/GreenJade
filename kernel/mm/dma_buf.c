@@ -39,14 +39,17 @@
  * Preference (single page):
  *   1) PA in VT-d identity [0, 1 GiB)  - force32-safe under TE
  *   2) PA low <4 GiB after identity hunt (soft warn; OWN risk under TE)
- *   3) high PA last resort (OWN-stuck risk under TE)
+ *   Alloc via pmm_alloc_low / pmm_alloc_pages_low (never pmm_alloc HIGH).
+ *   force32 refuses outside identity. No HIGH last-resort hand-out.
  *
  * Map / sync under continuous RX re-post (arping):
  *   dma_buf_map: identity bus = PA; force32 FAIL outside identity.
+ *   TE live: refuse HIGH / outside-identity as bus=PA (OWN-stick).
  *   dma_buf_sync_*: clflush + mfence (stale desc line -> R1 stick).
  *
  * UDX/DDI helpers (coherent / map_single / window_ok / ddi_*) residual only.
- * Soft!=product: no VT-d grant / no live DMA window cap mint / no IOTLB.
+ * IOMMU grant: once software window for G752 8168 03:00.0 identity [0,1 GiB).
+ * Soft!=product: no live DMA window cap mint / no IOTLB. Dual DoD B OPEN.
  * soft PASS != DUT arping R-climb / interactive SSH login; soft PASS != product UDX DMA caps.
  * Fail logs hard-capped (DMA_BUF_FAIL_LOG_CAP). No stamp storms. No version stamp.
  * G-AC-1: not Linux DMA API complete; not in-kernel .ko product.
@@ -85,10 +88,13 @@
  */
 #include <gj/config.h>
 #include <gj/dma_buf.h>
+#include <gj/error.h>
+#include <gj/iommu.h>
 #include <gj/klog.h>
 #include <gj/pmm.h>
 #include <gj/string.h>
 #include <gj/types.h>
+#include <gj/user_access.h>
 #include <gj/vmm.h>
 
 /*
@@ -274,6 +280,7 @@ static int g_fSoftChainOnce;     /* C2 Dual DoD soft chain once-lamp */
 static int g_fSoftRingOnce;      /* UDX rings residual chain once-lamp */
 static int g_fSoftUdxHostOnce;   /* W10 live UDX host residual once-lamp (H2) */
 static int g_fSoftIrqDmaOnce;    /* product IRQ+DMA Dual DoD denser once (H2) */
+static int g_fNicWinOnce;        /* 8168 identity IOMMU window granted */
 
 /* Soft map-live residual slots (bookkeeping only; no IOMMU / no cap mint). */
 static struct {
@@ -305,6 +312,10 @@ static void *
 dma_va(gj_paddr_t pa)
 {
     if (pa == 0) {
+        return NULL;
+    }
+    /* Never treat HIGH as identity VA (186 #PF before HHDM). */
+    if (hhdm_ready() == 0 && (u64)pa >= GJ_DMA_LOW_MAX) {
         return NULL;
     }
     return (void *)hhdm_to_virt(pa);
@@ -465,7 +476,7 @@ dma_soft_map_record(gj_paddr_t pa, u64 cb, int nDir, int fForce32)
     dma_inc(&g_cMapLiveFull);
     if (g_cMapLiveFullLog < DMA_BUF_FAIL_LOG_CAP) {
         g_cMapLiveFullLog++;
-        kprintf("dma_buf: soft map live full max=%u pa=0x%lx "
+        kprintf_inv("dma_buf: soft map live full max=%u pa=0x%lx "
                 "(identity ok; Soft!=product mint=OPEN no IOMMU)\n",
                 DMA_BUF_SOFT_MAP_MAX, (unsigned long)pa);
     }
@@ -565,7 +576,7 @@ dma_soft_map_drop_range(gj_paddr_t pa, u32 cPages)
             if (g_cFreeIntersectLog < DMA_BUF_FAIL_LOG_CAP) {
                 g_cFreeIntersectLog++;
                 /* Grep: dma_buf: soft free intersect | Soft!=product */
-                kprintf("dma_buf: soft free intersect map pa=0x%lx pages=%u "
+                kprintf_inv("dma_buf: soft free intersect map pa=0x%lx pages=%u "
                         "drop=%u intersect=%u "
                         "(span-overlap soft-unmap; Soft!=product mint=OPEN)\n",
                         (unsigned long)pa, cPages, cDrop, cIntersect);
@@ -573,7 +584,7 @@ dma_soft_map_drop_range(gj_paddr_t pa, u32 cPages)
         } else if (g_cFreeMappedLog < DMA_BUF_FAIL_LOG_CAP) {
             g_cFreeMappedLog++;
             /* Grep: dma_buf: soft free mapped | Soft!=product */
-            kprintf("dma_buf: soft free mapped pa=0x%lx pages=%u drop=%u "
+            kprintf_inv("dma_buf: soft free mapped pa=0x%lx pages=%u drop=%u "
                     "(auto soft-unmap; Soft!=product mint=OPEN)\n",
                     (unsigned long)pa, cPages, cDrop);
         }
@@ -717,7 +728,7 @@ dma_ddi_slot_record(gj_paddr_t pa, u32 cPages, int fForce32)
     if (g_cDdiSlotFullLog < DMA_BUF_FAIL_LOG_CAP) {
         g_cDdiSlotFullLog++;
         /* Grep: dma_buf: soft ddi | soft ddi live */
-        kprintf("dma_buf: soft ddi live full max=%u pa=0x%lx pages=%u "
+        kprintf_inv("dma_buf: soft ddi live full max=%u pa=0x%lx pages=%u "
                 "(alloc ok; Soft!=product mint=OPEN no handle quota)\n",
                 DMA_BUF_DDI_SLOT_MAX, (unsigned long)pa, cPages);
     }
@@ -783,7 +794,7 @@ dma_ddi_slot_drop_range(gj_paddr_t pa, u32 cPages)
             if (g_cFreeIntersectLog < DMA_BUF_FAIL_LOG_CAP) {
                 g_cFreeIntersectLog++;
                 /* Grep: dma_buf: soft free intersect | Soft!=product */
-                kprintf("dma_buf: soft free intersect ddi pa=0x%lx pages=%u "
+                kprintf_inv("dma_buf: soft free intersect ddi pa=0x%lx pages=%u "
                         "drop=%u intersect=%u "
                         "(span-overlap DDI live clear; Soft!=product "
                         "mint=OPEN)\n",
@@ -792,7 +803,7 @@ dma_ddi_slot_drop_range(gj_paddr_t pa, u32 cPages)
         } else if (g_cDdiFailLog < DMA_BUF_FAIL_LOG_CAP) {
             g_cDdiFailLog++;
             /* Grep: dma_buf: soft ddi | soft free miss */
-            kprintf("dma_buf: soft ddi drop free pa=0x%lx pages=%u drop=%u "
+            kprintf_inv("dma_buf: soft ddi drop free pa=0x%lx pages=%u drop=%u "
                     "(auto DDI live clear; Soft!=product mint=OPEN)\n",
                     (unsigned long)pa, cPages, cDrop);
         }
@@ -830,7 +841,7 @@ dma_soft_mint_honesty_once(void)
         return;
     }
     g_fSoftMintOnce = 1;
-    kprintf("dma_buf: soft mint honesty mint=OPEN window_cap=0 "
+    kprintf_inv("dma_buf: soft mint honesty mint=OPEN window_cap=0 "
             "cnode_cap=0 iotlb=0 soft_map_live=1 soft_pages_live=1 "
             "ddi_dma_buf=1 product_DMA_window_cap=OPEN "
             "Soft!=product G-AC-1 dual=MIT|Apache-2.0 "
@@ -891,13 +902,48 @@ dma_buf_in_vtd_identity(gj_paddr_t pa, u64 cb)
     return 1;
 }
 
+/**
+ * Once: software DMA window for G752 rtl8168 03:00.0 over identity [0,1 GiB).
+ * Product CNode mint stays OPEN. TE live + cover miss -> fail (OWN-stick).
+ */
+static int
+dma_iommu_grant_nic(gj_paddr_t pa, u64 cb)
+{
+    int fCovered = 0;
+    int nSt;
+
+    if (dma_buf_in_vtd_identity(pa, cb) == 0) {
+        return -1;
+    }
+    if (g_fNicWinOnce == 0) {
+        g_fNicWinOnce = 1;
+        nSt = iommu_vtd_window_grant(GJ_IOMMU_G752_NIC_BUS,
+                                     GJ_IOMMU_G752_NIC_SLOT,
+                                     GJ_IOMMU_G752_NIC_FUNC,
+                                     0ull,
+                                     GJ_DMA_VTD_IDENTITY_LIMIT,
+                                     &fCovered);
+        if (nSt != 0) {
+            return (iommu_vtd_te_armed() != 0) ? -1 : 0;
+        }
+        if (iommu_vtd_te_armed() != 0 && iommu_vtd_ready() != 0 &&
+            fCovered == 0) {
+            return -1;
+        }
+        return 0;
+    }
+    if (iommu_vtd_te_armed() != 0 && iommu_vtd_ready() != 0 &&
+        iommu_vtd_identity_covers((u64)pa, cb) == 0) {
+        return -1;
+    }
+    return 0;
+}
+
 gj_paddr_t
 dma_buf_alloc_page(void **ppVa)
 {
     gj_paddr_t aHoldId[DMA_BUF_LOW_TRIES]; /* low but outside identity */
-    gj_paddr_t aHoldHi[DMA_BUF_LOW_TRIES]; /* high >=4GiB */
     u32 cHoldId = 0;
-    u32 cHoldHi = 0;
     gj_paddr_t pa = 0;
     u32 i;
 
@@ -906,12 +952,12 @@ dma_buf_alloc_page(void **ppVa)
     }
 
     /*
-     * Prefer PA inside VT-d bring-up identity [0, 1GiB) first so force32
-     * masters (rtl8168 @ 03:00.0, xHCI) work when TE is live (G752 Translated).
-     * Hold low-outside-identity and high while hunting identity pages.
+     * pmm_alloc_low: identity then [1GiB,4GiB); never HIGH.
+     * pmm_alloc can return HIGH (OWN-stick under TE). Hunt identity
+     * [0,1GiB) for rtl8168/xHCI; hold low-outside-identity; refuse HIGH.
      */
     for (i = 0; i < DMA_BUF_LOW_TRIES; i++) {
-        pa = pmm_alloc();
+        pa = pmm_alloc_low();
         if (pa == 0) {
             break;
         }
@@ -919,10 +965,6 @@ dma_buf_alloc_page(void **ppVa)
             while (cHoldId > 0u) {
                 cHoldId--;
                 pmm_free(aHoldId[cHoldId]);
-            }
-            while (cHoldHi > 0u) {
-                cHoldHi--;
-                pmm_free(aHoldHi[cHoldHi]);
             }
             dma_zero(pa, 1u);
             if (ppVa != NULL) {
@@ -940,67 +982,44 @@ dma_buf_alloc_page(void **ppVa)
             pa = 0;
             continue;
         }
-        if (cHoldHi < DMA_BUF_LOW_TRIES) {
-            aHoldHi[cHoldHi++] = pa;
-        } else {
-            pmm_free(pa);
-            pa = 0;
-            break;
-        }
+        /* Unexpected HIGH (pmm_alloc_low contract miss): do not hand out. */
+        pmm_free(pa);
         pa = 0;
     }
 
-    /* Fallback: low <4GiB (force32 ok, OWN risk under TE if outside identity). */
+    /* Fallback: low <4GiB (OWN risk under TE if outside identity). */
     if (cHoldId > 0u) {
-        pa = aHoldId[0];
-        for (i = 1u; i < cHoldId; i++) {
-            pmm_free(aHoldId[i]);
+        if (iommu_vtd_te_armed() != 0) {
+            /* TES live: do not hand outside-identity as bus=PA. */
+            while (cHoldId > 0u) {
+                cHoldId--;
+                pmm_free(aHoldId[cHoldId]);
+            }
+            pa = 0;
+        } else {
+            pa = aHoldId[0];
+            for (i = 1u; i < cHoldId; i++) {
+                pmm_free(aHoldId[i]);
+            }
+            if (g_cHighSoft < 0xffffffffu) {
+                g_cHighSoft++;
+            }
+            /* Cap: continuous re-post must not flood serial. Soft!=product. */
+            if (g_cAllocSoftLog < DMA_BUF_FAIL_LOG_CAP) {
+                g_cAllocSoftLog++;
+                /* Grep: dma_buf: soft pa= | dma_buf: force32 | Soft!=product */
+                kprintf_inv("dma_buf: soft pa=0x%lx force32=1 outside vtd_identity 1GiB "
+                        "(OWN risk under TE; prefer dma_buf_alloc_page_force32; "
+                        "Soft!=product)\n",
+                        (unsigned long)pa);
+            }
+            dma_zero(pa, 1u);
+            if (ppVa != NULL) {
+                *ppVa = dma_va(pa);
+            }
+            dma_note_ok(pa, 1u);
+            return pa;
         }
-        while (cHoldHi > 0u) {
-            cHoldHi--;
-            pmm_free(aHoldHi[cHoldHi]);
-        }
-        if (g_cHighSoft < 0xffffffffu) {
-            g_cHighSoft++;
-        }
-        /* Cap: continuous re-post must not flood serial. Soft!=product. */
-        if (g_cAllocSoftLog < DMA_BUF_FAIL_LOG_CAP) {
-            g_cAllocSoftLog++;
-            /* Grep: dma_buf: soft pa= | dma_buf: force32 | Soft!=product */
-            kprintf("dma_buf: soft pa=0x%lx force32=1 outside vtd_identity 1GiB "
-                    "(OWN risk under TE; prefer dma_buf_alloc_page_force32; "
-                    "Soft!=product)\n",
-                    (unsigned long)pa);
-        }
-        dma_zero(pa, 1u);
-        if (ppVa != NULL) {
-            *ppVa = dma_va(pa);
-        }
-        dma_note_ok(pa, 1u);
-        return pa;
-    }
-
-    /* Last resort: high page (soft warn - not force32-safe). */
-    if (cHoldHi > 0u) {
-        pa = aHoldHi[0];
-        for (i = 1u; i < cHoldHi; i++) {
-            pmm_free(aHoldHi[i]);
-        }
-        if (g_cHighSoft < 0xffffffffu) {
-            g_cHighSoft++;
-        }
-        if (g_cAllocSoftLog < DMA_BUF_FAIL_LOG_CAP) {
-            g_cAllocSoftLog++;
-            kprintf("dma_buf: high soft pa=0x%lx (prefer <4GiB; VT-d id cover "
-                    "1GiB; force32 fail risk; Soft!=product)\n",
-                    (unsigned long)pa);
-        }
-        dma_zero(pa, 1u);
-        if (ppVa != NULL) {
-            *ppVa = dma_va(pa);
-        }
-        dma_note_ok(pa, 1u);
-        return pa;
     }
 
     if (g_cAllocFail < 0xffffffffu) {
@@ -1023,12 +1042,12 @@ dma_buf_alloc_page_force32(void **ppVa)
 
     /*
      * Strict force32 + identity: only return PA in [0, 1GiB).
-     * Used by freestanding NIC/xHCI under TE. Returns 0 if pool exhausted
-     * rather than handing a page that will OWN-stick.
+     * pmm_alloc_low (never pmm_alloc HIGH). Returns 0 if pool exhausted
+     * rather than handing a page that will OWN-stick under TE.
      * Grep: dma_buf: force32
      */
     for (i = 0; i < DMA_BUF_FORCE32_TRIES; i++) {
-        pa = pmm_alloc();
+        pa = pmm_alloc_low();
         if (pa == 0) {
             break;
         }
@@ -1043,6 +1062,11 @@ dma_buf_alloc_page_force32(void **ppVa)
             }
             dma_note_ok(pa, 1u);
             return pa;
+        }
+        if (dma_buf_is_low(pa) == 0) {
+            pmm_free(pa);
+            pa = 0;
+            continue;
         }
         if (cBad < DMA_BUF_FORCE32_TRIES) {
             aBad[cBad++] = pa;
@@ -1088,11 +1112,11 @@ dma_buf_alloc_pages(u32 cPages, void **ppVa)
     }
 
     /*
-     * Contiguous multi-page: prefer base inside VT-d identity [0,1GiB),
-     * then any low <4GiB. High base is last-resort soft accept.
+     * Contiguous multi-page via pmm_alloc_pages_low (never pmm_alloc HIGH).
+     * Prefer VT-d identity [0,1GiB), then any low <4GiB. Refuse HIGH.
      */
     for (iTry = 0; iTry < 8u; iTry++) {
-        pa = pmm_alloc_pages(cPages);
+        pa = pmm_alloc_pages_low(cPages);
         if (pa == 0) {
             break;
         }
@@ -1117,12 +1141,18 @@ dma_buf_alloc_pages(u32 cPages, void **ppVa)
                 cHold--;
                 pmm_free_pages(aHold[cHold], cPages);
             }
+            if (iommu_vtd_te_armed() != 0) {
+                /* TES live: do not hand outside-identity as bus=PA. */
+                pmm_free_pages(pa, cPages);
+                pa = 0;
+                break;
+            }
             if (g_cHighSoft < 0xffffffffu) {
                 g_cHighSoft++;
             }
             if (g_cAllocSoftLog < DMA_BUF_FAIL_LOG_CAP) {
                 g_cAllocSoftLog++;
-                kprintf("dma_buf: soft pa=0x%lx pages=%u force32=1 outside "
+                kprintf_inv("dma_buf: soft pa=0x%lx pages=%u force32=1 outside "
                         "vtd_identity (OWN risk under TE; Soft!=product)\n",
                         (unsigned long)pa, cPages);
             }
@@ -1133,55 +1163,47 @@ dma_buf_alloc_pages(u32 cPages, void **ppVa)
             dma_note_ok(pa, cPages);
             return pa;
         }
-        if (cHold < 4u && iTry + 1u < 8u) {
-            aHold[cHold++] = pa;
-            continue;
-        }
-        /* Accept high only on last tries. */
-        while (cHold > 0u) {
-            cHold--;
-            pmm_free_pages(aHold[cHold], cPages);
-        }
-        if (g_cHighSoft < 0xffffffffu) {
-            g_cHighSoft++;
-        }
-        if (g_cAllocSoftLog < DMA_BUF_FAIL_LOG_CAP) {
-            g_cAllocSoftLog++;
-            kprintf("dma_buf: high soft pa=0x%lx pages=%u (prefer <4GiB; "
-                    "force32 fail risk; Soft!=product)\n",
-                    (unsigned long)pa, cPages);
-        }
-        dma_zero(pa, cPages);
-        if (ppVa != NULL) {
-            *ppVa = dma_va(pa);
-        }
-        dma_note_ok(pa, cPages);
-        return pa;
+        pmm_free_pages(pa, cPages);
+        pa = 0;
     }
 
-    /* Drain held: prefer first low if any. */
+    /* Drain held: only low-outside-identity was retained. */
     if (cHold > 0u) {
-        pa = aHold[0];
-        for (iTry = 1u; iTry < cHold; iTry++) {
-            pmm_free_pages(aHold[iTry], cPages);
-        }
-        if (!dma_buf_in_vtd_identity(pa, (u64)cPages * (u64)GJ_PAGE_SIZE)) {
-            if (g_cHighSoft < 0xffffffffu) {
-                g_cHighSoft++;
+        if (iommu_vtd_te_armed() != 0) {
+            for (iTry = 0; iTry < cHold; iTry++) {
+                pmm_free_pages(aHold[iTry], cPages);
             }
-            if (g_cAllocSoftLog < DMA_BUF_FAIL_LOG_CAP) {
-                g_cAllocSoftLog++;
-                kprintf("dma_buf: soft pa=0x%lx pages=%u held outside identity "
-                        "(Soft!=product)\n",
-                        (unsigned long)pa, cPages);
+            pa = 0;
+            cHold = 0;
+        } else {
+            pa = aHold[0];
+            for (iTry = 1u; iTry < cHold; iTry++) {
+                pmm_free_pages(aHold[iTry], cPages);
+            }
+            if (dma_buf_is_low(pa) == 0) {
+                pmm_free_pages(pa, cPages);
+                pa = 0;
+            } else {
+                if (dma_buf_in_vtd_identity(pa,
+                                            (u64)cPages * (u64)GJ_PAGE_SIZE) == 0) {
+                    if (g_cHighSoft < 0xffffffffu) {
+                        g_cHighSoft++;
+                    }
+                    if (g_cAllocSoftLog < DMA_BUF_FAIL_LOG_CAP) {
+                        g_cAllocSoftLog++;
+                        kprintf_inv("dma_buf: soft pa=0x%lx pages=%u held outside identity "
+                                "(Soft!=product)\n",
+                                (unsigned long)pa, cPages);
+                    }
+                }
+                dma_zero(pa, cPages);
+                if (ppVa != NULL) {
+                    *ppVa = dma_va(pa);
+                }
+                dma_note_ok(pa, cPages);
+                return pa;
             }
         }
-        dma_zero(pa, cPages);
-        if (ppVa != NULL) {
-            *ppVa = dma_va(pa);
-        }
-        dma_note_ok(pa, cPages);
-        return pa;
     }
 
     if (g_cAllocFail < 0xffffffffu) {
@@ -1234,6 +1256,117 @@ dma_buf_free_pages(gj_paddr_t pa, u32 cPages)
     }
 }
 
+/*
+ * User VA window for r8169 streaming buffers. ELF sits near 0x4000000.
+ * Anon mmap starts at 0x40000000. This band stays inside the user VA
+ * range and is not used by either of those.
+ */
+#define DMA_USER_MAP_SLOTS 512u
+#define DMA_USER_VA_FIRST  0x30000000ull
+#define DMA_USER_VA_LIMIT  0x38000000ull
+
+struct dma_user_map {
+    u64        va;
+    gj_paddr_t pa;
+    u32        cPages;
+    u8         used;
+};
+
+static struct dma_user_map g_aDmaUser[DMA_USER_MAP_SLOTS];
+static u64 g_u64DmaUserNext = DMA_USER_VA_FIRST;
+
+gj_vaddr_t
+dma_buf_user_map(u32 cPages)
+{
+    gj_paddr_t pa;
+    void *pKva;
+    u64 va;
+    u64 end;
+    u32 i;
+    u32 iSlot;
+    u32 iPage;
+
+    if (cPages == 0u || cPages > 16u || (cPages & (cPages - 1u)) != 0u) {
+        return 0;
+    }
+    iSlot = DMA_USER_MAP_SLOTS;
+    for (i = 0; i < DMA_USER_MAP_SLOTS; i++) {
+        if (g_aDmaUser[i].used == 0u) {
+            iSlot = i;
+            break;
+        }
+    }
+    if (iSlot >= DMA_USER_MAP_SLOTS) {
+        return 0;
+    }
+    pKva = NULL;
+    pa = dma_buf_alloc_pages_force32(cPages, &pKva);
+    (void)pKva;
+    if (pa == 0) {
+        return 0;
+    }
+    va = g_u64DmaUserNext;
+    if ((va & 0xfffull) != 0ull) {
+        va = (va + 0xfffull) & ~0xfffull;
+    }
+    end = va + (u64)cPages * 4096ull;
+    if (va < (u64)GJ_USER_VA_BASE || end > DMA_USER_VA_LIMIT ||
+        end > (u64)GJ_USER_VA_END) {
+        dma_buf_free_pages(pa, cPages);
+        return 0;
+    }
+    for (iPage = 0; iPage < cPages; iPage++) {
+        gj_status_t st;
+
+        st = vmm_map_page((gj_vaddr_t)(va + (u64)iPage * 4096ull),
+                          pa + (gj_paddr_t)iPage * 4096ull,
+                          GJ_VMM_PROT_READ | GJ_VMM_PROT_WRITE |
+                              GJ_VMM_PROT_USER);
+        if (st != GJ_OK) {
+            while (iPage > 0u) {
+                iPage--;
+                (void)vmm_unmap_page((gj_vaddr_t)(va + (u64)iPage * 4096ull));
+            }
+            dma_buf_free_pages(pa, cPages);
+            return 0;
+        }
+    }
+    g_u64DmaUserNext = end;
+    g_aDmaUser[iSlot].used = 1u;
+    g_aDmaUser[iSlot].va = va;
+    g_aDmaUser[iSlot].pa = pa;
+    g_aDmaUser[iSlot].cPages = cPages;
+    return (gj_vaddr_t)va;
+}
+
+int
+dma_buf_user_unmap(gj_vaddr_t va, u32 cPages)
+{
+    u32 i;
+    u32 iPage;
+
+    for (i = 0; i < DMA_USER_MAP_SLOTS; i++) {
+        if (g_aDmaUser[i].used == 0u || g_aDmaUser[i].va != (u64)va) {
+            continue;
+        }
+        if (cPages != 0u && g_aDmaUser[i].cPages != cPages) {
+            continue;
+        }
+        cPages = g_aDmaUser[i].cPages;
+        for (iPage = 0; iPage < cPages; iPage++) {
+            (void)vmm_unmap_page((gj_vaddr_t)(g_aDmaUser[i].va +
+                                              (u64)iPage * 4096ull));
+        }
+        dma_buf_free_pages(g_aDmaUser[i].pa, cPages);
+        g_aDmaUser[i].used = 0u;
+        g_aDmaUser[i].va = 0;
+        g_aDmaUser[i].pa = 0;
+        g_aDmaUser[i].cPages = 0;
+        return 0;
+    }
+    return -1;
+}
+
 gj_paddr_t
 dma_buf_alloc_pages_force32(u32 cPages, void **ppVa)
 {
@@ -1255,12 +1388,12 @@ dma_buf_alloc_pages_force32(u32 cPages, void **ppVa)
 
     /*
      * Strict multi-page force32: full [pa, pa+cPages*4K) in VT-d identity.
-     * Free non-cover bases rather than hand OWN-stick ranges under TE.
-     * Grep: dma_buf: force32
+     * pmm_alloc_pages_low (never pmm_alloc HIGH). Free non-cover / HIGH
+     * rather than hand OWN-stick ranges under TE. Grep: dma_buf: force32
      */
     cbNeed = (u64)cPages * (u64)GJ_PAGE_SIZE;
     for (iTry = 0; iTry < DMA_BUF_FORCE32_TRIES && iTry < 8u; iTry++) {
-        pa = pmm_alloc_pages(cPages);
+        pa = pmm_alloc_pages_low(cPages);
         if (pa == 0) {
             break;
         }
@@ -1275,6 +1408,11 @@ dma_buf_alloc_pages_force32(u32 cPages, void **ppVa)
             }
             dma_note_ok(pa, cPages);
             return pa;
+        }
+        if (dma_buf_is_low(pa) == 0) {
+            pmm_free_pages(pa, cPages);
+            pa = 0;
+            continue;
         }
         if (cBad < 8u) {
             aBad[cBad++] = pa;
@@ -1324,7 +1462,7 @@ dma_buf_alloc_ring_page(void **ppVa)
         dma_inc(&g_cRingPageFail);
         if (g_cRingFailLog < DMA_BUF_FAIL_LOG_CAP) {
             g_cRingFailLog++;
-            kprintf("dma_buf: soft ring FAIL page force32 (no identity; "
+            kprintf_inv("dma_buf: soft ring FAIL page force32 (no identity; "
                     "Soft!=product freestanding NIC/USB rings)\n");
         }
         return 0;
@@ -1336,7 +1474,7 @@ dma_buf_alloc_ring_page(void **ppVa)
         dma_inc(&g_cRingPageFail);
         if (g_cRingFailLog < DMA_BUF_FAIL_LOG_CAP) {
             g_cRingFailLog++;
-            kprintf("dma_buf: soft ring FAIL page map pa=0x%lx "
+            kprintf_inv("dma_buf: soft ring FAIL page map pa=0x%lx "
                     "(Soft!=product freestanding NIC rings)\n",
                     (unsigned long)pa);
         }
@@ -1353,7 +1491,7 @@ dma_buf_alloc_ring_page(void **ppVa)
         dma_inc(&g_cRingPageFail);
         if (g_cRingFailLog < DMA_BUF_FAIL_LOG_CAP) {
             g_cRingFailLog++;
-            kprintf("dma_buf: soft ring FAIL page sync pa=0x%lx "
+            kprintf_inv("dma_buf: soft ring FAIL page sync pa=0x%lx "
                     "(Soft!=product freestanding NIC rings)\n",
                     (unsigned long)pa);
         }
@@ -1409,7 +1547,7 @@ dma_buf_alloc_ring_slots(u32 cSlots, gj_paddr_t *paOut, void **ppVaOut)
         dma_inc(&g_cRingSlotsFail);
         if (g_cRingFailLog < DMA_BUF_FAIL_LOG_CAP) {
             g_cRingFailLog++;
-            kprintf("dma_buf: soft ring FAIL slots=%u (bad args max=%u; "
+            kprintf_inv("dma_buf: soft ring FAIL slots=%u (bad args max=%u; "
                     "Soft!=product freestanding NIC rings)\n",
                     cSlots, DMA_BUF_RING_SLOTS_MAX);
         }
@@ -1436,7 +1574,7 @@ dma_buf_alloc_ring_slots(u32 cSlots, gj_paddr_t *paOut, void **ppVaOut)
             dma_inc(&g_cRingSlotsFail);
             if (g_cRingFailLog < DMA_BUF_FAIL_LOG_CAP) {
                 g_cRingFailLog++;
-                kprintf("dma_buf: soft ring FAIL slots=%u at=%u "
+                kprintf_inv("dma_buf: soft ring FAIL slots=%u at=%u "
                         "(force32 pool; Soft!=product freestanding NIC)\n",
                         cSlots, i);
             }
@@ -1515,7 +1653,7 @@ dma_soft_ring_chain_once(void)
     paPage = dma_buf_alloc_ring_page(&pVa);
     if (paPage == 0 || pVa == NULL) {
         dma_inc(&g_cRingChainPageFail);
-        kprintf("dma_buf: soft ring chain FAIL page force32 "
+        kprintf_inv("dma_buf: soft ring chain FAIL page force32 "
                 "(UDX rings residual; Soft!=product mint=OPEN; "
                 "Dual_DoD_A=OPEN Dual_DoD_B=OPEN)\n");
     } else {
@@ -1537,7 +1675,7 @@ dma_soft_ring_chain_once(void)
         dma_inc(&g_cRingChainPageOk);
         fPageOk = 1;
         /* Grep: dma_buf: soft ring chain | DMA buf for UDX rings */
-        kprintf("dma_buf: soft ring chain ok path=PAGE force32=1 "
+        kprintf_inv("dma_buf: soft ring chain ok path=PAGE force32=1 "
                 "pa=0x%lx UDX rings residual Dual_DoD_A=OPEN Dual_DoD_B=OPEN "
                 "Soft!=product mint=OPEN G-AC-1 dual=MIT|Apache-2.0 "
                 "(soft residual != product UDX DMA caps)\n",
@@ -1554,7 +1692,7 @@ dma_soft_ring_chain_once(void)
     apVa[1] = NULL;
     if (dma_buf_alloc_ring_slots(2u, aSlots, apVa) != 0) {
         dma_inc(&g_cRingChainSlotsFail);
-        kprintf("dma_buf: soft ring chain FAIL slots=2 "
+        kprintf_inv("dma_buf: soft ring chain FAIL slots=2 "
                 "(UDX rings residual; Soft!=product mint=OPEN; "
                 "Dual_DoD_A=OPEN Dual_DoD_B=OPEN)\n");
     } else {
@@ -1562,7 +1700,7 @@ dma_soft_ring_chain_once(void)
         dma_inc(&g_cRingChainSlotsOk);
         fSlotsOk = 1;
         /* Grep: dma_buf: soft ring slots | soft ring chain */
-        kprintf("dma_buf: soft ring slots ok path=SLOTS_2 force32=1 "
+        kprintf_inv("dma_buf: soft ring slots ok path=SLOTS_2 force32=1 "
                 "UDX rings residual Dual_DoD_A=OPEN Dual_DoD_B=OPEN "
                 "Soft!=product mint=OPEN G-AC-1 "
                 "(all-or-nothing; soft residual != product UDX DMA caps)\n");
@@ -1588,7 +1726,7 @@ dma_soft_ring_chain_once(void)
         dma_inc(&g_cRingChainLiveOk);
     } else {
         dma_inc(&g_cRingChainLiveFail);
-        kprintf("dma_buf: soft ring live FAIL "
+        kprintf_inv("dma_buf: soft ring live FAIL "
                 "map_live=%u/%u pages_live=%u/%u "
                 "(soft leak residual; Soft!=product mint=OPEN; "
                 "UDX rings residual Dual_DoD_A=OPEN Dual_DoD_B=OPEN)\n",
@@ -1596,7 +1734,7 @@ dma_soft_ring_chain_once(void)
     }
 
     /* Grep: dma_buf: soft ring chain | UDX rings residual | Dual DoD A/B OPEN */
-    kprintf("dma_buf: soft ring chain UDX rings residual "
+    kprintf_inv("dma_buf: soft ring chain UDX rings residual "
             "page=%s slots=%s bad_args=%s "
             "win_ok=%u free_sync=%u/%u "
             "live_ok=%u live_fail=%u "
@@ -1628,7 +1766,7 @@ dma_buf_alloc_coherent(u64 cb, void **ppVa, int fForce32)
         if (g_cCoherentFailLog < DMA_BUF_FAIL_LOG_CAP) {
             g_cCoherentFailLog++;
             /* Grep: dma_buf: soft coherent FAIL | Soft!=product */
-            kprintf("dma_buf: soft coherent FAIL cb=0x%lx (zero/overflow; "
+            kprintf_inv("dma_buf: soft coherent FAIL cb=0x%lx (zero/overflow; "
                     "Soft!=product UDX map)\n",
                     (unsigned long)cb);
         }
@@ -1646,7 +1784,7 @@ dma_buf_alloc_coherent(u64 cb, void **ppVa, int fForce32)
         dma_inc(&g_cCoherentFail);
         if (g_cCoherentFailLog < DMA_BUF_FAIL_LOG_CAP) {
             g_cCoherentFailLog++;
-            kprintf("dma_buf: soft coherent FAIL cb=0x%lx pages=%u force32=%d "
+            kprintf_inv("dma_buf: soft coherent FAIL cb=0x%lx pages=%u force32=%d "
                     "(pool; Soft!=product UDX map)\n",
                     (unsigned long)cb, cPages, fForce32);
         }
@@ -1689,7 +1827,7 @@ dma_buf_window_ok(gj_paddr_t pa, u64 cb, int fForce32)
         dma_inc(&g_cWindowFail);
         if (g_cWindowFailLog < DMA_BUF_FAIL_LOG_CAP) {
             g_cWindowFailLog++;
-            kprintf("dma_buf: soft window FAIL pa=0x%lx cb=0x%lx (null/zero; "
+            kprintf_inv("dma_buf: soft window FAIL pa=0x%lx cb=0x%lx (null/zero; "
                     "Soft!=product UDX caps)\n",
                     (unsigned long)pa, (unsigned long)cb);
         }
@@ -1700,7 +1838,7 @@ dma_buf_window_ok(gj_paddr_t pa, u64 cb, int fForce32)
         dma_inc(&g_cWindowFail);
         if (g_cWindowFailLog < DMA_BUF_FAIL_LOG_CAP) {
             g_cWindowFailLog++;
-            kprintf("dma_buf: soft window FAIL pa=0x%lx cb=0x%lx (overflow; "
+            kprintf_inv("dma_buf: soft window FAIL pa=0x%lx cb=0x%lx (overflow; "
                     "Soft!=product UDX caps)\n",
                     (unsigned long)pa, (unsigned long)cb);
         }
@@ -1710,7 +1848,7 @@ dma_buf_window_ok(gj_paddr_t pa, u64 cb, int fForce32)
         dma_inc(&g_cWindowFail);
         if (g_cWindowFailLog < DMA_BUF_FAIL_LOG_CAP) {
             g_cWindowFailLog++;
-            kprintf("dma_buf: soft window FAIL pa=0x%lx cb=0x%lx force32=1 "
+            kprintf_inv("dma_buf: soft window FAIL pa=0x%lx cb=0x%lx force32=1 "
                     "outside vtd_identity (OWN risk; Soft!=product UDX caps)\n",
                     (unsigned long)pa, (unsigned long)cb);
         }
@@ -1738,7 +1876,7 @@ dma_buf_map(gj_paddr_t pa, u64 cb, int nDir, int fForce32)
         if (g_cMapFailLog < DMA_BUF_FAIL_LOG_CAP) {
             g_cMapFailLog++;
             /* Grep: dma_buf: soft map FAIL | Soft!=product */
-            kprintf("dma_buf: soft map FAIL pa=0x%lx cb=0x%lx (null/zero; "
+            kprintf_inv("dma_buf: soft map FAIL pa=0x%lx cb=0x%lx (null/zero; "
                     "Soft!=product identity)\n",
                     (unsigned long)pa, (unsigned long)cb);
         }
@@ -1751,7 +1889,7 @@ dma_buf_map(gj_paddr_t pa, u64 cb, int nDir, int fForce32)
         dma_inc(&g_cMapFail);
         if (g_cMapFailLog < DMA_BUF_FAIL_LOG_CAP) {
             g_cMapFailLog++;
-            kprintf("dma_buf: soft map FAIL pa=0x%lx cb=0x%lx (overflow; "
+            kprintf_inv("dma_buf: soft map FAIL pa=0x%lx cb=0x%lx (overflow; "
                     "Soft!=product identity)\n",
                     (unsigned long)pa, (unsigned long)cb);
         }
@@ -1759,14 +1897,30 @@ dma_buf_map(gj_paddr_t pa, u64 cb, int nDir, int fForce32)
     }
 
     /*
-     * force32 masters (rtl8168 addr_hi=0): range must sit in VT-d identity
-     * cover or OWN sticks under TE. Soft!=product: geometric check only.
+     * Never identity-map HIGH (PA >= 4 GiB). TES=1 8168 OWN-stick if
+     * bus=PA lands outside VT-d identity SLPT.
      */
-    if (fForce32 != 0 && dma_buf_in_vtd_identity(pa, cb) == 0) {
+    if ((u64)pa >= GJ_DMA_LOW_MAX) {
         dma_inc(&g_cMapFail);
         if (g_cMapFailLog < DMA_BUF_FAIL_LOG_CAP) {
             g_cMapFailLog++;
-            kprintf("dma_buf: soft map FAIL pa=0x%lx cb=0x%lx force32=1 "
+            kprintf_inv("dma_buf: soft map FAIL pa=0x%lx cb=0x%lx "
+                    "(HIGH; never identity bus=PA; Soft!=product)\n",
+                    (unsigned long)pa, (unsigned long)cb);
+        }
+        return 0;
+    }
+
+    /*
+     * force32 masters (rtl8168 addr_hi=0) and live TE: range must sit in
+     * VT-d identity cover or OWN sticks. Soft!=product: geometric check.
+     */
+    if ((fForce32 != 0 || iommu_vtd_te_armed() != 0) &&
+        dma_buf_in_vtd_identity(pa, cb) == 0) {
+        dma_inc(&g_cMapFail);
+        if (g_cMapFailLog < DMA_BUF_FAIL_LOG_CAP) {
+            g_cMapFailLog++;
+            kprintf_inv("dma_buf: soft map FAIL pa=0x%lx cb=0x%lx force32=1 "
                     "outside vtd_identity (OWN would stick under TE; "
                     "Soft!=product)\n",
                     (unsigned long)pa, (unsigned long)cb);
@@ -1775,20 +1929,30 @@ dma_buf_map(gj_paddr_t pa, u64 cb, int nDir, int fForce32)
     }
 
     /*
-     * Soft identity bus address = PA. No IOMMU window grant here.
-     * Soft mint honesty: mint=OPEN (product DMA window cap OPEN elsewhere).
-     * Outside-identity non-force32: soft accept (caller risk under TE).
+     * Identity bus address = PA. IOMMU software window for 8168 identity
+     * cover (once). Product DMA window cap mint stays OPEN.
+     * Outside-identity non-force32 without TE: soft accept (caller risk).
      * Map does not clflush - caller dma_buf_sync_* on re-post.
      */
     if (fForce32 == 0 && dma_buf_in_vtd_identity(pa, cb) == 0) {
         /* Cap soft-outside note so continuous map under arping stays quiet. */
         if (g_cMapSoftOutLog < DMA_BUF_FAIL_LOG_CAP) {
             g_cMapSoftOutLog++;
-            kprintf("dma_buf: soft map ok pa=0x%lx cb=0x%lx outside "
+            kprintf_inv("dma_buf: soft map ok pa=0x%lx cb=0x%lx outside "
                     "vtd_identity (OWN risk under TE; Soft!=product "
                     "mint=OPEN)\n",
                     (unsigned long)pa, (unsigned long)cb);
         }
+    } else if (dma_iommu_grant_nic(pa, cb) != 0) {
+        dma_inc(&g_cMapFail);
+        if (g_cMapFailLog < DMA_BUF_FAIL_LOG_CAP) {
+            g_cMapFailLog++;
+            kprintf_inv("dma_buf: soft map FAIL pa=0x%lx cb=0x%lx "
+                    "(IOMMU identity grant; OWN would stick under TE; "
+                    "Soft!=product)\n",
+                    (unsigned long)pa, (unsigned long)cb);
+        }
+        return 0;
     }
 
     dma_soft_map_record(pa, cb, nDir, fForce32);
@@ -1817,7 +1981,7 @@ dma_buf_unmap(gj_paddr_t paDma, u64 cb, int nDir)
         if (g_cUnmapMissLog < DMA_BUF_FAIL_LOG_CAP) {
             g_cUnmapMissLog++;
             /* Grep: dma_buf: soft unmap miss | Soft!=product */
-            kprintf("dma_buf: soft unmap miss pa=0x%lx "
+            kprintf_inv("dma_buf: soft unmap miss pa=0x%lx "
                     "(no soft-map live; Soft!=product mint=OPEN)\n",
                     (unsigned long)paDma);
         }
@@ -1839,7 +2003,7 @@ dma_buf_map_single(void *pVa, u64 cb, int nDir, int fForce32)
         dma_inc(&g_cMapSingleFail);
         if (g_cMapSingleFailLog < DMA_BUF_FAIL_LOG_CAP) {
             g_cMapSingleFailLog++;
-            kprintf("dma_buf: soft map_single FAIL pVa=%p cb=0x%lx "
+            kprintf_inv("dma_buf: soft map_single FAIL pVa=%p cb=0x%lx "
                     "(null/zero; Soft!=product UDX map)\n",
                     pVa, (unsigned long)cb);
         }
@@ -1850,7 +2014,7 @@ dma_buf_map_single(void *pVa, u64 cb, int nDir, int fForce32)
         dma_inc(&g_cMapSingleFail);
         if (g_cMapSingleFailLog < DMA_BUF_FAIL_LOG_CAP) {
             g_cMapSingleFailLog++;
-            kprintf("dma_buf: soft map_single FAIL pVa=%p (no PA; "
+            kprintf_inv("dma_buf: soft map_single FAIL pVa=%p (no PA; "
                     "Soft!=product UDX map HHDM only)\n",
                     pVa);
         }
@@ -1904,33 +2068,45 @@ dma_buf_ddi_alloc(u32 cPages, int fForce32, void **ppVa)
         dma_inc(&g_cDdiAllocFail);
         if (g_cDdiFailLog < DMA_BUF_FAIL_LOG_CAP) {
             g_cDdiFailLog++;
-            kprintf("dma_buf: soft ddi FAIL alloc pages=%u max=%u "
+            kprintf_inv("dma_buf: soft ddi FAIL alloc pages=%u max=%u "
                     "(Soft!=product UDX DDI DMA_BUF)\n",
                     cPages, DMA_BUF_DDI_PAGES_MAX);
         }
         return 0;
     }
-    if (fForce32 != 0) {
-        pa = (cPages == 1u) ? dma_buf_alloc_page_force32(ppVa)
-                            : dma_buf_alloc_pages_force32(cPages, ppVa);
-    } else {
-        pa = (cPages == 1u) ? dma_buf_alloc_page(ppVa)
-                            : dma_buf_alloc_pages(cPages, ppVa);
-    }
+    /*
+     * UDX DDI (TX bounce): FORCE32 identity [0,1GiB) even if caller
+     * omitted the flag. PA>=1GiB is not DMA-visible to VFIO 10ec:8168.
+     */
+    pa = (cPages == 1u) ? dma_buf_alloc_page_force32(ppVa)
+                        : dma_buf_alloc_pages_force32(cPages, ppVa);
     if (pa == 0) {
         dma_inc(&g_cDdiAllocFail);
         if (g_cDdiFailLog < DMA_BUF_FAIL_LOG_CAP) {
             g_cDdiFailLog++;
-            kprintf("dma_buf: soft ddi FAIL alloc pages=%u force32=%d "
+            kprintf_inv("dma_buf: soft ddi FAIL alloc pages=%u force32=%d "
                     "(pool; Soft!=product UDX DDI DMA_BUF mint=OPEN)\n",
                     cPages, fForce32);
         }
         return 0;
     }
 
+    cb = (u64)cPages * (u64)GJ_PAGE_SIZE;
+    if (dma_buf_in_vtd_identity(pa, cb) == 0) {
+        if (cPages <= 1u) {
+            dma_buf_free_page(pa);
+        } else {
+            dma_buf_free_pages(pa, cPages);
+        }
+        if (ppVa != NULL) {
+            *ppVa = NULL;
+        }
+        dma_inc(&g_cDdiAllocFail);
+        return 0;
+    }
+
     /* Soft DDI live record + geometric honesty (matches ddi_door residual). */
     dma_ddi_slot_record(pa, cPages, fForce32);
-    cb = (u64)cPages * (u64)GJ_PAGE_SIZE;
     if (fForce32 != 0) {
         dma_inc(&g_cDdiForce32Alloc);
     }
@@ -1994,7 +2170,7 @@ dma_buf_ddi_free(gj_paddr_t pa, u32 cPages)
         if (g_cDdiFreeMissLog < DMA_BUF_FAIL_LOG_CAP) {
             g_cDdiFreeMissLog++;
             /* Grep: dma_buf: soft free miss | soft ddi */
-            kprintf("dma_buf: soft free miss ddi pa=0x%lx pages=%u "
+            kprintf_inv("dma_buf: soft free miss ddi pa=0x%lx pages=%u "
                     "(no soft ddi live; still free; Soft!=product mint=OPEN)\n",
                     (unsigned long)pa, cPages);
         }
@@ -2102,7 +2278,7 @@ dma_buf_ddi_map(gj_paddr_t pa, u64 cb, int fForce32)
         dma_inc(&g_cDdiMapFail);
         if (g_cDdiFailLog < DMA_BUF_FAIL_LOG_CAP) {
             g_cDdiFailLog++;
-            kprintf("dma_buf: soft ddi FAIL map pa=0x%lx cb=0x%lx "
+            kprintf_inv("dma_buf: soft ddi FAIL map pa=0x%lx cb=0x%lx "
                     "(null/zero; Soft!=product UDX DDI DMA_BUF)\n",
                     (unsigned long)pa, (unsigned long)cb);
         }
@@ -2110,11 +2286,12 @@ dma_buf_ddi_map(gj_paddr_t pa, u64 cb, int fForce32)
     }
 
     iSlot = dma_ddi_slot_find(pa);
-    /* Force32: caller flag OR soft DDI alloc force32 residual (OWN-safe). */
-    fForceEff = fForce32;
-    if (iSlot >= 0 && g_aDdiSlot[iSlot].u8Force32 != 0u) {
-        fForceEff = 1;
-    }
+    /*
+     * UDX DDI map: FORCE32 identity [0,1GiB). Caller/slot flag cannot
+     * waive this — PA>=1GiB is not DMA-visible to VFIO 10ec:8168.
+     */
+    (void)fForce32;
+    fForceEff = 1;
 
     /*
      * Map span honesty: when soft DDI live records alloc, cb must fit
@@ -2134,7 +2311,7 @@ dma_buf_ddi_map(gj_paddr_t pa, u64 cb, int fForce32)
             dma_inc(&g_cDdiMapFail);
             if (g_cDdiMapSpanFailLog < DMA_BUF_FAIL_LOG_CAP) {
                 g_cDdiMapSpanFailLog++;
-                kprintf("dma_buf: soft map span FAIL pa=0x%lx cb=0x%lx "
+                kprintf_inv("dma_buf: soft map span FAIL pa=0x%lx cb=0x%lx "
                         "alloc_cb=0x%lx pages=%u "
                         "(oversize; Soft!=product UDX DDI DMA_BUF)\n",
                         (unsigned long)pa, (unsigned long)cb,
@@ -2148,7 +2325,7 @@ dma_buf_ddi_map(gj_paddr_t pa, u64 cb, int fForce32)
         if (g_cDdiMapOrphanLog < DMA_BUF_FAIL_LOG_CAP) {
             g_cDdiMapOrphanLog++;
             /* Grep: dma_buf: soft map orphan | Soft!=product */
-            kprintf("dma_buf: soft map orphan pa=0x%lx cb=0x%lx "
+            kprintf_inv("dma_buf: soft map orphan pa=0x%lx cb=0x%lx "
                     "(no soft ddi live; still map; Soft!=product mint=OPEN)\n",
                     (unsigned long)pa, (unsigned long)cb);
         }
@@ -2288,7 +2465,7 @@ dma_soft_ddi_chain_once(void)
     pa = dma_buf_ddi_alloc(1u, 1, NULL);
     if (pa == 0) {
         dma_inc(&g_cDdiChainFail);
-        kprintf("dma_buf: soft ddi chain FAIL alloc force32 "
+        kprintf_inv("dma_buf: soft ddi chain FAIL alloc force32 "
                 "(C2 Dual DoD DMA residual; Soft!=product mint=OPEN)\n");
         /* Continue residual seeds that do not depend on primary PA. */
     } else {
@@ -2297,7 +2474,7 @@ dma_soft_ddi_chain_once(void)
         if (dma_buf_mapping_error(paBus)) {
             dma_buf_ddi_free(pa, 1u);
             dma_inc(&g_cDdiChainFail);
-            kprintf("dma_buf: soft ddi chain FAIL map pa=0x%lx "
+            kprintf_inv("dma_buf: soft ddi chain FAIL map pa=0x%lx "
                     "(C2 Dual DoD DMA residual; Soft!=product mint=OPEN)\n",
                     (unsigned long)pa);
         } else {
@@ -2318,7 +2495,7 @@ dma_soft_ddi_chain_once(void)
             dma_inc(&g_cDdiChainOk);
             fPrimaryOk = 1;
             /* Grep: dma_buf: soft ddi chain | C2 Dual DoD DMA residual */
-            kprintf("dma_buf: soft ddi chain ok path=ALLOC_MAP_FREE force32=1 "
+            kprintf_inv("dma_buf: soft ddi chain ok path=ALLOC_MAP_FREE force32=1 "
                     "pa=0x%lx bus=0x%lx pages=1 "
                     "C2 Dual DoD DMA residual Dual_DoD_A=OPEN Dual_DoD_B=OPEN "
                     "Soft!=product mint=OPEN G-AC-1 dual=MIT|Apache-2.0 "
@@ -2353,7 +2530,7 @@ dma_soft_ddi_chain_once(void)
     paMp = dma_buf_ddi_alloc(2u, 1, NULL);
     if (paMp == 0) {
         dma_inc(&g_cDdiChainMpFail);
-        kprintf("dma_buf: soft ddi chain mp FAIL alloc force32 pages=2 "
+        kprintf_inv("dma_buf: soft ddi chain mp FAIL alloc force32 pages=2 "
                 "(C2 Dual DoD DMA residual; Soft!=product mint=OPEN)\n");
     } else {
         cbMp = 2ull * (u64)GJ_PAGE_SIZE;
@@ -2361,14 +2538,14 @@ dma_soft_ddi_chain_once(void)
         if (dma_buf_mapping_error(paMpBus)) {
             dma_buf_ddi_free(paMp, 2u);
             dma_inc(&g_cDdiChainMpFail);
-            kprintf("dma_buf: soft ddi chain mp FAIL map pa=0x%lx "
+            kprintf_inv("dma_buf: soft ddi chain mp FAIL map pa=0x%lx "
                     "(C2 Dual DoD DMA residual; Soft!=product mint=OPEN)\n",
                     (unsigned long)paMp);
         } else {
             dma_buf_ddi_free(paMp, 2u);
             dma_inc(&g_cDdiChainMpOk);
             /* Grep: dma_buf: soft ddi chain mp | C2 Dual DoD DMA residual */
-            kprintf("dma_buf: soft ddi chain mp ok path=ALLOC_MAP_FREE "
+            kprintf_inv("dma_buf: soft ddi chain mp ok path=ALLOC_MAP_FREE "
                     "force32=1 pa=0x%lx bus=0x%lx pages=2 "
                     "C2 Dual DoD DMA residual Dual_DoD_A=OPEN Dual_DoD_B=OPEN "
                     "Soft!=product mint=OPEN G-AC-1 "
@@ -2385,7 +2562,7 @@ dma_soft_ddi_chain_once(void)
     paSpan = dma_buf_ddi_alloc(1u, 1, NULL);
     if (paSpan == 0) {
         dma_inc(&g_cDdiChainSpanFail);
-        kprintf("dma_buf: soft ddi chain span FAIL alloc force32 "
+        kprintf_inv("dma_buf: soft ddi chain span FAIL alloc force32 "
                 "(C2 Dual DoD DMA residual; Soft!=product mint=OPEN)\n");
     } else {
         cSpanFailBefore = g_cDdiMapSpanFail;
@@ -2394,7 +2571,7 @@ dma_soft_ddi_chain_once(void)
             g_cDdiMapSpanFail > cSpanFailBefore) {
             dma_inc(&g_cDdiChainSpanOk);
             /* Grep: dma_buf: soft ddi chain span | soft map span */
-            kprintf("dma_buf: soft ddi chain span ok refuse_oversize=1 "
+            kprintf_inv("dma_buf: soft ddi chain span ok refuse_oversize=1 "
                     "pa=0x%lx alloc_pages=1 map_cb=0x%lx "
                     "C2 Dual DoD DMA residual Dual_DoD_A=OPEN Dual_DoD_B=OPEN "
                     "Soft!=product mint=OPEN G-AC-1 "
@@ -2405,7 +2582,7 @@ dma_soft_ddi_chain_once(void)
             dma_inc(&g_cDdiChainSpanFail);
             if (!dma_buf_mapping_error(paSpanBus)) {
                 /* Soft: unexpected accept — free path still cleans. */
-                kprintf("dma_buf: soft ddi chain span FAIL unexpected_map "
+                kprintf_inv("dma_buf: soft ddi chain span FAIL unexpected_map "
                         "pa=0x%lx (C2 Dual DoD DMA residual; Soft!=product)\n",
                         (unsigned long)paSpan);
             }
@@ -2424,7 +2601,7 @@ dma_soft_ddi_chain_once(void)
         dma_inc(&g_cDdiChainLiveOk);
     } else {
         dma_inc(&g_cDdiChainLiveFail);
-        kprintf("dma_buf: soft ddi chain live FAIL "
+        kprintf_inv("dma_buf: soft ddi chain live FAIL "
                 "ddi_live=%u/%u map_live=%u/%u ddi_pages=%u/%u "
                 "(soft leak residual; Soft!=product mint=OPEN; "
                 "C2 Dual DoD DMA residual Dual_DoD_A=OPEN Dual_DoD_B=OPEN)\n",
@@ -2433,7 +2610,7 @@ dma_soft_ddi_chain_once(void)
     }
 
     /* Grep: dma_buf: soft ddi chain | C2 Dual DoD DMA residual */
-    kprintf("dma_buf: soft ddi chain C2 Dual DoD DMA residual "
+    kprintf_inv("dma_buf: soft ddi chain C2 Dual DoD DMA residual "
             "primary=%s mp_ok=%u mp_fail=%u span_ok=%u span_fail=%u "
             "idem_ok=%u idem_fail=%u free_miss_ok=%u "
             "live_ok=%u live_fail=%u "
@@ -2534,7 +2711,7 @@ dma_soft_udx_host_residual_once(void)
     pa = dma_buf_alloc_coherent((u64)GJ_PAGE_SIZE, &pVa, 1);
     if (pa == 0 || pVa == NULL) {
         dma_inc(&g_cUdxHostCohFail);
-        kprintf("dma_buf: soft udx host FAIL coherent force32 "
+        kprintf_inv("dma_buf: soft udx host FAIL coherent force32 "
                 "(live UDX host residual; Soft!=product mint=OPEN; "
                 "Dual_DoD_A=OPEN Dual_DoD_B=OPEN product_hosts=UDX)\n");
     } else {
@@ -2544,7 +2721,7 @@ dma_soft_udx_host_residual_once(void)
             dma_buf_in_vtd_identity(pa, (u64)GJ_PAGE_SIZE) == 0) {
             dma_buf_free_coherent(pa, (u64)GJ_PAGE_SIZE);
             dma_inc(&g_cUdxHostCohFail);
-            kprintf("dma_buf: soft udx host FAIL map/window pa=0x%lx "
+            kprintf_inv("dma_buf: soft udx host FAIL map/window pa=0x%lx "
                     "(live UDX host residual; Soft!=product mint=OPEN; "
                     "product_hosts=UDX)\n",
                     (unsigned long)pa);
@@ -2560,7 +2737,7 @@ dma_soft_udx_host_residual_once(void)
                 fCohOk = 1;
                 dma_inc(&g_cUdxHostCohOk);
                 /* Grep: dma_buf: soft udx host */
-                kprintf("dma_buf: soft udx host ok path=COHERENT_MAP_SYNC_FREE "
+                kprintf_inv("dma_buf: soft udx host ok path=COHERENT_MAP_SYNC_FREE "
                         "force32=1 pa=0x%lx bus=0x%lx "
                         "hosts=rtl8168_udx|xhci_udx|ddi_host "
                         "Dual_DoD_A=OPEN Dual_DoD_B=OPEN dual_dod=OPEN "
@@ -2571,7 +2748,7 @@ dma_soft_udx_host_residual_once(void)
                         (unsigned long)pa, (unsigned long)paBus);
             } else {
                 dma_inc(&g_cUdxHostCohFail);
-                kprintf("dma_buf: soft udx host FAIL live_leak "
+                kprintf_inv("dma_buf: soft udx host FAIL live_leak "
                         "map_live=%u/%u pages_live=%u/%u "
                         "(Soft!=product mint=OPEN Dual_DoD_A=OPEN "
                         "Dual_DoD_B=OPEN dual_dod=OPEN product_hosts=UDX)\n",
@@ -2601,7 +2778,7 @@ dma_soft_udx_host_residual_once(void)
     paMp = dma_buf_ddi_alloc(2u, 1, NULL);
     if (paMp == 0) {
         dma_inc(&g_cProdDmaDenseFail);
-        kprintf("dma_buf: soft residual product dma FAIL multi-page "
+        kprintf_inv("dma_buf: soft residual product dma FAIL multi-page "
                 "force32 pages=2 (Soft!=product mint=OPEN; "
                 "Dual_DoD_A=OPEN Dual_DoD_B=OPEN dual_dod=OPEN "
                 "product_hosts=UDX)\n");
@@ -2626,7 +2803,7 @@ dma_soft_udx_host_residual_once(void)
         if (dma_buf_mapping_error(paMpBus)) {
             dma_buf_ddi_free(paMp, 2u);
             dma_inc(&g_cProdDmaDenseFail);
-            kprintf("dma_buf: soft residual product dma FAIL map "
+            kprintf_inv("dma_buf: soft residual product dma FAIL map "
                     "pa=0x%lx cb=0x%lx (Soft!=product mint=OPEN; "
                     "dual_dod=OPEN product_hosts=UDX)\n",
                     (unsigned long)paMp, (unsigned long)cbMp);
@@ -2672,7 +2849,7 @@ dma_soft_udx_host_residual_once(void)
                 fDenseOk = 1;
                 dma_inc(&g_cProdDmaDenseOk);
                 /* Grep: dma_buf: soft residual product dma */
-                kprintf("dma_buf: soft residual product dma ok "
+                kprintf_inv("dma_buf: soft residual product dma ok "
                         "identity=1 force32=1 owned=1 clamp=1 "
                         "multi_page=1 map_cb=1 pa_align=1 busmaster_spirit=1 "
                         "pa=0x%lx bus=0x%lx pages=2 map_cb=0x%lx "
@@ -2687,7 +2864,7 @@ dma_soft_udx_host_residual_once(void)
                         (unsigned long)cbMp);
             } else {
                 dma_inc(&g_cProdDmaDenseFail);
-                kprintf("dma_buf: soft residual product dma FAIL denser "
+                kprintf_inv("dma_buf: soft residual product dma FAIL denser "
                         "id=%d f32=%d owned=%d clamp=%d mp=%d map_cb=%d "
                         "pa_align=%d bm=%d map_live=%u/%u pages_live=%u/%u "
                         "(Soft!=product mint=OPEN dual_dod=OPEN "
@@ -2712,7 +2889,7 @@ dma_soft_udx_host_residual_once(void)
     }
 
     /* Grep: dma_buf: soft udx host residual | Soft!=product dual_dod OPEN */
-    kprintf("dma_buf: soft udx host residual "
+    kprintf_inv("dma_buf: soft udx host residual "
             "null_miss=%s coherent_map=%s denser=%s dual_dod_open=%s "
             "null_ok=%u null_fail=%u coh_ok=%u coh_fail=%u dual_ok=%u "
             "ident=%u force32=%u owned=%u clamp=%u "
@@ -2803,7 +2980,7 @@ dma_soft_irq_dma_dual_residual_once(void)
             dma_buf_free_ring_page(paRing);
         }
         dma_inc(&g_cIrqDmaRingFail);
-        kprintf("dma_buf: soft residual irq_dma denser FAIL ring_page "
+        kprintf_inv("dma_buf: soft residual irq_dma denser FAIL ring_page "
                 "(Soft!=product mint=OPEN; Dual_DoD_A=OPEN Dual_DoD_B=OPEN "
                 "dual_dod=OPEN product_hosts=UDX product_IRQ+DMA=OPEN)\n");
         paRing = 0;
@@ -2814,7 +2991,7 @@ dma_soft_irq_dma_dual_residual_once(void)
         if (nStSlots != 0 || paSlots[0] == 0 || paSlots[1] == 0) {
             dma_buf_free_ring_page(paRing);
             dma_inc(&g_cIrqDmaRingFail);
-            kprintf("dma_buf: soft residual irq_dma denser FAIL ring_slots "
+            kprintf_inv("dma_buf: soft residual irq_dma denser FAIL ring_slots "
                     "pa=0x%lx (Soft!=product mint=OPEN dual_dod=OPEN "
                     "product_hosts=UDX product_IRQ+DMA=OPEN)\n",
                     (unsigned long)paRing);
@@ -2848,7 +3025,7 @@ dma_soft_irq_dma_dual_residual_once(void)
             }
             dma_buf_free_page(paMs);
             dma_inc(&g_cIrqDmaMapSingleFail);
-            kprintf("dma_buf: soft residual irq_dma denser FAIL map_single "
+            kprintf_inv("dma_buf: soft residual irq_dma denser FAIL map_single "
                     "pa=0x%lx (Soft!=product mint=OPEN dual_dod=OPEN "
                     "product_hosts=UDX product_IRQ+DMA=OPEN)\n",
                     (unsigned long)paMs);
@@ -2953,7 +3130,7 @@ dma_soft_irq_dma_dual_residual_once(void)
         fDense = 1;
         dma_inc(&g_cIrqDmaDenseOk);
         /* Grep: dma_buf: soft residual irq_dma denser PASS */
-        kprintf("dma_buf: soft residual irq_dma denser PASS denser=1 "
+        kprintf_inv("dma_buf: soft residual irq_dma denser PASS denser=1 "
                 "ring=1 map_single=1 sync=1 dual_host=1 dual_dod_open=1 "
                 "hosts=rtl8168_udx|xhci_udx|ddi_host product=UDX+ABI "
                 "Dual_DoD_A=OPEN Dual_DoD_B=OPEN dual_dod=OPEN "
@@ -2965,7 +3142,7 @@ dma_soft_irq_dma_dual_residual_once(void)
                 "never closes Dual DoD)\n");
     } else {
         dma_inc(&g_cIrqDmaDenseFail);
-        kprintf("dma_buf: soft residual irq_dma denser FAIL denser=1 "
+        kprintf_inv("dma_buf: soft residual irq_dma denser FAIL denser=1 "
                 "ring=%d map_single=%d sync=%d dual_host=%d dual_open=%d "
                 "map_live=%u/%u pages_live=%u/%u ddi_live=%u/%u "
                 "(Soft!=product mint=OPEN dual_dod=OPEN "
@@ -2976,7 +3153,7 @@ dma_soft_irq_dma_dual_residual_once(void)
     }
 
     /* Grep: dma_buf: soft residual irq_dma denser | product IRQ+DMA Dual DoD */
-    kprintf("dma_buf: soft residual irq_dma denser "
+    kprintf_inv("dma_buf: soft residual irq_dma denser "
             "ring=%s map_single=%s sync=%s dual_host=%s dual_dod_open=%s "
             "ring_ok=%u ring_fail=%u ms_ok=%u ms_fail=%u "
             "sync_ok=%u sync_fail=%u dual_ok=%u dual_fail=%u dual_dod=%u "
@@ -3022,7 +3199,7 @@ dma_buf_sync_for_cpu(void *pVa, u64 cb, int nDir)
         if (g_cSyncFailLog < DMA_BUF_FAIL_LOG_CAP) {
             g_cSyncFailLog++;
             /* Grep: dma_buf: soft sync FAIL | Soft!=product */
-            kprintf("dma_buf: soft sync FAIL for_cpu pVa=%p cb=0x%lx "
+            kprintf_inv("dma_buf: soft sync FAIL for_cpu pVa=%p cb=0x%lx "
                     "(null/zero; Soft!=product)\n",
                     pVa, (unsigned long)cb);
         }
@@ -3047,7 +3224,7 @@ dma_buf_sync_for_device(void *pVa, u64 cb, int nDir)
         dma_inc(&g_cSyncDevFail);
         if (g_cSyncFailLog < DMA_BUF_FAIL_LOG_CAP) {
             g_cSyncFailLog++;
-            kprintf("dma_buf: soft sync FAIL for_device pVa=%p cb=0x%lx "
+            kprintf_inv("dma_buf: soft sync FAIL for_device pVa=%p cb=0x%lx "
                     "(null/zero; Soft!=product)\n",
                     pVa, (unsigned long)cb);
         }
@@ -3066,7 +3243,7 @@ dma_buf_sync_pa_for_cpu(gj_paddr_t pa, u64 cb, int nDir)
         dma_inc(&g_cSyncCpuFail);
         if (g_cSyncFailLog < DMA_BUF_FAIL_LOG_CAP) {
             g_cSyncFailLog++;
-            kprintf("dma_buf: soft sync FAIL for_cpu pa=0x%lx cb=0x%lx "
+            kprintf_inv("dma_buf: soft sync FAIL for_cpu pa=0x%lx cb=0x%lx "
                     "(null/zero; Soft!=product)\n",
                     (unsigned long)pa, (unsigned long)cb);
         }
@@ -3077,7 +3254,7 @@ dma_buf_sync_pa_for_cpu(gj_paddr_t pa, u64 cb, int nDir)
         dma_inc(&g_cSyncCpuFail);
         if (g_cSyncFailLog < DMA_BUF_FAIL_LOG_CAP) {
             g_cSyncFailLog++;
-            kprintf("dma_buf: soft sync FAIL for_cpu pa=0x%lx (no VA; "
+            kprintf_inv("dma_buf: soft sync FAIL for_cpu pa=0x%lx (no VA; "
                     "Soft!=product)\n",
                     (unsigned long)pa);
         }
@@ -3095,7 +3272,7 @@ dma_buf_sync_pa_for_device(gj_paddr_t pa, u64 cb, int nDir)
         dma_inc(&g_cSyncDevFail);
         if (g_cSyncFailLog < DMA_BUF_FAIL_LOG_CAP) {
             g_cSyncFailLog++;
-            kprintf("dma_buf: soft sync FAIL for_device pa=0x%lx cb=0x%lx "
+            kprintf_inv("dma_buf: soft sync FAIL for_device pa=0x%lx cb=0x%lx "
                     "(null/zero; Soft!=product)\n",
                     (unsigned long)pa, (unsigned long)cb);
         }
@@ -3106,7 +3283,7 @@ dma_buf_sync_pa_for_device(gj_paddr_t pa, u64 cb, int nDir)
         dma_inc(&g_cSyncDevFail);
         if (g_cSyncFailLog < DMA_BUF_FAIL_LOG_CAP) {
             g_cSyncFailLog++;
-            kprintf("dma_buf: soft sync FAIL for_device pa=0x%lx (no VA; "
+            kprintf_inv("dma_buf: soft sync FAIL for_device pa=0x%lx (no VA; "
                     "Soft!=product)\n",
                     (unsigned long)pa);
         }
@@ -3159,7 +3336,7 @@ dma_buf_soft_note(void)
      * Soft!=product; never closes Dual DoD.
      */
     dma_soft_irq_dma_dual_residual_once();
-    kprintf("dma_buf: soft note prefer_low=<4GiB vtd_identity=0x%lx "
+    kprintf_inv("dma_buf: soft note prefer_low=<4GiB vtd_identity=0x%lx "
             "force32_limit=0x%lx alloc_ok=%u fail=%u high_soft=%u "
             "id_ok=%u id_miss=%u force32_ok=%u free=%u "
             "pages_live=%u pages_peak=%u "
@@ -3190,7 +3367,7 @@ dma_buf_soft_note(void)
             g_cWindowFail, g_cDdiAllocOk, g_cDdiAllocFail, g_cDdiFree,
             g_cDdiMapOk, g_cDdiMapFail, g_cDdiLive, g_cDdiPagesLive,
             g_cDdiFreeMiss, g_cMapDirBidir, g_cMapDirToDev, g_cMapDirFromDev);
-    kprintf("dma_buf: soft residual freestanding NIC rings Dual DoD B "
+    kprintf_inv("dma_buf: soft residual freestanding NIC rings Dual DoD B "
             "+ xHCI USB residual lean Dual DoD A; UDX NIC/USB DMA caps eng "
             "alloc+map+sync+ring under continuous re-post "
             "(force32 [0,1GiB); ring_page+ring_slots max=%u; fail_cap=%u; "
@@ -3204,7 +3381,7 @@ dma_buf_soft_note(void)
             "soft PASS != product UDX DMA; Dual_DoD_A=OPEN Dual_DoD_B=OPEN)\n",
             DMA_BUF_RING_SLOTS_MAX, DMA_BUF_FAIL_LOG_CAP,
             DMA_BUF_SOFT_MAP_MAX, DMA_BUF_DDI_SLOT_MAX);
-    kprintf("dma_buf: soft ddi residual "
+    kprintf_inv("dma_buf: soft ddi residual "
             "ops=ALLOC|FREE|MAP foundation=UDX_host "
             "alloc_ok=%u alloc_fail=%u free=%u map_ok=%u map_fail=%u "
             "live=%u live_peak=%u pages_live=%u pages_peak=%u "
@@ -3230,7 +3407,7 @@ dma_buf_soft_note(void)
             g_cFreeIntersectDrop, g_cDdiSlotFull, g_cDdiDropFree,
             DMA_BUF_DDI_PAGES_MAX, DMA_BUF_SOFT_MAP_MAX, DMA_BUF_DDI_SLOT_MAX);
     /* Grep: dma_buf: soft ddi deepen | C2 Dual DoD DMA residual */
-    kprintf("dma_buf: soft ddi deepen "
+    kprintf_inv("dma_buf: soft ddi deepen "
             "alloc=slot+window_ok free=sync_cpu+unmap+live_drop+free_miss "
             "map=span_check|idem|remap+sync_device force32_inherit=1 "
             "orphan_map=1 free_intersect=1 "
@@ -3241,7 +3418,7 @@ dma_buf_soft_note(void)
             "Soft!=product G-AC-1 dual=MIT|Apache-2.0 "
             "(soft residual != product UDX DMA caps; never closes Dual DoD)\n");
     /* Grep: dma_buf: soft udx host residual | Dual DoD A/B OPEN */
-    kprintf("dma_buf: soft udx host residual rollup "
+    kprintf_inv("dma_buf: soft udx host residual rollup "
             "null_ok=%u coh_ok=%u dual_ok=%u "
             "ident=%u force32=%u owned=%u clamp=%u "
             "mp=%u map_cb=%u pa_align=%u bm_spirit=%u "
@@ -3258,7 +3435,7 @@ dma_buf_soft_note(void)
             g_cProdDmaPaAlignOk, g_cProdDmaBmSpiritOk,
             g_cProdDmaDenseOk, g_cProdDmaDenseFail);
     /* Grep: dma_buf: soft residual | Soft!=product dual_dod OPEN product_hosts=UDX */
-    kprintf("dma_buf: soft residual product dma denser "
+    kprintf_inv("dma_buf: soft residual product dma denser "
             "identity/force32/owned/clamp multi-page map_cb "
             "PA_page_align busmaster_spirit "
             "Dual_DoD_A=OPEN Dual_DoD_B=OPEN dual_dod=OPEN "
@@ -3267,7 +3444,7 @@ dma_buf_soft_note(void)
             "(STRONGER residual for product DMA; Soft!=product; "
             "never closes Dual DoD)\n");
     /* Grep: dma_buf: soft residual irq_dma denser | product IRQ+DMA Dual DoD */
-    kprintf("dma_buf: soft residual irq_dma denser rollup "
+    kprintf_inv("dma_buf: soft residual irq_dma denser rollup "
             "ring_ok=%u ring_fail=%u ms_ok=%u ms_fail=%u "
             "sync_ok=%u sync_fail=%u dual_ok=%u dual_fail=%u dual_dod=%u "
             "dense_ok=%u dense_fail=%u denser=1 "
@@ -3285,5 +3462,5 @@ dma_buf_soft_note(void)
             g_cIrqDmaDualHostOk, g_cIrqDmaDualHostFail,
             g_cIrqDmaDualDodOk,
             g_cIrqDmaDenseOk, g_cIrqDmaDenseFail);
-    kprintf("dma_buf: soft PASS\n");
+    kprintf_inv("dma_buf: soft PASS\n");
 }

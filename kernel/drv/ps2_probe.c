@@ -274,7 +274,7 @@ ps2_soft_inventory(u8 u8Status, u8 u8Status2)
      * Grep: ps2: soft inventory
      * One-line rollup (dual sample + flags + channel). Soft residual only.
      */
-    kprintf("ps2: soft inventory status=0x%x status2=0x%x port=0x%x "
+    kprintf_inv("ps2: soft inventory status=0x%x status2=0x%x port=0x%x "
             "float=%u stable=%u xor=0x%x channel=%s state=%s "
             "obf=%u ibf=%u sys=%u a2=%u inh=%u aux=%u to=%u perr=%u "
             "pop=%u pop_xor=%u logs=%u Soft!=product\n",
@@ -293,7 +293,7 @@ ps2_soft_inventory(u8 u8Status, u8 u8Status2)
      * Dual DoD OPEN: product_input remains OPEN (virtio-input / USB HID).
      * Soft!=product G-AC-1; dual MIT OR Apache-2.0.
      */
-    kprintf("ps2: soft residual data=0x%x status=0x%x cmd=0x%x "
+    kprintf_inv("ps2: soft residual data=0x%x status=0x%x cmd=0x%x "
             "kbd_irq=%u aux_irq=%u enable=0 unmask=0 pic_write=0 "
             "dual_reads=2 stable=%u float=%u xor=0x%x pop_xor=%u "
             "channel=%s state=%s err_like=%u "
@@ -326,7 +326,7 @@ ps2_soft_inventory(u8 u8Status, u8 u8Status2)
          * Soft shadow only != product input. Path honesty: status
          * dual-read only; never IRQ/drain/cmd. lean_ok folded (no storm).
          */
-        kprintf("ps2: soft residual lean soft=1 product=0 claim=0 "
+        kprintf_inv("ps2: soft residual lean soft=1 product=0 claim=0 "
                 "irq=0 irq1=0 irq12=0 translate=0 drain=0 cmd_write=0 "
                 "data_read=0 spin=0 pic_write=0 unmask=0 "
                 "float=%u stable=%u channel=%s state=%s err_like=%u "
@@ -343,7 +343,7 @@ ps2_soft_inventory(u8 u8Status, u8 u8Status2)
          * Only when silent self-check is full (stronger honesty).
          */
         if (u32LeanOk == u32LeanChecks && u32LeanChecks > 0u) {
-            kprintf("ps2: soft residual lean PASS soft=1 product=0 claim=0 "
+            kprintf_inv("ps2: soft residual lean PASS soft=1 product=0 claim=0 "
                     "irq=0 irq1=0 irq12=0 translate=0 drain=0 cmd_write=0 "
                     "data_read=0 spin=0 pic_write=0 unmask=0 "
                     "float=%u stable=%u channel=%s state=%s err_like=%u "
@@ -361,7 +361,7 @@ ps2_soft_inventory(u8 u8Status, u8 u8Status2)
          * Once-shot functional status-bit / layout observe rollup.
          * Soft residual only - never enables IRQ / never drains 0x60.
          */
-        kprintf("ps2: soft residual deepen data=0x%x status=0x%x cmd=0x%x "
+        kprintf_inv("ps2: soft residual deepen data=0x%x status=0x%x cmd=0x%x "
                 "kbd_irq=%u aux_irq=%u dual_reads=2 "
                 "status_s=0x%x status2=0x%x xor=0x%x pop=%u pop_xor=%u "
                 "obf=%u ibf=%u sys=%u a2=%u inh=%u aux=%u to=%u perr=%u "
@@ -382,7 +382,7 @@ ps2_soft_inventory(u8 u8Status, u8 u8Status2)
                 (unsigned)u8Float, (unsigned)u8Stable, szChannel, szState,
                 (unsigned)u8ErrLike, u32LeanOk, u32LeanChecks);
         /* Grep: ps2: soft residual DoD seed OPEN */
-        kprintf("ps2: soft residual DoD seed OPEN dual_reads=2 "
+        kprintf_inv("ps2: soft residual DoD seed OPEN dual_reads=2 "
                 "status=0x%x status2=0x%x channel=%s state=%s "
                 "lean_ok=%u/%u soft=1 product=0 claim=0 irq=0 "
                 "product_input=OPEN dual_dod=OPEN "
@@ -401,23 +401,23 @@ ps2_soft_inventory(u8 u8Status, u8 u8Status2)
      * IRQ1/IRQ12, never sets translate, never drains OBF via 0x60,
      * never writes controller commands, never spins on IBF/OBF.
      */
-    kprintf("ps2: soft path claim=0 irq=0 irq1=0 irq12=0 translate=0 "
+    kprintf_inv("ps2: soft path claim=0 irq=0 irq1=0 irq12=0 translate=0 "
             "drain=0 cmd_write=0 data_read=0 spin=0 busy=%u "
             "data_ready=%u portio=1 via=status "
             "product_input=OPEN dual_dod=OPEN "
             "(soft residual; Soft!=product G-AC-1)\n",
             (unsigned)u8Busy, (unsigned)u8DataReady);
-    kprintf("ps2: soft honesty product_input=0 virtio_input=1 usb_hid=1 "
+    kprintf_inv("ps2: soft honesty product_input=0 virtio_input=1 usb_hid=1 "
             "claim=0 irq_enable=0 soft=1 product=0 "
             "product_input_dod=OPEN dual_dod=OPEN "
             "dual=MIT_OR_Apache-2.0 G-AC-1 Soft!=product soft PASS\n");
 
     /* Grep: ps2: soft inventory PASS / ps2: soft PASS */
-    kprintf("ps2: soft inventory PASS via=portio float=%u stable=%u "
+    kprintf_inv("ps2: soft inventory PASS via=portio float=%u stable=%u "
             "channel=%s state=%s logs=%u Soft!=product\n",
             (unsigned)u8Float, (unsigned)u8Stable, szChannel, szState,
             (unsigned)g_u32SoftInvLogs);
-    kprintf("ps2: soft PASS via=portio status=0x%x channel=%s state=%s "
+    kprintf_inv("ps2: soft PASS via=portio status=0x%x channel=%s state=%s "
             "Soft!=product G-AC-1\n",
             (unsigned)u8Status, szChannel, szState);
 }

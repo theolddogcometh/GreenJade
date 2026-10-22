@@ -71,8 +71,8 @@
 #define VIRTIO_GPU_MAX_SCANOUTS                16u
 
 /* Default soft-path geometry when host has no enabled scanout. */
-#define VIRTIO_GPU_DEFAULT_W                   1024u
-#define VIRTIO_GPU_DEFAULT_H                   768u
+#define VIRTIO_GPU_DEFAULT_W                   1280u
+#define VIRTIO_GPU_DEFAULT_H                   720u
 
 /* Bring-up queue + DMA buffers. */
 #define VIRTIO_GPU_Q_SIZE                      64u
@@ -202,7 +202,7 @@ typedef char gj_vgpu_fmt_bgrx[
 typedef char gj_vgpu_max_scanouts[
     (VIRTIO_GPU_MAX_SCANOUTS == 16u) ? 1 : -1];
 typedef char gj_vgpu_default_geom[
-    ((VIRTIO_GPU_DEFAULT_W == 1024u) && (VIRTIO_GPU_DEFAULT_H == 768u))
+    ((VIRTIO_GPU_DEFAULT_W == 1280u) && (VIRTIO_GPU_DEFAULT_H == 720u))
         ? 1
         : -1];
 typedef char gj_vgpu_kind_gpu_t0[
@@ -518,8 +518,55 @@ gpu_res_drop(void)
 }
 
 /*
+ * Guest FB VA -> GPA. pmm_alloc HIGH frames are HHDM (GJ_HHDM_BASE+PA),
+ * never identity (186: HIGH VA==PA #PF / bogus host GPA). Low identity
+ * fallback is Multiboot BSS / early kernel only (VA < 4 GiB). Refuse
+ * HIGH identity walk. Do not vmm_virt_to_phys HHDM (splits 2MiB leaves).
+ */
+static gj_paddr_t
+gpu_va_to_pa(gj_vaddr_t va)
+{
+    gj_paddr_t pa;
+
+    if (va >= (gj_vaddr_t)GJ_HHDM_BASE) {
+        if (!hhdm_ready() || va >= (gj_vaddr_t)GJ_DEVICE_MMIO_BASE) {
+            return 0;
+        }
+        return hhdm_to_phys(va);
+    }
+    pa = vmm_virt_to_phys(va);
+    if (pa != 0) {
+        return pa;
+    }
+    if (va == 0 || va >= (gj_vaddr_t)(1ull << 32)) {
+        return 0;
+    }
+    return (gj_paddr_t)va;
+}
+
+/*
+ * CPU VA for a pmm_alloc framebuffer: HHDM if ready, else identity for
+ * PA < 4 GiB. Refuse HIGH identity walk (186: HIGH PA as VA #PF).
+ */
+static void *
+gpu_pmm_va(gj_paddr_t pa)
+{
+    if (pa == 0) {
+        return NULL;
+    }
+    if (hhdm_ready()) {
+        return (void *)hhdm_to_virt(pa);
+    }
+    if (pa < (gj_paddr_t)(1ull << 32)) {
+        return (void *)(gj_vaddr_t)pa;
+    }
+    return NULL;
+}
+
+/*
  * Walk guest VA page-by-page, coalesce contiguous PA runs into mem_entries,
- * then ATTACH_BACKING. Identity fallback when page-table translate yields 0.
+ * then ATTACH_BACKING. HHDM inverse for pmm_alloc frames; low identity
+ * only when page-table translate yields 0. Refuse HIGH identity walk.
  * Writes first-page PA to *pOutFirstPa when non-NULL.
  */
 static int
@@ -556,10 +603,10 @@ gpu_res_attach(u32 u32Res, void *pFb, u32 cbBytes, gj_paddr_t *pOutFirstPa)
             u32Chunk = cbLeft;
         }
 
-        pa = vmm_virt_to_phys(va);
+        pa = gpu_va_to_pa(va);
         if (pa == 0) {
-            /* Low identity map (Multiboot BSS / early kernel VA==PA). */
-            pa = (gj_paddr_t)va;
+            g_u32AttachFail++;
+            return -1;
         }
         if (paFirst == 0) {
             paFirst = pa;
@@ -764,7 +811,7 @@ gpu_soft_residual_lean_ok(u32 *pOutChecks)
     }
     /* 8: soft default geometry (host none-enabled fallback) */
     u32Checks++;
-    if (VIRTIO_GPU_DEFAULT_W == 1024u && VIRTIO_GPU_DEFAULT_H == 768u) {
+    if (VIRTIO_GPU_DEFAULT_W == 1280u && VIRTIO_GPU_DEFAULT_H == 720u) {
         u32Ok++;
     }
     /* 9: modern GPU PCI device id (T0 present inventory) */
@@ -854,9 +901,9 @@ gpu_soft_residual_lean_ok(u32 *pOutChecks)
     }
     /* 21: default soft stride honesty (BGRA row = W * BPP) */
     u32Checks++;
-    if ((VIRTIO_GPU_DEFAULT_W * VIRTIO_GPU_BPP) == 4096u &&
+    if ((VIRTIO_GPU_DEFAULT_W * VIRTIO_GPU_BPP) == (1280u * 4u) &&
         (VIRTIO_GPU_DEFAULT_H * VIRTIO_GPU_DEFAULT_W * VIRTIO_GPU_BPP) ==
-            (1024u * 768u * 4u)) {
+            (1280u * 720u * 4u)) {
         u32Ok++;
         u32Handoff++;
     }
@@ -922,7 +969,7 @@ gpu_soft_inventory_once(const char *szVia)
      * dual=MIT_OR_Apache-2.0 / G-AC-1 / stamp_storm=0 honesty.
      * Dual DoD desktop/GPU product OPEN; freestanding residual only.
      */
-    kprintf("virtio-gpu: soft inventory via=%s ready=%u bus=%x slot=%x "
+    kprintf_inv("virtio-gpu: soft inventory via=%s ready=%u bus=%x slot=%x "
             "present=%u have_res=%u cmd_ok=%u cmd_fail=%u kicks=%u "
             "q_size=%u fmt=%u bpp=%u max_scan=%u max_ents=%u "
             "t0_gpu=1 ctrl_q0=1 path=present|flush|display|scanout "
@@ -979,7 +1026,7 @@ gpu_soft_residual_lean_once(const char *szVia)
      * compositor/ICD owns present (lamp != Dual DoD / bar3 close).
      * Silent API/cmd/attach/free class folded in (no multi-line inventory).
      */
-    kprintf("virtio-gpu: soft residual lean via=%s ready=%u bus=%x slot=%x "
+    kprintf_inv("virtio-gpu: soft residual lean via=%s ready=%u bus=%x slot=%x "
             "present=%u have_res=%u scanout_bound=%u "
             "cmd_ok=%u cmd_fail=%u to=%u qadd_fail=%u bad_resp=%u kicks=%u "
             "create=%u reuse=%u present_fail=%u arg_fail=%u path_fail=%u "
@@ -1021,7 +1068,7 @@ gpu_soft_residual_lean_once(const char *szVia)
 
     if (u32Ok == u32Checks && g_u32HandoffOk >= 5u) {
         /* Grep: virtio-gpu: soft residual lean PASS */
-        kprintf("virtio-gpu: soft residual lean PASS "
+        kprintf_inv("virtio-gpu: soft residual lean PASS "
                 "checks=%u ok=%u handoff_ok=%u t0_gpu=1 ctrl_q0=1 "
                 "product_gpu=virtio handoff=session|compositor|ICD "
                 "not_freestanding_gpu_product dual_dod_gpu=OPEN "
@@ -1094,10 +1141,15 @@ gpu_display_refresh(void)
         g_u32DispScanout = iScan;
         g_u32DispW = pOne->r.u32Width;
         g_u32DispH = pOne->r.u32Height;
+        if (g_u32DispW < VIRTIO_GPU_DEFAULT_W ||
+            g_u32DispH < VIRTIO_GPU_DEFAULT_H) {
+            g_u32DispW = VIRTIO_GPU_DEFAULT_W;
+            g_u32DispH = VIRTIO_GPU_DEFAULT_H;
+        }
         g_u32DispEnabled = 1;
         fFound = 1;
         kprintf("virtio-gpu: display%u %ux%u enabled flags=0x%x\n",
-                iScan, pOne->r.u32Width, pOne->r.u32Height, pOne->u32Flags);
+                iScan, g_u32DispW, g_u32DispH, pOne->u32Flags);
         break;
     }
     if (!fFound) {
@@ -1344,18 +1396,29 @@ virtio_gpu_present(u32 u32Width, u32 u32Height, void *pFb, u32 u32Stride)
     }
 
     /*
-     * Prefer page-table translate for first-page PA (reuse key). Full
-     * multi-page walk happens inside gpu_res_attach on (re)create.
+     * First-page PA is the reuse key. Full multi-page walk happens inside
+     * gpu_res_attach on (re)create. HHDM / low identity / refuse HIGH.
      */
-    paFb = vmm_virt_to_phys((gj_vaddr_t)pFb);
+    paFb = gpu_va_to_pa((gj_vaddr_t)pFb);
     if (paFb == 0) {
-        paFb = (gj_paddr_t)(gj_vaddr_t)pFb;
+        g_u32PresentArgFail++;
+        g_u32PresentFail++;
+        return -1;
     }
 
     fReuse = (g_fHaveRes && g_u32Width == u32Width && g_u32Height == u32Height &&
               g_u32Stride == u32Stride && g_paFb == paFb) ? 1 : 0;
 
     if (!fReuse) {
+        /*
+         * Tiny tiles (sessiond 64x64 / compositor fallback) must not tear
+         * down a full-size console scanout. Guest glass is GOP STATUS.
+         */
+        if (g_fHaveRes && g_fDispValid &&
+            (u32Width < g_u32DispW || u32Height < g_u32DispH) &&
+            g_u32Width >= g_u32DispW && g_u32Height >= g_u32DispH) {
+            return 0;
+        }
         /* Tear down prior host resource when geometry or backing changes. */
         if (g_fHaveRes) {
             gpu_res_drop();
@@ -1385,6 +1448,20 @@ virtio_gpu_present(u32 u32Width, u32 u32Height, void *pFb, u32 u32Stride)
             u32Scan = g_u32DispScanout;
         } else if (gpu_display_refresh() == 0) {
             u32Scan = g_u32DispScanout;
+        }
+        /*
+         * Tiny tiles (sessiond 64x64 / compositor fallback) must not
+         * SET_SCANOUT over the console. Guest glass is GOP STATUS.
+         */
+        if (g_fDispValid &&
+            (u32Width < g_u32DispW || u32Height < g_u32DispH)) {
+            (void)gpu_res_detach(u32Res);
+            (void)gpu_res_unref(u32Res);
+            g_u32ResId++;
+            if (g_u32ResId == 0) {
+                g_u32ResId = 1;
+            }
+            return 0;
         }
         if (gpu_scanout_set(u32Scan, u32Res, 0, 0, u32Width, u32Height) != 0) {
             (void)gpu_res_detach(u32Res);
@@ -1464,11 +1541,19 @@ virtio_gpu_present_stub(u32 u32Width, u32 u32Height, u64 u64GuestAddr)
     }
     u32Bytes = u32Width * VIRTIO_GPU_BPP * u32Height;
     u32Pages = (u32Bytes + GJ_PAGE_SIZE - 1) / GJ_PAGE_SIZE;
+    /* pmm_alloc + identity/HHDM: HIGH without HHDM is freed, never VA=PA. */
     pa = pmm_alloc_pages(u32Pages);
-    if (pa == 0) {
-        /* Fallback: one page */
+    pFb = gpu_pmm_va(pa);
+    if (pFb == NULL) {
+        if (pa != 0) {
+            pmm_free_pages(pa, u32Pages);
+        }
         pa = pmm_alloc();
-        if (pa == 0) {
+        pFb = gpu_pmm_va(pa);
+        if (pFb == NULL) {
+            if (pa != 0) {
+                pmm_free(pa);
+            }
             return -1;
         }
         u32Width = 32;
@@ -1476,7 +1561,6 @@ virtio_gpu_present_stub(u32 u32Width, u32 u32Height, u64 u64GuestAddr)
         u32Bytes = u32Width * VIRTIO_GPU_BPP * u32Height;
         u32Pages = 1;
     }
-    pFb = (void *)hhdm_to_virt(pa);
     p = (u8 *)pFb;
     for (i = 0; i < u32Width * u32Height; i++) {
         /* BGRA: blue gradient */

@@ -364,7 +364,7 @@ scsi_soft_inventory_once(const char *szVia)
      * path=sas_t0: interim virtio-scsi under scsi_mid (lamp != SAS DoD).
      * soft_ne_product=1: residual honesty (dual MIT OR Apache-2.0).
      */
-    kprintf("virtio-scsi: soft inventory via=%s ready=%u soft=%u "
+    kprintf_inv("virtio-scsi: soft inventory via=%s ready=%u soft=%u "
             "bus=%x slot=%x event_posted=%u data_max=%u q_size=%u "
             "cfg=%u sense=%u cdb=%u nq=%u seg=%u max_sec=%u cmd_lun=%u "
             "evt_info=%u q0=1 q1=1 q2=1 C0=1 residual_byte=1 "
@@ -619,7 +619,7 @@ scsi_soft_residual_once(const char *szVia)
      * residual_byte: zero|partial|over class (data-in clamp honesty).
      * C0: eng residual claim class (not Dual DoD / bar3 close).
      */
-    kprintf("virtio-scsi: soft residual lean via=%s soft=%u ready=%u "
+    kprintf_inv("virtio-scsi: soft residual lean via=%s soft=%u ready=%u "
             "tmf_ok=%u tmf_fail=%u submit_miss=%u soft_evt=%u "
             "io_ok=%u io_fail=%u ctrl_ok=%u ctrl_fail=%u "
             "evt=%u evt_empty=%u evt_repost_ok=%u evt_repost_fail=%u "
@@ -671,7 +671,7 @@ scsi_soft_residual_once(const char *szVia)
 
     if (u32Ok == u32Checks && g_u32MidHandoffOk >= 5u) {
         /* Grep: virtio-scsi: soft residual lean PASS */
-        kprintf("virtio-scsi: soft residual lean PASS "
+        kprintf_inv("virtio-scsi: soft residual lean PASS "
                 "checks=%u ok=%u mid_handoff_ok=%u "
                 "C0=1 residual_byte=1 path=sas_t0 "
                 "handoff=scsi_mid|scsi_door product_sas=OPEN "

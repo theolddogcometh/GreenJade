@@ -491,7 +491,7 @@ notify_soft_log(void)
      * Grep: notify: soft inventory - single rollup lamp (sparse).
      * Soft!=product / dual MIT OR Apache-2.0 / no version stamp / G-AC-1.
      */
-    kprintf("notify: soft inventory multi_max=%u tag_waiter=%u "
+    kprintf_inv("notify: soft inventory multi_max=%u tag_waiter=%u "
             "pulse_enter=%lu pulse_hit=%lu wait_enter=%lu wait_hit=%lu "
             "event=%lu waker_kick=%lu waker_drain=%lu "
             "msix_init=%lu inits=%lu install_ok=%lu soft_log=%lu "
@@ -510,7 +510,7 @@ notify_soft_log(void)
      * Grep: notify: soft multi
      * Soft multi-waiter wake budget - not multi-process notify product.
      */
-    kprintf("notify: soft multi calls=%lu sum=%lu peak_waiters=%lu "
+    kprintf_inv("notify: soft multi calls=%lu sum=%lu peak_waiters=%lu "
             "multi_max=%u tag_waiter=%u waker_kick=%lu kick_hit=%lu "
             "waker_drain=%lu drain_sum=%lu drain_rounds=%u "
             "multi_proc=0 soft_ne_multi_proc=1 "
@@ -530,7 +530,7 @@ notify_soft_log(void)
      * Product IRQ Notification mint OPEN (badge; not .ko). H1 thr-only.
      * greppable: product_hosts=UDX | dual_dod=OPEN | Soft!=product
      */
-    kprintf("notify: soft residual lean "
+    kprintf_inv("notify: soft residual lean "
             "event=%lu waker_kick=%lu kick_hit=%lu "
             "waker_drain=%lu drain_sum=%lu lean_runs=%lu lean_ok=%lu "
             "wait_ok=%lu wait_miss=%lu wait_any=%lu thr_ok=%lu "
@@ -562,7 +562,7 @@ notify_soft_log(void)
      * Product IRQ Notification mint OPEN. Soft!=product. H1 thr-only.
      * greppable: product_hosts=UDX | dual_dod=OPEN | Soft!=product
      */
-    kprintf("notify: soft residual lean wait "
+    kprintf_inv("notify: soft residual lean wait "
             "wait_enter=%lu wait_hit=%lu wait_ok=%lu wait_miss=%lu "
             "wait_any=%lu thr_ok=%lu path=irq_pulse->thr_notify_wait "
             "udx_thr=1 fBlock_noblock=1 cas=pending_and_mask "
@@ -588,7 +588,7 @@ notify_soft_log(void)
      * hard IRQ = pulse only; thr reaps; batch after wait; no IRQ driver.
      * greppable: product_hosts=UDX | dual_dod=OPEN | Soft!=product
      */
-    kprintf("notify: soft residual lean thr "
+    kprintf_inv("notify: soft residual lean thr "
             "thr_only=%u irq_pulse_only=%u thr_wait=%u "
             "batch_after_wait=%u irq_driver=%u thr_ok=%lu "
             "path=irq_pulse->thr_notify_wait "
@@ -610,7 +610,7 @@ notify_soft_log(void)
      * Event/wait/waker residual: door clients + UDX thr notify path.
      * H1: thr notify not hard-IRQ driver. product_hosts=UDX Dual DoD OPEN.
      */
-    kprintf("notify: soft path claim=badge_event_wait_waker "
+    kprintf_inv("notify: soft path claim=badge_event_wait_waker "
             "irq=pulse_or+soft_multi_wake cas=pending_and_mask "
             "event=notify_event wait=notify_wait+poll "
             "waker=notify_wake+drain "
@@ -635,17 +635,17 @@ notify_soft_log(void)
      * Grep: notify: soft inventory PASS | notify: soft PASS | notify: soft FAIL
      */
     if (u32Ready != 0u && u32Live != 0u) {
-        kprintf("notify: soft inventory PASS ready=%u live=%u "
+        kprintf_inv("notify: soft inventory PASS ready=%u live=%u "
                 "soft_log=%lu areas=%u multi_proc=0 G-AC-1=1 thr_only=%u "
                 "(sparse; Soft!=product; H1 thr-only)\n",
                 (unsigned)u32Ready, (unsigned)u32Live,
                 (unsigned long)u64SoftLogN, (unsigned)NOTIFY_SOFT_AREAS,
                 (unsigned)NOTIFY_H1_THR_ONLY);
-        kprintf("notify: soft PASS soft_log=%lu areas=%u thr_only=%u\n",
+        kprintf_inv("notify: soft PASS soft_log=%lu areas=%u thr_only=%u\n",
                 (unsigned long)u64SoftLogN, (unsigned)NOTIFY_SOFT_AREAS,
                 (unsigned)NOTIFY_H1_THR_ONLY);
     } else {
-        kprintf("notify: soft FAIL ready=%u live=%u "
+        kprintf_inv("notify: soft FAIL ready=%u live=%u "
                 "(soft inventory only; not product gate; not multi-process "
                 "notify; Soft!=product; G-AC-1; H1 thr-only)\n",
                 (unsigned)u32Ready, (unsigned)u32Live);
@@ -1851,7 +1851,7 @@ notify_soft_residual_lean_once(void)
      * Once-lamp wait residual honesty for thr/UDX path (H1 thr-only).
      * greppable: product_hosts=UDX | dual_dod=OPEN | Soft!=product
      */
-    kprintf("notify: soft residual lean wait "
+    kprintf_inv("notify: soft residual lean wait "
             "isr_wait=0x%lx miss=0x%lx any=0x%lx "
             "isr_ok=%u miss_ok=%u any_ok=%u thr_ok=%u "
             "poll_eq=%u partial_reap=%u "
@@ -1877,7 +1877,7 @@ notify_soft_residual_lean_once(void)
      * Once-lamp H1 thr-only direction honesty.
      * greppable: product_hosts=UDX | dual_dod=OPEN | Soft!=product
      */
-    kprintf("notify: soft residual lean thr "
+    kprintf_inv("notify: soft residual lean thr "
             "thr_ok=%u pend_after=0x%lx h1_locks=%u "
             "thr_only=%u irq_pulse_only=%u thr_wait=%u "
             "batch_after_wait=%u irq_driver=%u "
@@ -1908,7 +1908,7 @@ notify_soft_residual_lean_once(void)
      * greppable: poll_eq | partial_reap | abort_nobadge | inject_query
      * greppable: denser=1 MSI-X inject denser
      */
-    kprintf("notify: soft residual lean udx "
+    kprintf_inv("notify: soft residual lean udx "
             "null_miss=%u zero_coalesce=%u multi_badge=%u signal_alias=%u "
             "install_null=%u dead_pulse=%u "
             "poll_eq=%u partial_reap=%u abort_nobadge=%u inject_query=%u "
@@ -1946,7 +1946,7 @@ notify_soft_residual_lean_once(void)
      * greppable: denser=1 MSI-X inject denser | event denser | wait denser |
      *            waker denser | inject denser
      */
-    kprintf("notify: soft residual denser "
+    kprintf_inv("notify: soft residual denser "
             "event_or=%u event_eq=%u signal_eq=%u coalesce_rearm=%u "
             "remask3=%u mask_any_multi=%u poll_then_miss=%u wait_empty=%u "
             "kick_max0=%u drain_empty=%u abort_keep=%u null_kick=%u "
@@ -1985,7 +1985,7 @@ notify_soft_residual_lean_once(void)
         /* Grep: notify: soft residual lean PASS */
         /* greppable: product_hosts=UDX | dual_dod=OPEN | Soft!=product */
         /* greppable: denser=1 MSI-X inject denser */
-        kprintf("notify: soft residual lean PASS "
+        kprintf_inv("notify: soft residual lean PASS "
                 "isr_wait=0x%lx event_poll=0x%lx "
                 "waker_kick=%u waker_drain=%u dead_live=%u "
                 "wait_isr=%u wait_miss=%u wait_any=%u thr_ok=%u "
@@ -2020,7 +2020,7 @@ notify_soft_residual_lean_once(void)
                 (unsigned)NOTIFY_H1_IRQ_DRIVER);
     } else {
         /* Grep: notify: soft residual lean FAIL */
-        kprintf("notify: soft residual lean FAIL "
+        kprintf_inv("notify: soft residual lean FAIL "
                 "isr_wait=0x%lx event_poll=0x%lx "
                 "waker_kick=%u waker_drain=%u dead_live=%u "
                 "wait_isr=%u wait_miss=%u wait_any=%u thr_ok=%u "

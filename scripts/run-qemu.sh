@@ -10,7 +10,8 @@
 #   soft_have_dev  probe whether QEMU knows a -device model (nvme, …)
 #   soft_pick_qemu first usable emulator from a short candidate list
 #   NVME_ARGS      only attached when the emulator ships the model
-#   IOMMU_ARGS     only when GJ_INTEL_IOMMU=1
+#   IOMMU_ARGS     only when GJ_INTEL_IOMMU=1 (never with GJ_VFIO_8168=1)
+#   VFIO_ARGS      only when GJ_VFIO_8168=1; x-no-mmap=on is required
 #
 # These helpers keep Multiboot smoke (scripts/smoke-all.sh) green on hosts
 # that split QEMU packages (e.g. RHEL qemu-kvm without -device nvme). Do not
@@ -19,11 +20,22 @@
 # Env:
 #   QEMU_BIN            override emulator path
 #   GJ_SMP              vCPUs (default 1)
-#   GJ_MEM              RAM size (default 2G)
+#   GJ_MEM              RAM size (default 2G; 1G when GJ_VFIO_8168=1
+#                       unless already set — FORCE32 identity)
 #   GJ_INTEL_IOMMU=1    attach -device intel-iommu,intremap=on
+#                       (off when GJ_VFIO_8168=1; proven VFIO recipe)
+#   GJ_VFIO_8168=1      opt-in host RTL8168 via vfio-pci. Default OFF.
+#                       Operator binds vfio-pci; this script does not
+#                       unbind r8169. Dual DoD B OPEN; VFIO program PASS
+#                       / linkok=0 ≠ login. Keeps T0 virtio-net+hostfwd.
+#                       No OVMF (BIOS hole #UD). Stay on GRUB/multiboot2.
+#   GJ_VFIO_BDF         PCI BDF for GJ_VFIO_8168 (default 03:00.0).
+#                       Attached only when GJ_VFIO_8168=1.
 #   GJ_HOSTFWD          user-netdev hostfwd spec (default
 #                       tcp:127.0.0.1:2222-:22). Set 0 / off to disable.
 #                       T0 virtio-net only; Dual DoD B remains OPEN.
+#   GJ_PCAP             if set to a file path, attach QEMU filter-dump on
+#                       virtio-net (T0 packet capture). Dual DoD B OPEN.
 #
 # After a run, soft-scan serial with:
 #   ./scripts/gj-product-summary.sh /tmp/gj.log   # soft exit 0 (deep inventory)
@@ -117,6 +129,8 @@ cat >"$iso_dir/boot/grub/grub.cfg" <<'EOF'
 set timeout=0
 set default=0
 menuentry "GreenJade" {
+    insmod all_video
+    set gfxpayload=1024x768x32
     multiboot2 /boot/greenjade.elf
     boot
 }
@@ -129,14 +143,34 @@ fi
 MKRESCUE="$(command -v grub2-mkrescue 2>/dev/null || command -v grub-mkrescue)"
 "$MKRESCUE" -o "$iso_file" "$iso_dir" >/dev/null 2>&1
 
-# Optional: GJ_SMP=N (default 1), GJ_MEM=size (default 2G)
+# Optional: GJ_SMP=N (default 1), GJ_MEM=size (default 2G; 1G if VFIO and unset)
 # Optional: GJ_INTEL_IOMMU=1 adds -device intel-iommu,intremap=on (VT-d live)
+#           skipped when GJ_VFIO_8168=1 (guest iommu off; proven VFIO recipe)
 GJ_SMP="${GJ_SMP:-1}"
+
+# Opt-in host RTL8168 via vfio-pci. Default OFF. Operator binds vfio-pci;
+# this script does not unbind r8169. Dual DoD B OPEN; VFIO program PASS /
+# linkok=0 ≠ login. Never drop x-no-mmap (KVM MSI-X BAR4 mmap abort at
+# GPA 0xfffffffffebf1000). No OVMF (BIOS hole #UD). T0 virtio-net stays.
+VFIO_ARGS=""
+if [ "${GJ_VFIO_8168:-0}" = "1" ]; then
+    GJ_VFIO_BDF="${GJ_VFIO_BDF:-03:00.0}"
+    VFIO_ARGS="-device vfio-pci,host=${GJ_VFIO_BDF},x-no-mmap=on,rombar=0"
+    if [ -z "${GJ_MEM:-}" ]; then
+        GJ_MEM=1G
+    fi
+    echo "run-qemu: vfio-pci host=${GJ_VFIO_BDF} x-no-mmap=on (Dual DoD B OPEN; VFIO program PASS / linkok=0 ≠ login)" >&2
+fi
+
 GJ_MEM="${GJ_MEM:-2G}"
 IOMMU_ARGS=""
 if [ "${GJ_INTEL_IOMMU:-0}" = "1" ]; then
-    IOMMU_ARGS="-device intel-iommu,intremap=on"
-    echo "run-qemu: intel-iommu enabled" >&2
+    if [ "${GJ_VFIO_8168:-0}" = "1" ]; then
+        echo "run-qemu: intel-iommu skipped (VFIO 8168; guest iommu off)" >&2
+    else
+        IOMMU_ARGS="-device intel-iommu,intremap=on"
+        echo "run-qemu: intel-iommu enabled" >&2
+    fi
 fi
 
 echo "run-qemu: using $QEMU_BIN smp=$GJ_SMP mem=$GJ_MEM" >&2
@@ -147,6 +181,13 @@ NETDEV_ARGS="user,id=n0"
 if [ -n "$GJ_HOSTFWD" ] && [ "$GJ_HOSTFWD" != "0" ] && [ "$GJ_HOSTFWD" != "off" ]; then
     NETDEV_ARGS="user,id=n0,hostfwd=${GJ_HOSTFWD}"
     echo "run-qemu: hostfwd ${GJ_HOSTFWD} (T0 virtio; Dual DoD B OPEN)" >&2
+fi
+
+# Optional T0 pcap on virtio user-net. Dual DoD B OPEN (not laptop UDX).
+PCAP_ARGS=""
+if [ -n "${GJ_PCAP:-}" ]; then
+    PCAP_ARGS="-object filter-dump,id=f0,netdev=n0,file=${GJ_PCAP}"
+    echo "run-qemu: pcap ${GJ_PCAP} (T0 virtio; Dual DoD B OPEN)" >&2
 fi
 
 # Soft T1 NVMe: only attach when the QEMU build includes the model (not all
@@ -179,8 +220,10 @@ exec "$QEMU_BIN" $QEMU_L_ARGS \
     -drive if=none,id=sd0,file="$scsi_disk",format=raw \
     -device scsi-hd,drive=sd0,bus=scsi0.0 \
     $NVME_ARGS \
+    $PCAP_ARGS \
     -device intel-hda \
     -device hda-duplex \
+    $VFIO_ARGS \
     $IOMMU_ARGS \
     -serial stdio \
     -display none \

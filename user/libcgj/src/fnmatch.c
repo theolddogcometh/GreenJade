@@ -3,10 +3,12 @@
  * Copyright (c) 2026 Project GreenJade contributors
  *
  * Soft fnmatch: *, ?, [...], escape, PATHNAME / PERIOD / NOESCAPE / CASEFOLD.
- * Clean-room pure C (no locale ctype tables).
+ * Iterative last-star + step cap so a match cannot hang. Clean-room C.
  */
 #include <fnmatch.h>
 #include <stddef.h>
+
+#define GJ_FNMATCH_STEP_MAX 65536u
 
 static int
 eqc(int nA, int nB, int fFold)
@@ -22,11 +24,24 @@ eqc(int nA, int nB, int fFold)
     return nA == nB;
 }
 
+static int
+lead_dot(const char *szS, const char *szBase, int fPath)
+{
+    if (*szS != '.') {
+        return 0;
+    }
+    if (szS == szBase) {
+        return 1;
+    }
+    return (fPath && szS > szBase && szS[-1] == '/') ? 1 : 0;
+}
+
 /* Match one character against a [...] class; advances *pp past ']'. */
 static int
 match_bracket(const char **pp, int nCh, int fFold)
 {
     const char *p = *pp;
+    unsigned uCls = 0;
     int fNeg = 0;
     int fMatched = 0;
     int nPrev = -1;
@@ -41,8 +56,12 @@ match_bracket(const char **pp, int nCh, int fFold)
         *pp = p;
         return 0;
     }
-    /* Leading ']' is literal. */
+    /* Leading ']' is literal. Cap class walk so a huge [...] cannot hang. */
     do {
+        uCls++;
+        if (uCls > 4096u) {
+            break;
+        }
         if (*p == ']' && fHavePrev) {
             p++;
             break;
@@ -100,115 +119,107 @@ fnmatch(const char *szPattern, const char *szString, int nFlags)
 {
     const char *p;
     const char *s;
-    int fFold = (nFlags & FNM_CASEFOLD) != 0;
-    int fPath = (nFlags & FNM_PATHNAME) != 0;
-    int fNoEsc = (nFlags & FNM_NOESCAPE) != 0;
-    int fPeriod = (nFlags & FNM_PERIOD) != 0;
+    const char *szBase;
+    const char *pStar = NULL;
+    const char *sStar = NULL;
+    unsigned uSteps = 0;
+    int fFold;
+    int fPath;
+    int fNoEsc;
+    int fPeriod;
 
     if (szPattern == NULL || szString == NULL) {
         return FNM_NOMATCH;
     }
+    fFold = (nFlags & FNM_CASEFOLD) != 0;
+    fPath = (nFlags & FNM_PATHNAME) != 0;
+    fNoEsc = (nFlags & FNM_NOESCAPE) != 0;
+    fPeriod = (nFlags & FNM_PERIOD) != 0;
     p = szPattern;
     s = szString;
+    szBase = szString;
 
-    /* Leading period: pattern must also start with '.' when FNM_PERIOD. */
-    if (fPeriod && *s == '.' && *p != '.' && *p != '\0') {
-        /* Also after '/' under PATHNAME — handled in the loop below. */
-        if (s == szString) {
+    for (;;) {
+        if (uSteps >= GJ_FNMATCH_STEP_MAX) {
             return FNM_NOMATCH;
         }
-    }
+        uSteps++;
 
-    while (*p != '\0') {
-        if (*p == '\\' && !fNoEsc) {
-            p++;
-            if (*p == '\0') {
-                return FNM_NOMATCH;
-            }
-            if (*s == '\0' || !eqc((unsigned char)*p, (unsigned char)*s, fFold)) {
-                return FNM_NOMATCH;
-            }
-            p++;
-            s++;
-            continue;
-        }
         if (*p == '*') {
-            while (*p == '*') {
-                p++;
-            }
-            if (*p == '\0') {
-                if (fPath) {
+            if (!(fPeriod && lead_dot(s, szBase, fPath))) {
+                while (*p == '*') {
+                    p++;
+                }
+                if (*p == '\0') {
                     while (*s != '\0') {
-                        if (*s == '/') {
+                        if (uSteps >= GJ_FNMATCH_STEP_MAX) {
+                            return FNM_NOMATCH;
+                        }
+                        uSteps++;
+                        if (fPath && *s == '/') {
+                            return FNM_NOMATCH;
+                        }
+                        if (fPeriod && lead_dot(s, szBase, fPath)) {
                             return FNM_NOMATCH;
                         }
                         s++;
                     }
-                }
-                return 0;
-            }
-            while (*s != '\0') {
-                if (fPath && *s == '/') {
-                    return FNM_NOMATCH;
-                }
-                if (fPeriod && *s == '.' &&
-                    (s == szString || (fPath && s > szString && s[-1] == '/'))) {
-                    /* Soft: do not let '*' eat a leading period segment. */
-                    if (*p != '.') {
-                        return FNM_NOMATCH;
-                    }
-                }
-                if (fnmatch(p, s, nFlags) == 0) {
                     return 0;
                 }
-                s++;
+                pStar = p;
+                sStar = s;
+                continue;
             }
-            return FNM_NOMATCH;
-        }
-        if (*p == '?') {
+        } else if (*p == '\0') {
             if (*s == '\0') {
+                return 0;
+            }
+        } else if (*s != '\0' && *p == '\\' && !fNoEsc) {
+            p++;
+            if (*p == '\0') {
                 return FNM_NOMATCH;
             }
-            if (fPath && *s == '/') {
-                return FNM_NOMATCH;
+            if (eqc((unsigned char)*p, (unsigned char)*s, fFold)) {
+                p++;
+                s++;
+                continue;
             }
-            if (fPeriod && *s == '.' &&
-                (s == szString || (fPath && s > szString && s[-1] == '/'))) {
-                return FNM_NOMATCH;
+        } else if (*s != '\0' && *p == '?') {
+            if (!(fPath && *s == '/') &&
+                !(fPeriod && lead_dot(s, szBase, fPath))) {
+                p++;
+                s++;
+                continue;
             }
+        } else if (*s != '\0' && *p == '[') {
+            if (!(fPath && *s == '/') &&
+                !(fPeriod && lead_dot(s, szBase, fPath))) {
+                const char *pCls = p + 1;
+
+                if (match_bracket(&pCls, (unsigned char)*s, fFold)) {
+                    p = pCls;
+                    s++;
+                    continue;
+                }
+            }
+        } else if (*s != '\0' &&
+                   eqc((unsigned char)*p, (unsigned char)*s, fFold)) {
             p++;
             s++;
             continue;
         }
-        if (*p == '[') {
-            const char *pCls = p + 1;
 
-            if (*s == '\0') {
-                return FNM_NOMATCH;
-            }
-            if (fPath && *s == '/') {
-                return FNM_NOMATCH;
-            }
-            if (fPeriod && *s == '.' &&
-                (s == szString || (fPath && s > szString && s[-1] == '/'))) {
-                return FNM_NOMATCH;
-            }
-            if (!match_bracket(&pCls, (unsigned char)*s, fFold)) {
-                return FNM_NOMATCH;
-            }
-            p = pCls;
-            s++;
-            continue;
-        }
-        if (*s == '\0' || !eqc((unsigned char)*p, (unsigned char)*s, fFold)) {
+        if (pStar == NULL || *sStar == '\0') {
             return FNM_NOMATCH;
         }
-        /* Crossing into a new path segment under FNM_PERIOD. */
-        if (fPath && *s == '/' && s[1] == '.' && p[1] != '.' && p[1] != '\0') {
-            /* period check applies to the next component on next iteration */
+        if (fPath && *sStar == '/') {
+            return FNM_NOMATCH;
         }
-        p++;
-        s++;
+        if (fPeriod && lead_dot(sStar, szBase, fPath)) {
+            return FNM_NOMATCH;
+        }
+        sStar++;
+        s = sStar;
+        p = pStar;
     }
-    return (*s == '\0') ? 0 : FNM_NOMATCH;
 }

@@ -79,10 +79,16 @@
  */
 #pragma once
 
+/* Set before the struct tags are parsed. linux/pci.h uses this to decide
+ * whether it may rename the tags to pci_dev / pci_driver / pci_device_id. */
+#define UDX_PCI_STRUCTS_PARSED 1
+
 #include <udx/device.h>
 #include <udx/types.h>
+#include <linux/device.h>
 
 struct udx_pci_dev;
+struct udx_iomem;
 
 /*
  * Soft residual lean layout version (eng honesty; Soft!=host ABI; not stamp).
@@ -93,9 +99,11 @@ struct udx_pci_dev;
  * ver2: Dual DoD A/B host-name catalog + pref BAR masks + domain residual +
  *       layout_ver/shape_ok + clear_drvdata/attach observation +
  *       product_host/dual_dod residual helpers + C2 path greppables.
+ * ver3: Linux field names (vendor/devfn/bus/dev) for an unmodified
+ *       userspace PCI driver. Same storage where the widths match.
  * Grep: udx: pci soft residual lean layout_ver=
  */
-#define UDX_PCI_LAYOUT_VER           2u
+#define UDX_PCI_LAYOUT_VER           3u
 
 /* Soft BAR count (PCI type-0; matches DDI BAR max spirit). */
 #define UDX_PCI_BAR_MAX              6u
@@ -103,33 +111,39 @@ struct udx_pci_dev;
 /* Soft residual single-domain honesty (product multi-domain OPEN). */
 #define UDX_PCI_DOMAIN_SOFT          0u
 
+/* Linux pci_device_id field names. Positional PCI_VDEVICE init.
+ * driver_data is kernel_ulong_t-wide (8 on this ABI). */
 struct udx_pci_device_id {
-    u32 u32Vendor;
-    u32 u32Device;
-    u32 u32SubVendor;
-    u32 u32SubDevice;
-    u32 u32Class;
-    u32 u32ClassMask;
-    u64 u64DriverData;
+    u32 vendor;
+    u32 device;
+    u32 subvendor;
+    u32 subdevice;
+    u32 class;
+    u32 class_mask;
+    unsigned long driver_data;
+};
+
+struct pci_bus {
+    unsigned char number;
 };
 
 #define UDX_PCI_ANY_ID 0xffffffffu
 
 #define UDX_PCI_DEVICE(vend, dev) \
-    { .u32Vendor = (vend), .u32Device = (dev), \
-      .u32SubVendor = UDX_PCI_ANY_ID, .u32SubDevice = UDX_PCI_ANY_ID, \
-      .u32Class = 0, .u32ClassMask = 0, .u64DriverData = 0 }
+    { .vendor = (vend), .device = (dev), \
+      .subvendor = UDX_PCI_ANY_ID, .subdevice = UDX_PCI_ANY_ID, \
+      .class = 0, .class_mask = 0, .driver_data = 0 }
 
 #define UDX_PCI_DEVICE_SUB(vend, dev, subvend, subdev) \
-    { .u32Vendor = (vend), .u32Device = (dev), \
-      .u32SubVendor = (subvend), .u32SubDevice = (subdev), \
-      .u32Class = 0, .u32ClassMask = 0, .u64DriverData = 0 }
+    { .vendor = (vend), .device = (dev), \
+      .subvendor = (subvend), .subdevice = (subdev), \
+      .class = 0, .class_mask = 0, .driver_data = 0 }
 
-#define UDX_PCI_DEVICE_CLASS(class, class_mask) \
-    { .u32Vendor = UDX_PCI_ANY_ID, .u32Device = UDX_PCI_ANY_ID, \
-      .u32SubVendor = UDX_PCI_ANY_ID, .u32SubDevice = UDX_PCI_ANY_ID, \
-      .u32Class = (class), .u32ClassMask = (class_mask), \
-      .u64DriverData = 0 }
+#define UDX_PCI_DEVICE_CLASS(u32Class, u32ClassMask) \
+    { .vendor = UDX_PCI_ANY_ID, .device = UDX_PCI_ANY_ID, \
+      .subvendor = UDX_PCI_ANY_ID, .subdevice = UDX_PCI_ANY_ID, \
+      .class = (u32Class), .class_mask = (u32ClassMask), \
+      .driver_data = 0 }
 
 /* Soft config space size (type-0 header + capability area host soft). */
 #define UDX_PCI_CFG_SIZE 256u
@@ -195,8 +209,15 @@ struct udx_pci_device_id {
 #define UDX_PCI_BAR_TYPE_32     0x00000000u
 #define UDX_PCI_BAR_TYPE_64     0x00000004u
 #define UDX_PCI_BAR_PREFETCH    0x00000008u
-#define UDX_PCI_BAR_MEM_MASK    0xfffffff0u
-#define UDX_PCI_BAR_IO_MASK     0xfffffffeu
+#define UDX_PCI_BAR_MEM_MASK    0xfffffff0u /* cfg dword bits 31:4 */
+#define UDX_PCI_BAR_IO_MASK     0xfffffffeu /* cfg dword bit0; pci.c sync */
+/*
+ * ioremap / aBarPhys: strip decode bits, keep a 64-bit high dword.
+ * MEM 3:0 (type+prefetch); I/O 1:0 (bit1 reserved). Not the 32-bit cfg masks.
+ */
+#define UDX_PCI_BAR_DECODE_MASK     0xfull
+#define UDX_PCI_BAR_PHYS_MEM_MASK   0xfffffffffffffff0ull
+#define UDX_PCI_BAR_PHYS_IO_MASK    0xfffffffffffffffcull
 
 /* Soft BAR mask helpers (bit N = BAR N; product UDX bind residual). */
 #define UDX_PCI_BAR_MASK_ALL    0x3fu
@@ -285,26 +306,64 @@ struct udx_pci_driver {
     void (*pfnRemove)(struct udx_pci_dev *pPdev);
     void (*pfnQuiesce)(struct udx_pci_dev *pPdev); /* DDI-like; optional */
     struct udx_pci_driver           *pNext;
+    /* Linux pci_driver names. pci_register_driver copies these into the
+     * pfn* fields when an unmodified driver sets .probe and not pfnProbe. */
+    const char                      *name;
+    const struct udx_pci_device_id  *id_table;
+    int (*probe)(struct udx_pci_dev *pPdev, const struct udx_pci_device_id *pId);
+    void (*remove)(struct udx_pci_dev *pPdev);
+    void (*shutdown)(struct udx_pci_dev *pPdev);
+    struct {
+        const void                  *pm;
+    } driver;
 };
 
 struct udx_pci_dev {
     struct udx_device *pDev;
-    u16                u16Vendor;
-    u16                u16Device;
-    u16                u16SubVendor;
-    u16                u16SubDevice;
-    u32                u32Class; /* 24-bit class code */
+    union { u16 u16Vendor; u16 vendor; };
+    union { u16 u16Device; u16 device; };
+    union { u16 u16SubVendor; u16 subsystem_vendor; };
+    union { u16 u16SubDevice; u16 subsystem_device; };
+    union { u32 u32Class; u32 class; }; /* 24-bit class code */
     u8                 u8Bus;
     u8                 u8Devfn;
-    int                nIrq;
+    union { int nIrq; unsigned int irq; };
     void              *pDriverData; /* legacy soft; prefer pDev drvdata */
     /* Hidden: BAR phys/len, caps — filled by UDX/devmgr */
     u64                aBarPhys[UDX_PCI_BAR_MAX];
     u64                aBarLen[UDX_PCI_BAR_MAX];
     u8                 aBarIsMem[UDX_PCI_BAR_MAX];
+    /* Linux names that do not share the fields above (width differs). */
+    unsigned int       devfn;
+    int                cfg_size;
+    unsigned int       multifunction;
+    u8                 revision;
+    struct device      dev;
+    struct pci_bus     bus_self;
+    struct pci_bus    *bus;
+    /* Tokens from pci_iomap / pcim_iomap_table. Not a second BAR map. */
+    void              *linux_iomap[UDX_PCI_BAR_MAX];
 };
 
+/* Fill Linux names from the UDX fields. Call after pDev is installed. */
+static inline void
+udx_pci_linux_alias_sync(struct udx_pci_dev *pPdev)
+{
+    if (pPdev == NULL) {
+        return;
+    }
+    pPdev->devfn = pPdev->u8Devfn;
+    pPdev->bus_self.number = pPdev->u8Bus;
+    pPdev->bus = &pPdev->bus_self;
+    if (pPdev->cfg_size == 0) {
+        pPdev->cfg_size = (int)UDX_PCI_CFG_SIZE;
+    }
+    pPdev->dev.udx = pPdev->pDev;
+}
+
 udx_status_t udx_pci_register_driver(struct udx_pci_driver *pDrv);
+/* Last pfnProbe result. 1 = probe was not called. 0 = success. <0 = errno. */
+int udx_pci_last_probe_st(void);
 void         udx_pci_unregister_driver(struct udx_pci_driver *pDrv);
 
 /**
@@ -405,6 +464,15 @@ u64          udx_pci_resource_len(struct udx_pci_dev *pPdev, int nBar);
 /** Non-zero if BAR n is a memory BAR (not I/O port). */
 int          udx_pci_resource_is_mem(const struct udx_pci_dev *pPdev, int nBar);
 
+/**
+ * Linux pci_iomap shape. ioremap BAR start with
+ * len = min(resource_len, cbMax), or full BAR if cbMax==0.
+ * NULL if BAR empty, not MEM, or MAP_BAR window never granted.
+ */
+struct udx_iomem *udx_pci_iomap(struct udx_pci_dev *pPdev, int nBar, u64 cbMax);
+void              udx_pci_iounmap(struct udx_pci_dev *pPdev,
+                                  struct udx_iomem *pIomem);
+
 /** Driver / region name for logs (never NULL). */
 const char  *udx_pci_name(const struct udx_pci_dev *pPdev);
 
@@ -436,6 +504,24 @@ u8 udx_pci_find_capability(struct udx_pci_dev *pPdev, u8 u8CapId);
  * Returns NULL if not present.
  */
 struct udx_pci_dev *udx_pci_get_device(u8 u8Bus, u8 u8Devfn);
+
+/**
+ * IOMMU-grant a streaming or coherent cookie for the PCI function
+ * whose udx_device this is. 0 on success. -1 if there is no BDF.
+ */
+int udx_pci_stream_grant(struct udx_device *pDev, udx_dma_addr_t dma,
+                         size_t cb);
+
+/**
+ * Table-only one-vector class (Linux pci_alloc_irq_vectors shape).
+ * Returns 1 if nMin<=1; -1 otherwise. Does not program MSI-X.
+ * Hardware MSI-X is later, keyed by DDI OPEN BDF, never 8086:a12f.
+ * Never call pci_msix_program_first / pci_msix_enable_first (those OR
+ * Command on every MSI-X device including xHCI; Dual DoD A RS-off).
+ */
+int  udx_pci_alloc_irq_vectors(struct udx_pci_dev *pPdev, int nMin, int nMax,
+                               u32 u32Flags);
+void udx_pci_free_irq_vectors(struct udx_pci_dev *pPdev);
 
 /* ---- Soft residual inlines (header-only; Soft!=product) ---------------- */
 
@@ -471,9 +557,80 @@ udx_pci_bdf(const struct udx_pci_dev *pPdev)
     return ((u32)pPdev->u8Bus << 8) | (u32)pPdev->u8Devfn;
 }
 
+/** Non-zero if raw BAR/grant value has PCI I/O space bit0. */
+static inline int
+udx_pci_bar_raw_is_io(u64 u64Bar)
+{
+    return (u64Bar & (u64)UDX_PCI_BAR_SPACE_IO) != 0;
+}
+
+/** Non-zero if raw BAR/grant value is MEM (bit0 clear). */
+static inline int
+udx_pci_bar_raw_is_mem(u64 u64Bar)
+{
+    return (u64Bar & (u64)UDX_PCI_BAR_SPACE_IO) == 0;
+}
+
+/**
+ * Strip PCI decode bits from a BAR/grant phys for ioremap.
+ * I/O → bits 1:0; MEM → bits 3:0. High 32 bits kept.
+ */
+static inline u64
+udx_pci_bar_phys(u64 u64Bar)
+{
+    if (udx_pci_bar_raw_is_io(u64Bar)) {
+        return u64Bar & UDX_PCI_BAR_PHYS_IO_MASK;
+    }
+    return u64Bar & UDX_PCI_BAR_PHYS_MEM_MASK;
+}
+
+/**
+ * MEM vs I/O for ioremap: aBarIsMem wins (may already be stripped).
+ * rtl8168 BAR2 is MEM even when grant flags vs phys disagree.
+ */
+static inline int
+udx_pci_bar_is_mem_n(const struct udx_pci_dev *pPdev, int nBar)
+{
+    if (pPdev == NULL || nBar < 0 || nBar >= (int)UDX_PCI_BAR_MAX) {
+        return 0;
+    }
+    if (pPdev->aBarLen[nBar] == 0) {
+        return 0;
+    }
+    if (nBar == (int)UDX_PCI_RTL_PREF_BAR2 &&
+        pPdev->u16Vendor == (u16)UDX_PCI_G752_RTL8168_VEND &&
+        pPdev->u16Device == (u16)UDX_PCI_G752_RTL8168_DEV) {
+        return 1;
+    }
+    return pPdev->aBarIsMem[nBar] != 0;
+}
+
+/**
+ * aBarPhys with PCI decode bits stripped (ioremap / window key).
+ * Empty BAR → 0. rtl8168 BAR2 uses the MEM mask.
+ */
+static inline u64
+udx_pci_resource_phys(const struct udx_pci_dev *pPdev, int nBar)
+{
+    u64 u64Raw;
+
+    if (pPdev == NULL || nBar < 0 || nBar >= (int)UDX_PCI_BAR_MAX) {
+        return 0;
+    }
+    u64Raw = pPdev->aBarPhys[nBar];
+    if (u64Raw == 0 || pPdev->aBarLen[nBar] == 0) {
+        return 0;
+    }
+    if (udx_pci_bar_is_mem_n(pPdev, nBar)) {
+        return u64Raw & UDX_PCI_BAR_PHYS_MEM_MASK;
+    }
+    return u64Raw & UDX_PCI_BAR_PHYS_IO_MASK;
+}
+
 /**
  * Soft residual of Linux pci_resource_end (last byte of BAR window).
- * Returns 0 if BAR empty / out of range. greppable: resource residual
+ * Decode bits stripped from start so end matches ioremap phys.
+ * Returns 0 if BAR empty / out of range.
  */
 static inline u64
 udx_pci_resource_end(struct udx_pci_dev *pPdev, int nBar)
@@ -488,7 +645,10 @@ udx_pci_resource_end(struct udx_pci_dev *pPdev, int nBar)
     if (u64Len == 0) {
         return 0;
     }
-    u64Start = pPdev->aBarPhys[nBar];
+    u64Start = udx_pci_resource_phys(pPdev, nBar);
+    if (u64Start == 0) {
+        return 0;
+    }
     return u64Start + u64Len - 1ull;
 }
 

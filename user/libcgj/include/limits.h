@@ -12,7 +12,8 @@
 #ifndef MB_LEN_MAX
 #define MB_LEN_MAX 16
 #endif
-#ifndef PATH_MAX
+#if !defined(PATH_MAX) || (PATH_MAX) < 4096
+#undef PATH_MAX
 #define PATH_MAX 4096
 #endif
 #ifndef NAME_MAX

@@ -5,24 +5,25 @@
  * Physical page freelist PMM - multi-TiB capable (P-MEM-3).
  * Pure C11 freestanding. Dual license: MIT OR Apache-2.0. Soft!=product.
  *
- * Dual zone freelists
- *   low  : PA < 4 GiB  (identity before HHDM; HHDM after)
+ * Zone freelists
+ *   id   : PA < 1 GiB   (VT-d bring-up identity; force32/UDX DMA)
+ *   low  : 1 GiB <= PA < 4 GiB  (identity-mapped before HHDM; HHDM after)
  *   high : PA >= 4 GiB  (pending until vmm_hhdm_init + pmm_release_high)
- * Alloc prefers low so early kernel structures stay identity-safe.
+ * Ordinary pmm_alloc prefers low, then id, then high. Page tables and other
+ * identity-walked frames must stay in PA < 4 GiB until HHDM (186 glass:
+ * HIGH CR3 + memset #PF vec=14). pmm_alloc_low prefers
+ * id then low (never high). Max order 2 MiB cannot span the 1 GiB split.
  *
  * Lean DMA residual (Soft!=product; exclusive residual this unit) -
  * greppable: pmm: soft residual lean | pmm: soft residual force32
  * greppable: pmm: soft residual alloc_low | pmm: soft residual identity
  * greppable: pmm: soft residual C2 | pmm: soft residual C2 PASS
  * greppable: pmm: soft dma | pmm_alloc_low
- *   pop_order_split exhausts the *entire* low-zone hierarchy (exact order,
- *   then split higher low orders) before any high-zone (PA >= 4 GiB) pop.
- *   Prevents handing high PAs while low multi-page blocks remain free -
- *   critical for DMA-capable pages: rtl8168 / UDX rings eng via dma_buf
- *   force32 / VT-d identity [0, 1 GiB) under TE. Soft tallies
- *   alloc_low/alloc_high on the split path.
- *   pmm_alloc_low / pmm_alloc_pages_low: low-zone *only* foundation (no
- *   high fallback) for force32 / UDX when PA >= 4 GiB is unacceptable.
+ *   pop_order_split: low [1 GiB, 4 GiB), then id [0, 1 GiB), then high.
+ *   Identity is a DMA reserve vs mid-low, but never after HIGH (vmm
+ *   alloc_table walks PA as identity before HHDM). pmm_alloc_low: id then low
+ *   (never high) so force32/UDX can still get PA in [0, 1 GiB) after
+ *   bring-up has chewed mid-low. Soft tallies alloc_low/alloc_high.
  *   Force32 residual deepen (Soft!=product; dual MIT OR Apache-2.0):
  *     - API contract: success PA always < 4 GiB (belt-and-suspenders).
  *     - Soft api_alloc_low / api_alloc_pages_low ok|fail tallies.
@@ -43,11 +44,11 @@
  *
  * Hierarchical free (order freelists) - greppable: hierarchical free
  *   Order N node covers (1<<N) contiguous pages, naturally aligned.
- *   Order 0 heads: g_paFreeLow / g_paFreeHigh (single 4 KiB frames).
- *   Order 1..PMM_MAX_ORDER: g_aOrderLow[] / g_aOrderHigh[] (max order 9
- *   -> 512 pages = 2 MiB). free_range bulk-inserts largest aligned blocks
+ *   Order 0 heads: g_paFreeId / g_paFreeLow / g_paFreeHigh (4 KiB frames).
+ *   Order 1..PMM_MAX_ORDER: g_aOrderId[] / g_aOrderLow[] / g_aOrderHigh[]
+ *   (max order 9 -> 512 pages = 2 MiB). free_range bulk-inserts largest aligned blocks
  *   at boot / high-release so multi-hundred-GiB hosts skip per-page walks.
- *   pop_order_split: low-zone first, else high; exact order else split
+ *   pop_order_split: low, then id, then high; exact order else split
  *   higher block and push sibling buddies back (never invents frames).
  *
  * Soft inventory deepen (greppable: pmm: soft):
@@ -118,6 +119,14 @@
  * Product filter remains at dma_buf / UDX. Soft!=product; G-AC-1.
  */
 #define PMM_VTD_ID_LIMIT     0x40000000ull
+/*
+ * Freelist zone ids for order heads. Max hierarchical block is 2 MiB, so
+ * a naturally aligned node cannot cross the 1 GiB identity split.
+ * Ordinary alloc: LOW, then ID, then HIGH. DMA low-only: ID, then LOW.
+ */
+#define PMM_Z_HIGH 0
+#define PMM_Z_LOW  1 /* [1 GiB, 4 GiB) */
+#define PMM_Z_ID   2 /* [0, 1 GiB) */
 /* Soft identity hunt hold budget (no stamp storms / freelist thrash). */
 #define PMM_SOFT_ID_HOLD     8u
 /* Soft paint patterns for C2 residual page first words (pure C stores). */
@@ -197,9 +206,11 @@ struct pmm_pending {
     u64        cbLen;
 };
 
+static gj_paddr_t g_paFreeId;
 static gj_paddr_t g_paFreeLow;
 static gj_paddr_t g_paFreeHigh;
-/* Order freelists: [0] unused (order0 uses g_paFreeLow/High); [1..] multi-page */
+/* Order freelists: [0] unused (order0 uses g_paFreeId/Low/High); [1..] */
+static gj_paddr_t g_aOrderId[PMM_MAX_ORDER + 1u];
 static gj_paddr_t g_aOrderLow[PMM_MAX_ORDER + 1u];
 static gj_paddr_t g_aOrderHigh[PMM_MAX_ORDER + 1u];
 /* Per-order free *nodes* (not frames). Order 0 tracks single-frame nodes. */
@@ -341,6 +352,53 @@ range_ok_free(gj_paddr_t pa, u64 cb)
     return 1;
 }
 
+static int
+pa_zone(gj_paddr_t pa)
+{
+    if (pa < (gj_paddr_t)PMM_VTD_ID_LIMIT) {
+        return PMM_Z_ID;
+    }
+    if (pa < PMM_LOW_MAX) {
+        return PMM_Z_LOW;
+    }
+    return PMM_Z_HIGH;
+}
+
+static gj_paddr_t *
+order_head(u32 u32Order, int nZone)
+{
+    if (nZone == PMM_Z_ID) {
+        return (u32Order == 0) ? &g_paFreeId : &g_aOrderId[u32Order];
+    }
+    if (nZone == PMM_Z_LOW) {
+        return (u32Order == 0) ? &g_paFreeLow : &g_aOrderLow[u32Order];
+    }
+    return (u32Order == 0) ? &g_paFreeHigh : &g_aOrderHigh[u32Order];
+}
+
+/* True if nZone has a node that pop_split_zone can exact-pop or split. */
+static int
+zone_can_pop(u32 u32Order, int nZone)
+{
+    u32 o;
+
+    if (u32Order > PMM_MAX_ORDER) {
+        return 0;
+    }
+    for (o = u32Order; o <= PMM_MAX_ORDER; o++) {
+        if (*order_head(o, nZone) != 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int
+low_o0_live(void)
+{
+    return (g_paFreeLow != 0 || g_paFreeId != 0) ? 1 : 0;
+}
+
 /**
  * Soft: reserve soft media pages before pmm_init. Soft!=product (D4).
  * greppable: pmm: soft media reserve
@@ -358,7 +416,7 @@ pmm_soft_reserve(gj_paddr_t paBase, u64 cbLen)
         (paBase + (gj_paddr_t)cbLen + GJ_PAGE_SIZE - 1) &
         ~(gj_paddr_t)(GJ_PAGE_SIZE - 1);
     /* Grep: pmm: soft media reserve */
-    kprintf("pmm: soft media reserve PASS pa=0x%lx end=0x%lx cb=%lu "
+    kprintf_inv("pmm: soft media reserve PASS pa=0x%lx end=0x%lx cb=%lu "
             "(soft!=product; D4 ESP handoff)\n",
             (unsigned long)g_paSoftMedia0, (unsigned long)g_paSoftMedia1,
             (unsigned long)cbLen);
@@ -404,12 +462,7 @@ push_order(gj_paddr_t paPage, u32 u32Order)
         /* High PA before HHDM: caller must use pending high path. */
         return;
     }
-    if (u32Order == 0) {
-        pHead = (paPage < PMM_LOW_MAX) ? &g_paFreeLow : &g_paFreeHigh;
-    } else {
-        pHead = (paPage < PMM_LOW_MAX) ? &g_aOrderLow[u32Order]
-                                       : &g_aOrderHigh[u32Order];
-    }
+    pHead = order_head(u32Order, pa_zone(paPage));
     *p = (u64)*pHead;
     *pHead = paPage;
     g_cFramesFree += cPages;
@@ -432,12 +485,11 @@ push_free(gj_paddr_t paPage)
 
 /**
  * Pop one order-N block from a single zone. Does not split.
- * fLow != 0 -> low freelist (PA < 4 GiB); fLow == 0 -> high freelist.
- * Corrupt / unaligned heads are refused without advancing the list.
- * DMA residual: zone-isolated pop so split can exhaust low before high.
+ * nZone is PMM_Z_ID / PMM_Z_LOW / PMM_Z_HIGH. Corrupt / unaligned heads
+ * are refused without advancing the list.
  */
 static gj_paddr_t
-pop_order_from(u32 u32Order, int fLow)
+pop_order_from(u32 u32Order, int nZone)
 {
     gj_paddr_t pa;
     u64 *p;
@@ -448,11 +500,7 @@ pop_order_from(u32 u32Order, int fLow)
         return 0;
     }
     cPages = 1u << u32Order;
-    if (u32Order == 0) {
-        pHead = fLow ? &g_paFreeLow : &g_paFreeHigh;
-    } else {
-        pHead = fLow ? &g_aOrderLow[u32Order] : &g_aOrderHigh[u32Order];
-    }
+    pHead = order_head(u32Order, nZone);
     if (*pHead == 0) {
         return 0;
     }
@@ -464,12 +512,7 @@ pop_order_from(u32 u32Order, int fLow)
     if (pa == 0 || !order_aligned(pa, u32Order)) {
         return 0;
     }
-    /* Zone sanity: refuse a head that does not match the requested zone. */
-    if (fLow) {
-        if (pa >= PMM_LOW_MAX) {
-            return 0;
-        }
-    } else if (pa < PMM_LOW_MAX) {
+    if (pa_zone(pa) != nZone) {
         return 0;
     }
     p = (u64 *)pa_to_ptr(pa);
@@ -506,27 +549,26 @@ pop_free(void)
     /*
      * Prefer order-0 singles; if free_range bulk-freed as higher orders
      * (large-RAM / 768G path), split a higher block down to a single page.
-     * DMA residual: pop_order_split exhausts low hierarchy first.
      */
     return pop_order_split(0);
 }
 
 /**
- * Split helper: pop order o from zone fLow and push upper buddies down to
+ * Split helper: pop order o from nZone and push upper buddies down to
  * u32Order. Returns base PA or 0. Rearranges freelist nodes only.
  */
 static gj_paddr_t
-pop_split_zone(u32 u32Order, int fLow)
+pop_split_zone(u32 u32Order, int nZone)
 {
     u32 o;
     gj_paddr_t pa;
 
-    pa = pop_order_from(u32Order, fLow);
+    pa = pop_order_from(u32Order, nZone);
     if (pa != 0) {
         return pa;
     }
     for (o = u32Order + 1u; o <= PMM_MAX_ORDER; o++) {
-        pa = pop_order_from(o, fLow);
+        pa = pop_order_from(o, nZone);
         if (pa == 0) {
             continue;
         }
@@ -546,12 +588,9 @@ pop_split_zone(u32 u32Order, int fLow)
  * push sibling buddies (orders o-1 ... want) back onto hierarchical free.
  * Rearranges freelist nodes only - does not invent physical frames.
  *
- * Lean DMA residual (Soft!=product; UDX rings eng / force32):
- *   Exhaust *low* zone hierarchy first (exact + split higher low orders),
- *   then high zone. Avoids returning PA >= 4 GiB while low multi-page free
- *   nodes remain - dma_buf / rtl8168 / UDX ring path (force32, VT-d
- *   identity [0, 1 GiB) under TE). Soft tallies g_cAllocLow / g_cAllocHigh.
- *   greppable: pmm: soft dma | pmm: soft residual lean
+ * Ordinary alloc: low [1 GiB, 4 GiB), then identity [0, 1 GiB), then high.
+ * Never HIGH while ID or LOW can satisfy this order (186 identity #PF).
+ * greppable: pmm: soft dma | pmm: soft residual lean
  *
  * Invariant (do not regress): after pop of order o and split down to want,
  * returned PA is the low base of the original block; each discarded upper
@@ -566,15 +605,32 @@ pop_order_split(u32 u32Order)
     if (u32Order > PMM_MAX_ORDER) {
         return 0;
     }
-    /* Low zone first (DMA-capable pages for UDX / rtl rings / force32). */
-    pa = pop_split_zone(u32Order, 1);
+    pa = pop_split_zone(u32Order, PMM_Z_LOW);
     if (pa != 0) {
         g_cAllocLow++;
         return pa;
     }
-    /* High zone fallback only after low hierarchy is empty. */
-    pa = pop_split_zone(u32Order, 0);
+    pa = pop_split_zone(u32Order, PMM_Z_ID);
     if (pa != 0) {
+        g_cAllocLow++;
+        return pa;
+    }
+    /* 186: do not skip a stuck ID/LOW head and hand HIGH. */
+    if (zone_can_pop(u32Order, PMM_Z_LOW) ||
+        zone_can_pop(u32Order, PMM_Z_ID)) {
+        return 0;
+    }
+    pa = pop_split_zone(u32Order, PMM_Z_HIGH);
+    if (pa != 0) {
+        /*
+         * Order 0 can always take an ID/LOW frame; never HIGH while one
+         * remains (186 identity #PF). Higher orders may use HIGH when ID
+         * and LOW cannot satisfy this order.
+         */
+        if (u32Order == 0 && g_cFramesFreeLow > 0) {
+            push_order(pa, 0);
+            return 0;
+        }
         g_cAllocHigh++;
     }
     return pa;
@@ -730,12 +786,14 @@ pmm_soft_inventory(const char *szWhere)
     if (szWhere == 0) {
         szWhere = "path";
     }
+    (void)szWhere;
+    return;
     /*
      * Multi-KiB soft flood: skip on panel-only DUTs (no COM1 THRE) so
      * kernel_after_mmap can reach xHCI stick log / M0.
      */
     if (serial_thre_dead() != 0u) {
-        kprintf("pmm: soft inventory SKIP via=%s (no COM1; panel path)\n",
+        kprintf_inv("pmm: soft inventory SKIP via=%s (no COM1; panel path)\n",
                 szWhere);
         return;
     }
@@ -798,7 +856,7 @@ pmm_soft_inventory(const char *szWhere)
      * Honesty first: freestanding soft inventory is NOT 1 TiB product,
      *. greppable: pmm: soft honesty
      */
-    kprintf("pmm: soft honesty not-1TiB-product pmem3=OPEN "
+    kprintf_inv("pmm: soft honesty not-1TiB-product pmem3=OPEN "
             "product_tib=0 design_ceil_tib=%u max_order=%u "
             "host_tib=%s hierarchical free wave=%u "
             "(soft inventory only; never closes P-MEM-3)\n",
@@ -807,7 +865,7 @@ pmm_soft_inventory(const char *szWhere)
     cAreas++;
 
     /* Grep: pmm: soft inventory */
-    kprintf("pmm: soft inventory via=%s ready=%s free=%lu total=%lu "
+    kprintf_inv("pmm: soft inventory via=%s ready=%s free=%lu total=%lu "
             "in_use=%lu free_low=%lu free_high=%lu max_pa=0x%lx "
             "high_pending=%u high_released=%u max_order=%u "
             "high_order_nodes=%lu nodes_all=%lu logs=%u wave=%u "
@@ -823,18 +881,18 @@ pmm_soft_inventory(const char *szWhere)
     cAreas++;
 
     /* Grep: pmm: soft zones */
-    kprintf("pmm: soft zones free_low=%lu free_high=%lu pending=%u "
+    kprintf_inv("pmm: soft zones free_low=%lu free_high=%lu pending=%u "
             "released=%u low_head=%u high_head=%u kernel0=0x%lx "
             "kernel1=0x%lx zone_split_bytes=0x%lx wave=%u\n",
             (unsigned long)g_cFramesFreeLow, (unsigned long)g_cFramesFreeHigh,
             g_cHigh, g_fHighReleased ? 1u : 0u,
-            g_paFreeLow != 0 ? 1u : 0u, g_paFreeHigh != 0 ? 1u : 0u,
+            (u32)low_o0_live(), g_paFreeHigh != 0 ? 1u : 0u,
             (unsigned long)g_paKernel0, (unsigned long)g_paKernel1,
             (unsigned long)PMM_LOW_MAX, (unsigned)PMM_SOFT_WAVE);
     cAreas++;
 
     /* Grep: pmm: soft hier */
-    kprintf("pmm: soft hier max_order=%u o0=%lu high_order_nodes=%lu "
+    kprintf_inv("pmm: soft hier max_order=%u o0=%lu high_order_nodes=%lu "
             "nodes_all=%lu splits=%lu high_order_push=%lu block_pages=%u "
             "block_bytes=%lu wave=%u hierarchical free\n",
             PMM_MAX_ORDER, (unsigned long)g_aOrderCount[0],
@@ -845,7 +903,7 @@ pmm_soft_inventory(const char *szWhere)
     cAreas++;
 
     /* Grep: pmm: soft orders - per-order node snapshot (soft; not product). */
-    kprintf("pmm: soft orders via=%s", szWhere);
+    kprintf_inv("pmm: soft orders via=%s", szWhere);
     for (o = 0; o <= PMM_MAX_ORDER; o++) {
         kprintf(" o%u=%lu", o, (unsigned long)g_aOrderCount[o]);
     }
@@ -856,10 +914,11 @@ pmm_soft_inventory(const char *szWhere)
     cAreas++;
 
     /* Grep: pmm: soft heads - freelist head lamps (presence only). */
-    kprintf("pmm: soft heads low_o0=%u high_o0=%u low_top=%u high_top=%u "
+    kprintf_inv("pmm: soft heads low_o0=%u high_o0=%u low_top=%u high_top=%u "
             "max_order=%u free_low=%lu free_high=%lu wave=%u\n",
-            g_paFreeLow != 0 ? 1u : 0u, g_paFreeHigh != 0 ? 1u : 0u,
-            g_aOrderLow[PMM_MAX_ORDER] != 0 ? 1u : 0u,
+            (u32)low_o0_live(), g_paFreeHigh != 0 ? 1u : 0u,
+            (g_aOrderLow[PMM_MAX_ORDER] != 0 ||
+             g_aOrderId[PMM_MAX_ORDER] != 0) ? 1u : 0u,
             g_aOrderHigh[PMM_MAX_ORDER] != 0 ? 1u : 0u,
             PMM_MAX_ORDER,
             (unsigned long)g_cFramesFreeLow,
@@ -868,7 +927,7 @@ pmm_soft_inventory(const char *szWhere)
     cAreas++;
 
     /* Grep: pmm: soft pending - high ranges parked before HHDM release. */
-    kprintf("pmm: soft pending count=%u released=%u max=%u "
+    kprintf_inv("pmm: soft pending count=%u released=%u max=%u "
             "free_high=%lu high_order_nodes=%lu wave=%u "
             "(soft; not 1TiB product)\n",
             g_cHigh, g_fHighReleased ? 1u : 0u, PMM_HIGH_PENDING_MAX,
@@ -877,7 +936,7 @@ pmm_soft_inventory(const char *szWhere)
     cAreas++;
 
     /* Grep: pmm: soft host - size gate only; never product claim. */
-    kprintf("pmm: soft host tib=%s max_pa=0x%lx need=0x%lx free=%lu "
+    kprintf_inv("pmm: soft host tib=%s max_pa=0x%lx need=0x%lx free=%lu "
             "total=%lu free_low=%lu free_high=%lu high_order_nodes=%lu "
             "wave=%u (host size soft only; not 1TiB product claim)\n",
             szHost, (unsigned long)g_paMaxSeen, (unsigned long)PMM_TIB_BYTES,
@@ -887,7 +946,7 @@ pmm_soft_inventory(const char *szWhere)
     cAreas++;
 
     /* Grep: pmm: soft design - design geometry only; not product 1 TiB. */
-    kprintf("pmm: soft design max_order=%u max_block_pages=%u "
+    kprintf_inv("pmm: soft design max_order=%u max_block_pages=%u "
             "max_block_bytes=%lu design_ceil_tib=%u max_pa=0x%lx "
             "page_size=%u product_tib=0 wave=%u "
             "(soft inventory only; not 1TiB product claim)\n",
@@ -900,14 +959,14 @@ pmm_soft_inventory(const char *szWhere)
      * Soft path honesty: surface catalog + explicit non-claims.
      * greppable: pmm: soft path
      */
-    kprintf("pmm: soft path via=%s sites=init,high_release,soak,soak_soft,"
+    kprintf_inv("pmm: soft path via=%s sites=init,high_release,soak,soak_soft,"
             "soak_tib,api dual_zone=1 hierarchical=1 max_order=%u "
             "product_tib=0 pmem3=OPEN bar_tib=OPEN wave=%u\n",
             szWhere, PMM_MAX_ORDER, (unsigned)PMM_SOFT_WAVE);
     cAreas++;
 
     /* Grep: pmm: soft stats - rollup tallies for agent greps. */
-    kprintf("pmm: soft stats free=%lu total=%lu in_use=%lu free_low=%lu "
+    kprintf_inv("pmm: soft stats free=%lu total=%lu in_use=%lu free_low=%lu "
             "free_high=%lu nodes_all=%lu high_order_nodes=%lu splits=%lu "
             "high_order_push=%lu pending=%u released=%u logs=%u "
             "ready=%s host_tib=%s wave=%u\n",
@@ -924,7 +983,7 @@ pmm_soft_inventory(const char *szWhere)
      * Wave 15: geometry catalog (constants only; not product size claim).
      * Grep: pmm: soft geometry
      */
-    kprintf("pmm: soft geometry page=%u page_shift=%u max_order=%u "
+    kprintf_inv("pmm: soft geometry page=%u page_shift=%u max_order=%u "
             "block_pages=%u block_bytes=%lu zone_split=0x%lx "
             "pending_max=%u design_ceil_tib=%u tib_need=0x%lx "
             "hhdm_base=0x%lx wave=%u (soft; not 1TiB product)\n",
@@ -939,7 +998,7 @@ pmm_soft_inventory(const char *szWhere)
      * Wave 15: kernel image reserve snap (excluded from freelist).
      * Grep: pmm: soft kernel
      */
-    kprintf("pmm: soft kernel reserve0=0x%lx reserve1=0x%lx "
+    kprintf_inv("pmm: soft kernel reserve0=0x%lx reserve1=0x%lx "
             "span_pages=%lu reserved=1 wave=%u "
             "(image reserve soft; not 1TiB product)\n",
             (unsigned long)g_paKernel0, (unsigned long)g_paKernel1,
@@ -950,7 +1009,7 @@ pmm_soft_inventory(const char *szWhere)
      * Wave 15: high freelist depends on HHDM (P-MEM-5) - soft only.
      * Grep: pmm: soft hhdm
      */
-    kprintf("pmm: soft hhdm high_released=%u high_pending=%u "
+    kprintf_inv("pmm: soft hhdm high_released=%u high_pending=%u "
             "free_high=%lu hhdm_ready=%u p_mem5=1 wave=%u "
             "(high zone needs HHDM; soft; not 1TiB product)\n",
             g_fHighReleased ? 1u : 0u, g_cHigh,
@@ -962,14 +1021,14 @@ pmm_soft_inventory(const char *szWhere)
      * Wave 15: composite readiness lamps (never hard-gate).
      * Grep: pmm: soft lamps
      */
-    kprintf("pmm: soft lamps ready=%s free_gt0=%u total_gt0=%u "
+    kprintf_inv("pmm: soft lamps ready=%s free_gt0=%u total_gt0=%u "
             "low_head=%u high_head=%u high_released=%u hhdm_ready=%u "
             "host_tib=%s hierarchical=1 dual_zone=1 wave=%u "
             "(composite soft lamps; not product gate)\n",
             szReady,
             g_cFramesFree > 0 ? 1u : 0u,
             g_cFramesTotal > 0 ? 1u : 0u,
-            g_paFreeLow != 0 ? 1u : 0u,
+            (u32)low_o0_live(),
             g_paFreeHigh != 0 ? 1u : 0u,
             g_fHighReleased ? 1u : 0u,
             u32Hhdm, szHost, (unsigned)PMM_SOFT_WAVE);
@@ -979,7 +1038,7 @@ pmm_soft_inventory(const char *szWhere)
      * Wave 15 honesty close: P-MEM-3 / product_tib remain OPEN.
      * Grep: pmm: soft OPEN
      */
-    kprintf("pmm: soft OPEN pmem3=OPEN product_tib=0 "
+    kprintf_inv("pmm: soft OPEN pmem3=OPEN product_tib=0 "
             "bar_tib=OPEN host_tib=%s design_ceil_tib=%u free=%lu "
             "total=%lu wave=%u "
             "(soft inventory; never closes P-MEM-3; not 1TiB product; "
@@ -993,7 +1052,7 @@ pmm_soft_inventory(const char *szWhere)
      * Wave 19: return-surface catalog (surf bitmask; soft != product).
      * Grep: pmm: soft surfaces
      */
-    kprintf("pmm: soft surfaces surf=0x%x catalog=%u areas_live=%u "
+    kprintf_inv("pmm: soft surfaces surf=0x%x catalog=%u areas_live=%u "
             "honesty=1 inventory=1 zones=1 hier=1 orders=1 heads=1 "
             "pending=1 host=1 design=1 path=1 stats=1 geometry=1 "
             "kernel=1 hhdm=1 lamps=1 open=1 ratio=1 sites=1 api=1 "
@@ -1007,7 +1066,7 @@ pmm_soft_inventory(const char *szWhere)
      * Wave 19: free/total soft ratio lamps (never product gate).
      * Grep: pmm: soft ratio
      */
-    kprintf("pmm: soft ratio free_pct=%u low_pct=%u free=%lu total=%lu "
+    kprintf_inv("pmm: soft ratio free_pct=%u low_pct=%u free=%lu total=%lu "
             "in_use=%lu free_low=%lu free_high=%lu high_order_nodes=%lu "
             "wave=%u (soft ratio; not 1TiB product)\n",
             u32FreePct, u32LowPct,
@@ -1021,7 +1080,7 @@ pmm_soft_inventory(const char *szWhere)
      * Wave 19: emission-site catalog (via= string space).
      * Grep: pmm: soft sites
      */
-    kprintf("pmm: soft sites via=%s "
+    kprintf_inv("pmm: soft sites via=%s "
             "emit=init|high_release|soak|soak_soft|soak_tib|api "
             "logs=%u dual_zone=1 hierarchical=1 wave=%u "
             "(soft emission sites; not product)\n",
@@ -1032,7 +1091,7 @@ pmm_soft_inventory(const char *szWhere)
      * Wave 19: alloc/free surface return lamps (observability only).
      * Grep: pmm: soft api
      */
-    kprintf("pmm: soft api alloc=1 free=1 alloc_pages=1 free_pages=1 "
+    kprintf_inv("pmm: soft api alloc=1 free=1 alloc_pages=1 free_pages=1 "
             "alloc_low=1 alloc_pages_low=1 "
             "release_high=1 soak=1 soak_tib=1 log_orders=1 "
             "prefer_low=1 split=1 dma_low_first=1 product_tib=0 "
@@ -1046,7 +1105,7 @@ pmm_soft_inventory(const char *szWhere)
      * One line only - no version stamp, no stamp storms.
      * Grep: pmm: soft dma
      */
-    kprintf("pmm: soft dma low_first=1 alloc_low_api=1 free_low=%lu "
+    kprintf_inv("pmm: soft dma low_first=1 alloc_low_api=1 free_low=%lu "
             "free_high=%lu alloc_low=%lu alloc_high=%lu splits=%lu "
             "api_low_ok=%lu api_low_fail=%lu "
             "api_pages_low_ok=%lu api_pages_low_fail=%lu "
@@ -1060,7 +1119,7 @@ pmm_soft_inventory(const char *szWhere)
             (unsigned long)g_cApiAllocLowFail,
             (unsigned long)g_cApiAllocPagesLowOk,
             (unsigned long)g_cApiAllocPagesLowFail,
-            g_paFreeLow != 0 ? 1u : 0u, g_paFreeHigh != 0 ? 1u : 0u,
+            (u32)low_o0_live(), g_paFreeHigh != 0 ? 1u : 0u,
             PMM_MAX_ORDER);
     cAreas++;
 
@@ -1076,7 +1135,7 @@ pmm_soft_inventory(const char *szWhere)
      * DMA-capable low-zone first + low-only API for UDX / force32.
      * greppable: pmm: soft residual lean
      */
-    kprintf("pmm: soft residual lean "
+    kprintf_inv("pmm: soft residual lean "
             "dma_low_first=1 alloc_low_api=1 free_low=%lu free_high=%lu "
             "alloc_low=%lu alloc_high=%lu splits=%lu "
             "api_low_ok=%lu api_low_fail=%lu "
@@ -1115,7 +1174,7 @@ pmm_soft_inventory(const char *szWhere)
             (unsigned long)g_cForce32SoftC2Pass,
             (unsigned long)g_cForce32SoftC2Fail,
             (unsigned)g_u32Force32SoftGates,
-            g_paFreeLow != 0 ? 1u : 0u, g_paFreeHigh != 0 ? 1u : 0u,
+            (u32)low_o0_live(), g_paFreeHigh != 0 ? 1u : 0u,
             PMM_MAX_ORDER);
     cAreas++;
 
@@ -1124,7 +1183,7 @@ pmm_soft_inventory(const char *szWhere)
      * Low-only API + zone contract; identity [0,1GiB) soft hunt + dma_buf.
      * greppable: pmm: soft residual force32
      */
-    kprintf("pmm: soft residual force32 "
+    kprintf_inv("pmm: soft residual force32 "
             "low_only=1 never_high=1 zone_split=0x%lx "
             "vtd_identity=0x%lx "
             "free_low=%lu free_high=%lu "
@@ -1162,7 +1221,7 @@ pmm_soft_inventory(const char *szWhere)
      * pmm_alloc_low API residual deepen (Soft!=product; UDX DMA force32).
      * greppable: pmm: soft residual alloc_low
      */
-    kprintf("pmm: soft residual alloc_low "
+    kprintf_inv("pmm: soft residual alloc_low "
             "api=pmm_alloc_low|pmm_alloc_pages_low "
             "contract=PA_lt_4GiB never_high=1 "
             "ok=%lu fail=%lu pages_ok=%lu pages_fail=%lu "
@@ -1185,7 +1244,7 @@ pmm_soft_inventory(const char *szWhere)
      * Live soft hunt via alloc_low hold; product filter still dma_buf/UDX.
      * greppable: pmm: soft residual identity
      */
-    kprintf("pmm: soft residual identity "
+    kprintf_inv("pmm: soft residual identity "
             "limit=0x%lx zone_low=0x%lx "
             "id_ok=%lu id_miss=%lu id_hold=%lu "
             "force32_ex_ok=%lu free_low=%lu "
@@ -1213,7 +1272,7 @@ pmm_soft_inventory(const char *szWhere)
      * AC; Dual DoD A/B remain OPEN. Stamp-free residual lamp.
      * greppable: pmm: soft residual C2 | claim_class=C2
      */
-    kprintf("pmm: soft residual C2 "
+    kprintf_inv("pmm: soft residual C2 "
             "claim_class=C2 product=UDX_DMA_foundation "
             "direction=low_only|force32|vtd_identity "
             "path=pmm_alloc_low|pmm_alloc_pages_low|pop_order_split_low_first "
@@ -1257,7 +1316,7 @@ pmm_soft_inventory(const char *szWhere)
     if ((g_u32Force32SoftGates & PMM_SOFT_C2_GATE_CORE) ==
             PMM_SOFT_C2_GATE_CORE ||
         g_cForce32SoftC2Pass > 0) {
-        kprintf("pmm: soft residual C2 PASS "
+        kprintf_inv("pmm: soft residual C2 PASS "
                 "gates=0x%x core=0x%x claim_class=C2 "
                 "path=alloc_low|pages_low|paint|lifo|free_rest|total_immut "
                 "Dual_DoD_A=OPEN Dual_DoD_B=OPEN "
@@ -1268,7 +1327,7 @@ pmm_soft_inventory(const char *szWhere)
                 (unsigned)g_u32Force32SoftGates,
                 (unsigned)PMM_SOFT_C2_GATE_CORE);
     } else if (g_cForce32SoftEx > 0) {
-        kprintf("pmm: soft residual C2 FAIL "
+        kprintf_inv("pmm: soft residual C2 FAIL "
                 "gates=0x%x core=0x%x claim_class=C2 "
                 "Dual_DoD_A=OPEN Dual_DoD_B=OPEN "
                 "(soft residual only; not product gate; Soft!=product; "
@@ -1276,7 +1335,7 @@ pmm_soft_inventory(const char *szWhere)
                 (unsigned)g_u32Force32SoftGates,
                 (unsigned)PMM_SOFT_C2_GATE_CORE);
     } else {
-        kprintf("pmm: soft residual C2 "
+        kprintf_inv("pmm: soft residual C2 "
                 "claim_class=C2 pending=1 gates=0x0 "
                 "Dual_DoD_A=OPEN Dual_DoD_B=OPEN "
                 "soft_ne_product=1 "
@@ -1289,7 +1348,7 @@ pmm_soft_inventory(const char *szWhere)
      * Grep: pmm: soft deepen - areas = prior soft lines this emission.
      * catalog=PMM_SOFT_AREAS is design high-water. No stamp storms.
      */
-    kprintf("pmm: soft deepen areas=%u catalog=%u via=%s ready=%s "
+    kprintf_inv("pmm: soft deepen areas=%u catalog=%u via=%s ready=%s "
             "free=%lu logs=%u surf=0x%x product_tib=0 pmem3=OPEN "
             "dma_low_first=1 residual_lean=1 residual_force32=1 "
             "residual_alloc_low=1 residual_identity=1 residual_c2=1 "
@@ -1305,14 +1364,14 @@ pmm_soft_inventory(const char *szWhere)
      */
     if (fReady) {
         /* Grep: pmm: soft PASS | pmm: soft inventory PASS */
-        kprintf("pmm: soft PASS via=%s free=%lu hierarchical free "
+        kprintf_inv("pmm: soft PASS via=%s free=%lu hierarchical free "
                 "(soft inventory; not 1TiB product)\n",
                 szWhere, (unsigned long)g_cFramesFree);
-        kprintf("pmm: soft inventory PASS via=%s logs=%u "
+        kprintf_inv("pmm: soft inventory PASS via=%s logs=%u "
                 "(soft; not 1TiB product)\n",
                 szWhere, g_cSoftInvLogs);
     } else {
-        kprintf("pmm: soft %s via=%s free=%lu total=%lu "
+        kprintf_inv("pmm: soft %s via=%s free=%lu total=%lu "
                 "(soft inventory; not 1TiB product)\n",
                 szReady, szWhere, (unsigned long)g_cFramesFree,
                 (unsigned long)g_cFramesTotal);
@@ -1700,6 +1759,7 @@ pmm_init(const struct gj_mem_region *pRegions, size_t cRegions,
 {
     size_t iRegion;
 
+    g_paFreeId = 0;
     g_paFreeLow = 0;
     g_paFreeHigh = 0;
     g_cFramesFree = 0;
@@ -1729,6 +1789,7 @@ pmm_init(const struct gj_mem_region *pRegions, size_t cRegions,
         u32 o;
 
         for (o = 0; o <= PMM_MAX_ORDER; o++) {
+            g_aOrderId[o] = 0;
             g_aOrderLow[o] = 0;
             g_aOrderHigh[o] = 0;
             g_aOrderCount[o] = 0;
@@ -1896,50 +1957,101 @@ pmm_alloc_pages(u32 cPages)
             return paBase;
         }
     }
-    /* Fallback: scan singles for a contiguous run (legacy, capped hold). */
-    while (cHold < 256 && g_cFramesFree > 0) {
-        gj_paddr_t pa = pop_free();
-        u32 j;
-        u32 cRun;
+    /*
+     * Fallback: scan order-0 for a contiguous run (legacy, capped hold).
+     * Pass 0: LOW then ID. Pass 1: HIGH only after ID+LOW are empty (186).
+     */
+    {
+        u32 u32Pass;
 
-        if (pa == 0) {
-            break;
-        }
-        aHold[cHold++] = pa;
-        for (j = cHold - 1; j > 0; j--) {
-            if (aHold[j] < aHold[j - 1]) {
-                gj_paddr_t t = aHold[j];
-
-                aHold[j] = aHold[j - 1];
-                aHold[j - 1] = t;
-            } else {
+        for (u32Pass = 0; u32Pass < 2u; u32Pass++) {
+            if (u32Pass != 0 && g_cFramesFreeLow > 0) {
                 break;
             }
-        }
-        if (cHold < cPages) {
-            continue;
-        }
-        cRun = 1;
-        for (j = 1; j < cHold; j++) {
-            if (aHold[j] == aHold[j - 1] + GJ_PAGE_SIZE) {
-                cRun++;
-                if (cRun >= cPages) {
-                    paBase = aHold[j - cPages + 1];
+            cHold = 0;
+            paBase = 0;
+            while (cHold < 256 &&
+                   (u32Pass == 0 ? g_cFramesFreeLow : g_cFramesFree) > 0) {
+                gj_paddr_t pa;
+                u32 j;
+                u32 cRun;
+
+                if (u32Pass == 0) {
+                    pa = pop_split_zone(0, PMM_Z_LOW);
+                    if (pa == 0) {
+                        pa = pop_split_zone(0, PMM_Z_ID);
+                    }
+                    if (pa != 0) {
+                        g_cAllocLow++;
+                    }
+                } else {
+                    pa = pop_split_zone(0, PMM_Z_HIGH);
+                    if (pa != 0) {
+                        g_cAllocHigh++;
+                    }
+                }
+                if (pa == 0) {
                     break;
                 }
-            } else {
+                aHold[cHold++] = pa;
+                for (j = cHold - 1; j > 0; j--) {
+                    if (aHold[j] < aHold[j - 1]) {
+                        gj_paddr_t t = aHold[j];
+
+                        aHold[j] = aHold[j - 1];
+                        aHold[j - 1] = t;
+                    } else {
+                        break;
+                    }
+                }
+                if (cHold < cPages) {
+                    continue;
+                }
                 cRun = 1;
+                for (j = 1; j < cHold; j++) {
+                    if (aHold[j] == aHold[j - 1] + GJ_PAGE_SIZE) {
+                        cRun++;
+                        if (cRun >= cPages) {
+                            paBase = aHold[j - cPages + 1];
+                            break;
+                        }
+                    } else {
+                        cRun = 1;
+                    }
+                }
+                if (paBase != 0) {
+                    break;
+                }
             }
-        }
-        if (paBase != 0) {
-            break;
+            if (paBase != 0) {
+                break;
+            }
+            for (i = 0; i < cHold; i++) {
+                push_free(aHold[i]);
+            }
+            cHold = 0;
         }
     }
     if (paBase == 0) {
-        for (i = 0; i < cHold; i++) {
-            push_free(aHold[i]);
-        }
         return 0;
+    }
+    /* 186: refuse a HIGH run while ID or LOW remains (held or free). */
+    if (paBase >= PMM_LOW_MAX) {
+        u32 iHold;
+        int fLowHeld = 0;
+
+        for (iHold = 0; iHold < cHold; iHold++) {
+            if (aHold[iHold] < PMM_LOW_MAX) {
+                fLowHeld = 1;
+                break;
+            }
+        }
+        if (fLowHeld || g_cFramesFreeLow > 0) {
+            for (iHold = 0; iHold < cHold; iHold++) {
+                push_free(aHold[iHold]);
+            }
+            return 0;
+        }
     }
     for (i = 0; i < cHold; i++) {
         if (aHold[i] < paBase ||
@@ -1952,7 +2064,7 @@ pmm_alloc_pages(u32 cPages)
 
 /*
  * Low-zone only pop for DMA foundation (Soft!=product; force32 residual).
- * Uses pop_split_zone(fLow=1); never touches high freelists.
+ * Prefers identity [0, 1 GiB), then [1 GiB, 4 GiB); never high.
  * Soft tally: g_cAllocLow on success (same bucket as pop_order_split low).
  * Belt-and-suspenders: refuse any PA >= 4 GiB (force32 / UDX contract).
  */
@@ -1965,14 +2077,16 @@ pop_order_low_only(u32 u32Order)
     if (u32Order > PMM_MAX_ORDER) {
         return 0;
     }
-    pa = pop_split_zone(u32Order, 1);
+    pa = pop_split_zone(u32Order, PMM_Z_ID);
+    if (pa == 0) {
+        pa = pop_split_zone(u32Order, PMM_Z_LOW);
+    }
     if (pa == 0) {
         return 0;
     }
     /*
      * Force32 residual deepen: success PA must sit entirely in low zone.
-     * pop_split_zone(fLow=1) already zone-guards; this refuses any
-     * cross-zone block that would break UDX DMA force32 foundation.
+     * Zone pop already guards; this refuses any cross-4GiB block.
      */
     cPages = 1u << u32Order;
     if (pa >= PMM_LOW_MAX ||
@@ -1986,8 +2100,8 @@ pop_order_low_only(u32 u32Order)
 }
 
 /**
- * DMA page-alloc foundation: one low-zone frame (PA < 4 GiB). Soft!=product.
- * Never falls back to high - returns 0 if low hierarchy empty.
+ * DMA page-alloc foundation: one frame with PA < 4 GiB. Soft!=product.
+ * Prefers [0, 1 GiB); never high. Returns 0 if id+low empty.
  * Soft residual deepen for UDX DMA force32: API ok/fail tallies; PA < 4 GiB.
  * greppable: pmm_alloc_low | pmm: soft residual alloc_low
  */

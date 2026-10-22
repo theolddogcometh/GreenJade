@@ -392,6 +392,7 @@ size_t gj_xtoa(unsigned long uVal, char *szBuf, size_t cbBuf,
  *   %u  unsigned decimal (default unsigned long; l/ll → unsigned long / ull)
  *   %x / %X  lowercase hex (same length rules; X same as x here)
  *   %p  pointer: "0x" + zero-padded hex (sizeof(void*)*2 digits)
+ *   %pM six MAC bytes as xx:xx:xx:xx:xx:xx (NULL -> "(null)")
  * Optional flags before conversion: '0' zero-pad, decimal width (e.g. %08x).
  * Length modifiers: l / ll (before d/i/u/x/X).
  * Unknown conversions emit '%' + the character literally.

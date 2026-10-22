@@ -154,7 +154,7 @@ u32 udx_core_should_run(void);
 #ifdef GJ_SYS_DDI
 #define UDX_GJ_SYS_DDI GJ_SYS_DDI
 #else
-#define UDX_GJ_SYS_DDI 103
+#define UDX_GJ_SYS_DDI 483
 #endif
 #endif
 #define UDX_CORE_DDI_OP_OPEN       3
@@ -260,10 +260,10 @@ struct udx_fs_dma_large_slot {
  */
 #if !defined(UDX_HOST_LIBC) || defined(GJ_FREESTANDING)
 
-#define UDX_GJ_SYS_PLATFORM_INFO  98
-#define UDX_GJ_SYS_NOTIFY_WAIT    99
+#define UDX_GJ_SYS_PLATFORM_INFO  481
+#define UDX_GJ_SYS_NOTIFY_WAIT    482
 /*
- * Soft DDI door (GJ_SYS_DDI = 103 after GJ_SYS_SCSI=102).
+ * Soft DDI door (GJ_SYS_DDI = 483 after GJ_SYS_SCSI=102).
  * Kernel may soft-stub; UDX bind path soft-handles unknown/-ENOSYS.
  * See include/udx/ddi.h for opcodes and grant shapes.
  *
@@ -277,7 +277,7 @@ struct udx_fs_dma_large_slot {
  */
 #ifndef UDX_GJ_SYS_DDI
 #ifndef GJ_SYS_DDI
-#define GJ_SYS_DDI 103
+#define GJ_SYS_DDI 483
 #endif
 #define UDX_GJ_SYS_DDI GJ_SYS_DDI
 #endif
@@ -300,6 +300,8 @@ struct udx_fs_dma_large_slot {
 #define UDX_GJ_PLAT_TE_DISARM     9 /* TE off dig for Own-stuck */
 #define UDX_GJ_PLAT_PHYS_READ32  10 /* kernel read u32 at bus PA */
 #define UDX_GJ_PLAT_PANEL_HOLD   11 /* pin STATUS hold line (glass densify) */
+#define UDX_GJ_PLAT_DMA_USER_MAP   12 /* arg1=pages → contiguous user VA */
+#define UDX_GJ_PLAT_DMA_USER_UNMAP 13 /* arg1=va arg2=pages */
 
 /*
  * NOTIFY_WAIT residual shape (matches GJ_NOTIFY_WHICH_MSIX_GLOBAL).
@@ -383,7 +385,6 @@ udx_gj_syscall4(long nNr, long a0, long a1, long a2, long a3)
     long ret;
     long nSys;
     long nOp;
-    register long r10 __asm__("r10") = a3;
 
     nSys = nNr;
     nOp = a0;
@@ -391,11 +392,19 @@ udx_gj_syscall4(long nNr, long a0, long a1, long a2, long a3)
         return 0;
     }
     ret = nSys;
-    __asm__ volatile(
-        "syscall"
-        : "+a"(ret)
-        : "D"(nOp), "S"(a1), "d"(a2), "r"(r10)
-        : UDX_GJ_SYSCALL_CLOBBER);
+    /*
+     * r10 is SYSCALL arg3. Load it after prep: that C call clobbers
+     * caller-saved r10 (266 VFIO grant cb=stack VA → cover_miss).
+     */
+    {
+        register long r10 __asm__("r10") = a3;
+
+        __asm__ volatile(
+            "syscall"
+            : "+a"(ret)
+            : "D"(nOp), "S"(a1), "d"(a2), "r"(r10)
+            : UDX_GJ_SYSCALL_CLOBBER);
+    }
     if (nSys == UDX_GJ_SYS_DDI && nOp == (long)UDX_CORE_DDI_OP_OPEN &&
         ret > 0) {
         udx_core_ddi_handle_retain(ret);

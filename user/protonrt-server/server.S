@@ -10,7 +10,7 @@
  * SYSCALL preserves rbx/r12–r15 (kernel C callee-saved; entry only
  * rebuilds rax/rcx/r11 for sysret). Soft state lives in those regs.
  *
- * GJ_SYS_DEBUG_LOG=0  YIELD=1  IPC_RECV=11  IPC_REPLY=12  PERSONALITY_SERVE=82
+ * GJ_SYS_DEBUG_LOG=486  YIELD=484  IPC_RECV=11  IPC_REPLY=12  PERSONALITY_SERVE=82
  * gj_linux_regs: 8 × u64; i64Ret at offset 56; wire size 64 (frame 128).
  *
  * Hard bring-up banner (DEBUG_LOG, prefix-stable — do not rename):
@@ -52,8 +52,8 @@
 .global gj_protonrt_user_blob
 .global gj_protonrt_user_blob_end
 
-.set GJ_SYS_DEBUG_LOG,         0
-.set GJ_SYS_YIELD,             1
+.set GJ_SYS_DEBUG_LOG,         486
+.set GJ_SYS_YIELD,             484
 .set GJ_SYS_IPC_RECV,         11
 .set GJ_SYS_IPC_REPLY,        12
 .set GJ_SYS_PERSONALITY_SERVE, 82

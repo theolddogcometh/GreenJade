@@ -73,6 +73,9 @@
 #define MACH_AMD64 0x8664u
 #define OPT_PE32   0x10bu
 #define OPT_PE32P  0x20bu
+/* LINUX user.ld text (dash/sh + OpenSSH). PE32 maps stay at 0x50000000+. */
+#define PE32_LINUX_TEXT_LO 0x1000000ull
+#define PE32_LINUX_TEXT_HI 0x5000000ull
 
 /* Soft inventory wave stamp (this unit exclusive deepen). */
 #define PE32_SOFT_WAVE 116u
@@ -87,6 +90,107 @@ static u16
 rd16(const u8 *p)
 {
     return (u16)(p[0] | ((u16)p[1] << 8));
+}
+
+/*
+ * Kernel VA for a PMM frame: HHDM if ready, else identity for PA < 4 GiB.
+ * HIGH + !HHDM must not identity-walk; return NULL (fail closed).
+ */
+static void *
+pe32_kva_from_pa(gj_paddr_t pa)
+{
+    if (pa == 0) {
+        return NULL;
+    }
+    if (hhdm_ready()) {
+        return (void *)(gj_vaddr_t)(GJ_HHDM_BASE + (u64)pa);
+    }
+    if (pa >= (gj_paddr_t)(1ull << 32)) {
+        return NULL;
+    }
+    return (void *)(gj_vaddr_t)pa;
+}
+
+/*
+ * LINUX user.ld text: dash/sh [0x1000000,0x1800000) and OpenSSH
+ * sshd / sshd-session / sshd-auth [0x4000000,0x5000000). PE32 smoke
+ * maps stay at 0x50000000+. Must not overlay or steal that exec.
+ */
+static int
+pe32_linux_text_va(u64 u64Va)
+{
+    return (u64Va >= PE32_LINUX_TEXT_LO && u64Va < PE32_LINUX_TEXT_HI) ? 1 : 0;
+}
+
+static int
+pe32_linux_text_span(u64 u64Va, u32 cbLen)
+{
+    u64 u64End;
+
+    if (cbLen == 0) {
+        return pe32_linux_text_va(u64Va);
+    }
+    u64End = u64Va + (u64)cbLen;
+    if (u64End < u64Va) {
+        return 1; /* wrap: refuse */
+    }
+    if (u64Va >= PE32_LINUX_TEXT_HI || u64End <= PE32_LINUX_TEXT_LO) {
+        return 0;
+    }
+    return 1;
+}
+
+static int
+pe32_buf_is_elf(const void *pBuf, u32 cbLen)
+{
+    const u8 *p;
+
+    if (pBuf == NULL || cbLen < 4u) {
+        return 0;
+    }
+    p = (const u8 *)pBuf;
+    return (p[0] == 0x7fu && p[1] == (u8)'E' && p[2] == (u8)'L' &&
+            p[3] == (u8)'F')
+               ? 1
+               : 0;
+}
+
+static int
+pe32_path_is_linux_sshd(const char *szPath)
+{
+    const char *szBase;
+
+    if (szPath == NULL || szPath[0] == '\0') {
+        return 0;
+    }
+    szBase = strrchr(szPath, '/');
+    if (szBase != NULL && szBase[1] != '\0') {
+        szBase++;
+    } else {
+        szBase = szPath;
+    }
+    if (strcmp(szBase, "sshd-session") == 0 ||
+        strcmp(szBase, "sshd-auth") == 0 || strcmp(szBase, "sshd") == 0) {
+        return 1;
+    }
+    return 0;
+}
+
+static int
+pe32_proc_holds_linux_exec(const struct gj_process *pProc)
+{
+    if (pProc == NULL) {
+        return 0;
+    }
+    if (pe32_linux_text_va(pProc->u64ExecEntry) != 0 ||
+        pe32_linux_text_va(pProc->u64StartEntry) != 0 ||
+        pe32_linux_text_va(pProc->u64UserSysRip) != 0) {
+        return 1;
+    }
+    if (pe32_path_is_linux_sshd(pProc->szExecPath) != 0) {
+        return 1;
+    }
+    return 0;
 }
 
 /*
@@ -232,7 +336,7 @@ pe32_soft_h3_thrash_reject_residual_lean(const char *szVia)
     u32Ok++; /* dual MIT OR Apache-2.0; stamp-free residual */
 
     /* Grep: pe32: soft residual lean H3 */
-    kprintf("pe32: soft residual lean H3 via=%s ok=%u/6 "
+    kprintf_inv("pe32: soft residual lean H3 via=%s ok=%u/6 "
             "thrash_reject=%lu settle_ok=%lu drain_extra=%lu "
             "post_band=%lu clone_vm_pass=%lu clone_vm_fail=%lu "
             "order=yield,parent_exited,alive0,sib_exited,settle,barrier "
@@ -250,7 +354,7 @@ pe32_soft_h3_thrash_reject_residual_lean(const char *szVia)
             (unsigned long)g_u64H3CloneVmFail);
 
     /* Grep: pe32: soft H3 thrash reject residual */
-    kprintf("pe32: soft H3 thrash reject residual via=%s "
+    kprintf_inv("pe32: soft H3 thrash reject residual via=%s "
             "refuse_next_band_while_schedulable=1 "
             "parent_exited=1 alive0=1 sib_exited_when_known=1 "
             "settle_yields=1 post_band_barrier=1 "
@@ -260,7 +364,7 @@ pe32_soft_h3_thrash_reject_residual_lean(const char *szVia)
             szViaSafe);
 
     /* Grep: pe32: soft residual lean H3 thrash reject */
-    kprintf("pe32: soft residual lean H3 thrash reject via=%s "
+    kprintf_inv("pe32: soft residual lean H3 thrash reject via=%s "
             "reject=%lu settle=%lu barrier=%lu pass=%lu fail=%lu "
             "soft_ne_product=1 G-AC-1=1 dual=MIT_OR_Apache-2.0 "
             "(Soft!=product; clone_vm yield/order only; not Wine/Proton)\n",
@@ -323,7 +427,7 @@ pe32_soft_c0_wow_pf_residual_lean(const char *szVia)
     u32Ok++; /* dual MIT OR Apache-2.0; stamp-free residual */
 
     /* Grep: pe32: soft residual lean C0 */
-    kprintf("pe32: soft residual lean C0 via=%s ok=%u/8 "
+    kprintf_inv("pe32: soft residual lean C0 via=%s ok=%u/8 "
             "wow_enter=%lu exit_ok=%lu thr_kill_res=%lu safer_tramp=%lu "
             "page_int3=%lu force_drain=%lu tramp_verify=%lu "
             "hw_enter=%lu hw_belt=%lu hw_page_int3=%lu "
@@ -348,7 +452,7 @@ pe32_soft_c0_wow_pf_residual_lean(const char *szVia)
             (unsigned long)g_u64C0HwPageInt3);
 
     /* Grep: pe32: soft C0 pe32_wow pf residual */
-    kprintf("pe32: soft C0 pe32_wow pf residual via=%s "
+    kprintf_inv("pe32: soft C0 pe32_wow pf residual via=%s "
             "va=0x52000000 rip_lab=0x52000009 err=0x6 "
             "user_write_not_present=1 tag=pe32_wow "
             "wow64_on_native_exit60=umask_map "
@@ -359,7 +463,7 @@ pe32_soft_c0_wow_pf_residual_lean(const char *szVia)
             szViaSafe);
 
     /* Grep: pe32: soft residual lean C0 pe32_wow pf */
-    kprintf("pe32: soft residual lean C0 pe32_wow pf via=%s "
+    kprintf_inv("pe32: soft residual lean C0 pe32_wow pf via=%s "
             "enter=%lu exit_ok=%lu kill_res=%lu safer=%lu "
             "page_int3=%lu force_drain=%lu "
             "hw_enter=%lu hw_belt=%lu "
@@ -409,7 +513,7 @@ pe32_soft_inventory_log(const char *szVia)
      * Capacity + dual-format catalog (PE32 i386 + PE32+ amd64) + log count.
      * Wave 15 appends wave= only - prior keys remain prefix-stable.
      */
-    kprintf("pe32: soft inventory via=%s max_sec=%u stage_cap=0x8000 "
+    kprintf_inv("pe32: soft inventory via=%s max_sec=%u stage_cap=0x8000 "
             "pe32=1 pe32p=1 i386=1 amd64=1 soft_exec=1 soft_reloc=1 "
             "soft_va=0x50000000 int80=1 vfs=1 wow64=1 logs=%lu "
             "parse_ok=%lu stage_ok=%lu load_ok=%lu wave=%u\n",
@@ -421,21 +525,21 @@ pe32_soft_inventory_log(const char *szVia)
             (unsigned)PE32_SOFT_WAVE);
 
     /* Grep: pe32: soft parse */
-    kprintf("pe32: soft parse enter=%lu ok=%lu sec_enter=%lu sec_ok=%lu\n",
+    kprintf_inv("pe32: soft parse enter=%lu ok=%lu sec_enter=%lu sec_ok=%lu\n",
             (unsigned long)g_soft.u64ParseEnter,
             (unsigned long)g_soft.u64ParseOk,
             (unsigned long)g_soft.u64SecEnter,
             (unsigned long)g_soft.u64SecOk);
 
     /* Grep: pe32: soft stage */
-    kprintf("pe32: soft stage enter=%lu ok=%lu map_enter=%lu map_ok=%lu\n",
+    kprintf_inv("pe32: soft stage enter=%lu ok=%lu map_enter=%lu map_ok=%lu\n",
             (unsigned long)g_soft.u64StageEnter,
             (unsigned long)g_soft.u64StageOk,
             (unsigned long)g_soft.u64MapEnter,
             (unsigned long)g_soft.u64MapOk);
 
     /* Grep: pe32: soft load */
-    kprintf("pe32: soft load validate_enter=%lu validate_ok=%lu "
+    kprintf_inv("pe32: soft load validate_enter=%lu validate_ok=%lu "
             "reloc_enter=%lu reloc_ok=%lu load_enter=%lu load_ok=%lu "
             "soft_va=0x50000000\n",
             (unsigned long)g_soft.u64ValidateEnter,
@@ -446,7 +550,7 @@ pe32_soft_inventory_log(const char *szVia)
             (unsigned long)g_soft.u64LoadOk);
 
     /* Grep: pe32: soft exec */
-    kprintf("pe32: soft exec soft_exec_enter=%lu soft_exec_ok=%lu "
+    kprintf_inv("pe32: soft exec soft_exec_enter=%lu soft_exec_ok=%lu "
             "soft_iretq_enter=%lu soft_iretq_ok=%lu compat_ok=%lu "
             "hw_enter_ok=%lu smoke_ok=%lu spawn_ok=%lu wow64_ok=%lu\n",
             (unsigned long)g_soft.u64SoftExecEnter,
@@ -464,7 +568,7 @@ pe32_soft_inventory_log(const char *szVia)
      * Catalog of greppable CS32 int80 smoke surface (scripts/smoke-all.sh).
      * Honesty: soft smokes != Wine/Proton title runtime claim.
      */
-    kprintf("pe32: soft int80 smoke_ok=%lu vfs_ok=%lu surface=exit,getpid,"
+    kprintf_inv("pe32: soft int80 smoke_ok=%lu vfs_ok=%lu surface=exit,getpid,"
             "multi,mmap2,pipe_sock,fstat64,getrandom,mmap_fixed,clock_gettime,"
             "uname,clone,futex,tls,nanosleep,gettid,time,vfs_io,gettimeofday,"
             "getcwd_sysinfo,brk,access,rename,pgrp,getrlimit,wait4,kill,fsync,"
@@ -478,7 +582,7 @@ pe32_soft_inventory_log(const char *szVia)
      * Grep: pe32: soft path
      * Honesty: kernel PE soft path != Steam client / Proton titles.
      */
-    kprintf("pe32: soft path claim=kernel_soft pe_load=1 wow64_tramp=1 "
+    kprintf_inv("pe32: soft path claim=kernel_soft pe_load=1 wow64_tramp=1 "
             "cs32_int80=1 soft_exec=1 steam_pe=0 proton_title=0 "
             "via=%s wave=%u\n",
             szViaSafe, (unsigned)PE32_SOFT_WAVE);
@@ -488,7 +592,7 @@ pe32_soft_inventory_log(const char *szVia)
      * Reject = sticky path fails + derived (enter-ok) when sticky is 0.
      */
     /* Grep: pe32: soft reject */
-    kprintf("pe32: soft reject parse=%lu sec=%lu stage=%lu map=%lu "
+    kprintf_inv("pe32: soft reject parse=%lu sec=%lu stage=%lu map=%lu "
             "validate=%lu reloc=%lu load=%lu soft_exec=%lu\n",
             (unsigned long)((g_soft.u64ParseFail != 0)
                                 ? g_soft.u64ParseFail
@@ -534,7 +638,7 @@ pe32_soft_inventory_log(const char *szVia)
                                        : 0ull)));
 
     /* Grep: pe32: soft format */
-    kprintf("pe32: soft format pe32=%lu pe32p=%lu i386=%lu amd64=%lu "
+    kprintf_inv("pe32: soft format pe32=%lu pe32p=%lu i386=%lu amd64=%lu "
             "pair=pe32_i386|pe32p_amd64 catalog=1\n",
             (unsigned long)g_soft.u64FmtPe32,
             (unsigned long)g_soft.u64FmtPe32p,
@@ -542,7 +646,7 @@ pe32_soft_inventory_log(const char *szVia)
             (unsigned long)g_soft.u64FmtAmd64);
 
     /* Grep: pe32: soft reloc */
-    kprintf("pe32: soft reloc enter=%lu ok=%lu fail=%lu abs=%lu "
+    kprintf_inv("pe32: soft reloc enter=%lu ok=%lu fail=%lu abs=%lu "
             "highlow=%lu dir64=%lu high=%lu low=%lu skip=%lu "
             "delta0=%lu empty_dir=%lu\n",
             (unsigned long)g_soft.u64RelocEnter,
@@ -558,14 +662,14 @@ pe32_soft_inventory_log(const char *szVia)
             (unsigned long)g_soft.u64RelocEmptyDir);
 
     /* Grep: pe32: soft soft_va */
-    kprintf("pe32: soft soft_va pref=%lu fallback=%lu null_info=%lu "
+    kprintf_inv("pe32: soft soft_va pref=%lu fallback=%lu null_info=%lu "
             "band=0x50000000 honor=high_user_page_aligned\n",
             (unsigned long)g_soft.u64SoftVaPref,
             (unsigned long)g_soft.u64SoftVaFallback,
             (unsigned long)g_soft.u64SoftVaNull);
 
     /* Grep: pe32: soft stats */
-    kprintf("pe32: soft stats parse_e=%lu parse_ok=%lu stage_e=%lu "
+    kprintf_inv("pe32: soft stats parse_e=%lu parse_ok=%lu stage_e=%lu "
             "stage_ok=%lu map_e=%lu map_ok=%lu load_e=%lu load_ok=%lu "
             "reloc_e=%lu reloc_ok=%lu soft_exec_e=%lu soft_exec_ok=%lu "
             "logs=%lu wave=%u\n",
@@ -585,7 +689,7 @@ pe32_soft_inventory_log(const char *szVia)
             (unsigned)PE32_SOFT_WAVE);
 
     /* Grep: pe32: soft lamps */
-    kprintf("pe32: soft lamps parse=%u stage=%u load=%u reloc=%u "
+    kprintf_inv("pe32: soft lamps parse=%u stage=%u load=%u reloc=%u "
             "exec=%u smoke=%u spawn=%u wow64=%u int80=%u vfs=%u "
             "via=%s\n",
             u32LampParse, u32LampStage, u32LampLoad, u32LampReloc,
@@ -598,7 +702,7 @@ pe32_soft_inventory_log(const char *szVia)
             szViaSafe);
 
     /* Grep: pe32: soft smoke */
-    kprintf("pe32: soft smoke ok=%lu spawn=%lu wow64=%lu int80=%lu "
+    kprintf_inv("pe32: soft smoke ok=%lu spawn=%lu wow64=%lu int80=%lu "
             "vfs=%lu hw_enter=%lu compat=%lu soft_iretq=%lu\n",
             (unsigned long)g_soft.u64SmokeOk,
             (unsigned long)g_soft.u64SpawnOk,
@@ -610,7 +714,7 @@ pe32_soft_inventory_log(const char *szVia)
             (unsigned long)g_soft.u64SoftIretqOk);
 
     /* Grep: pe32: soft capacity (Wave 19 geometry) */
-    kprintf("pe32: soft capacity max_sec=%u stage_cap=0x8000 "
+    kprintf_inv("pe32: soft capacity max_sec=%u stage_cap=0x8000 "
             "soft_va=0x50000000 pe32=1 pe32p=1 i386=1 amd64=1 "
             "parse_ok=%lu load_ok=%lu soft_exec_ok=%lu wave=%u\n",
             (unsigned)GJ_PE32_MAX_SECTIONS,
@@ -626,7 +730,7 @@ pe32_soft_inventory_log(const char *szVia)
 
 
     /* Grep: pe32: soft surface - Wave 19 area catalog */
-    kprintf("pe32: soft surface inventory,parse,stage,load,exec,int80,"
+    kprintf_inv("pe32: soft surface inventory,parse,stage,load,exec,int80,"
             "path,reject,format,reloc,soft_va,stats,lamps,smoke,"
             "capacity,return,ret_surface,surface,deepen areas=113 wave=%u\n",
             (unsigned)PE32_SOFT_WAVE);
@@ -654,17 +758,17 @@ pe32_soft_inventory_log(const char *szVia)
 
 
 
-                            kprintf("pe32: soft deepen wave=%u areas="
+                            kprintf_inv("pe32: soft deepen wave=%u areas="
             "inventory,parse,stage,load,exec,int80,path,"
             "reject,format,reloc,soft_va,stats,lamps,smoke,capacity,"
             "return,ret_surface,surface unit=pe32.c only hard_gate=0 via=%s\n",
             (unsigned)PE32_SOFT_WAVE, szViaSafe);
 
     /* Grep: pe32: soft inventory PASS / pe32: soft PASS */
-    kprintf("pe32: soft inventory PASS via=%s logs=%lu wave=%u\n",
+    kprintf_inv("pe32: soft inventory PASS via=%s logs=%lu wave=%u\n",
             szViaSafe, (unsigned long)g_soft.u64SoftLog,
             (unsigned)PE32_SOFT_WAVE);
-    kprintf("pe32: soft PASS via=%s wave=%u\n", szViaSafe,
+    kprintf_inv("pe32: soft PASS via=%s wave=%u\n", szViaSafe,
             (unsigned)PE32_SOFT_WAVE);
 }
 
@@ -686,6 +790,10 @@ pe32_parse(const void *pBuf, u32 cbLen, struct gj_pe32_info *pOut)
     }
     memset(pOut, 0, sizeof(*pOut));
     p = (const u8 *)pBuf;
+    /* ELF (sshd-session @ 0x4000000) is LINUX execve, never PE32. */
+    if (pe32_buf_is_elf(pBuf, cbLen) != 0) {
+        return -1;
+    }
     if (rd16(p) != DOS_MAGIC) {
         return -1;
     }
@@ -970,6 +1078,10 @@ pe32_map_user(const void *pImage, u32 cbImage, u64 u64VaBase,
         u64VaBase + (u64)cbImage < u64VaBase) {
         return -1;
     }
+    /* Never overlay LINUX user.ld (OpenSSH sshd-session @ 0x4000000). */
+    if (pe32_linux_text_span(u64VaBase, cbImage) != 0) {
+        return -1;
+    }
     pIn = (const u8 *)pImage;
     for (off = 0; off < cbImage; off += GJ_PAGE_SIZE) {
         gj_paddr_t pa = pmm_alloc();
@@ -1001,9 +1113,12 @@ pe32_map_user(const void *pImage, u32 cbImage, u64 u64VaBase,
             }
         }
         {
-            void *pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)pa)
-                                                         : (u64)pa);
+            void *pK = pe32_kva_from_pa(pa);
 
+            if (pK == NULL) {
+                pmm_free(pa);
+                return -1;
+            }
             memset(pK, 0, GJ_PAGE_SIZE);
             memcpy(pK, pIn + off, chunk);
         }
@@ -1309,6 +1424,17 @@ pe32_load_process(struct gj_process *pProc, const void *pFile, u32 cbFile,
         return -1;
     }
     memset(pOut, 0, sizeof(*pOut));
+    /* ELF / live LINUX sshd PCB: do not steal execve (entry stays 0x4000000). */
+    if (pe32_buf_is_elf(pFile, cbFile) != 0) {
+        kprintf("pe32: load_process elf FAIL\n");
+        pe32_soft_inc(&g_soft.u64LoadFail);
+        return -1;
+    }
+    if (pe32_proc_holds_linux_exec(pProc) != 0) {
+        kprintf("pe32: load_process linux FAIL\n");
+        pe32_soft_inc(&g_soft.u64LoadFail);
+        return -1;
+    }
     /* Parse/stage under kernel CR3 (mcmodel=kernel image access). */
     u64Saved = cpu_read_cr3();
     cpu_load_cr3(vmm_kernel_cr3());
@@ -1347,6 +1473,12 @@ pe32_load_process(struct gj_process *pProc, const void *pFile, u32 cbFile,
     }
     /* Soft VA: preferred when high, else 0x50000000 (smoke-stable). */
     vaBase = pe32_load_soft_va(&info);
+    if (pe32_linux_text_span(vaBase, info.u32SizeOfImage) != 0) {
+        kprintf("pe32: load_process linux FAIL\n");
+        cpu_load_cr3(u64Saved);
+        pe32_soft_inc(&g_soft.u64LoadFail);
+        return -1;
+    }
     if (pe32_soft_relocate(aImage, info.u32SizeOfImage, &info, vaBase) != 0) {
         kprintf("pe32: load_process soft_reloc FAIL\n");
         cpu_load_cr3(u64Saved);
@@ -1378,14 +1510,16 @@ pe32_load_process(struct gj_process *pProc, const void *pFile, u32 cbFile,
             gj_paddr_t pa = pmm_alloc();
             void *pK;
 
-            if (pa == 0) {
+            pK = pe32_kva_from_pa(pa);
+            if (pK == NULL) {
+                if (pa != 0) {
+                    pmm_free(pa);
+                }
                 kprintf("pe32: load_process stack pmm FAIL\n");
                 cpu_load_cr3(u64Saved);
                 pe32_soft_inc(&g_soft.u64LoadFail);
                 return -1;
             }
-            pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)pa)
-                                                   : (u64)pa);
             memset(pK, 0, GJ_PAGE_SIZE);
             if (vmm_map_page((gj_vaddr_t)(stackBase + (u64)p * GJ_PAGE_SIZE), pa,
                              GJ_VMM_PROT_READ | GJ_VMM_PROT_WRITE |
@@ -1427,7 +1561,7 @@ pe32_smoke(void)
     u32 i;
     int nSec;
 
-    kprintf("pe32: smoke start\n");
+    kprintf_inv("pe32: smoke start\n");
     for (i = 0; i < sizeof(aPe); i++) {
         aPe[i] = 0;
     }
@@ -1496,7 +1630,7 @@ pe32_smoke(void)
         kprintf("pe32: parse FAIL\n");
         return -1;
     }
-    kprintf("pe32: machine=0x%x pe32=%u entry=0x%x base=0x%x size=0x%x nsec=%u\n",
+    kprintf_inv("pe32: machine=0x%x pe32=%u entry=0x%x base=0x%x size=0x%x nsec=%u\n",
             info.u16Machine, info.u8IsPe32, info.u32EntryRva,
             info.u32ImageBase32, info.u32SizeOfImage, info.u16NumSections);
     if (!(info.u32Ready && info.u16Machine == MACH_I386 && info.u8IsPe32 == 1 &&
@@ -1504,14 +1638,14 @@ pe32_smoke(void)
         kprintf("pe32: field check FAIL\n");
         return -1;
     }
-    kprintf("pe32: parse PASS\n");
+    kprintf_inv("pe32: parse PASS\n");
     nSec = pe32_parse_sections(aPe, (u32)sizeof(aPe), &info, aSec, 4);
     if (nSec < 1 || aSec[0].u32VirtAddr != 0x1000u ||
         aSec[0].u32RawPtr != 0x200u) {
         kprintf("pe32: sections FAIL n=%d\n", nSec);
         return -1;
     }
-    kprintf("pe32: section \"%s\" va=0x%x raw=0x%x\n", aSec[0].aName,
+    kprintf_inv("pe32: section \"%s\" va=0x%x raw=0x%x\n", aSec[0].aName,
             aSec[0].u32VirtAddr, aSec[0].u32RawPtr);
     if (pe32_image_stage(aPe, (u32)sizeof(aPe), &info, aSec, (u32)nSec, aImage,
                          (u32)sizeof(aImage)) != 0) {
@@ -1523,16 +1657,16 @@ pe32_smoke(void)
         kprintf("pe32: stage payload FAIL\n");
         return -1;
     }
-    kprintf("pe32: section map PASS\n");
+    kprintf_inv("pe32: section map PASS\n");
     /* Map staged image into free high user VA (avoid low identity maps). */
     {
         u64 va = 0x50000000ull;
 
         if (pe32_map_user(aImage, info.u32SizeOfImage, va, aSec, (u32)nSec) ==
             0) {
-            kprintf("pe32: user map va=0x%lx pages=%u\n", (unsigned long)va,
+            kprintf_inv("pe32: user map va=0x%lx pages=%u\n", (unsigned long)va,
                     (info.u32SizeOfImage + GJ_PAGE_SIZE - 1) / GJ_PAGE_SIZE);
-            kprintf("pe32: user map PASS\n");
+            kprintf_inv("pe32: user map PASS\n");
         } else {
             kprintf("pe32: user map FAIL\n");
             return -1;
@@ -1666,11 +1800,11 @@ pe32_spawn_smoke(void)
         kprintf("pe32: wait4 after spawn => %ld status=0x%x\n", (long)wr,
                 (unsigned)wst);
         if (wr > 0) {
-            kprintf("pe32: wait4 reap PASS\n");
+            kprintf_inv("pe32: wait4 reap PASS\n");
         }
     }
-    kprintf("pe32: spawn path PASS thr=%u yields=%u\n", thr, y);
-    kprintf("pe32: spawn PASS\n");
+    kprintf_inv("pe32: spawn path PASS thr=%u yields=%u\n", thr, y);
+    kprintf_inv("pe32: spawn PASS\n");
     (void)ns2;
     (void)aS2;
     pe32_soft_inc(&g_soft.u64SpawnOk);
@@ -1727,7 +1861,7 @@ pe32_wow64_smoke(void)
     void *pK;
 
     pe32_soft_inc(&g_u64C0WowSmokeEnter);
-    kprintf("pe32: wow64 smoke start\n");
+    kprintf_inv("pe32: wow64 smoke start\n");
     for (i = 0; i < sizeof(aPe32); i++) {
         aPe32[i] = 0;
     }
@@ -1802,7 +1936,7 @@ pe32_wow64_smoke(void)
 
         if (pe32_load_soft_exec(aPe32, (u32)sizeof(aPe32), &code) == 0 &&
             code == 0) {
-            kprintf("pe32: i386 soft-exec PASS\n");
+            kprintf_inv("pe32: i386 soft-exec PASS\n");
         } else {
             kprintf("pe32: i386 soft-exec FAIL code=%d\n", code);
             return -1;
@@ -1875,13 +2009,19 @@ pe32_wow64_smoke(void)
     }
     paT = pmm_alloc();
     paS = pmm_alloc();
-    if (paT == 0 || paS == 0) {
+    if (paT == 0 || paS == 0 || pe32_kva_from_pa(paT) == NULL ||
+        pe32_kva_from_pa(paS) == NULL) {
+        if (paT != 0) {
+            pmm_free(paT);
+        }
+        if (paS != 0) {
+            pmm_free(paS);
+        }
         cpu_load_cr3(u64Saved);
         kprintf("pe32: wow64 tramp alloc FAIL\n");
         return -1;
     }
-    pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)paT)
-                                           : (u64)paT);
+    pK = pe32_kva_from_pa(paT);
     /*
      * STRONGER C0 residual: fill tramp page with int3 first, then install
      * safer tramp. Lab class was fallthrough into 0x00 -> write #PF ERR=0x6.
@@ -1912,8 +2052,7 @@ pe32_wow64_smoke(void)
         kprintf("pe32: wow64 tramp map FAIL\n");
         return -1;
     }
-    pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)paS)
-                                           : (u64)paS);
+    pK = pe32_kva_from_pa(paS);
     memset(pK, 0, GJ_PAGE_SIZE);
     if (vmm_map_page((gj_vaddr_t)vaStack, paS,
                      GJ_VMM_PROT_READ | GJ_VMM_PROT_WRITE | GJ_VMM_PROT_USER) !=
@@ -1933,7 +2072,7 @@ pe32_wow64_smoke(void)
             (unsigned long)vaTramp, (unsigned)gdt_user_cs32_sel(),
             gdt_user_cs32_ready());
     if (gdt_user_cs32_ready() && gdt_user_cs32_sel() == GJ_GDT_USER_CS32) {
-        kprintf("pe32: wow64 cs32 selector PASS\n");
+        kprintf_inv("pe32: wow64 cs32 selector PASS\n");
     }
 
     (void)process_wait_register(&wowProc, 1);
@@ -1992,7 +2131,7 @@ pe32_wow64_smoke(void)
             (unsigned long)vaTramp);
     if (u32Exited != 0u) {
         pe32_soft_inc(&g_u64C0WowExitOk);
-        kprintf("pe32: wow64 trampoline PASS thr=%u exit_ok=1 "
+        kprintf_inv("pe32: wow64 trampoline PASS thr=%u exit_ok=1 "
                 "safer_tramp=1 page_int3=1 Soft!=product\n",
                 thr);
     } else {
@@ -2014,7 +2153,7 @@ pe32_wow64_smoke(void)
         u64 stack32 = vaStack + 0x800; /* mid-stack for 32-bit view */
 
         if (pe32_compat_frame_prepare(entry32, stack32, aFrame, 8) == 0) {
-            kprintf("pe32: compat frame PASS rip=0x%lx cs=0x%lx ss=0x%lx\n",
+            kprintf_inv("pe32: compat frame PASS rip=0x%lx cs=0x%lx ss=0x%lx\n",
                     (unsigned long)aFrame[0], (unsigned long)aFrame[1],
                     (unsigned long)aFrame[4]);
             pe32_soft_inc(&g_soft.u64CompatOk);
@@ -2858,7 +2997,7 @@ pe32_compat_gdt_validate(void)
     if (aFrame[1] != (u64)GJ_GDT_USER_CS32 || aFrame[4] != (u64)GJ_GDT_USER_DS) {
         return -1;
     }
-    kprintf("pe32: compat gdt PASS cs32=0x%x L=0 D=1 frame ok\n",
+    kprintf_inv("pe32: compat gdt PASS cs32=0x%x L=0 D=1 frame ok\n",
             (unsigned)gdt_user_cs32_sel());
     return 0;
 }
@@ -2900,7 +3039,7 @@ pe32_compat_enter_prep(u64 u64Entry32, void *pStackMem, u32 cbStack)
      * iretq. Requires no kernel stack clash + user pages mapped + SMEP ok.
      * We prove frame + GDT only here.
      */
-    kprintf("pe32: enter prep PASS rip=0x%lx cs=0x%lx rflags=0x%lx rsp=0x%lx "
+    kprintf_inv("pe32: enter prep PASS rip=0x%lx cs=0x%lx rflags=0x%lx rsp=0x%lx "
             "ss=0x%lx (iretq deferred)\n",
             (unsigned long)pFrame[0], (unsigned long)pFrame[1],
             (unsigned long)pFrame[2], (unsigned long)pFrame[3],
@@ -2933,7 +3072,7 @@ pe32_compat_hw_ready(void)
         0) {
         return -1;
     }
-    kprintf("pe32: hw ready PASS lar=0x%x cs32=0x%x frame_cs=0x%lx "
+    kprintf_inv("pe32: hw ready PASS lar=0x%x cs32=0x%x frame_cs=0x%lx "
             "(iretq still deferred)\n",
             u32Ar, (unsigned)gdt_user_cs32_sel(),
             (unsigned long)aFrame[1]);
@@ -2978,7 +3117,7 @@ pe32_compat_soft_iretq(const void *pImage, u32 cbImage, u32 u32EntryRva,
         return -1;
     }
     pe32_soft_inc(&g_soft.u64SoftIretqOk);
-    kprintf("pe32: soft-iretq PASS lar=0x%x (frame+exec; HW CS switch deferred)\n",
+    kprintf_inv("pe32: soft-iretq PASS lar=0x%x (frame+exec; HW CS switch deferred)\n",
             u32Ar);
     return 0;
 }
@@ -3042,18 +3181,23 @@ pe32_hw_enter_smoke(void)
     pe32_soft_inc(&g_u64C0HwSaferBelt);
     paCode = pmm_alloc();
     paStack = pmm_alloc();
-    if (paCode == 0 || paStack == 0) {
+    if (paCode == 0 || paStack == 0 || pe32_kva_from_pa(paCode) == NULL ||
+        pe32_kva_from_pa(paStack) == NULL) {
+        if (paCode != 0) {
+            pmm_free(paCode);
+        }
+        if (paStack != 0) {
+            pmm_free(paStack);
+        }
         cpu_load_cr3(u64Saved);
         kprintf("pe32: hw enter pmm FAIL\n");
         return -1;
     }
-    pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)paCode)
-                                           : (u64)paCode);
+    pK = pe32_kva_from_pa(paCode);
     memset(pK, 0xcc, GJ_PAGE_SIZE); /* page int3 belt - no zero fallthrough */
     memcpy(pK, aCode, sizeof(aCode));
     pe32_soft_inc(&g_u64C0HwPageInt3);
-    pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)paStack)
-                                           : (u64)paStack);
+    pK = pe32_kva_from_pa(paStack);
     memset(pK, 0, GJ_PAGE_SIZE);
     if (vmm_map_page((gj_vaddr_t)vaCode, paCode,
                      GJ_VMM_PROT_READ | GJ_VMM_PROT_EXEC | GJ_VMM_PROT_USER) !=
@@ -3091,7 +3235,7 @@ pe32_hw_enter_smoke(void)
         return -1;
     }
     pe32_soft_inc(&g_soft.u64HwEnterOk);
-    kprintf("pe32: hw enter smoke PASS hits=%u cs=0x%x yields=%u st=%u "
+    kprintf_inv("pe32: hw enter smoke PASS hits=%u cs=0x%x yields=%u st=%u "
             "safer_belt=1 va=0x%lx Soft!=product\n",
             pe32_hw_enter_hits(), pe32_hw_enter_last_cs(), y, u32St,
             (unsigned long)vaCode);
@@ -3152,16 +3296,21 @@ pe32_hw_int80_smoke(void)
 
     paCode = pmm_alloc();
     paStack = pmm_alloc();
-    if (paCode == 0 || paStack == 0) {
+    if (paCode == 0 || paStack == 0 || pe32_kva_from_pa(paCode) == NULL ||
+        pe32_kva_from_pa(paStack) == NULL) {
+        if (paCode != 0) {
+            pmm_free(paCode);
+        }
+        if (paStack != 0) {
+            pmm_free(paStack);
+        }
         cpu_load_cr3(u64Saved);
         return -1;
     }
-    pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)paCode)
-                                           : (u64)paCode);
+    pK = pe32_kva_from_pa(paCode);
     memset(pK, 0, GJ_PAGE_SIZE);
     memcpy(pK, aCode, sizeof(aCode));
-    pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)paStack)
-                                           : (u64)paStack);
+    pK = pe32_kva_from_pa(paStack);
     memset(pK, 0, GJ_PAGE_SIZE);
     if (vmm_map_page((gj_vaddr_t)vaCode, paCode,
                      GJ_VMM_PROT_READ | GJ_VMM_PROT_EXEC | GJ_VMM_PROT_USER) !=
@@ -3190,7 +3339,7 @@ pe32_hw_int80_smoke(void)
                 pe32_int80_exit_hits(), pe32_int80_last_code());
         return -1;
     }
-    kprintf("pe32: int80 smoke PASS hits=%u code=0 yields=%u\n",
+    kprintf_inv("pe32: int80 smoke PASS hits=%u code=0 yields=%u\n",
             pe32_int80_exit_hits(), y);
 
     /*
@@ -3235,16 +3384,21 @@ pe32_hw_int80_smoke(void)
         a2[15] = 0x80;
         paC = pmm_alloc();
         paS = pmm_alloc();
-        if (paC == 0 || paS == 0) {
+        if (paC == 0 || paS == 0 || pe32_kva_from_pa(paC) == NULL ||
+            pe32_kva_from_pa(paS) == NULL) {
+            if (paC != 0) {
+                pmm_free(paC);
+            }
+            if (paS != 0) {
+                pmm_free(paS);
+            }
             cpu_load_cr3(u64Saved);
             return 0;
         }
-        pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)paC)
-                                               : (u64)paC);
+        pK = pe32_kva_from_pa(paC);
         memset(pK, 0, GJ_PAGE_SIZE);
         memcpy(pK, a2, sizeof(a2));
-        pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)paS)
-                                               : (u64)paS);
+        pK = pe32_kva_from_pa(paS);
         memset(pK, 0, GJ_PAGE_SIZE);
         if (vmm_map_page((gj_vaddr_t)vaC, paC,
                          GJ_VMM_PROT_READ | GJ_VMM_PROT_EXEC |
@@ -3268,7 +3422,7 @@ pe32_hw_int80_smoke(void)
             }
         }
         if (pe32_int80_exit_hits() > hits1 && pe32_int80_last_code() == 1) {
-            kprintf("pe32: int80 getpid+exit PASS code=1\n");
+            kprintf_inv("pe32: int80 getpid+exit PASS code=1\n");
         } else {
             kprintf("pe32: int80 getpid+exit FAIL hits=%u code=%u\n",
                     pe32_int80_exit_hits(), pe32_int80_last_code());
@@ -3381,16 +3535,21 @@ pe32_hw_int80_smoke(void)
         (void)o;
         paC = pmm_alloc();
         paS = pmm_alloc();
-        if (paC == 0 || paS == 0) {
+        if (paC == 0 || paS == 0 || pe32_kva_from_pa(paC) == NULL ||
+            pe32_kva_from_pa(paS) == NULL) {
+            if (paC != 0) {
+                pmm_free(paC);
+            }
+            if (paS != 0) {
+                pmm_free(paS);
+            }
             cpu_load_cr3(u64Saved);
             return 0;
         }
-        pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)paC)
-                                               : (u64)paC);
+        pK = pe32_kva_from_pa(paC);
         memset(pK, 0, GJ_PAGE_SIZE);
         memcpy(pK, a3, sizeof(a3));
-        pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)paS)
-                                               : (u64)paS);
+        pK = pe32_kva_from_pa(paS);
         memset(pK, 0, GJ_PAGE_SIZE);
         if (vmm_map_page((gj_vaddr_t)vaC, paC,
                          GJ_VMM_PROT_READ | GJ_VMM_PROT_EXEC |
@@ -3415,7 +3574,7 @@ pe32_hw_int80_smoke(void)
         }
         if (pe32_int80_exit_hits() > hitsM && pe32_int80_last_code() == 42 &&
             pe32_int80_call_hits() >= calls0 + 5u) {
-            kprintf("pe32: int80 multi PASS calls=%u code=42\n",
+            kprintf_inv("pe32: int80 multi PASS calls=%u code=42\n",
                     pe32_int80_call_hits() - calls0);
         } else {
             kprintf("pe32: int80 multi FAIL hits=%u code=%u calls=%u\n",
@@ -3511,16 +3670,21 @@ pe32_hw_int80_smoke(void)
         (void)o;
         paC = pmm_alloc();
         paS = pmm_alloc();
-        if (paC == 0 || paS == 0) {
+        if (paC == 0 || paS == 0 || pe32_kva_from_pa(paC) == NULL ||
+            pe32_kva_from_pa(paS) == NULL) {
+            if (paC != 0) {
+                pmm_free(paC);
+            }
+            if (paS != 0) {
+                pmm_free(paS);
+            }
             cpu_load_cr3(u64Saved);
             return 0;
         }
-        pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)paC)
-                                               : (u64)paC);
+        pK = pe32_kva_from_pa(paC);
         memset(pK, 0, GJ_PAGE_SIZE);
         memcpy(pK, a4, sizeof(a4));
-        pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)paS)
-                                               : (u64)paS);
+        pK = pe32_kva_from_pa(paS);
         memset(pK, 0, GJ_PAGE_SIZE);
         if (vmm_map_page((gj_vaddr_t)vaC, paC,
                          GJ_VMM_PROT_READ | GJ_VMM_PROT_EXEC |
@@ -3549,7 +3713,7 @@ pe32_hw_int80_smoke(void)
 
             if (pe32_int80_exit_hits() > hitsMm && code >= 0x57000000u &&
                 code < 0x58000000u) {
-                kprintf("pe32: int80 mmap2 PASS va=0x%x\n", code);
+                kprintf_inv("pe32: int80 mmap2 PASS va=0x%x\n", code);
             } else {
                 kprintf("pe32: int80 mmap2 FAIL hits=%u code=0x%x\n",
                         pe32_int80_exit_hits(), code);
@@ -3630,16 +3794,21 @@ pe32_hw_int80_smoke(void)
         (void)o;
         paC = pmm_alloc();
         paS = pmm_alloc();
-        if (paC == 0 || paS == 0) {
+        if (paC == 0 || paS == 0 || pe32_kva_from_pa(paC) == NULL ||
+            pe32_kva_from_pa(paS) == NULL) {
+            if (paC != 0) {
+                pmm_free(paC);
+            }
+            if (paS != 0) {
+                pmm_free(paS);
+            }
             cpu_load_cr3(u64Saved);
             return 0;
         }
-        pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)paC)
-                                               : (u64)paC);
+        pK = pe32_kva_from_pa(paC);
         memset(pK, 0, GJ_PAGE_SIZE);
         memcpy(pK, a5, sizeof(a5));
-        pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)paS)
-                                               : (u64)paS);
+        pK = pe32_kva_from_pa(paS);
         memset(pK, 0, GJ_PAGE_SIZE);
         if (vmm_map_page((gj_vaddr_t)vaC, paC,
                          GJ_VMM_PROT_READ | GJ_VMM_PROT_EXEC |
@@ -3665,7 +3834,7 @@ pe32_hw_int80_smoke(void)
         /* Socket fd is dynamically allocated (was soft-fixed 20). */
         if (pe32_int80_exit_hits() > hitsP && pe32_int80_last_code() >= 3 &&
             pe32_int80_last_code() < 32) {
-            kprintf("pe32: int80 pipe_sock PASS fd=%u\n",
+            kprintf_inv("pe32: int80 pipe_sock PASS fd=%u\n",
                     pe32_int80_last_code());
         } else {
             kprintf("pe32: int80 pipe_sock FAIL hits=%u code=%u\n",
@@ -3750,16 +3919,21 @@ pe32_hw_int80_smoke(void)
         (void)o;
         paC = pmm_alloc();
         paS = pmm_alloc();
-        if (paC == 0 || paS == 0) {
+        if (paC == 0 || paS == 0 || pe32_kva_from_pa(paC) == NULL ||
+            pe32_kva_from_pa(paS) == NULL) {
+            if (paC != 0) {
+                pmm_free(paC);
+            }
+            if (paS != 0) {
+                pmm_free(paS);
+            }
             cpu_load_cr3(u64Saved);
             return 0;
         }
-        pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)paC)
-                                               : (u64)paC);
+        pK = pe32_kva_from_pa(paC);
         memset(pK, 0, GJ_PAGE_SIZE);
         memcpy(pK, a6, sizeof(a6));
-        pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)paS)
-                                               : (u64)paS);
+        pK = pe32_kva_from_pa(paS);
         memset(pK, 0, GJ_PAGE_SIZE);
         if (vmm_map_page((gj_vaddr_t)vaC, paC,
                          GJ_VMM_PROT_READ | GJ_VMM_PROT_EXEC |
@@ -3783,7 +3957,7 @@ pe32_hw_int80_smoke(void)
             }
         }
         if (pe32_int80_exit_hits() > hitsFs && pe32_int80_last_code() == 0) {
-            kprintf("pe32: int80 fstat64 PASS\n");
+            kprintf_inv("pe32: int80 fstat64 PASS\n");
         } else {
             kprintf("pe32: int80 fstat64 FAIL hits=%u code=%u\n",
                     pe32_int80_exit_hits(), pe32_int80_last_code());
@@ -3848,16 +4022,21 @@ pe32_hw_int80_smoke(void)
         (void)o;
         paC = pmm_alloc();
         paS = pmm_alloc();
-        if (paC == 0 || paS == 0) {
+        if (paC == 0 || paS == 0 || pe32_kva_from_pa(paC) == NULL ||
+            pe32_kva_from_pa(paS) == NULL) {
+            if (paC != 0) {
+                pmm_free(paC);
+            }
+            if (paS != 0) {
+                pmm_free(paS);
+            }
             cpu_load_cr3(u64Saved);
             return 0;
         }
-        pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)paC)
-                                               : (u64)paC);
+        pK = pe32_kva_from_pa(paC);
         memset(pK, 0, GJ_PAGE_SIZE);
         memcpy(pK, a7, sizeof(a7));
-        pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)paS)
-                                               : (u64)paS);
+        pK = pe32_kva_from_pa(paS);
         memset(pK, 0, GJ_PAGE_SIZE);
         if (vmm_map_page((gj_vaddr_t)vaC, paC,
                          GJ_VMM_PROT_READ | GJ_VMM_PROT_EXEC |
@@ -3881,7 +4060,7 @@ pe32_hw_int80_smoke(void)
             }
         }
         if (pe32_int80_exit_hits() > hitsGr && pe32_int80_last_code() == 8) {
-            kprintf("pe32: int80 getrandom PASS n=8\n");
+            kprintf_inv("pe32: int80 getrandom PASS n=8\n");
         } else {
             kprintf("pe32: int80 getrandom FAIL hits=%u code=%u\n",
                     pe32_int80_exit_hits(), pe32_int80_last_code());
@@ -3996,16 +4175,21 @@ pe32_hw_int80_smoke(void)
         (void)o;
         paC = pmm_alloc();
         paS = pmm_alloc();
-        if (paC == 0 || paS == 0) {
+        if (paC == 0 || paS == 0 || pe32_kva_from_pa(paC) == NULL ||
+            pe32_kva_from_pa(paS) == NULL) {
+            if (paC != 0) {
+                pmm_free(paC);
+            }
+            if (paS != 0) {
+                pmm_free(paS);
+            }
             cpu_load_cr3(u64Saved);
             return 0;
         }
-        pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)paC)
-                                               : (u64)paC);
+        pK = pe32_kva_from_pa(paC);
         memset(pK, 0, GJ_PAGE_SIZE);
         memcpy(pK, a8, sizeof(a8));
-        pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)paS)
-                                               : (u64)paS);
+        pK = pe32_kva_from_pa(paS);
         memset(pK, 0, GJ_PAGE_SIZE);
         if (vmm_map_page((gj_vaddr_t)vaC, paC,
                          GJ_VMM_PROT_READ | GJ_VMM_PROT_EXEC |
@@ -4030,7 +4214,7 @@ pe32_hw_int80_smoke(void)
         }
         if (pe32_int80_exit_hits() > hitsFx &&
             pe32_int80_last_code() == 0x58001u) {
-            kprintf("pe32: int80 mmap_fixed PASS va=0x58001000\n");
+            kprintf_inv("pe32: int80 mmap_fixed PASS va=0x58001000\n");
         } else {
             kprintf("pe32: int80 mmap_fixed FAIL hits=%u code=0x%x\n",
                     pe32_int80_exit_hits(), pe32_int80_last_code());
@@ -4093,16 +4277,21 @@ pe32_hw_int80_smoke(void)
         (void)o;
         paC = pmm_alloc();
         paS = pmm_alloc();
-        if (paC == 0 || paS == 0) {
+        if (paC == 0 || paS == 0 || pe32_kva_from_pa(paC) == NULL ||
+            pe32_kva_from_pa(paS) == NULL) {
+            if (paC != 0) {
+                pmm_free(paC);
+            }
+            if (paS != 0) {
+                pmm_free(paS);
+            }
             cpu_load_cr3(u64Saved);
             return 0;
         }
-        pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)paC)
-                                               : (u64)paC);
+        pK = pe32_kva_from_pa(paC);
         memset(pK, 0, GJ_PAGE_SIZE);
         memcpy(pK, a9, sizeof(a9));
-        pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)paS)
-                                               : (u64)paS);
+        pK = pe32_kva_from_pa(paS);
         memset(pK, 0, GJ_PAGE_SIZE);
         if (vmm_map_page((gj_vaddr_t)vaC, paC,
                          GJ_VMM_PROT_READ | GJ_VMM_PROT_EXEC |
@@ -4126,7 +4315,7 @@ pe32_hw_int80_smoke(void)
             }
         }
         if (pe32_int80_exit_hits() > hitsCt && pe32_int80_last_code() == 0) {
-            kprintf("pe32: int80 clock_gettime PASS\n");
+            kprintf_inv("pe32: int80 clock_gettime PASS\n");
         } else {
             kprintf("pe32: int80 clock_gettime FAIL hits=%u code=%u\n",
                     pe32_int80_exit_hits(), pe32_int80_last_code());
@@ -4220,16 +4409,21 @@ pe32_hw_int80_smoke(void)
         (void)o;
         paC = pmm_alloc();
         paS = pmm_alloc();
-        if (paC == 0 || paS == 0) {
+        if (paC == 0 || paS == 0 || pe32_kva_from_pa(paC) == NULL ||
+            pe32_kva_from_pa(paS) == NULL) {
+            if (paC != 0) {
+                pmm_free(paC);
+            }
+            if (paS != 0) {
+                pmm_free(paS);
+            }
             cpu_load_cr3(u64Saved);
             return 0;
         }
-        pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)paC)
-                                               : (u64)paC);
+        pK = pe32_kva_from_pa(paC);
         memset(pK, 0, GJ_PAGE_SIZE);
         memcpy(pK, a10, sizeof(a10));
-        pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)paS)
-                                               : (u64)paS);
+        pK = pe32_kva_from_pa(paS);
         memset(pK, 0, GJ_PAGE_SIZE);
         if (vmm_map_page((gj_vaddr_t)vaC, paC,
                          GJ_VMM_PROT_READ | GJ_VMM_PROT_EXEC |
@@ -4253,7 +4447,7 @@ pe32_hw_int80_smoke(void)
             }
         }
         if (pe32_int80_exit_hits() > hitsUn && pe32_int80_last_code() == 0) {
-            kprintf("pe32: int80 uname PASS\n");
+            kprintf_inv("pe32: int80 uname PASS\n");
         } else {
             kprintf("pe32: int80 uname FAIL hits=%u code=%u\n",
                     pe32_int80_exit_hits(), pe32_int80_last_code());
@@ -4307,16 +4501,21 @@ pe32_hw_int80_smoke(void)
         (void)o;
         paC = pmm_alloc();
         paS = pmm_alloc();
-        if (paC == 0 || paS == 0) {
+        if (paC == 0 || paS == 0 || pe32_kva_from_pa(paC) == NULL ||
+            pe32_kva_from_pa(paS) == NULL) {
+            if (paC != 0) {
+                pmm_free(paC);
+            }
+            if (paS != 0) {
+                pmm_free(paS);
+            }
             cpu_load_cr3(u64Saved);
             return 0;
         }
-        pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)paC)
-                                               : (u64)paC);
+        pK = pe32_kva_from_pa(paC);
         memset(pK, 0, GJ_PAGE_SIZE);
         memcpy(pK, a11, sizeof(a11));
-        pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)paS)
-                                               : (u64)paS);
+        pK = pe32_kva_from_pa(paS);
         memset(pK, 0, GJ_PAGE_SIZE);
         if (vmm_map_page((gj_vaddr_t)vaC, paC,
                          GJ_VMM_PROT_READ | GJ_VMM_PROT_EXEC |
@@ -4340,7 +4539,7 @@ pe32_hw_int80_smoke(void)
             }
         }
         if (pe32_int80_exit_hits() > hitsCl && pe32_int80_last_code() == 2) {
-            kprintf("pe32: int80 clone PASS pid=2\n");
+            kprintf_inv("pe32: int80 clone PASS pid=2\n");
         } else {
             kprintf("pe32: int80 clone FAIL hits=%u code=%u\n",
                     pe32_int80_exit_hits(), pe32_int80_last_code());
@@ -4418,16 +4617,21 @@ pe32_hw_int80_smoke(void)
         (void)o;
         paC = pmm_alloc();
         paS = pmm_alloc();
-        if (paC == 0 || paS == 0) {
+        if (paC == 0 || paS == 0 || pe32_kva_from_pa(paC) == NULL ||
+            pe32_kva_from_pa(paS) == NULL) {
+            if (paC != 0) {
+                pmm_free(paC);
+            }
+            if (paS != 0) {
+                pmm_free(paS);
+            }
             cpu_load_cr3(u64Saved);
             return 0;
         }
-        pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)paC)
-                                               : (u64)paC);
+        pK = pe32_kva_from_pa(paC);
         memset(pK, 0, GJ_PAGE_SIZE);
         memcpy(pK, a12, sizeof(a12));
-        pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)paS)
-                                               : (u64)paS);
+        pK = pe32_kva_from_pa(paS);
         memset(pK, 0, GJ_PAGE_SIZE);
         if (vmm_map_page((gj_vaddr_t)vaC, paC,
                          GJ_VMM_PROT_READ | GJ_VMM_PROT_EXEC |
@@ -4451,7 +4655,7 @@ pe32_hw_int80_smoke(void)
             }
         }
         if (pe32_int80_exit_hits() > hitsFu && pe32_int80_last_code() == 0) {
-            kprintf("pe32: int80 futex PASS\n");
+            kprintf_inv("pe32: int80 futex PASS\n");
         } else {
             kprintf("pe32: int80 futex FAIL hits=%u code=%u\n",
                     pe32_int80_exit_hits(), pe32_int80_last_code());
@@ -4532,16 +4736,21 @@ pe32_hw_int80_smoke(void)
         (void)o;
         paC = pmm_alloc();
         paS = pmm_alloc();
-        if (paC == 0 || paS == 0) {
+        if (paC == 0 || paS == 0 || pe32_kva_from_pa(paC) == NULL ||
+            pe32_kva_from_pa(paS) == NULL) {
+            if (paC != 0) {
+                pmm_free(paC);
+            }
+            if (paS != 0) {
+                pmm_free(paS);
+            }
             cpu_load_cr3(u64Saved);
             return 0;
         }
-        pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)paC)
-                                               : (u64)paC);
+        pK = pe32_kva_from_pa(paC);
         memset(pK, 0, GJ_PAGE_SIZE);
         memcpy(pK, a13, sizeof(a13));
-        pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)paS)
-                                               : (u64)paS);
+        pK = pe32_kva_from_pa(paS);
         memset(pK, 0, GJ_PAGE_SIZE);
         if (vmm_map_page((gj_vaddr_t)vaC, paC,
                          GJ_VMM_PROT_READ | GJ_VMM_PROT_EXEC |
@@ -4565,7 +4774,7 @@ pe32_hw_int80_smoke(void)
             }
         }
         if (pe32_int80_exit_hits() > hitsTls && pe32_int80_last_code() == 0) {
-            kprintf("pe32: int80 tls PASS\n");
+            kprintf_inv("pe32: int80 tls PASS\n");
         } else {
             kprintf("pe32: int80 tls FAIL hits=%u code=%u\n",
                     pe32_int80_exit_hits(), pe32_int80_last_code());
@@ -4644,16 +4853,21 @@ pe32_hw_int80_smoke(void)
         (void)o;
         paC = pmm_alloc();
         paS = pmm_alloc();
-        if (paC == 0 || paS == 0) {
+        if (paC == 0 || paS == 0 || pe32_kva_from_pa(paC) == NULL ||
+            pe32_kva_from_pa(paS) == NULL) {
+            if (paC != 0) {
+                pmm_free(paC);
+            }
+            if (paS != 0) {
+                pmm_free(paS);
+            }
             cpu_load_cr3(u64Saved);
             return 0;
         }
-        pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)paC)
-                                               : (u64)paC);
+        pK = pe32_kva_from_pa(paC);
         memset(pK, 0, GJ_PAGE_SIZE);
         memcpy(pK, a14, sizeof(a14));
-        pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)paS)
-                                               : (u64)paS);
+        pK = pe32_kva_from_pa(paS);
         memset(pK, 0, GJ_PAGE_SIZE);
         if (vmm_map_page((gj_vaddr_t)vaC, paC,
                          GJ_VMM_PROT_READ | GJ_VMM_PROT_EXEC |
@@ -4677,7 +4891,7 @@ pe32_hw_int80_smoke(void)
             }
         }
         if (pe32_int80_exit_hits() > hitsNs && pe32_int80_last_code() == 0) {
-            kprintf("pe32: int80 nanosleep PASS\n");
+            kprintf_inv("pe32: int80 nanosleep PASS\n");
         } else {
             kprintf("pe32: int80 nanosleep FAIL hits=%u code=%u\n",
                     pe32_int80_exit_hits(), pe32_int80_last_code());
@@ -4731,16 +4945,21 @@ pe32_hw_int80_smoke(void)
         (void)o;
         paC = pmm_alloc();
         paS = pmm_alloc();
-        if (paC == 0 || paS == 0) {
+        if (paC == 0 || paS == 0 || pe32_kva_from_pa(paC) == NULL ||
+            pe32_kva_from_pa(paS) == NULL) {
+            if (paC != 0) {
+                pmm_free(paC);
+            }
+            if (paS != 0) {
+                pmm_free(paS);
+            }
             cpu_load_cr3(u64Saved);
             return 0;
         }
-        pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)paC)
-                                               : (u64)paC);
+        pK = pe32_kva_from_pa(paC);
         memset(pK, 0, GJ_PAGE_SIZE);
         memcpy(pK, a15, sizeof(a15));
-        pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)paS)
-                                               : (u64)paS);
+        pK = pe32_kva_from_pa(paS);
         memset(pK, 0, GJ_PAGE_SIZE);
         if (vmm_map_page((gj_vaddr_t)vaC, paC,
                          GJ_VMM_PROT_READ | GJ_VMM_PROT_EXEC |
@@ -4764,7 +4983,7 @@ pe32_hw_int80_smoke(void)
             }
         }
         if (pe32_int80_exit_hits() > hitsGt && pe32_int80_last_code() == 1) {
-            kprintf("pe32: int80 gettid PASS tid=1\n");
+            kprintf_inv("pe32: int80 gettid PASS tid=1\n");
         } else {
             kprintf("pe32: int80 gettid FAIL hits=%u code=%u\n",
                     pe32_int80_exit_hits(), pe32_int80_last_code());
@@ -4823,16 +5042,21 @@ pe32_hw_int80_smoke(void)
         (void)o;
         paC = pmm_alloc();
         paS = pmm_alloc();
-        if (paC == 0 || paS == 0) {
+        if (paC == 0 || paS == 0 || pe32_kva_from_pa(paC) == NULL ||
+            pe32_kva_from_pa(paS) == NULL) {
+            if (paC != 0) {
+                pmm_free(paC);
+            }
+            if (paS != 0) {
+                pmm_free(paS);
+            }
             cpu_load_cr3(u64Saved);
             return 0;
         }
-        pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)paC)
-                                               : (u64)paC);
+        pK = pe32_kva_from_pa(paC);
         memset(pK, 0, GJ_PAGE_SIZE);
         memcpy(pK, a16, sizeof(a16));
-        pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)paS)
-                                               : (u64)paS);
+        pK = pe32_kva_from_pa(paS);
         memset(pK, 0, GJ_PAGE_SIZE);
         if (vmm_map_page((gj_vaddr_t)vaC, paC,
                          GJ_VMM_PROT_READ | GJ_VMM_PROT_EXEC |
@@ -4856,7 +5080,7 @@ pe32_hw_int80_smoke(void)
             }
         }
         if (pe32_int80_exit_hits() > hitsTm && pe32_int80_last_code() == 0) {
-            kprintf("pe32: int80 time PASS\n");
+            kprintf_inv("pe32: int80 time PASS\n");
         } else {
             kprintf("pe32: int80 time FAIL hits=%u code=%u\n",
                     pe32_int80_exit_hits(), pe32_int80_last_code());
@@ -5000,16 +5224,21 @@ pe32_hw_int80_smoke(void)
         (void)o;
         paC = pmm_alloc();
         paS = pmm_alloc();
-        if (paC == 0 || paS == 0) {
+        if (paC == 0 || paS == 0 || pe32_kva_from_pa(paC) == NULL ||
+            pe32_kva_from_pa(paS) == NULL) {
+            if (paC != 0) {
+                pmm_free(paC);
+            }
+            if (paS != 0) {
+                pmm_free(paS);
+            }
             cpu_load_cr3(u64Saved);
             return 0;
         }
-        pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)paC)
-                                               : (u64)paC);
+        pK = pe32_kva_from_pa(paC);
         memset(pK, 0, GJ_PAGE_SIZE);
         memcpy(pK, a17, sizeof(a17));
-        pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)paS)
-                                               : (u64)paS);
+        pK = pe32_kva_from_pa(paS);
         memset(pK, 0, GJ_PAGE_SIZE);
         if (vmm_map_page((gj_vaddr_t)vaC, paC,
                          GJ_VMM_PROT_READ | GJ_VMM_PROT_WRITE |
@@ -5033,7 +5262,7 @@ pe32_hw_int80_smoke(void)
             }
         }
         if (pe32_int80_exit_hits() > hitsIo && pe32_int80_last_code() == 4) {
-            kprintf("pe32: int80 vfs_io PASS n=4\n");
+            kprintf_inv("pe32: int80 vfs_io PASS n=4\n");
         } else {
             kprintf("pe32: int80 vfs_io FAIL hits=%u code=%u\n",
                     pe32_int80_exit_hits(), pe32_int80_last_code());
@@ -5096,16 +5325,21 @@ pe32_hw_int80_smoke(void)
         (void)o;
         paC = pmm_alloc();
         paS = pmm_alloc();
-        if (paC == 0 || paS == 0) {
+        if (paC == 0 || paS == 0 || pe32_kva_from_pa(paC) == NULL ||
+            pe32_kva_from_pa(paS) == NULL) {
+            if (paC != 0) {
+                pmm_free(paC);
+            }
+            if (paS != 0) {
+                pmm_free(paS);
+            }
             cpu_load_cr3(u64Saved);
             return 0;
         }
-        pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)paC)
-                                               : (u64)paC);
+        pK = pe32_kva_from_pa(paC);
         memset(pK, 0, GJ_PAGE_SIZE);
         memcpy(pK, a18, sizeof(a18));
-        pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)paS)
-                                               : (u64)paS);
+        pK = pe32_kva_from_pa(paS);
         memset(pK, 0, GJ_PAGE_SIZE);
         if (vmm_map_page((gj_vaddr_t)vaC, paC,
                          GJ_VMM_PROT_READ | GJ_VMM_PROT_EXEC |
@@ -5129,7 +5363,7 @@ pe32_hw_int80_smoke(void)
             }
         }
         if (pe32_int80_exit_hits() > hitsGt && pe32_int80_last_code() == 0) {
-            kprintf("pe32: int80 gettimeofday PASS\n");
+            kprintf_inv("pe32: int80 gettimeofday PASS\n");
         } else {
             kprintf("pe32: int80 gettimeofday FAIL hits=%u code=%u\n",
                     pe32_int80_exit_hits(), pe32_int80_last_code());
@@ -5214,16 +5448,21 @@ pe32_hw_int80_smoke(void)
         (void)o;
         paC = pmm_alloc();
         paS = pmm_alloc();
-        if (paC == 0 || paS == 0) {
+        if (paC == 0 || paS == 0 || pe32_kva_from_pa(paC) == NULL ||
+            pe32_kva_from_pa(paS) == NULL) {
+            if (paC != 0) {
+                pmm_free(paC);
+            }
+            if (paS != 0) {
+                pmm_free(paS);
+            }
             cpu_load_cr3(u64Saved);
             return 0;
         }
-        pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)paC)
-                                               : (u64)paC);
+        pK = pe32_kva_from_pa(paC);
         memset(pK, 0, GJ_PAGE_SIZE);
         memcpy(pK, a19, sizeof(a19));
-        pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)paS)
-                                               : (u64)paS);
+        pK = pe32_kva_from_pa(paS);
         memset(pK, 0, GJ_PAGE_SIZE);
         if (vmm_map_page((gj_vaddr_t)vaC, paC,
                          GJ_VMM_PROT_READ | GJ_VMM_PROT_EXEC |
@@ -5247,7 +5486,7 @@ pe32_hw_int80_smoke(void)
             }
         }
         if (pe32_int80_exit_hits() > hitsCw && pe32_int80_last_code() == 0) {
-            kprintf("pe32: int80 getcwd_sysinfo PASS\n");
+            kprintf_inv("pe32: int80 getcwd_sysinfo PASS\n");
         } else {
             kprintf("pe32: int80 getcwd_sysinfo FAIL hits=%u code=%u\n",
                     pe32_int80_exit_hits(), pe32_int80_last_code());
@@ -5298,16 +5537,21 @@ pe32_hw_int80_smoke(void)
         (void)o;
         paC = pmm_alloc();
         paS = pmm_alloc();
-        if (paC == 0 || paS == 0) {
+        if (paC == 0 || paS == 0 || pe32_kva_from_pa(paC) == NULL ||
+            pe32_kva_from_pa(paS) == NULL) {
+            if (paC != 0) {
+                pmm_free(paC);
+            }
+            if (paS != 0) {
+                pmm_free(paS);
+            }
             cpu_load_cr3(u64Saved);
             return 0;
         }
-        pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)paC)
-                                               : (u64)paC);
+        pK = pe32_kva_from_pa(paC);
         memset(pK, 0, GJ_PAGE_SIZE);
         memcpy(pK, a20, sizeof(a20));
-        pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)paS)
-                                               : (u64)paS);
+        pK = pe32_kva_from_pa(paS);
         memset(pK, 0, GJ_PAGE_SIZE);
         if (vmm_map_page((gj_vaddr_t)vaC, paC,
                          GJ_VMM_PROT_READ | GJ_VMM_PROT_EXEC |
@@ -5331,7 +5575,7 @@ pe32_hw_int80_smoke(void)
             }
         }
         if (pe32_int80_exit_hits() > hitsBr && pe32_int80_last_code() == 0) {
-            kprintf("pe32: int80 brk PASS\n");
+            kprintf_inv("pe32: int80 brk PASS\n");
         } else {
             kprintf("pe32: int80 brk FAIL hits=%u code=%u\n",
                     pe32_int80_exit_hits(), pe32_int80_last_code());
@@ -5406,16 +5650,21 @@ pe32_hw_int80_smoke(void)
         (void)o;
         paC = pmm_alloc();
         paS = pmm_alloc();
-        if (paC == 0 || paS == 0) {
+        if (paC == 0 || paS == 0 || pe32_kva_from_pa(paC) == NULL ||
+            pe32_kva_from_pa(paS) == NULL) {
+            if (paC != 0) {
+                pmm_free(paC);
+            }
+            if (paS != 0) {
+                pmm_free(paS);
+            }
             cpu_load_cr3(u64Saved);
             return 0;
         }
-        pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)paC)
-                                               : (u64)paC);
+        pK = pe32_kva_from_pa(paC);
         memset(pK, 0, GJ_PAGE_SIZE);
         memcpy(pK, a21, sizeof(a21));
-        pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)paS)
-                                               : (u64)paS);
+        pK = pe32_kva_from_pa(paS);
         memset(pK, 0, GJ_PAGE_SIZE);
         if (vmm_map_page((gj_vaddr_t)vaC, paC,
                          GJ_VMM_PROT_READ | GJ_VMM_PROT_WRITE |
@@ -5439,7 +5688,7 @@ pe32_hw_int80_smoke(void)
             }
         }
         if (pe32_int80_exit_hits() > hitsAc && pe32_int80_last_code() == 0) {
-            kprintf("pe32: int80 access PASS\n");
+            kprintf_inv("pe32: int80 access PASS\n");
         } else {
             kprintf("pe32: int80 access FAIL hits=%u code=%u\n",
                     pe32_int80_exit_hits(), pe32_int80_last_code());
@@ -5516,16 +5765,21 @@ pe32_hw_int80_smoke(void)
         (void)o;
         paC = pmm_alloc();
         paS = pmm_alloc();
-        if (paC == 0 || paS == 0) {
+        if (paC == 0 || paS == 0 || pe32_kva_from_pa(paC) == NULL ||
+            pe32_kva_from_pa(paS) == NULL) {
+            if (paC != 0) {
+                pmm_free(paC);
+            }
+            if (paS != 0) {
+                pmm_free(paS);
+            }
             cpu_load_cr3(u64Saved);
             return 0;
         }
-        pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)paC)
-                                               : (u64)paC);
+        pK = pe32_kva_from_pa(paC);
         memset(pK, 0, GJ_PAGE_SIZE);
         memcpy(pK, a22, sizeof(a22));
-        pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)paS)
-                                               : (u64)paS);
+        pK = pe32_kva_from_pa(paS);
         memset(pK, 0, GJ_PAGE_SIZE);
         if (vmm_map_page((gj_vaddr_t)vaC, paC,
                          GJ_VMM_PROT_READ | GJ_VMM_PROT_WRITE |
@@ -5549,7 +5803,7 @@ pe32_hw_int80_smoke(void)
             }
         }
         if (pe32_int80_exit_hits() > hitsRn && pe32_int80_last_code() == 0) {
-            kprintf("pe32: int80 rename PASS\n");
+            kprintf_inv("pe32: int80 rename PASS\n");
         } else {
             kprintf("pe32: int80 rename FAIL hits=%u code=%u\n",
                     pe32_int80_exit_hits(), pe32_int80_last_code());
@@ -5596,16 +5850,21 @@ pe32_hw_int80_smoke(void)
         (void)o;
         paC = pmm_alloc();
         paS = pmm_alloc();
-        if (paC == 0 || paS == 0) {
+        if (paC == 0 || paS == 0 || pe32_kva_from_pa(paC) == NULL ||
+            pe32_kva_from_pa(paS) == NULL) {
+            if (paC != 0) {
+                pmm_free(paC);
+            }
+            if (paS != 0) {
+                pmm_free(paS);
+            }
             cpu_load_cr3(u64Saved);
             return 0;
         }
-        pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)paC)
-                                               : (u64)paC);
+        pK = pe32_kva_from_pa(paC);
         memset(pK, 0, GJ_PAGE_SIZE);
         memcpy(pK, a23, sizeof(a23));
-        pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)paS)
-                                               : (u64)paS);
+        pK = pe32_kva_from_pa(paS);
         memset(pK, 0, GJ_PAGE_SIZE);
         if (vmm_map_page((gj_vaddr_t)vaC, paC,
                          GJ_VMM_PROT_READ | GJ_VMM_PROT_EXEC |
@@ -5629,7 +5888,7 @@ pe32_hw_int80_smoke(void)
             }
         }
         if (pe32_int80_exit_hits() > hitsPg && pe32_int80_last_code() == 0) {
-            kprintf("pe32: int80 pgrp PASS\n");
+            kprintf_inv("pe32: int80 pgrp PASS\n");
         } else {
             kprintf("pe32: int80 pgrp FAIL hits=%u code=%u\n",
                     pe32_int80_exit_hits(), pe32_int80_last_code());
@@ -5683,16 +5942,21 @@ pe32_hw_int80_smoke(void)
         (void)o;
         paC = pmm_alloc();
         paS = pmm_alloc();
-        if (paC == 0 || paS == 0) {
+        if (paC == 0 || paS == 0 || pe32_kva_from_pa(paC) == NULL ||
+            pe32_kva_from_pa(paS) == NULL) {
+            if (paC != 0) {
+                pmm_free(paC);
+            }
+            if (paS != 0) {
+                pmm_free(paS);
+            }
             cpu_load_cr3(u64Saved);
             return 0;
         }
-        pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)paC)
-                                               : (u64)paC);
+        pK = pe32_kva_from_pa(paC);
         memset(pK, 0, GJ_PAGE_SIZE);
         memcpy(pK, a24, sizeof(a24));
-        pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)paS)
-                                               : (u64)paS);
+        pK = pe32_kva_from_pa(paS);
         memset(pK, 0, GJ_PAGE_SIZE);
         if (vmm_map_page((gj_vaddr_t)vaC, paC,
                          GJ_VMM_PROT_READ | GJ_VMM_PROT_EXEC |
@@ -5716,7 +5980,7 @@ pe32_hw_int80_smoke(void)
             }
         }
         if (pe32_int80_exit_hits() > hitsRl && pe32_int80_last_code() == 0) {
-            kprintf("pe32: int80 getrlimit PASS\n");
+            kprintf_inv("pe32: int80 getrlimit PASS\n");
         } else {
             kprintf("pe32: int80 getrlimit FAIL hits=%u code=%u\n",
                     pe32_int80_exit_hits(), pe32_int80_last_code());
@@ -5765,16 +6029,21 @@ pe32_hw_int80_smoke(void)
         (void)o;
         paC = pmm_alloc();
         paS = pmm_alloc();
-        if (paC == 0 || paS == 0) {
+        if (paC == 0 || paS == 0 || pe32_kva_from_pa(paC) == NULL ||
+            pe32_kva_from_pa(paS) == NULL) {
+            if (paC != 0) {
+                pmm_free(paC);
+            }
+            if (paS != 0) {
+                pmm_free(paS);
+            }
             cpu_load_cr3(u64Saved);
             return 0;
         }
-        pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)paC)
-                                               : (u64)paC);
+        pK = pe32_kva_from_pa(paC);
         memset(pK, 0, GJ_PAGE_SIZE);
         memcpy(pK, a25, sizeof(a25));
-        pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)paS)
-                                               : (u64)paS);
+        pK = pe32_kva_from_pa(paS);
         memset(pK, 0, GJ_PAGE_SIZE);
         if (vmm_map_page((gj_vaddr_t)vaC, paC,
                          GJ_VMM_PROT_READ | GJ_VMM_PROT_EXEC |
@@ -5798,7 +6067,7 @@ pe32_hw_int80_smoke(void)
             }
         }
         if (pe32_int80_exit_hits() > hitsW4 && pe32_int80_last_code() == 0) {
-            kprintf("pe32: int80 wait4 PASS\n");
+            kprintf_inv("pe32: int80 wait4 PASS\n");
         } else {
             kprintf("pe32: int80 wait4 FAIL hits=%u code=%u\n",
                     pe32_int80_exit_hits(), pe32_int80_last_code());
@@ -5845,16 +6114,21 @@ pe32_hw_int80_smoke(void)
         (void)o;
         paC = pmm_alloc();
         paS = pmm_alloc();
-        if (paC == 0 || paS == 0) {
+        if (paC == 0 || paS == 0 || pe32_kva_from_pa(paC) == NULL ||
+            pe32_kva_from_pa(paS) == NULL) {
+            if (paC != 0) {
+                pmm_free(paC);
+            }
+            if (paS != 0) {
+                pmm_free(paS);
+            }
             cpu_load_cr3(u64Saved);
             return 0;
         }
-        pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)paC)
-                                               : (u64)paC);
+        pK = pe32_kva_from_pa(paC);
         memset(pK, 0, GJ_PAGE_SIZE);
         memcpy(pK, a26, sizeof(a26));
-        pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)paS)
-                                               : (u64)paS);
+        pK = pe32_kva_from_pa(paS);
         memset(pK, 0, GJ_PAGE_SIZE);
         if (vmm_map_page((gj_vaddr_t)vaC, paC,
                          GJ_VMM_PROT_READ | GJ_VMM_PROT_EXEC |
@@ -5878,7 +6152,7 @@ pe32_hw_int80_smoke(void)
             }
         }
         if (pe32_int80_exit_hits() > hitsKi && pe32_int80_last_code() == 0) {
-            kprintf("pe32: int80 kill PASS\n");
+            kprintf_inv("pe32: int80 kill PASS\n");
         } else {
             kprintf("pe32: int80 kill FAIL hits=%u code=%u\n",
                     pe32_int80_exit_hits(), pe32_int80_last_code());
@@ -5937,16 +6211,21 @@ pe32_hw_int80_smoke(void)
         (void)o;
         paC = pmm_alloc();
         paS = pmm_alloc();
-        if (paC == 0 || paS == 0) {
+        if (paC == 0 || paS == 0 || pe32_kva_from_pa(paC) == NULL ||
+            pe32_kva_from_pa(paS) == NULL) {
+            if (paC != 0) {
+                pmm_free(paC);
+            }
+            if (paS != 0) {
+                pmm_free(paS);
+            }
             cpu_load_cr3(u64Saved);
             return 0;
         }
-        pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)paC)
-                                               : (u64)paC);
+        pK = pe32_kva_from_pa(paC);
         memset(pK, 0, GJ_PAGE_SIZE);
         memcpy(pK, a27, sizeof(a27));
-        pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)paS)
-                                               : (u64)paS);
+        pK = pe32_kva_from_pa(paS);
         memset(pK, 0, GJ_PAGE_SIZE);
         if (vmm_map_page((gj_vaddr_t)vaC, paC,
                          GJ_VMM_PROT_READ | GJ_VMM_PROT_WRITE |
@@ -5970,7 +6249,7 @@ pe32_hw_int80_smoke(void)
             }
         }
         if (pe32_int80_exit_hits() > hitsFs && pe32_int80_last_code() == 0) {
-            kprintf("pe32: int80 fsync PASS\n");
+            kprintf_inv("pe32: int80 fsync PASS\n");
         } else {
             kprintf("pe32: int80 fsync FAIL hits=%u code=%u\n",
                     pe32_int80_exit_hits(), pe32_int80_last_code());
@@ -6016,16 +6295,21 @@ pe32_hw_int80_smoke(void)
         (void)o;
         paC = pmm_alloc();
         paS = pmm_alloc();
-        if (paC == 0 || paS == 0) {
+        if (paC == 0 || paS == 0 || pe32_kva_from_pa(paC) == NULL ||
+            pe32_kva_from_pa(paS) == NULL) {
+            if (paC != 0) {
+                pmm_free(paC);
+            }
+            if (paS != 0) {
+                pmm_free(paS);
+            }
             cpu_load_cr3(u64Saved);
             return 0;
         }
-        pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)paC)
-                                               : (u64)paC);
+        pK = pe32_kva_from_pa(paC);
         memset(pK, 0, GJ_PAGE_SIZE);
         memcpy(pK, a28, sizeof(a28));
-        pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)paS)
-                                               : (u64)paS);
+        pK = pe32_kva_from_pa(paS);
         memset(pK, 0, GJ_PAGE_SIZE);
         if (vmm_map_page((gj_vaddr_t)vaC, paC,
                          GJ_VMM_PROT_READ | GJ_VMM_PROT_EXEC |
@@ -6049,7 +6333,7 @@ pe32_hw_int80_smoke(void)
             }
         }
         if (pe32_int80_exit_hits() > hitsPo && pe32_int80_last_code() == 0) {
-            kprintf("pe32: int80 poll PASS\n");
+            kprintf_inv("pe32: int80 poll PASS\n");
         } else {
             kprintf("pe32: int80 poll FAIL hits=%u code=%u\n",
                     pe32_int80_exit_hits(), pe32_int80_last_code());
@@ -6097,16 +6381,21 @@ pe32_hw_int80_smoke(void)
         (void)o;
         paC = pmm_alloc();
         paS = pmm_alloc();
-        if (paC == 0 || paS == 0) {
+        if (paC == 0 || paS == 0 || pe32_kva_from_pa(paC) == NULL ||
+            pe32_kva_from_pa(paS) == NULL) {
+            if (paC != 0) {
+                pmm_free(paC);
+            }
+            if (paS != 0) {
+                pmm_free(paS);
+            }
             cpu_load_cr3(u64Saved);
             return 0;
         }
-        pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)paC)
-                                               : (u64)paC);
+        pK = pe32_kva_from_pa(paC);
         memset(pK, 0, GJ_PAGE_SIZE);
         memcpy(pK, a29, sizeof(a29));
-        pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)paS)
-                                               : (u64)paS);
+        pK = pe32_kva_from_pa(paS);
         memset(pK, 0, GJ_PAGE_SIZE);
         if (vmm_map_page((gj_vaddr_t)vaC, paC,
                          GJ_VMM_PROT_READ | GJ_VMM_PROT_EXEC |
@@ -6130,7 +6419,7 @@ pe32_hw_int80_smoke(void)
             }
         }
         if (pe32_int80_exit_hits() > hitsSe && pe32_int80_last_code() == 0) {
-            kprintf("pe32: int80 select PASS\n");
+            kprintf_inv("pe32: int80 select PASS\n");
         } else {
             kprintf("pe32: int80 select FAIL hits=%u code=%u\n",
                     pe32_int80_exit_hits(), pe32_int80_last_code());
@@ -6193,16 +6482,21 @@ pe32_hw_int80_smoke(void)
         (void)o;
         paC = pmm_alloc();
         paS = pmm_alloc();
-        if (paC == 0 || paS == 0) {
+        if (paC == 0 || paS == 0 || pe32_kva_from_pa(paC) == NULL ||
+            pe32_kva_from_pa(paS) == NULL) {
+            if (paC != 0) {
+                pmm_free(paC);
+            }
+            if (paS != 0) {
+                pmm_free(paS);
+            }
             cpu_load_cr3(u64Saved);
             return 0;
         }
-        pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)paC)
-                                               : (u64)paC);
+        pK = pe32_kva_from_pa(paC);
         memset(pK, 0, GJ_PAGE_SIZE);
         memcpy(pK, a30, sizeof(a30));
-        pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)paS)
-                                               : (u64)paS);
+        pK = pe32_kva_from_pa(paS);
         memset(pK, 0, GJ_PAGE_SIZE);
         if (vmm_map_page((gj_vaddr_t)vaC, paC,
                          GJ_VMM_PROT_READ | GJ_VMM_PROT_EXEC |
@@ -6226,7 +6520,7 @@ pe32_hw_int80_smoke(void)
             }
         }
         if (pe32_int80_exit_hits() > hitsPi && pe32_int80_last_code() == 2) {
-            kprintf("pe32: int80 pipe_rw PASS\n");
+            kprintf_inv("pe32: int80 pipe_rw PASS\n");
         } else {
             kprintf("pe32: int80 pipe_rw FAIL hits=%u code=%u\n",
                     pe32_int80_exit_hits(), pe32_int80_last_code());
@@ -6337,16 +6631,21 @@ pe32_hw_int80_smoke(void)
         (void)o;
         paC = pmm_alloc();
         paS = pmm_alloc();
-        if (paC == 0 || paS == 0) {
+        if (paC == 0 || paS == 0 || pe32_kva_from_pa(paC) == NULL ||
+            pe32_kva_from_pa(paS) == NULL) {
+            if (paC != 0) {
+                pmm_free(paC);
+            }
+            if (paS != 0) {
+                pmm_free(paS);
+            }
             cpu_load_cr3(u64Saved);
             return 0;
         }
-        pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)paC)
-                                               : (u64)paC);
+        pK = pe32_kva_from_pa(paC);
         memset(pK, 0, GJ_PAGE_SIZE);
         memcpy(pK, a31, sizeof(a31));
-        pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)paS)
-                                               : (u64)paS);
+        pK = pe32_kva_from_pa(paS);
         memset(pK, 0, GJ_PAGE_SIZE);
         if (vmm_map_page((gj_vaddr_t)vaC, paC,
                          GJ_VMM_PROT_READ | GJ_VMM_PROT_EXEC |
@@ -6370,7 +6669,7 @@ pe32_hw_int80_smoke(void)
             }
         }
         if (pe32_int80_exit_hits() > hitsEf && pe32_int80_last_code() == 8) {
-            kprintf("pe32: int80 eventfd PASS\n");
+            kprintf_inv("pe32: int80 eventfd PASS\n");
         } else {
             kprintf("pe32: int80 eventfd FAIL hits=%u code=%u\n",
                     pe32_int80_exit_hits(), pe32_int80_last_code());
@@ -6481,16 +6780,21 @@ pe32_hw_int80_smoke(void)
         (void)o;
         paC = pmm_alloc();
         paS = pmm_alloc();
-        if (paC == 0 || paS == 0) {
+        if (paC == 0 || paS == 0 || pe32_kva_from_pa(paC) == NULL ||
+            pe32_kva_from_pa(paS) == NULL) {
+            if (paC != 0) {
+                pmm_free(paC);
+            }
+            if (paS != 0) {
+                pmm_free(paS);
+            }
             cpu_load_cr3(u64Saved);
             return 0;
         }
-        pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)paC)
-                                               : (u64)paC);
+        pK = pe32_kva_from_pa(paC);
         memset(pK, 0, GJ_PAGE_SIZE);
         memcpy(pK, a32, sizeof(a32));
-        pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)paS)
-                                               : (u64)paS);
+        pK = pe32_kva_from_pa(paS);
         memset(pK, 0, GJ_PAGE_SIZE);
         if (vmm_map_page((gj_vaddr_t)vaC, paC,
                          GJ_VMM_PROT_READ | GJ_VMM_PROT_WRITE |
@@ -6514,7 +6818,7 @@ pe32_hw_int80_smoke(void)
             }
         }
         if (pe32_int80_exit_hits() > hitsGd && pe32_int80_last_code() == 1) {
-            kprintf("pe32: int80 getdents PASS\n");
+            kprintf_inv("pe32: int80 getdents PASS\n");
         } else {
             kprintf("pe32: int80 getdents FAIL hits=%u code=%u\n",
                     pe32_int80_exit_hits(), pe32_int80_last_code());
@@ -6634,16 +6938,21 @@ pe32_hw_int80_smoke(void)
         (void)o;
         paC = pmm_alloc();
         paS = pmm_alloc();
-        if (paC == 0 || paS == 0) {
+        if (paC == 0 || paS == 0 || pe32_kva_from_pa(paC) == NULL ||
+            pe32_kva_from_pa(paS) == NULL) {
+            if (paC != 0) {
+                pmm_free(paC);
+            }
+            if (paS != 0) {
+                pmm_free(paS);
+            }
             cpu_load_cr3(u64Saved);
             return 0;
         }
-        pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)paC)
-                                               : (u64)paC);
+        pK = pe32_kva_from_pa(paC);
         memset(pK, 0, GJ_PAGE_SIZE);
         memcpy(pK, a33, sizeof(a33));
-        pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)paS)
-                                               : (u64)paS);
+        pK = pe32_kva_from_pa(paS);
         memset(pK, 0, GJ_PAGE_SIZE);
         if (vmm_map_page((gj_vaddr_t)vaC, paC,
                          GJ_VMM_PROT_READ | GJ_VMM_PROT_WRITE |
@@ -6667,7 +6976,7 @@ pe32_hw_int80_smoke(void)
             }
         }
         if (pe32_int80_exit_hits() > hitsLn && pe32_int80_last_code() == 0) {
-            kprintf("pe32: int80 link PASS\n");
+            kprintf_inv("pe32: int80 link PASS\n");
         } else {
             kprintf("pe32: int80 link FAIL hits=%u code=%u\n",
                     pe32_int80_exit_hits(), pe32_int80_last_code());
@@ -6731,16 +7040,21 @@ pe32_hw_int80_smoke(void)
         (void)o;
         paC = pmm_alloc();
         paS = pmm_alloc();
-        if (paC == 0 || paS == 0) {
+        if (paC == 0 || paS == 0 || pe32_kva_from_pa(paC) == NULL ||
+            pe32_kva_from_pa(paS) == NULL) {
+            if (paC != 0) {
+                pmm_free(paC);
+            }
+            if (paS != 0) {
+                pmm_free(paS);
+            }
             cpu_load_cr3(u64Saved);
             return 0;
         }
-        pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)paC)
-                                               : (u64)paC);
+        pK = pe32_kva_from_pa(paC);
         memset(pK, 0, GJ_PAGE_SIZE);
         memcpy(pK, a34, sizeof(a34));
-        pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)paS)
-                                               : (u64)paS);
+        pK = pe32_kva_from_pa(paS);
         memset(pK, 0, GJ_PAGE_SIZE);
         if (vmm_map_page((gj_vaddr_t)vaC, paC,
                          GJ_VMM_PROT_READ | GJ_VMM_PROT_EXEC |
@@ -6764,7 +7078,7 @@ pe32_hw_int80_smoke(void)
             }
         }
         if (pe32_int80_exit_hits() > hitsCr && pe32_int80_last_code() == 0) {
-            kprintf("pe32: int80 clock_getres PASS\n");
+            kprintf_inv("pe32: int80 clock_getres PASS\n");
         } else {
             kprintf("pe32: int80 clock_getres FAIL hits=%u code=%u\n",
                     pe32_int80_exit_hits(), pe32_int80_last_code());
@@ -6875,16 +7189,21 @@ pe32_hw_int80_smoke(void)
         (void)o;
         paC = pmm_alloc();
         paS = pmm_alloc();
-        if (paC == 0 || paS == 0) {
+        if (paC == 0 || paS == 0 || pe32_kva_from_pa(paC) == NULL ||
+            pe32_kva_from_pa(paS) == NULL) {
+            if (paC != 0) {
+                pmm_free(paC);
+            }
+            if (paS != 0) {
+                pmm_free(paS);
+            }
             cpu_load_cr3(u64Saved);
             return 0;
         }
-        pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)paC)
-                                               : (u64)paC);
+        pK = pe32_kva_from_pa(paC);
         memset(pK, 0, GJ_PAGE_SIZE);
         memcpy(pK, a35, sizeof(a35));
-        pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)paS)
-                                               : (u64)paS);
+        pK = pe32_kva_from_pa(paS);
         memset(pK, 0, GJ_PAGE_SIZE);
         if (vmm_map_page((gj_vaddr_t)vaC, paC,
                          GJ_VMM_PROT_READ | GJ_VMM_PROT_WRITE |
@@ -6909,7 +7228,7 @@ pe32_hw_int80_smoke(void)
         }
         /* "/tmp/pe_tg" is 10 chars */
         if (pe32_int80_exit_hits() > hitsSl && pe32_int80_last_code() == 10) {
-            kprintf("pe32: int80 symlink PASS\n");
+            kprintf_inv("pe32: int80 symlink PASS\n");
         } else {
             kprintf("pe32: int80 symlink FAIL hits=%u code=%u\n",
                     pe32_int80_exit_hits(), pe32_int80_last_code());
@@ -7017,16 +7336,21 @@ pe32_hw_int80_smoke(void)
         (void)o;
         paC = pmm_alloc();
         paS = pmm_alloc();
-        if (paC == 0 || paS == 0) {
+        if (paC == 0 || paS == 0 || pe32_kva_from_pa(paC) == NULL ||
+            pe32_kva_from_pa(paS) == NULL) {
+            if (paC != 0) {
+                pmm_free(paC);
+            }
+            if (paS != 0) {
+                pmm_free(paS);
+            }
             cpu_load_cr3(u64Saved);
             return 0;
         }
-        pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)paC)
-                                               : (u64)paC);
+        pK = pe32_kva_from_pa(paC);
         memset(pK, 0, GJ_PAGE_SIZE);
         memcpy(pK, a36, sizeof(a36));
-        pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)paS)
-                                               : (u64)paS);
+        pK = pe32_kva_from_pa(paS);
         memset(pK, 0, GJ_PAGE_SIZE);
         if (vmm_map_page((gj_vaddr_t)vaC, paC,
                          GJ_VMM_PROT_READ | GJ_VMM_PROT_EXEC |
@@ -7050,7 +7374,7 @@ pe32_hw_int80_smoke(void)
             }
         }
         if (pe32_int80_exit_hits() > hitsP2 && pe32_int80_last_code() == 1) {
-            kprintf("pe32: int80 pipe2 PASS\n");
+            kprintf_inv("pe32: int80 pipe2 PASS\n");
         } else {
             kprintf("pe32: int80 pipe2 FAIL hits=%u code=%u\n",
                     pe32_int80_exit_hits(), pe32_int80_last_code());
@@ -7181,16 +7505,21 @@ pe32_hw_int80_smoke(void)
         (void)o;
         paC = pmm_alloc();
         paS = pmm_alloc();
-        if (paC == 0 || paS == 0) {
+        if (paC == 0 || paS == 0 || pe32_kva_from_pa(paC) == NULL ||
+            pe32_kva_from_pa(paS) == NULL) {
+            if (paC != 0) {
+                pmm_free(paC);
+            }
+            if (paS != 0) {
+                pmm_free(paS);
+            }
             cpu_load_cr3(u64Saved);
             return 0;
         }
-        pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)paC)
-                                               : (u64)paC);
+        pK = pe32_kva_from_pa(paC);
         memset(pK, 0, GJ_PAGE_SIZE);
         memcpy(pK, a37, sizeof(a37));
-        pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)paS)
-                                               : (u64)paS);
+        pK = pe32_kva_from_pa(paS);
         memset(pK, 0, GJ_PAGE_SIZE);
         if (vmm_map_page((gj_vaddr_t)vaC, paC,
                          GJ_VMM_PROT_READ | GJ_VMM_PROT_WRITE |
@@ -7214,7 +7543,7 @@ pe32_hw_int80_smoke(void)
             }
         }
         if (pe32_int80_exit_hits() > hitsPw && pe32_int80_last_code() == 1) {
-            kprintf("pe32: int80 pread_pwrite PASS\n");
+            kprintf_inv("pe32: int80 pread_pwrite PASS\n");
         } else {
             kprintf("pe32: int80 pread_pwrite FAIL hits=%u code=%u\n",
                     pe32_int80_exit_hits(), pe32_int80_last_code());
@@ -7348,16 +7677,21 @@ pe32_hw_int80_smoke(void)
         (void)o;
         paC = pmm_alloc();
         paS = pmm_alloc();
-        if (paC == 0 || paS == 0) {
+        if (paC == 0 || paS == 0 || pe32_kva_from_pa(paC) == NULL ||
+            pe32_kva_from_pa(paS) == NULL) {
+            if (paC != 0) {
+                pmm_free(paC);
+            }
+            if (paS != 0) {
+                pmm_free(paS);
+            }
             cpu_load_cr3(u64Saved);
             return 0;
         }
-        pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)paC)
-                                               : (u64)paC);
+        pK = pe32_kva_from_pa(paC);
         memset(pK, 0, GJ_PAGE_SIZE);
         memcpy(pK, a38, sizeof(a38));
-        pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)paS)
-                                               : (u64)paS);
+        pK = pe32_kva_from_pa(paS);
         memset(pK, 0, GJ_PAGE_SIZE);
         if (vmm_map_page((gj_vaddr_t)vaC, paC,
                          GJ_VMM_PROT_READ | GJ_VMM_PROT_EXEC |
@@ -7381,7 +7715,7 @@ pe32_hw_int80_smoke(void)
             }
         }
         if (pe32_int80_exit_hits() > hitsTf && pe32_int80_last_code() == 8) {
-            kprintf("pe32: int80 timerfd PASS\n");
+            kprintf_inv("pe32: int80 timerfd PASS\n");
         } else {
             kprintf("pe32: int80 timerfd FAIL hits=%u code=%u\n",
                     pe32_int80_exit_hits(), pe32_int80_last_code());
@@ -7514,16 +7848,21 @@ pe32_hw_int80_smoke(void)
         (void)o;
         paC = pmm_alloc();
         paS = pmm_alloc();
-        if (paC == 0 || paS == 0) {
+        if (paC == 0 || paS == 0 || pe32_kva_from_pa(paC) == NULL ||
+            pe32_kva_from_pa(paS) == NULL) {
+            if (paC != 0) {
+                pmm_free(paC);
+            }
+            if (paS != 0) {
+                pmm_free(paS);
+            }
             cpu_load_cr3(u64Saved);
             return 0;
         }
-        pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)paC)
-                                               : (u64)paC);
+        pK = pe32_kva_from_pa(paC);
         memset(pK, 0, GJ_PAGE_SIZE);
         memcpy(pK, a39, sizeof(a39));
-        pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)paS)
-                                               : (u64)paS);
+        pK = pe32_kva_from_pa(paS);
         memset(pK, 0, GJ_PAGE_SIZE);
         if (vmm_map_page((gj_vaddr_t)vaC, paC,
                          GJ_VMM_PROT_READ | GJ_VMM_PROT_EXEC |
@@ -7547,7 +7886,7 @@ pe32_hw_int80_smoke(void)
             }
         }
         if (pe32_int80_exit_hits() > hitsEp && pe32_int80_last_code() >= 1) {
-            kprintf("pe32: int80 epoll PASS\n");
+            kprintf_inv("pe32: int80 epoll PASS\n");
         } else {
             kprintf("pe32: int80 epoll FAIL hits=%u code=%u\n",
                     pe32_int80_exit_hits(), pe32_int80_last_code());
@@ -7673,16 +8012,21 @@ pe32_hw_int80_smoke(void)
         (void)o;
         paC = pmm_alloc();
         paS = pmm_alloc();
-        if (paC == 0 || paS == 0) {
+        if (paC == 0 || paS == 0 || pe32_kva_from_pa(paC) == NULL ||
+            pe32_kva_from_pa(paS) == NULL) {
+            if (paC != 0) {
+                pmm_free(paC);
+            }
+            if (paS != 0) {
+                pmm_free(paS);
+            }
             cpu_load_cr3(u64Saved);
             return 0;
         }
-        pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)paC)
-                                               : (u64)paC);
+        pK = pe32_kva_from_pa(paC);
         memset(pK, 0, GJ_PAGE_SIZE);
         memcpy(pK, a40, sizeof(a40));
-        pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)paS)
-                                               : (u64)paS);
+        pK = pe32_kva_from_pa(paS);
         memset(pK, 0, GJ_PAGE_SIZE);
         if (vmm_map_page((gj_vaddr_t)vaC, paC,
                          GJ_VMM_PROT_READ | GJ_VMM_PROT_WRITE |
@@ -7706,7 +8050,7 @@ pe32_hw_int80_smoke(void)
             }
         }
         if (pe32_int80_exit_hits() > hitsIn && pe32_int80_last_code() == 1) {
-            kprintf("pe32: int80 inotify PASS\n");
+            kprintf_inv("pe32: int80 inotify PASS\n");
         } else {
             kprintf("pe32: int80 inotify FAIL hits=%u code=%u\n",
                     pe32_int80_exit_hits(), pe32_int80_last_code());
@@ -7866,16 +8210,21 @@ pe32_hw_int80_smoke(void)
         (void)o;
         paC = pmm_alloc();
         paS = pmm_alloc();
-        if (paC == 0 || paS == 0) {
+        if (paC == 0 || paS == 0 || pe32_kva_from_pa(paC) == NULL ||
+            pe32_kva_from_pa(paS) == NULL) {
+            if (paC != 0) {
+                pmm_free(paC);
+            }
+            if (paS != 0) {
+                pmm_free(paS);
+            }
             cpu_load_cr3(u64Saved);
             return 0;
         }
-        pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)paC)
-                                               : (u64)paC);
+        pK = pe32_kva_from_pa(paC);
         memset(pK, 0, GJ_PAGE_SIZE);
         memcpy(pK, a41, sizeof(a41));
-        pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)paS)
-                                               : (u64)paS);
+        pK = pe32_kva_from_pa(paS);
         memset(pK, 0, GJ_PAGE_SIZE);
         if (vmm_map_page((gj_vaddr_t)vaC, paC,
                          GJ_VMM_PROT_READ | GJ_VMM_PROT_WRITE |
@@ -7899,7 +8248,7 @@ pe32_hw_int80_smoke(void)
             }
         }
         if (pe32_int80_exit_hits() > hitsSf && pe32_int80_last_code() == 2) {
-            kprintf("pe32: int80 sendfile PASS\n");
+            kprintf_inv("pe32: int80 sendfile PASS\n");
         } else {
             kprintf("pe32: int80 sendfile FAIL hits=%u code=%u\n",
                     pe32_int80_exit_hits(), pe32_int80_last_code());
@@ -7987,16 +8336,21 @@ pe32_hw_int80_smoke(void)
         (void)o;
         paC = pmm_alloc();
         paS = pmm_alloc();
-        if (paC == 0 || paS == 0) {
+        if (paC == 0 || paS == 0 || pe32_kva_from_pa(paC) == NULL ||
+            pe32_kva_from_pa(paS) == NULL) {
+            if (paC != 0) {
+                pmm_free(paC);
+            }
+            if (paS != 0) {
+                pmm_free(paS);
+            }
             cpu_load_cr3(u64Saved);
             return 0;
         }
-        pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)paC)
-                                               : (u64)paC);
+        pK = pe32_kva_from_pa(paC);
         memset(pK, 0, GJ_PAGE_SIZE);
         memcpy(pK, a42, sizeof(a42));
-        pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)paS)
-                                               : (u64)paS);
+        pK = pe32_kva_from_pa(paS);
         memset(pK, 0, GJ_PAGE_SIZE);
         if (vmm_map_page((gj_vaddr_t)vaC, paC,
                          GJ_VMM_PROT_READ | GJ_VMM_PROT_EXEC |
@@ -8020,7 +8374,7 @@ pe32_hw_int80_smoke(void)
             }
         }
         if (pe32_int80_exit_hits() > hitsMf && pe32_int80_last_code() == 3) {
-            kprintf("pe32: int80 memfd PASS\n");
+            kprintf_inv("pe32: int80 memfd PASS\n");
         } else {
             kprintf("pe32: int80 memfd FAIL hits=%u code=%u\n",
                     pe32_int80_exit_hits(), pe32_int80_last_code());
@@ -8161,16 +8515,21 @@ pe32_hw_int80_smoke(void)
         (void)o;
         paC = pmm_alloc();
         paS = pmm_alloc();
-        if (paC == 0 || paS == 0) {
+        if (paC == 0 || paS == 0 || pe32_kva_from_pa(paC) == NULL ||
+            pe32_kva_from_pa(paS) == NULL) {
+            if (paC != 0) {
+                pmm_free(paC);
+            }
+            if (paS != 0) {
+                pmm_free(paS);
+            }
             cpu_load_cr3(u64Saved);
             return 0;
         }
-        pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)paC)
-                                               : (u64)paC);
+        pK = pe32_kva_from_pa(paC);
         memset(pK, 0, GJ_PAGE_SIZE);
         memcpy(pK, a43, sizeof(a43));
-        pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)paS)
-                                               : (u64)paS);
+        pK = pe32_kva_from_pa(paS);
         memset(pK, 0, GJ_PAGE_SIZE);
         if (vmm_map_page((gj_vaddr_t)vaC, paC,
                          GJ_VMM_PROT_READ | GJ_VMM_PROT_WRITE |
@@ -8194,7 +8553,7 @@ pe32_hw_int80_smoke(void)
             }
         }
         if (pe32_int80_exit_hits() > hitsEx && pe32_int80_last_code() == 7) {
-            kprintf("pe32: int80 execve PASS\n");
+            kprintf_inv("pe32: int80 execve PASS\n");
         } else {
             kprintf("pe32: int80 execve FAIL hits=%u code=%u\n",
                     pe32_int80_exit_hits(), pe32_int80_last_code());
@@ -8288,16 +8647,21 @@ pe32_hw_int80_smoke(void)
         (void)o;
         paC = pmm_alloc();
         paS = pmm_alloc();
-        if (paC == 0 || paS == 0) {
+        if (paC == 0 || paS == 0 || pe32_kva_from_pa(paC) == NULL ||
+            pe32_kva_from_pa(paS) == NULL) {
+            if (paC != 0) {
+                pmm_free(paC);
+            }
+            if (paS != 0) {
+                pmm_free(paS);
+            }
             cpu_load_cr3(u64Saved);
             return 0;
         }
-        pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)paC)
-                                               : (u64)paC);
+        pK = pe32_kva_from_pa(paC);
         memset(pK, 0, GJ_PAGE_SIZE);
         memcpy(pK, a44, sizeof(a44));
-        pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)paS)
-                                               : (u64)paS);
+        pK = pe32_kva_from_pa(paS);
         memset(pK, 0, GJ_PAGE_SIZE);
         if (vmm_map_page((gj_vaddr_t)vaC, paC,
                          GJ_VMM_PROT_READ | GJ_VMM_PROT_EXEC |
@@ -8401,7 +8765,7 @@ pe32_hw_int80_smoke(void)
             (u32ThrSib == 0u ||
              thread_get_state(u32ThrSib) == GJ_THR_EXITED)) {
             pe32_soft_inc(&g_u64H3CloneVmPass);
-            kprintf("pe32: int80 clone_vm PASS code=%u\n",
+            kprintf_inv("pe32: int80 clone_vm PASS code=%u\n",
                     pe32_int80_last_code());
         } else {
             pe32_soft_inc(&g_u64H3CloneVmFail);
@@ -8515,16 +8879,21 @@ pe32_hw_int80_smoke(void)
         (void)o;
         paC = pmm_alloc();
         paS = pmm_alloc();
-        if (paC == 0 || paS == 0) {
+        if (paC == 0 || paS == 0 || pe32_kva_from_pa(paC) == NULL ||
+            pe32_kva_from_pa(paS) == NULL) {
+            if (paC != 0) {
+                pmm_free(paC);
+            }
+            if (paS != 0) {
+                pmm_free(paS);
+            }
             cpu_load_cr3(u64Saved);
             return 0;
         }
-        pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)paC)
-                                               : (u64)paC);
+        pK = pe32_kva_from_pa(paC);
         memset(pK, 0, GJ_PAGE_SIZE);
         memcpy(pK, a45, sizeof(a45));
-        pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)paS)
-                                               : (u64)paS);
+        pK = pe32_kva_from_pa(paS);
         memset(pK, 0, GJ_PAGE_SIZE);
         if (vmm_map_page((gj_vaddr_t)vaC, paC,
                          GJ_VMM_PROT_READ | GJ_VMM_PROT_EXEC |
@@ -8548,7 +8917,7 @@ pe32_hw_int80_smoke(void)
             }
         }
         if (pe32_int80_exit_hits() > hitsVf && pe32_int80_last_code() == 1) {
-            kprintf("pe32: int80 vfork_wait PASS\n");
+            kprintf_inv("pe32: int80 vfork_wait PASS\n");
         } else {
             kprintf("pe32: int80 vfork_wait FAIL hits=%u code=%u\n",
                     pe32_int80_exit_hits(), pe32_int80_last_code());
@@ -8631,16 +9000,21 @@ pe32_hw_int80_smoke(void)
         (void)o;
         paC = pmm_alloc();
         paS = pmm_alloc();
-        if (paC == 0 || paS == 0) {
+        if (paC == 0 || paS == 0 || pe32_kva_from_pa(paC) == NULL ||
+            pe32_kva_from_pa(paS) == NULL) {
+            if (paC != 0) {
+                pmm_free(paC);
+            }
+            if (paS != 0) {
+                pmm_free(paS);
+            }
             cpu_load_cr3(u64Saved);
             return 0;
         }
-        pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)paC)
-                                               : (u64)paC);
+        pK = pe32_kva_from_pa(paC);
         memset(pK, 0, GJ_PAGE_SIZE);
         memcpy(pK, a46, sizeof(a46));
-        pK = (void *)(gj_vaddr_t)(hhdm_ready() ? (GJ_HHDM_BASE + (u64)paS)
-                                               : (u64)paS);
+        pK = pe32_kva_from_pa(paS);
         memset(pK, 0, GJ_PAGE_SIZE);
         if (vmm_map_page((gj_vaddr_t)vaC, paC,
                          GJ_VMM_PROT_READ | GJ_VMM_PROT_EXEC |
@@ -8664,7 +9038,7 @@ pe32_hw_int80_smoke(void)
             }
         }
         if (pe32_int80_exit_hits() > hitsFk && pe32_int80_last_code() == 1) {
-            kprintf("pe32: int80 fork_wait PASS\n");
+            kprintf_inv("pe32: int80 fork_wait PASS\n");
         } else {
             kprintf("pe32: int80 fork_wait FAIL hits=%u code=%u\n",
                     pe32_int80_exit_hits(), pe32_int80_last_code());
@@ -8827,7 +9201,7 @@ pe32_vfs_load_smoke(void)
         }
     }
     if (pe32_int80_exit_hits() > hits0 && pe32_int80_last_code() == 9) {
-        kprintf("pe32: vfs load PASS code=9 entry=0x%lx\n",
+        kprintf_inv("pe32: vfs load PASS code=9 entry=0x%lx\n",
                 (unsigned long)load.u64Entry);
         pe32_soft_inc(&g_soft.u64VfsLoadOk);
         /* Wave 11: greppable soft inventory after vfs PE load smoke. */

@@ -466,7 +466,7 @@ cpu_syscall_soft_inventory(void)
      * Aggregated presence snapshot for product smoke / agent greps.
      * Wave 15 stamps wave=15; existing keys remain prefix-stable.
      */
-    kprintf("cpu: syscall soft inventory wave=%u ready=%u live=%u "
+    kprintf_inv("cpu: syscall soft inventory wave=%u ready=%u live=%u "
             "sce=%u nxe=%u verify_ok=%u inits=%u inv_logs=%u "
             "enter64=%u enter32=%u bad=%u pass=%u\n",
             (unsigned)GJ_CPU_SYSCALL_SOFT_WAVE,
@@ -480,7 +480,7 @@ cpu_syscall_soft_inventory(void)
      * Grep: cpu: syscall soft program - expected product shape (constants).
      * Shadow only; never reprograms MSRs from this path.
      */
-    kprintf("cpu: syscall soft program star_kern_cs=0x%x "
+    kprintf_inv("cpu: syscall soft program star_kern_cs=0x%x "
             "star_user_base=0x%x sfmask=0x%lx efer_sce=1 efer_nxe=1 "
             "cstar_eq_lstar=1 option_c=1 wave=%u\n",
             (unsigned)GJ_CPU_SYSCALL_STAR_KERNEL_CS,
@@ -489,7 +489,7 @@ cpu_syscall_soft_inventory(void)
             (unsigned)GJ_CPU_SYSCALL_SOFT_WAVE);
 
     /* Grep: cpu: syscall soft star - IA32_STAR decode + expect match */
-    kprintf("cpu: syscall soft star val=0x%lx kern_cs=0x%x "
+    kprintf_inv("cpu: syscall soft star val=0x%lx kern_cs=0x%x "
             "user_base=0x%x sysret_cs_raw=0x%x sysret_ss_raw=0x%x "
             "sysret_cs_rpl=0x%x sysret_ss_rpl=0x%x match_expect=%u "
             "expect_kern=0x%x expect_base=0x%x\n",
@@ -501,20 +501,20 @@ cpu_syscall_soft_inventory(void)
             (unsigned)GJ_CPU_SYSCALL_STAR_USER_BASE);
 
     /* Grep: cpu: syscall soft lstar - long-mode SYSCALL entry RIP */
-    kprintf("cpu: syscall soft lstar val=0x%lx nz=%u entry_sym=1 "
+    kprintf_inv("cpu: syscall soft lstar val=0x%lx nz=%u entry_sym=1 "
             "ok=%u snap_live=%u\n",
             (unsigned long)g_SoftSnap.u64Lstar, u32LstarNz,
             (unsigned)g_u8SoftLstarOk,
             (unsigned)(g_fSoftSnapLive ? 1u : 0u));
 
     /* Grep: cpu: syscall soft cstar - compat SYSCALL (unused product) */
-    kprintf("cpu: syscall soft cstar val=0x%lx eq_lstar=%u ok=%u "
+    kprintf_inv("cpu: syscall soft cstar val=0x%lx eq_lstar=%u ok=%u "
             "compat_syscall=0 unused_product=1\n",
             (unsigned long)g_SoftSnap.u64Cstar, u32CstarEqLstar,
             (unsigned)g_u8SoftCstarOk);
 
     /* Grep: cpu: syscall soft sfmask - RFLAGS mask lamps */
-    kprintf("cpu: syscall soft sfmask val=0x%lx expect=0x%lx "
+    kprintf_inv("cpu: syscall soft sfmask val=0x%lx expect=0x%lx "
             "match=%u TF=%u IF=%u DF=%u IOPL=%u NT=%u AC=%u ok=%u\n",
             (unsigned long)g_SoftSnap.u64Sfmask,
             (unsigned long)SFMASK_DEFAULT, u32SfmaskMatch, u32SfTf,
@@ -522,13 +522,13 @@ cpu_syscall_soft_inventory(void)
             (unsigned)g_u8SoftSfmaskOk);
 
     /* Grep: cpu: syscall soft efer - SCE/LME/LMA/NXE live lamps */
-    kprintf("cpu: syscall soft efer val=0x%lx SCE=%u LME=%u LMA=%u "
+    kprintf_inv("cpu: syscall soft efer val=0x%lx SCE=%u LME=%u LMA=%u "
             "NXE=%u sce_ok=%u nxe_live=%u require_sce=1 nxe_wx=1\n",
             (unsigned long)g_SoftSnap.u64Efer, u32Sce, u32Lme, u32Lma,
             u32Nxe, (unsigned)g_u8SoftSceOk, (unsigned)g_u8SoftNxeLive);
 
     /* Grep: cpu: syscall soft enter - ring-3 enter path tallies */
-    kprintf("cpu: syscall soft enter enter64=%u enter32=%u bad=%u "
+    kprintf_inv("cpu: syscall soft enter enter64=%u enter32=%u bad=%u "
             "enter64_thr=%u enter64_irq=%u enter32_thr=%u "
             "enter32_norsp0=%u bad_ready=%u bad_zero=%u "
             "sysretq=1 iretq32=1\n",
@@ -538,7 +538,7 @@ cpu_syscall_soft_inventory(void)
             g_u32SoftEnterBadZero);
 
     /* Grep: cpu: syscall soft verify - full soft verify tallies */
-    kprintf("cpu: syscall soft verify call=%u ok=%u bad=%u "
+    kprintf_inv("cpu: syscall soft verify call=%u ok=%u bad=%u "
             "star_ok=%u lstar_ok=%u cstar_ok=%u sfmask_ok=%u sce_ok=%u "
             "kern_cs_ok=%u user_base_ok=%u sysret_cs_ok=%u live=%u "
             "wave=%u\n",
@@ -551,7 +551,7 @@ cpu_syscall_soft_inventory(void)
             (unsigned)GJ_CPU_SYSCALL_SOFT_WAVE);
 
     /* Grep: cpu: syscall soft expect - product expected catalog */
-    kprintf("cpu: syscall soft expect kern_cs=0x08 user_base=0x18 "
+    kprintf_inv("cpu: syscall soft expect kern_cs=0x08 user_base=0x18 "
             "sysret_cs_raw=0x28 sysret_ss_raw=0x20 "
             "sysret_cs_rpl=0x2b sysret_ss_rpl=0x23 "
             "user_cs32=0x1b user_ds=0x23 sfmask=0x257fd "
@@ -562,14 +562,14 @@ cpu_syscall_soft_inventory(void)
      * Grep: cpu: syscall soft path - honesty non-claim.
      * Soft inventory, != multi-CPU SYSCALL reprogram, != int-only.
      */
-    kprintf("cpu: syscall soft path option_c=1 sysretq=1 iretq32=1 "
+    kprintf_inv("cpu: syscall soft path option_c=1 sysretq=1 iretq32=1 "
             "compat_syscall=0 int_only=0 hard_gate=0 "
             "per_cpu_msr=0 sce_required=1 nxe_wx=1 wave=%u "
             "(soft inventory)\n",
             (unsigned)GJ_CPU_SYSCALL_SOFT_WAVE);
 
     /* Grep: cpu: syscall soft geom - STAR selector geometry table */
-    kprintf("cpu: syscall soft geom star_user_base=0x%x "
+    kprintf_inv("cpu: syscall soft geom star_user_base=0x%x "
             "syscall_cs=0x%x sysret_cs=base+16|3=0x%x "
             "sysret_ss=base+8|3=0x%x user_cs32=0x%x user_ds=0x%x "
             "user_cs64=0x%x gdt_user_cs_mask=0x%x\n",
@@ -580,7 +580,7 @@ cpu_syscall_soft_inventory(void)
             (unsigned)(GJ_GDT_USER_CS & 0xf8u));
 
     /* Grep: cpu: syscall soft msr - IA32 MSR index catalog */
-    kprintf("cpu: syscall soft msr efer=0x%x star=0x%x lstar=0x%x "
+    kprintf_inv("cpu: syscall soft msr efer=0x%x star=0x%x lstar=0x%x "
             "cstar=0x%x sfmask=0x%x programmed=%u ready=%u\n",
             (unsigned)MSR_EFER, (unsigned)MSR_STAR, (unsigned)MSR_LSTAR,
             (unsigned)MSR_CSTAR, (unsigned)MSR_SFMASK,
@@ -588,13 +588,13 @@ cpu_syscall_soft_inventory(void)
             (unsigned)(g_fSyscallReady ? 1u : 0u));
 
     /* Grep: cpu: syscall soft flags - enter path RFLAGS soft bits */
-    kprintf("cpu: syscall soft flags enter_rflags=0x%lx IF=1 "
+    kprintf_inv("cpu: syscall soft flags enter_rflags=0x%lx IF=1 "
             "sysret_r11=IF swapgs=1 thr_kstack=1 never_thr_rsp0_irq=1 "
             "enter32_cli=1\n",
             (unsigned long)GJ_CPU_SOFT_RFLAGS_IF);
 
     /* Grep: cpu: syscall soft init - BSP program + accessor tallies */
-    kprintf("cpu: syscall soft init bsp=%u verify_call=%u info_get=%u "
+    kprintf_inv("cpu: syscall soft init bsp=%u verify_call=%u info_get=%u "
             "log_call=%u ready_q=%u inv_logs=%u star_get=%u "
             "lstar_get=%u sfmask_get=%u efer_get=%u inits_get=%u "
             "ctr_get=%u\n",
@@ -604,7 +604,7 @@ cpu_syscall_soft_inventory(void)
             g_u32SoftEferGet, g_u32SoftInitsGet, g_u32SoftCtrGet);
 
     /* Grep: cpu: syscall soft capacity (geometry + storm cap inventory) */
-    kprintf("cpu: syscall soft capacity star_kern=0x%x star_user=0x%x "
+    kprintf_inv("cpu: syscall soft capacity star_kern=0x%x star_user=0x%x "
             "user_cs32=0x%x user_cs64=0x%x user_ds=0x%x "
             "sfmask=0x%lx rflags_if=0x%lx inv_logs=%u inv_skip=%u "
             "cap=%u storm=0 wave=%u Soft!=product\n",
@@ -621,19 +621,19 @@ cpu_syscall_soft_inventory(void)
      * Wave 16 complementary sub-lines (kept; never reshape primary).
      */
     /* Grep: cpu: syscall soft exclusive */
-    kprintf("cpu: syscall soft exclusive exclusive=1 soft=1 "
+    kprintf_inv("cpu: syscall soft exclusive exclusive=1 soft=1 "
             "unit=cpu_sys.c hard_gate=0 product_complete=0 "
             "wave=%u storm=0\n",
             (unsigned)GJ_CPU_SYSCALL_SOFT_WAVE);
 
     /* Grep: cpu: syscall soft claim - SYSCALL MSR product bounds */
-    kprintf("cpu: syscall soft claim sce=1 nxe=1 star=1 lstar=1 "
+    kprintf_inv("cpu: syscall soft claim sce=1 nxe=1 star=1 lstar=1 "
             "cstar_eq_lstar=1 sfmask=1 enter64=1 enter32=1 "
             "per_cpu_msr=0 hard_gate=0 wave=%u\n",
             (unsigned)GJ_CPU_SYSCALL_SOFT_WAVE);
 
     /* Grep: cpu: syscall soft ratio - program/enter/verify path ratios */
-    kprintf("cpu: syscall soft ratio inits=%u enter64=%u enter32=%u "
+    kprintf_inv("cpu: syscall soft ratio inits=%u enter64=%u enter32=%u "
             "enter_bad=%u verify_ok=%u verify_bad=%u "
             "info_get=%u log_call=%u inv_logs=%u inv_skip=%u "
             "ready=%u live=%u wave=%u\n",
@@ -646,7 +646,7 @@ cpu_syscall_soft_inventory(void)
             (unsigned)GJ_CPU_SYSCALL_SOFT_WAVE);
 
     /* Grep: cpu: syscall soft honesty */
-    kprintf("cpu: syscall soft honesty soft_ne_product_complete=1 "
+    kprintf_inv("cpu: syscall soft honesty soft_ne_product_complete=1 "
             "hard_gate=0 soft_only=1 storm=0 "
             "claim=star+lstar+sfmask+sce+enter64+enter32 "
             "dual_dod_a=OPEN dual_dod_b=OPEN product_complete=0 "
@@ -692,7 +692,7 @@ cpu_syscall_soft_inventory(void)
         cpu_syscall_soft_inc(&g_u32SoftResLeanInv);
 
         /* Grep: cpu: syscall soft residual lean */
-        kprintf("cpu: syscall soft residual lean via=inv "
+        kprintf_inv("cpu: syscall soft residual lean via=inv "
                 "verdict=%s integrity=%u "
                 "enter64=%u enter32=%u bad=%u "
                 "enter64_thr=%u enter64_irq=%u enter32_thr=%u "
@@ -743,7 +743,7 @@ cpu_syscall_soft_inventory(void)
         if (u32Integrity != 0u && g_fSoftResLeanPassOnce == 0u) {
             g_fSoftResLeanPassOnce = 1u;
             cpu_syscall_soft_inc(&g_u32SoftResLeanPass);
-            kprintf("cpu: syscall soft residual lean PASS via=inv "
+            kprintf_inv("cpu: syscall soft residual lean PASS via=inv "
                     "integrity=1 verdict=PASS "
                     "ready=1 live=1 sce=1 star_match=1 lstar_nz=1 "
                     "verify_ok=1 enter_landed=%u thr_prefer=%u "
@@ -768,7 +768,7 @@ cpu_syscall_soft_inventory(void)
      * No ret*angle / retclass / retmap stamp-storm residue.
      * residual_lean + residual_enter64/32 cover UDX host land honesty.
      */
-    kprintf("cpu: syscall soft deepen wave=%u ready=%u live=%u "
+    kprintf_inv("cpu: syscall soft deepen wave=%u ready=%u live=%u "
             "inits=%u enter64=%u enter32=%u verify_ok=%u "
             "inv_logs=%u inv_skip=%u cap=%u "
             "areas=inventory,program,star,lstar,cstar,sfmask,efer,"
@@ -790,39 +790,39 @@ cpu_syscall_soft_inventory(void)
             (unsigned)GJ_CPU_SYSCALL_SOFT_INV_LOG_CAP);
 
     /* Legacy / prefix-stable summary lines (pre-wave-14 greps). */
-    kprintf("cpu: syscall soft inits=%u verify_ok=%u verify_bad=%u "
+    kprintf_inv("cpu: syscall soft inits=%u verify_ok=%u verify_bad=%u "
             "enter64=%u enter32=%u bad=%u\n",
             g_u32SoftInits, g_u32SoftVerifyOk, g_u32SoftVerifyBad,
             g_u32SoftEnter64, g_u32SoftEnter32, g_u32SoftEnterBad);
-    kprintf("cpu: syscall soft STAR=0x%lx LSTAR=0x%lx SFMASK=0x%lx "
+    kprintf_inv("cpu: syscall soft STAR=0x%lx LSTAR=0x%lx SFMASK=0x%lx "
             "EFER=0x%lx SCE=%u NXE=%u\n",
             (unsigned long)g_SoftSnap.u64Star,
             (unsigned long)g_SoftSnap.u64Lstar,
             (unsigned long)g_SoftSnap.u64Sfmask,
             (unsigned long)g_SoftSnap.u64Efer,
             (unsigned)g_SoftSnap.u8Sce, (unsigned)g_SoftSnap.u8Nxe);
-    kprintf("cpu: syscall soft decode kern_cs=0x%x user_base=0x%x "
+    kprintf_inv("cpu: syscall soft decode kern_cs=0x%x user_base=0x%x "
             "(CS64=base+16=0x%x)\n",
             (unsigned)u16KernCs, (unsigned)u16UserBase,
             (unsigned)u16SysretCsRaw);
 
     if (!g_fSoftSnapLive) {
-        kprintf("cpu: syscall soft inventory idle "
+        kprintf_inv("cpu: syscall soft inventory idle "
                 "(MSRs not programmed)\n");
-        kprintf("cpu: syscall soft idle (MSRs not programmed)\n");
+        kprintf_inv("cpu: syscall soft idle (MSRs not programmed)\n");
     } else if (fPass) {
-        kprintf("cpu: syscall soft inventory PASS wave=%u\n",
+        kprintf_inv("cpu: syscall soft inventory PASS wave=%u\n",
                 (unsigned)GJ_CPU_SYSCALL_SOFT_WAVE);
-        kprintf("cpu: syscall soft verify PASS\n");
+        kprintf_inv("cpu: syscall soft verify PASS\n");
     } else if (g_u32SoftVerifyBad != 0) {
-        kprintf("cpu: syscall soft inventory FAIL wave=%u\n",
+        kprintf_inv("cpu: syscall soft inventory FAIL wave=%u\n",
                 (unsigned)GJ_CPU_SYSCALL_SOFT_WAVE);
-        kprintf("cpu: syscall soft verify FAIL\n");
+        kprintf_inv("cpu: syscall soft verify FAIL\n");
     } else {
-        kprintf("cpu: syscall soft inventory armed wave=%u "
+        kprintf_inv("cpu: syscall soft inventory armed wave=%u "
                 "(no re-verify yet)\n",
                 (unsigned)GJ_CPU_SYSCALL_SOFT_WAVE);
-        kprintf("cpu: syscall soft armed (no re-verify yet)\n");
+        kprintf_inv("cpu: syscall soft armed (no re-verify yet)\n");
     }
 }
 
@@ -863,12 +863,12 @@ cpu_syscall_init(void)
     kprintf("cpu: SYSCALL ready LSTAR=0x%lx STAR=0x%lx\n",
             (unsigned long)u64Lstar, (unsigned long)u64Star);
     /* Soft: rate-limited bring-up line (first program path). */
-    kprintf("cpu: syscall soft program STAR=0x%lx LSTAR=0x%lx "
+    kprintf_inv("cpu: syscall soft program STAR=0x%lx LSTAR=0x%lx "
             "SFMASK=0x%lx EFER=0x%lx SCE=%u NXE=%u\n",
             (unsigned long)u64Star, (unsigned long)u64Lstar,
             (unsigned long)u64Sfmask, (unsigned long)u64Efer,
             (unsigned)g_SoftSnap.u8Sce, (unsigned)g_SoftSnap.u8Nxe);
-    kprintf("cpu: syscall soft decode kern_cs=0x%x user_base=0x%x "
+    kprintf_inv("cpu: syscall soft decode kern_cs=0x%x user_base=0x%x "
             "sysret_cs=0x%x sysret_ss=0x%x\n",
             (unsigned)g_SoftSnap.u16StarKernCs,
             (unsigned)g_SoftSnap.u16StarUserBase,
@@ -876,10 +876,10 @@ cpu_syscall_init(void)
             (unsigned)(g_SoftSnap.u16StarUserBase + 8u));
 
     if (cpu_syscall_soft_verify_inner()) {
-        kprintf("cpu: syscall soft verify PASS inits=%u\n",
+        kprintf_inv("cpu: syscall soft verify PASS inits=%u\n",
                 g_u32SoftInits);
     } else {
-        kprintf("cpu: syscall soft verify FAIL inits=%u\n",
+        kprintf_inv("cpu: syscall soft verify FAIL inits=%u\n",
                 g_u32SoftInits);
     }
 
@@ -1045,7 +1045,7 @@ cpu_enter_user_prepare(u64 u64Entry, u64 u64Stack)
         cpu_syscall_soft_inc(&g_u32SoftResLeanN);
         cpu_syscall_soft_inc(&g_u32SoftResLeanEnter64);
         u32IntegrityEnter = cpu_syscall_soft_res_integrity();
-        kprintf("cpu: syscall soft residual lean enter64 via=enter64 "
+        kprintf_inv("cpu: syscall soft residual lean enter64 via=enter64 "
                 "sysretq=1 swapgs=1 thr_kstack=%u "
                 "user_cs64=0x%x rflags_if=0x%lx ready=1 "
                 "integrity=%u verdict=%s "
@@ -1074,6 +1074,7 @@ cpu_enter_user_prepare(u64 u64Entry, u64 u64Stack)
  * sysretq rcx=rip r11=rflags rax=0 (fork child). swapgs after prepare
  * (prepare still uses kernel GS). Entry in rcx, stack in rdx - not rbx/rbp.
  * rbx/rbp/r12-r15 come from the child TCB (via GS, filled in prepare).
+ * cli before swapgs: IF off while user RSP is at CPL0; sysretq restores IF (r11=0x200).
  */
 __asm__(
     ".text\n"
@@ -1094,6 +1095,7 @@ __asm__(
     "    mov %gs:72, %r13\n"
     "    mov %gs:80, %r14\n"
     "    mov %gs:88, %r15\n"
+    "    cli\n"
     "    swapgs\n"
     "    mov %rdx, %rsp\n"
     "    xor %eax, %eax\n"
@@ -1172,7 +1174,7 @@ cpu_enter_user32(u64 u64Entry, u64 u64Stack)
          * state for honesty (Soft!=product). pe32_compat=1 marks path.
          */
         u32IntegrityEnter32 = cpu_syscall_soft_res_integrity();
-        kprintf("cpu: syscall soft residual lean enter32 via=enter32 "
+        kprintf_inv("cpu: syscall soft residual lean enter32 via=enter32 "
                 "iretq32=1 cli=1 thr_kstack=%u "
                 "user_cs32=0x%x user_ds=0x%x rflags_if=0x%lx "
                 "rsp0_ok=1 sce_required=0 integrity=%u verdict=%s "

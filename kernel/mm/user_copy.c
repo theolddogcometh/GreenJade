@@ -426,14 +426,14 @@ user_copy_soft_inventory_log(void)
      * Honesty first: freestanding soft inventory is NOT product SEH / full SMAP.
      * Grep: user_copy: soft honesty
      */
-    kprintf("user_copy: soft honesty not-product-SEH not-full-SMAP "
+    kprintf_inv("user_copy: soft honesty not-product-SEH not-full-SMAP "
             "g_ptr=soft smap_window=page_chunk product_seh=OPEN "
             "full_smap=OPEN exception_port=OPEN ddi_mint=OPEN "
             "(soft inventory only; soft!=product; never hard-gates)\n");
     u32Areas++;
 
     /* Grep: user_copy: soft inventory */
-    kprintf("user_copy: soft inventory "
+    kprintf_inv("user_copy: soft inventory "
             "from_ok=%llu from_fault=%llu from_inval=%llu "
             "to_ok=%llu to_fault=%llu to_inval=%llu "
             "load_ok=%llu load_fault=%llu load_inval=%llu "
@@ -470,7 +470,7 @@ user_copy_soft_inventory_log(void)
     u32Areas++;
 
     /* Grep: user_copy: soft range */
-    kprintf("user_copy: soft range ok_fail=%llu oversize=%llu "
+    kprintf_inv("user_copy: soft range ok_fail=%llu oversize=%llu "
             "below_base=%llu above_end=%llu overflow=%llu end_beyond=%llu "
             "base=0x%llx end=0x%llx max=%llu "
             "(range-ok axes; soft only)\n",
@@ -486,7 +486,7 @@ user_copy_soft_inventory_log(void)
     u32Areas++;
 
     /* Grep: user_copy: soft map */
-    kprintf("user_copy: soft map map_fail=%llu not_present=%llu "
+    kprintf_inv("user_copy: soft map map_fail=%llu not_present=%llu "
             "not_user=%llu write_ro=%llu read_ok=%llu write_ok=%llu "
             "read_call=%llu write_call=%llu "
             "(P|U|W|COW soft; not product SEH)\n",
@@ -501,7 +501,7 @@ user_copy_soft_inventory_log(void)
     u32Areas++;
 
     /* Grep: user_copy: soft chunk (C3 dual_page clamp) */
-    kprintf("user_copy: soft chunk smap=%llu stac=%llu clac=%llu "
+    kprintf_inv("user_copy: soft chunk smap=%llu stac=%llu clac=%llu "
             "chunks=%llu peak_chunks=%llu last_chunks=%llu "
             "peak_pages=%llu last_pages=%llu "
             "dual_page=1 dual_bound=%llu dual_clamp=%llu "
@@ -525,7 +525,7 @@ user_copy_soft_inventory_log(void)
     u32Areas++;
 
     /* Grep: user_copy: soft zero */
-    kprintf("user_copy: soft zero from=%llu to=%llu load=%llu "
+    kprintf_inv("user_copy: soft zero from=%llu to=%llu load=%llu "
             "(zero-len early return; soft only)\n",
             (unsigned long long)g_u64SoftZeroFrom,
             (unsigned long long)g_u64SoftZeroTo,
@@ -536,7 +536,7 @@ user_copy_soft_inventory_log(void)
      * Soft path honesty: ladder + explicit OPEN lamps.
      * Grep: user_copy: soft path
      */
-    kprintf("user_copy: soft path "
+    kprintf_inv("user_copy: soft path "
             "range_ok->mapped_access->stac_dual_page_chunk->clac "
             "from|to|load_u32|store_u32 write_intent=W|COW "
             "smap_notify=1 dual_page=1 scalar_x=1 c3=1 "
@@ -549,7 +549,7 @@ user_copy_soft_inventory_log(void)
      * DDI/UDX G-PTR residual honesty (lean; Soft!=product).
      * Grep: user_copy: soft ddi
      */
-    kprintf("user_copy: soft ddi "
+    kprintf_inv("user_copy: soft ddi "
             "g_ptr=1 range_ok+copy_to for ddi_door GET/MAP_BAR "
             "map_note_min=%u dev_info_min=%u "
             "hosts=ddi_host_gj|rtl8168_udx|xhci_udx "
@@ -566,7 +566,7 @@ user_copy_soft_inventory_log(void)
      * Grep: user_copy: soft residual lean
      */
     u32LeanOk = user_copy_soft_lean_selfcheck();
-    kprintf("user_copy: soft residual lean "
+    kprintf_inv("user_copy: soft residual lean "
             "ok=%u/%u runs=%llu pass=%llu fail=%llu "
             "base=0x%llx end=0x%llx max=%llu smap=%llu "
             "c3=1 dual_page_chunk=1 scalar_x=1 soft_ne_product=1 "
@@ -585,13 +585,13 @@ user_copy_soft_inventory_log(void)
     if (g_fSoftLeanOnce == 0u) {
         g_fSoftLeanOnce = 1u;
         if (u32LeanOk == u32LeanExpect) {
-            kprintf("user_copy: soft residual lean PASS "
+            kprintf_inv("user_copy: soft residual lean PASS "
                     "ok=%u/%u c3=1 dual_page_chunk=1 scalar_x=1 "
                     "soft_ne_product=1 dual=MIT_OR_Apache-2.0 "
                     "ddi_g_ptr=1 mint=OPEN\n",
                     (unsigned)u32LeanOk, (unsigned)u32LeanExpect);
         } else {
-            kprintf("user_copy: soft residual lean FAIL "
+            kprintf_inv("user_copy: soft residual lean FAIL "
                     "ok=%u/%u c3=1 soft_ne_product=1 (diagnostics only)\n",
                     (unsigned)u32LeanOk, (unsigned)u32LeanExpect);
         }
@@ -603,7 +603,7 @@ user_copy_soft_inventory_log(void)
      * areas tracks prior soft lines this emission (honesty..lean).
      * C3 residual: dual_page chunk + scalar_x (behavior), not stamp storm.
      */
-    kprintf("user_copy: soft deepen areas=%u catalog=%u logs=%llu "
+    kprintf_inv("user_copy: soft deepen areas=%u catalog=%u logs=%llu "
             "smap=%llu surf=0x%x lean_ok=%u "
             "c3=1 dual_page=1 scalar_x=1 "
             "(lean residual; not product SEH; soft!=product; DDI G-PTR)\n",

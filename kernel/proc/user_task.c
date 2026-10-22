@@ -704,7 +704,7 @@ user_soft_inventory(const char *szVia)
     }
 
     /* Grep: user: soft stats (lean single-line inventory) */
-    kprintf("user: soft stats via=%s ring3_ok=%u ring3_fail=%u "
+    kprintf_inv("user: soft stats via=%s ring3_ok=%u ring3_fail=%u "
             "ring3_soft=%u ring3_soft_bad=%u pers_ok=%u pers_fail=%u "
             "pers_soft=%u pers_soft_bad=%u enter_ok=%u enter_skip=%u "
             "code_pages=%u stack_pages=%u ring3_live=%u pers_live=%u "
@@ -723,7 +723,7 @@ user_soft_inventory(const char *szVia)
             g_u32SoftLogN);
 
     /* Grep: user: soft map (path tallies; one line; dual recheck) */
-    kprintf("user: soft map via=%s blob_bad=%u/%u install_fail=%u/%u "
+    kprintf_inv("user: soft map via=%s blob_bad=%u/%u install_fail=%u/%u "
             "stack_fail=%u/%u as_fail=%u/%u layout_fail=%u/%u "
             "teardown=%u observe_ok=%u observe_bad=%u "
             "idem=%u/%u recheck_r3=%u/%u recheck_pers=%u/%u "
@@ -742,7 +742,7 @@ user_soft_inventory(const char *szVia)
             g_u32SoftEnterSkipRecheck);
 
     /* Grep: user: soft PASS | PARTIAL */
-    kprintf("user: soft %s via=%s ring3_live=%u pers_live=%u "
+    kprintf_inv("user: soft %s via=%s ring3_live=%u pers_live=%u "
             "enter_ok=%u udx_lean=%u/%u log_n=%u Soft!=product\n",
             szVerdict, szViaSafe, u32Ring3Live, u32PersLive, g_cEnterOk,
             g_u32SoftUdxLean, (unsigned)USER_SOFT_UDX_LEAN_CHECKS,
@@ -953,7 +953,7 @@ user_soft_residual_lean(const char *szVia)
      * Grep: user: soft residual enter
      * Grep: user_task: soft residual lean
      */
-    kprintf("user: soft residual lean via=%s ok=%u/%u "
+    kprintf_inv("user: soft residual lean via=%s ok=%u/%u "
             "ring3_ok=%u ring3_fail=%u ring3_soft=%u ring3_live=%u "
             "pers_ok=%u pers_fail=%u pers_soft=%u pers_live=%u "
             "enter_ok=%u enter_skip=%u code_pages=%u stack_pages=%u "
@@ -995,7 +995,7 @@ user_soft_residual_lean(const char *szVia)
      * C2 product-path residual honesty for UDX driver host map+enter.
      * Soft!=product; G-AC-1; multi-server confine stays OPEN.
      */
-    kprintf("user: soft residual lean udx host=userspace linux_shaped=1 "
+    kprintf_inv("user: soft residual lean udx host=userspace linux_shaped=1 "
             "host_entry=map+sysret path=map|soft_observe|recheck|enter|sysret "
             "product_dir=UDX+ABI freestanding_class_product=0 "
             "ko_product=0 G-AC-1=1 udx_confine_product=OPEN "
@@ -1023,7 +1023,7 @@ user_soft_residual_lean(const char *szVia)
      * ASSURANCE_LITE claim_class=C2 product-path residual (Soft scaffold).
      * Dual DoD A/B OPEN; never product AC / bar3 close.
      */
-    kprintf("user: soft residual lean c2 class=C2 "
+    kprintf_inv("user: soft residual lean c2 class=C2 "
             "role=ring3_map_host_entry "
             "path=map|soft_observe|recheck|enter|sysret "
             "host_entry=map+sysret product_dir=UDX+ABI "
@@ -1041,7 +1041,7 @@ user_soft_residual_lean(const char *szVia)
             (unsigned)u32Ring3C2, (unsigned)USER_SOFT_RING3_MAP_C2_CHECKS);
 
     /* H3 entry companion (teardown residual lives in process/thread). */
-    kprintf("user: soft residual lean H3 via=%s "
+    kprintf_inv("user: soft residual lean H3 via=%s "
             "refuse_enter_ring3_not_mapped=1 "
             "maps_live_while_enterable=1 never_unmap_while_thr_live=1 "
             "thr_exit_before_as_destroy=1 udx_host_entry=soft "
@@ -1057,7 +1057,7 @@ user_soft_residual_lean(const char *szVia)
      * Grep: user: soft residual enter
      * Enter residual honesty (skip reasons + recheck-before-sysret).
      */
-    kprintf("user: soft residual enter via=%s "
+    kprintf_inv("user: soft residual enter via=%s "
             "enter_ok=%u enter_skip=%u "
             "skip_notmap=%u skip_syscall=%u skip_recheck=%u "
             "recheck_before_sysret=1 require_ring3_map=1 "
@@ -1074,7 +1074,7 @@ user_soft_residual_lean(const char *szVia)
      * Deepened C2 ring3 map residual: path tallies + live-conditional soft
      * PTE/payload flags + dual DoD honesty. Soft!=product.
      */
-    kprintf("user: soft residual ring3 map via=%s "
+    kprintf_inv("user: soft residual ring3 map via=%s "
             "code=0x%lx stack=0x%lx blob=%lu pages=%u "
             "ok=%u fail=%u soft=%u soft_bad=%u live=%u "
             "pte_rx=%u pte_rw_nx=%u payload_match=%u layout=dual "
@@ -1106,7 +1106,7 @@ user_soft_residual_lean(const char *szVia)
      * Grep: user: soft residual ring3 map c2
      * Focused C2 selfcheck residual for ring3 map host-entry scaffold.
      */
-    kprintf("user: soft residual ring3 map c2 class=C2 via=%s "
+    kprintf_inv("user: soft residual ring3 map c2 class=C2 via=%s "
             "ok=%u/%u pass=%u "
             "code=0x%lx stack=0x%lx blob=%lu pages=%u live=%u "
             "map_ok=%u map_fail=%u soft=%u soft_bad=%u "
@@ -1132,7 +1132,7 @@ user_soft_residual_lean(const char *szVia)
             g_cEnterOk, g_cEnterSkip);
 
     /* Personality dual-window residual (parity with ring3 alias). */
-    kprintf("user: soft residual personality map via=%s "
+    kprintf_inv("user: soft residual personality map via=%s "
             "code=0x%lx stack=0x%lx blob=%lu pages=%u "
             "ok=%u fail=%u soft=%u soft_bad=%u live=%u "
             "entry=0x%lx native=1 pte_rx=%u pte_rw_nx=%u payload_match=%u "
@@ -1148,7 +1148,7 @@ user_soft_residual_lean(const char *szVia)
             u32PersLive, u32PersLive, u32PersLive);
 
     /* Twin lean residual (user_task: prefix). Grep: user_task: soft residual lean */
-    kprintf("user_task: soft residual lean via=%s ok=%u/%u "
+    kprintf_inv("user_task: soft residual lean via=%s ok=%u/%u "
             "ring3_live=%u pers_live=%u enter_ok=%u lean_ok=%u "
             "ring3_map_c2=%u/%u host_elf_thr_func=%u/%u "
             "udx_driver_host_entry=soft host_entry=map+sysret "
@@ -1177,7 +1177,7 @@ user_soft_residual_lean(const char *szVia)
      * skip sum + product_hosts|dual_dod|enter_req|user_band +
      * thr_live|product_host_live|keep_live|maps_live_no_thrash).
      */
-    kprintf("user: soft functional residual catalog "
+    kprintf_inv("user: soft functional residual catalog "
             "Soft!=product G-AC-1=1 claim_class=C2 "
             "dual_dod_a=OPEN dual_dod_b=OPEN "
             "product_dir=UDX+ABI freestanding_class_product=0 ko_product=0 "
@@ -1204,7 +1204,7 @@ user_soft_residual_lean(const char *szVia)
             (unsigned long)USER_SOFT_HOST_STACK_TOP,
             (unsigned)USER_SOFT_HOST_STACK_PAGES, u32Ring3Live,
             u32PersLive, g_cEnterOk, u32StepThrLive, szViaSafe);
-    kprintf("user: soft functional residual "
+    kprintf_inv("user: soft functional residual "
             "product_hosts=rtl8168_udx,xhci_udx,ddi_host "
             "host_elf_thr=1 after=process_spawn_host_launch+elf_load "
             "host_load=userspace_elf host_entry=map+sysret "
@@ -1240,7 +1240,7 @@ user_soft_residual_lean(const char *szVia)
      * Focused host ELF thr entry residual (layout + enter contracts).
      * STRONGER densify: static dual + user band + skip sum + thr_live honesty.
      */
-    kprintf("user: soft functional residual host_elf_thr "
+    kprintf_inv("user: soft functional residual host_elf_thr "
             "after=process_spawn_host_launch+elf_load "
             "steps=probe|load|user_as|thr companion=user_task_windows "
             "host_exec_base=0x%lx==code_va host_stack_top=0x%lx==stack_top "
@@ -1277,7 +1277,7 @@ user_soft_residual_lean(const char *szVia)
      * Grep: user: soft functional residual densify
      * STRONGER densify lamp: arms 13-20 + steps 9-16 honesty (Soft!=product).
      */
-    kprintf("user: soft functional residual densify "
+    kprintf_inv("user: soft functional residual densify "
             "arms=code_budget|static_dual|user_band|skip_sum|"
             "thr_live|product_host_live|keep_live|never_unmap "
             "steps=product_hosts|dual_dod_open|enter_req_ring3|user_band|"
@@ -1307,7 +1307,7 @@ user_soft_residual_lean(const char *szVia)
      * Live densify of host thr entry scaffold steps (Soft!=product).
      * STRONGER: 16 steps + thr_live|product_host_live|keep_live|maps_live.
      */
-    kprintf("user: soft functional step "
+    kprintf_inv("user: soft functional step "
             "map=%u soft_observe=%u recheck=%u enter=%u sysret=%u "
             "host_stack=%u host_exec=%u h3_refuse=%u "
             "product_hosts=%u dual_dod_open=%u enter_req_ring3=%u "
@@ -1327,7 +1327,7 @@ user_soft_residual_lean(const char *szVia)
             (unsigned)USER_SOFT_FUNC_STEP_COUNT, szViaSafe);
 
     /* Twin prefix FUNCTIONAL residual. Grep: user_task: soft functional residual */
-    kprintf("user_task: soft functional residual "
+    kprintf_inv("user_task: soft functional residual "
             "product_hosts=rtl8168_udx,xhci_udx,ddi_host "
             "after=process_spawn_host_launch+elf_load "
             "host_elf_thr=1 host_exec_base=0x%lx host_stack_top=0x%lx "
@@ -1351,7 +1351,7 @@ user_soft_residual_lean(const char *szVia)
      * Once-lamp when all host ELF thr functional arms pass. Soft!=product.
      */
     if (u32HostFunc == USER_SOFT_HOST_ELF_THR_FUNC_CHECKS) {
-        kprintf("user: soft functional residual PASS "
+        kprintf_inv("user: soft functional residual PASS "
                 "host_elf_thr_func=%u/%u steps=%u/%u densify=STRONGER "
                 "product_hosts=rtl8168_udx,xhci_udx,ddi_host "
                 "host_exec_base=0x%lx host_stack_top=0x%lx "
@@ -1377,7 +1377,7 @@ user_soft_residual_lean(const char *szVia)
      * Once-lamp when all UDX host lean selfcheck arms pass. Soft!=product.
      */
     if (u32Ok == USER_SOFT_UDX_LEAN_CHECKS) {
-        kprintf("user: soft residual lean PASS via=%s "
+        kprintf_inv("user: soft residual lean PASS via=%s "
                 "udx_lean=%u/%u ring3_map_c2=%u/%u "
                 "host_elf_thr_func=%u/%u "
                 "host_entry=map+sysret "
@@ -1423,7 +1423,7 @@ user_soft_residual_lean(const char *szVia)
      * Grep: product_host_live=1 | keep_live=1 | thr_live=1
      * Grep: never_unmap_while_thr_live=1 | maps_live_while_enterable=1
      */
-    kprintf("user: soft residual keep_live product_host_live=1 "
+    kprintf_inv("user: soft residual keep_live product_host_live=1 "
             "keep_live=1 thr_live=%u never_kill_embed=1 denser=1 "
             "hosts=rtl8168_udx|xhci_udx|ddi_host "
             "api=process_spawn_host_launch "
@@ -1447,7 +1447,7 @@ user_soft_residual_lean(const char *szVia)
             u32PersLive, g_cEnterOk, (unsigned)u32HostFunc,
             (unsigned)USER_SOFT_HOST_ELF_THR_FUNC_CHECKS, u32StepLive,
             (unsigned)USER_SOFT_FUNC_STEP_COUNT, szViaSafe);
-    kprintf("user: soft residual product_host_live "
+    kprintf_inv("user: soft residual product_host_live "
             "product_host_live=1 keep_live=1 thr_live=%u denser=1 "
             "path=map|soft_observe|recheck|enter|sysret|"
             "host_stack|host_exec|h3_refuse|"
@@ -1465,7 +1465,7 @@ user_soft_residual_lean(const char *szVia)
             u32StepThrLive, u32Ring3Live, u32PersLive, g_cEnterOk,
             (unsigned)u32HostFunc,
             (unsigned)USER_SOFT_HOST_ELF_THR_FUNC_CHECKS, szViaSafe);
-    kprintf("user: soft residual thr_live "
+    kprintf_inv("user: soft residual thr_live "
             "thr_live=%u product_host_live=1 keep_live=1 denser=1 "
             "ring3_live=%u pers_live=%u enter_ok=%u enter_skip=%u "
             "maps_live_while_enterable=1 never_unmap_while_thr_live=1 "
@@ -1485,7 +1485,7 @@ user_soft_residual_lean(const char *szVia)
             (unsigned)USER_SOFT_HOST_ELF_THR_FUNC_CHECKS, u32StepLive,
             (unsigned)USER_SOFT_FUNC_STEP_COUNT, szViaSafe);
     /* Twin prefixes for thr_live / product_host_live residual. */
-    kprintf("user_task: soft residual product_host_live "
+    kprintf_inv("user_task: soft residual product_host_live "
             "product_host_live=1 keep_live=1 thr_live=%u denser=1 "
             "hosts=rtl8168_udx,xhci_udx,ddi_host "
             "never_unmap_while_thr_live=1 maps_live_while_enterable=1 "
@@ -1496,7 +1496,7 @@ user_soft_residual_lean(const char *szVia)
             "bar=v2026.08.04.75 stamp_free=1 via=%s\n",
             u32StepThrLive, u32Ring3Live, u32PersLive, g_cEnterOk,
             szViaSafe);
-    kprintf("user_task: soft residual thr_live "
+    kprintf_inv("user_task: soft residual thr_live "
             "thr_live=%u product_host_live=1 keep_live=1 denser=1 "
             "ring3_live=%u pers_live=%u enter_ok=%u "
             "maps_live_while_enterable=1 never_unmap_while_thr_live=1 "
@@ -1512,7 +1512,7 @@ user_soft_residual_lean(const char *szVia)
      * H3 thr_exit_before_as_destroy lives in process/thread; entry companion
      * refuses !mapped enter + maps_live_while_enterable.
      */
-    kprintf("user: soft residual denser keep_live "
+    kprintf_inv("user: soft residual denser keep_live "
             "keep_live=1 product_host_live=1 thr_live=%u denser=1 "
             "never_kill_embed=1 soft_ne_product=1 Soft!=product "
             "axes=keep_live|product_host_live|thr_live|"
@@ -1530,7 +1530,7 @@ user_soft_residual_lean(const char *szVia)
             "agent!=close; G-AC-1)\n",
             u32StepThrLive, u32Ring3Live, u32PersLive, g_cEnterOk,
             szViaSafe);
-    kprintf("user: soft residual denser thr_live "
+    kprintf_inv("user: soft residual denser thr_live "
             "thr_live=%u keep_live=1 product_host_live=1 denser=1 "
             "ring3_live=%u pers_live=%u enter_ok=%u enter_skip=%u "
             "maps_live_while_enterable=1 never_unmap_while_thr_live=1 "
@@ -1547,7 +1547,7 @@ user_soft_residual_lean(const char *szVia)
             g_cEnterSkip,
             (unsigned long)USER_SOFT_HOST_EXEC_BASE,
             (unsigned long)USER_SOFT_HOST_STACK_TOP, szViaSafe);
-    kprintf("user: soft residual denser product_host_live "
+    kprintf_inv("user: soft residual denser product_host_live "
             "product_host_live=1 keep_live=1 thr_live=%u denser=1 "
             "hosts=rtl8168_udx|xhci_udx|ddi_host product_hosts=UDX "
             "companion=process_spawn_host_launch "
@@ -1558,7 +1558,7 @@ user_soft_residual_lean(const char *szVia)
             "Soft!=product denser residual product_host_live honesty "
             "bar=v2026.08.04.75 stamp_free=1 via=%s\n",
             u32StepThrLive, szViaSafe);
-    kprintf("user: soft residual denser dual_dod "
+    kprintf_inv("user: soft residual denser dual_dod "
             "dual_dod=OPEN dual_dod_a=OPEN dual_dod_b=OPEN denser=1 "
             "keep_live=1 thr_live=%u product_host_live=1 "
             "soft_no_close=1 dod_close=0 product_udx_close=0 "
@@ -1573,7 +1573,7 @@ user_soft_residual_lean(const char *szVia)
             "agent!=close; denser residual != Dual DoD close)\n",
             u32StepThrLive, u32Ring3Live, u32PersLive, g_cEnterOk,
             szViaSafe);
-    kprintf("user_task: soft residual denser keep_live "
+    kprintf_inv("user_task: soft residual denser keep_live "
             "keep_live=1 thr_live=%u product_host_live=1 denser=1 "
             "never_unmap_while_thr_live=1 maps_live_while_enterable=1 "
             "dual_dod=OPEN dual_dod_a=OPEN dual_dod_b=OPEN "
@@ -1581,7 +1581,7 @@ user_soft_residual_lean(const char *szVia)
             "denser_keep_live_residual=1 denser_thr_live_residual=1 "
             "bar=v2026.08.04.75 stamp_free=1 via=%s\n",
             u32StepThrLive, szViaSafe);
-    kprintf("user_task: soft residual denser thr_live "
+    kprintf_inv("user_task: soft residual denser thr_live "
             "thr_live=%u keep_live=1 product_host_live=1 denser=1 "
             "maps_live_while_enterable=1 never_unmap_while_thr_live=1 "
             "dual_dod=OPEN dual_dod_a=OPEN dual_dod_b=OPEN "
@@ -1612,30 +1612,197 @@ user_soft_maybe_once(void)
 }
 
 /**
- * Install user RX (or RW) page: zero frame under kernel CR3, copy payload,
- * map with final prot. Avoids intermediate RW->RX races / wrong PTE flags.
+ * Kernel VA of a PMM frame: HHDM if ready, else identity only for PA < 4 GiB.
+ * 186 HIGH #PF class: never treat HIGH PA as identity VA (identity is [0,4GiB)).
+ * Returns 0 if HIGH PA without HHDM.
+ */
+static gj_vaddr_t
+user_phys_to_kva(gj_paddr_t pa)
+{
+    pa &= (gj_paddr_t)UT_PTE_ADDR_MASK;
+    if (pa == 0) {
+        return 0;
+    }
+    if (hhdm_ready()) {
+        return hhdm_to_virt(pa);
+    }
+    if (pa >= (gj_paddr_t)(1ull << 32)) {
+        return 0;
+    }
+    return (gj_vaddr_t)pa;
+}
+
+/**
+ * LINUX catalog UDX (rtl8168_udx / xhci_udx / ddi_host). DDI is NR 483.
+ * Never used to force persona 0.
+ */
+static int
+user_proc_is_linux_udx(const struct gj_process *pProc)
+{
+    const char *sz;
+
+    if (pProc == NULL) {
+        return 0;
+    }
+    sz = pProc->szExecPath;
+    if (sz[0] == '\0') {
+        return 0;
+    }
+    if (strstr(sz, "rtl8168_udx") != NULL ||
+        strstr(sz, "xhci_udx") != NULL ||
+        strstr(sz, "ddi_host") != NULL) {
+        return 1;
+    }
+    return 0;
+}
+
+/** Last path component; empty / NULL -> "". Trailing '/' ignored. */
+static const char *
+user_proc_exec_base(const char *sz)
+{
+    const char *szBase;
+    size_t i;
+
+    if (sz == NULL || sz[0] == '\0') {
+        return "";
+    }
+    szBase = sz;
+    for (i = 0; sz[i] != '\0'; i++) {
+        if (sz[i] == '/' && sz[i + 1] != '\0') {
+            szBase = sz + i + 1;
+        }
+    }
+    return szBase;
+}
+
+/** OpenSSH / sessiond host path (sshd, sshd-session, sshd-auth). */
+static int
+user_proc_path_sshd(const char *sz)
+{
+    if (sz == NULL || sz[0] == '\0') {
+        return 0;
+    }
+    if (strstr(sz, "sessiond") != NULL || strstr(sz, "sshd") != NULL) {
+        return 1;
+    }
+    return 0;
+}
+
+/**
+ * Skip Linux trampoline overlay on host ET_EXEC @ GJ_USER_CODE_VA.
+ * Same 0x4000000 band as UDX / OpenSSH sshd, sshd-session, sshd-auth.
+ * Also skip basename true/false and wait-registered LINUX children of
+ * sshd-session (USER trampoline hangs instead of _exit).
+ * UDX stays LINUX. Do not force persona 0.
+ */
+static int
+user_proc_skip_ring3_overlay(const struct gj_process *pProc)
+{
+    const char *sz;
+    const char *szBase;
+
+    if (pProc == NULL) {
+        return 0;
+    }
+    if (pProc->u32Personality == 0u) {
+        return 1;
+    }
+    if (user_proc_is_linux_udx(pProc) != 0) {
+        return 1;
+    }
+    if (process_wait_pid_of((struct gj_process *)pProc) != 0 &&
+        pProc->pParent != NULL &&
+        user_proc_path_sshd(pProc->pParent->szExecPath) != 0) {
+        return 1;
+    }
+    sz = pProc->szExecPath;
+    if (sz[0] == '\0') {
+        return 0;
+    }
+    if (user_proc_path_sshd(sz) != 0) {
+        return 1;
+    }
+    szBase = user_proc_exec_base(sz);
+    if (strcmp(szBase, "true") == 0 || strcmp(szBase, "false") == 0) {
+        return 1;
+    }
+    return 0;
+}
+
+/** Present USER leaf at trampoline VA — host ET_EXEC already loaded. */
+static int
+user_code_va_user_mapped(void)
+{
+    u64 u64Pte;
+
+    u64Pte = vmm_read_pte((gj_vaddr_t)GJ_USER_CODE_VA);
+    if ((u64Pte & UT_PTE_P) == 0) {
+        return 0;
+    }
+    if ((u64Pte & UT_PTE_U) == 0) {
+        return 0;
+    }
+    return 1;
+}
+
+/**
+ * Install user RX (or RW) page: zero frame, copy payload, map with final prot.
+ * Zero via HHDM when ready; identity only for PA < 4 GiB (186 HIGH #PF class).
+ * Avoids intermediate RW->RX races / wrong PTE flags.
  */
 static gj_status_t
 user_install_page(gj_vaddr_t va, const void *pSrc, size_t cbSrc, u32 u32Prot)
 {
     gj_paddr_t pa;
+    gj_vaddr_t vaK;
     u64 u64Saved;
     gj_status_t st;
+    int fIdent;
 
     pa = pmm_alloc();
     if (pa == 0) {
         return GJ_ERR_NOMEM;
     }
-    u64Saved = cpu_read_cr3();
-    cpu_load_cr3(vmm_kernel_cr3());
-    memset((void *)(gj_vaddr_t)pa, 0, GJ_PAGE_SIZE);
+    /*
+     * 186: never identity-memset HIGH (VA=PA #PF). pmm_alloc, not
+     * pmm_alloc_low (VT-d identity DMA). HIGH without HHDM: free and retry
+     * once; still HIGH -> fail. HHDM ready: zero via HHDM.
+     */
+    if (pa >= (gj_paddr_t)(1ull << 32) && hhdm_ready() == 0) {
+        pmm_free(pa);
+        pa = pmm_alloc();
+        if (pa == 0 || pa >= (gj_paddr_t)(1ull << 32)) {
+            if (pa != 0) {
+                pmm_free(pa);
+            }
+            return GJ_ERR_NOMEM;
+        }
+    }
+    vaK = user_phys_to_kva(pa);
+    if (vaK == 0) {
+        pmm_free(pa);
+        return GJ_ERR_NOMEM;
+    }
+    fIdent = (hhdm_ready() == 0);
+    if (fIdent != 0 && pa >= (gj_paddr_t)(1ull << 32)) {
+        pmm_free(pa);
+        return GJ_ERR_NOMEM;
+    }
+    u64Saved = 0;
+    if (fIdent != 0) {
+        u64Saved = cpu_read_cr3();
+        cpu_load_cr3(vmm_kernel_cr3());
+    }
+    memset((void *)vaK, 0, GJ_PAGE_SIZE);
     if (pSrc != NULL && cbSrc > 0) {
         if (cbSrc > GJ_PAGE_SIZE) {
             cbSrc = GJ_PAGE_SIZE;
         }
-        memcpy((void *)(gj_vaddr_t)pa, pSrc, cbSrc);
+        memcpy((void *)vaK, pSrc, cbSrc);
     }
-    cpu_load_cr3(u64Saved);
+    if (fIdent != 0) {
+        cpu_load_cr3(u64Saved);
+    }
 
     st = vmm_map_page(va, pa, u32Prot | GJ_VMM_PROT_USER);
     if (st != GJ_OK) {
@@ -1874,8 +2041,9 @@ user_soft_pte_rw(gj_vaddr_t va)
 }
 
 /**
- * Soft payload match: compare mapped frames to blob under kernel CR3 identity.
- * cb may span multiple pages. Returns 1 on match, 0 on mismatch / missing PA.
+ * Soft payload match: compare mapped frames to blob via HHDM, else identity
+ * only if PA < 4 GiB (186 HIGH #PF class). Returns 1 on match, 0 on mismatch
+ * / unreadable PA.
  */
 static int
 user_soft_payload_match(gj_vaddr_t vaBase, const void *pSrc, size_t cbSrc)
@@ -1897,6 +2065,7 @@ user_soft_payload_match(gj_vaddr_t vaBase, const void *pSrc, size_t cbSrc)
         size_t cbPageOff = (size_t)((vaBase + (gj_vaddr_t)cbOff) - vaPage);
         size_t cbChunk = (size_t)GJ_PAGE_SIZE - cbPageOff;
         gj_paddr_t pa;
+        gj_vaddr_t vaK;
         const u8 *pHave;
         size_t iByte;
 
@@ -1905,16 +2074,17 @@ user_soft_payload_match(gj_vaddr_t vaBase, const void *pSrc, size_t cbSrc)
         }
         /*
          * Walk under the *saved* (process) CR3 so we read the product PTE,
-         * then compare bytes via kernel identity of that PA.
+         * then compare bytes via HHDM / low identity of that PA.
          */
         cpu_load_cr3(u64Saved);
         pa = vmm_virt_to_phys(vaPage);
         cpu_load_cr3(vmm_kernel_cr3());
-        if (pa == 0) {
+        vaK = user_phys_to_kva(pa);
+        if (vaK == 0) {
             cpu_load_cr3(u64Saved);
             return 0;
         }
-        pHave = (const u8 *)(gj_vaddr_t)(pa & (gj_paddr_t)UT_PTE_ADDR_MASK);
+        pHave = (const u8 *)vaK;
         pHave += cbPageOff;
         for (iByte = 0; iByte < cbChunk; iByte++) {
             if (pHave[iByte] != pWant[cbOff + iByte]) {
@@ -1931,14 +2101,15 @@ user_soft_payload_match(gj_vaddr_t vaBase, const void *pSrc, size_t cbSrc)
 
 /**
  * Soft post-map observe for a code+stack window.
- * fWantNativePersona: 0 = expect LINUX (1), 1 = expect NATIVE (0); -1 = skip.
+ * nWantPersona: 0 = NATIVE (GJ_SYS_*), 1 = LINUX, -1 = skip persona check.
+ * UDX is LINUX; DDI is NR 483. Do not require persona 0 for UDX.
  * szTag is "ring3" or "personality" for greppable lines.
  * Returns GJ_OK on soft PASS; GJ_ERR_* on soft FAIL (caller fail-closes).
  */
 static gj_status_t
 user_map_soft_observe(u64 u64CodeVa, size_t cbCode, const void *pBlob,
                       u64 u64StackTop, u32 cStackPages, struct gj_process *pProc,
-                      int nWantPersona, /* 0 native, 1 linux, -1 skip */
+                      int nWantPersona,
                       const char *szTag, u32 *pSoftOk, u32 *pSoftBad)
 {
     u32 iPage;
@@ -2092,22 +2263,16 @@ user_task_map_ring3(struct gj_process *pProc)
         return -1;
     }
 
-    /* Soft idempotent: already live + soft recheck still green -> success. */
-    if (g_fUserMapped != 0) {
-        if (user_task_ring3_map_soft() == 0) {
-            user_soft_inc(&g_u32SoftIdemRing3);
-            kprintf("user: ring3 map soft already live recheck PASS\n");
-            user_soft_maybe_once();
-            return 0;
-        }
-        /* Soft bad on live map: tear down before reinstall (avoid PA leak). */
-        user_map_soft_fail_teardown((gj_vaddr_t)GJ_USER_CODE_VA,
-                                    g_cRing3CodePages != 0 ? g_cRing3CodePages
-                                                           : 1u,
-                                    GJ_USER_STACK_TOP, GJ_USER_STACK_PAGES);
-        g_fUserMapped = 0;
-        g_cbRing3Blob = 0;
-        g_cRing3CodePages = 0;
+    /*
+     * UDX / OpenSSH / sessiond ET_EXEC lives at GJ_USER_CODE_VA. Trampoline
+     * is ABI smoke only — do not overlay. UDX stays LINUX; do not force
+     * persona 0. sshd-session keeps e_entry + inherited fds.
+     */
+    if (user_proc_skip_ring3_overlay(pProc) != 0) {
+        gj_process_set_jit(pProc, 0);
+        kprintf("user: ring3 map skip trampoline (UDX/sessiond ET_EXEC)\n");
+        user_soft_maybe_once();
+        return 0;
     }
 
     if (!user_layout_soft_ok(GJ_USER_CODE_VA, cbBlob, GJ_USER_STACK_TOP,
@@ -2133,6 +2298,46 @@ user_task_map_ring3(struct gj_process *pProc)
         process_as_activate(pProc);
     }
 
+    /*
+     * g_fUserMapped is a global smoke flag. Inspect this AS only after
+     * activate. Never teardown a live USER leaf that is not the trampoline
+     * (sshd-session @ 0x4000000). Never plant smoke into another empty AS.
+     */
+    if (user_code_va_user_mapped() != 0) {
+        if (g_fUserMapped != 0 && g_cbRing3Blob != 0 &&
+            user_soft_payload_match((gj_vaddr_t)GJ_USER_CODE_VA,
+                                    gj_user_ring3_blob, g_cbRing3Blob) != 0) {
+            if (user_task_ring3_map_soft() == 0) {
+                user_soft_inc(&g_u32SoftIdemRing3);
+                kprintf("user: ring3 map soft already live recheck PASS\n");
+                user_soft_maybe_once();
+                return 0;
+            }
+            /* Trampoline payload, soft PTE bad: reinstall this AS only. */
+            user_map_soft_fail_teardown((gj_vaddr_t)GJ_USER_CODE_VA,
+                                        g_cRing3CodePages != 0
+                                            ? g_cRing3CodePages
+                                            : 1u,
+                                        GJ_USER_STACK_TOP, GJ_USER_STACK_PAGES);
+            g_fUserMapped = 0;
+            g_cbRing3Blob = 0;
+            g_cRing3CodePages = 0;
+        } else {
+            if (pProc != NULL) {
+                gj_process_set_jit(pProc, 0);
+            }
+            kprintf("user: ring3 map skip trampoline (ET_EXEC live)\n");
+            user_soft_maybe_once();
+            return 0;
+        }
+    } else if (g_fUserMapped != 0) {
+        if (pProc != NULL) {
+            gj_process_set_jit(pProc, 0);
+        }
+        user_soft_maybe_once();
+        return 0;
+    }
+
     st = user_install_blob_rx((gj_vaddr_t)GJ_USER_CODE_VA, gj_user_ring3_blob,
                               cbBlob, GJ_USER_CODE_PAGES, &cCodePages);
     if (st != GJ_OK) {
@@ -2152,7 +2357,7 @@ user_task_map_ring3(struct gj_process *pProc)
     }
 
     if (pProc != NULL) {
-        pProc->u32Personality = 1; /* Linux-shaped trampoline for ABI smokes */
+        pProc->u32Personality = 1; /* ABI smoke only; UDX hosts returned above */
         gj_process_set_jit(pProc, 0);
     }
 
@@ -2245,6 +2450,13 @@ user_personality_map(struct gj_process *pProc)
         return -1;
     }
 
+    /* LINUX UDX keeps persona 1; G-PERS window is not a UDX host map. */
+    if (user_proc_is_linux_udx(pProc) != 0) {
+        kprintf("user: personality map skip (LINUX UDX)\n");
+        user_soft_maybe_once();
+        return 0;
+    }
+
     /* Soft idempotent: live personality soft recheck. */
     if (g_fPersMapped != 0) {
         if (user_personality_map_soft() == 0) {
@@ -2286,8 +2498,10 @@ user_personality_map(struct gj_process *pProc)
             return -1;
         }
         process_as_activate(pProc);
-        /* G-PERS: native syscalls for door IPC */
-        pProc->u32Personality = 0;
+        /* G-PERS: native syscalls for door IPC. LINUX UDX stays LINUX. */
+        if (user_proc_is_linux_udx(pProc) == 0) {
+            pProc->u32Personality = 0;
+        }
     }
 
     st = user_install_blob_rx((gj_vaddr_t)GJ_PERS_CODE_VA, gj_protonrt_user_blob,

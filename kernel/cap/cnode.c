@@ -255,21 +255,21 @@ cdt_soft_ddi_note_install(u16 u16Type)
     if (!g_u8SoftDdiFoundLogged) {
         g_u8SoftDdiFoundLogged = 1;
         /* Grep: cap: ddi foundation / cap: ddi soft residual lean PASS */
-        kprintf("cap: ddi foundation type=%u irq=%u frame=%u untyped=%u "
+        kprintf_inv("cap: ddi foundation type=%u irq=%u frame=%u untyped=%u "
                 "notif=%u ddi_n=%u mint_product=0 Soft!=product G-AC-1 "
                 "(once)\n",
                 (unsigned)u16Type, g_u32SoftDdiIrq, g_u32SoftDdiFrame,
                 g_u32SoftDdiUntyped, g_u32SoftDdiNotif, g_u32SoftDdiInst);
-        kprintf("cap: ddi soft residual lean PASS mint_product=0 "
+        kprintf_inv("cap: ddi soft residual lean PASS mint_product=0 "
                 "dma_window_product=0 Soft!=product dual MIT OR "
                 "Apache-2.0 storm=0\n");
         /* Grep: cap: udx foundation / cap: udx soft residual lean PASS */
-        kprintf("cap: udx foundation host_grant_class=1 product_mint=0 "
+        kprintf_inv("cap: udx foundation host_grant_class=1 product_mint=0 "
                 "Soft!=product G-AC-1 (once)\n");
-        kprintf("cap: udx soft residual lean PASS host_cnode_mint=0 "
+        kprintf_inv("cap: udx soft residual lean PASS host_cnode_mint=0 "
                 "Soft!=product dual MIT OR Apache-2.0 storm=0\n");
         /* Grep: cap: product mint OPEN */
-        kprintf("cap: product mint OPEN mmio=%d irq_notif=%d dma_window=%d "
+        kprintf_inv("cap: product mint OPEN mmio=%d irq_notif=%d dma_window=%d "
                 "host_cnode=%d Soft!=product G-AC-1 (once)\n",
                 gj_cap_ddi_mmio_product_ready(),
                 gj_cap_ddi_irq_notif_product_ready(),
@@ -377,7 +377,7 @@ cdt_soft_ddi_note_mint(u16 u16Type, u16 u16Rights, int fCross)
          * Grep: cap: product mint OPEN
          * Soft residual only - product host CNode mint remains OPEN.
          */
-        kprintf("cap: udx host mint residual type=%u role=%u cross=%d "
+        kprintf_inv("cap: udx host mint residual type=%u role=%u cross=%d "
                 "rights=0x%x host_ok=%d dma_shape=%d mint_n=%u cross_n=%u "
                 "host_ok_n=%u mint_product=0 dma_window_product=%d "
                 "Soft!=product G-AC-1 (once)\n",
@@ -386,7 +386,7 @@ cdt_soft_ddi_note_mint(u16 u16Type, u16 u16Rights, int fCross)
                 fDmaShapeOk != 0 ? 1 : 0, g_u32SoftDdiMint,
                 g_u32SoftDdiMintCross, g_u32SoftDdiMintHostOk,
                 gj_cap_ddi_dma_window_product_ready());
-        kprintf("cap: product mint OPEN host_cnode_product=%d "
+        kprintf_inv("cap: product mint OPEN host_cnode_product=%d "
                 "mmio_product=%d irq_notif_product=%d dma_window_product=%d "
                 "mmio_role_n=%u irq_role_n=%u notif_role_n=%u "
                 "untyped_role_n=%u Soft!=product dual MIT OR "
@@ -402,29 +402,29 @@ cdt_soft_ddi_note_mint(u16 u16Type, u16 u16Rights, int fCross)
          * Grep: cap: udx host irq residual
          * Grep: cap: udx host dma residual
          */
-        kprintf("cap: udx host mmio residual pkg_n=%u role_n=%u "
+        kprintf_inv("cap: udx host mmio residual pkg_n=%u role_n=%u "
                 "product=%d Soft!=product G-AC-1 (once)\n",
                 g_u32SoftUdxHostPkgMmioN, g_u32SoftDdiMintRoleMmio,
                 gj_cap_ddi_mmio_product_ready());
-        kprintf("cap: udx host irq residual pkg_irq_n=%u pkg_notif_n=%u "
+        kprintf_inv("cap: udx host irq residual pkg_irq_n=%u pkg_notif_n=%u "
                 "role_irq_n=%u role_notif_n=%u product=%d "
                 "Soft!=product G-AC-1 (once)\n",
                 g_u32SoftUdxHostPkgIrqN, g_u32SoftUdxHostPkgNotifN,
                 g_u32SoftDdiMintRoleIrq, g_u32SoftDdiMintRoleNotif,
                 gj_cap_ddi_irq_notif_product_ready());
-        kprintf("cap: udx host dma residual shape_ok_n=%u shape_miss_n=%u "
+        kprintf_inv("cap: udx host dma residual shape_ok_n=%u shape_miss_n=%u "
                 "rights_def=0x%x type_ordinal=0 product=%d "
                 "Soft!=product G-AC-1 (once)\n",
                 g_u32SoftDdiMintDmaShapeOk, g_u32SoftDdiMintDmaShapeMiss,
                 (unsigned)gj_cap_rights_ddi_dma_host_default(),
                 gj_cap_ddi_dma_window_product_ready());
-        kprintf("cap: udx host mint residual pkg_seen=0x%x "
+        kprintf_inv("cap: udx host mint residual pkg_seen=0x%x "
                 "pkg_cross=0x%x pkg_intended=0x%x pkg_typed=0x%x "
                 "mint_product=0 Soft!=product G-AC-1 (once)\n",
                 g_u32SoftUdxHostPkgSeen, g_u32SoftUdxHostPkgCross,
                 gj_cap_udx_host_package_roles_intended(),
                 gj_cap_udx_host_package_roles_typed());
-        kprintf("cap: udx soft residual lean PASS host_cnode_mint=0 "
+        kprintf_inv("cap: udx soft residual lean PASS host_cnode_mint=0 "
                 "mint_residual=1 mmio_irq_dma_lean=1 Soft!=product "
                 "G-AC-1 dual MIT OR Apache-2.0 storm=0\n");
     }
@@ -1068,7 +1068,7 @@ cdt_edge_free(struct gj_cdt_edge *pEdge)
             if (!g_u8CdtPoolChurnLogged && g_u32CdtPoolFreeOk > 0u &&
                 g_u32CdtPoolAllocOk > 0u) {
                 g_u8CdtPoolChurnLogged = 1;
-                kprintf("cap: cdt pool free_ok=%u alloc_ok=%u miss=%u "
+                kprintf_inv("cap: cdt pool free_ok=%u alloc_ok=%u miss=%u "
                         "used=%u sz=%u churn soft (once)\n",
                         g_u32CdtPoolFreeOk, g_u32CdtPoolAllocOk,
                         g_u32CdtPoolAllocMiss, cdt_edge_pool_used(),
@@ -1103,7 +1103,7 @@ cdt_soft_note_unlink(const struct gj_obj_hdr *pObj, u64 u64Slot,
     if (!g_u8CdtUnlinkLogged) {
         g_u8CdtUnlinkLogged = 1;
         /* Grep: cap: cdt unlink */
-        kprintf("cap: cdt unlink n=%u slot=%lu chain_after=%u "
+        kprintf_inv("cap: cdt unlink n=%u slot=%lu chain_after=%u "
                 "slots_left=%u pool_used=%u free=%u unlink_n=%u "
                 "soft (once)\n",
                 u32Unlinked, (unsigned long)u64Slot, u32Chain, u32Slots,
@@ -1151,7 +1151,7 @@ cdt_soft_empty_edge_audit(const struct gj_obj_hdr *pObj, const char *szOp,
     if (!g_u8CdtSoftAuditLogged) {
         g_u8CdtSoftAuditLogged = 1;
         /* Grep: cap: cdt soft audit */
-        kprintf("cap: cdt soft audit op=%s slot=%lu edge_ok=%u "
+        kprintf_inv("cap: cdt soft audit op=%s slot=%lu edge_ok=%u "
                 "slots_left=%u chain=%u match=%d "
                 "match_n=%u mismatch_n=%u empty_n=%u "
                 "chain_max=%u soft_gap (once)\n",
@@ -1172,7 +1172,7 @@ cdt_soft_tally_log(void)
      * Lean tally (once / rare re-log). No version stamp. Soft!=product.
      * Grep: cap: cdt soft slots_left / quota / coverage / audit
      */
-    kprintf("cap: cdt soft slots_left_inc=%u q_ch_ok=%u q_ch_fail=%u "
+    kprintf_inv("cap: cdt soft slots_left_inc=%u q_ch_ok=%u q_ch_fail=%u "
             "q_ch_nop=%u q_rf_ok=%u q_rf_nop=%u move_net0=%u del_rf=%u "
             "mint_ok=%u copy_ok=%u move_ok=%u pool_used=%u Soft!=product\n",
             g_u32SoftSlotsLeftInc, g_u32SoftQuotaChargeOk,
@@ -1181,7 +1181,7 @@ cdt_soft_tally_log(void)
             g_u32SoftMoveNet0, g_u32SoftDeleteRefund,
             g_u32CdtMintEdgeOk, g_u32CdtCopyEdgeOk, g_u32CdtMoveEdgeOk,
             cdt_edge_pool_used());
-    kprintf("cap: cdt soft coverage mint=%u/%u miss_m=%u copy=%u/%u "
+    kprintf_inv("cap: cdt soft coverage mint=%u/%u miss_m=%u copy=%u/%u "
             "miss_c=%u move=%u/%u miss_v=%u unlink=%u retarget=%u "
             "del_edge=%u pool_alloc=%u pool_miss=%u pool_free=%u "
             "Soft!=product\n",
@@ -1190,7 +1190,7 @@ cdt_soft_tally_log(void)
             g_u32CdtMoveEdgeOk, g_u32CdtMoveAttempt, g_u32CdtMoveEdgeMiss,
             g_u32CdtUnlinkOk, g_u32CdtMoveRetarget, g_u32CdtDeleteEdge,
             g_u32CdtPoolAllocOk, g_u32CdtPoolAllocMiss, g_u32CdtPoolFreeOk);
-    kprintf("cap: cdt soft audit match=%u mismatch=%u empty=%u "
+    kprintf_inv("cap: cdt soft audit match=%u mismatch=%u empty=%u "
             "chain_max=%u chain_last=%u pool_used=%u soft_only Soft!=product\n",
             g_u32CdtSoftAuditMatch, g_u32CdtSoftAuditMismatch,
             g_u32CdtSoftAuditEmpty, g_u32CdtChainDepthMax,
@@ -1221,14 +1221,14 @@ cdt_soft_inventory_log(void)
      * Grep: cap: cdt soft honesty
      * Soft inventory only - not MIG REPLY / full CDT mutex product.
      */
-    kprintf("cap: cdt soft honesty reply_product=0 full_cdt_mutex=0 "
+    kprintf_inv("cap: cdt soft honesty reply_product=0 full_cdt_mutex=0 "
             "soft_lock=u32SoftLock sleep_not_spin=1 soft_ne_mig_reply=1 "
             "c3_lean=%u Soft!=product (soft != GJ_CAP_REPLY product; "
             "soft != MIG REPLY product; soft != full CDT mutex product)\n",
             g_u32SoftLeanOk);
 
     /* Grep: cap: cdt soft inventory */
-    kprintf("cap: cdt soft inventory pool_used=%u pool_sz=%u "
+    kprintf_inv("cap: cdt soft inventory pool_used=%u pool_sz=%u "
             "alloc_ok=%u alloc_miss=%u free_ok=%u sl_inc=%u "
             "q_ch_ok=%u q_ch_fail=%u q_rf_ok=%u mint_ok=%u copy_ok=%u "
             "move_ok=%u res_ok=%u try_ok=%u inst_ok=%u chain_max=%u "
@@ -1242,16 +1242,16 @@ cdt_soft_inventory_log(void)
             g_u32SoftInvLogs);
 
     /* Grep: cap: cdt soft resolve / trylock / install (path tallies) */
-    kprintf("cap: cdt soft resolve enter=%u ok=%u inval=%u noent=%u "
+    kprintf_inv("cap: cdt soft resolve enter=%u ok=%u inval=%u noent=%u "
             "stale=%u live_fail=%u scheme_a=1 Soft!=product\n",
             g_u32SoftResEnter, g_u32SoftResOk, g_u32SoftResInval,
             g_u32SoftResNoent, g_u32SoftResStale, g_u32SoftResLiveFail);
-    kprintf("cap: cdt soft trylock enter=%u ok=%u busy=%u null=%u "
+    kprintf_inv("cap: cdt soft trylock enter=%u ok=%u busy=%u null=%u "
             "unlock=%u lock=u32SoftLock product_mutex=OPEN "
             "sleep_not_spin=1 Soft!=product\n",
             g_u32SoftTryEnter, g_u32SoftTryOk, g_u32SoftTryBusy,
             g_u32SoftTryNull, g_u32SoftUnlock);
-    kprintf("cap: cdt soft install enter=%u ok=%u fail=%u "
+    kprintf_inv("cap: cdt soft install enter=%u ok=%u fail=%u "
             "fail_inval=%u fail_dead=%u fail_perm=%u fail_busy=%u "
             "fail_quota=%u reply_type=%u reply_product=0 Soft!=product\n",
             g_u32SoftInstEnter, g_u32SoftInstOk, g_u32SoftInstFail,
@@ -1260,7 +1260,7 @@ cdt_soft_inventory_log(void)
             g_u32SoftInstFailQuota, g_u32SoftInstReplyType);
 
     /* Grep: cap: cdt soft return (public API return surface) */
-    kprintf("cap: cdt soft return resolve_ok=%u resolve_fail=%u "
+    kprintf_inv("cap: cdt soft return resolve_ok=%u resolve_fail=%u "
             "inst_ok=%u inst_fail=%u mint_ok=%u mint_fail=%u "
             "copy_ok=%u copy_fail=%u move_ok=%u move_fail=%u "
             "del_ok=%u del_fail=%u alloc_ok=%u alloc_fail=%u "
@@ -1270,7 +1270,7 @@ cdt_soft_inventory_log(void)
             g_u32SoftRetCopyFail, g_u32SoftRetMoveOk, g_u32SoftRetMoveFail,
             g_u32SoftRetDelOk, g_u32SoftRetDelFail, g_u32SoftRetAllocOk,
             g_u32SoftRetAllocFail);
-    kprintf("cap: cdt soft return rate resolve_ok=%u resolve_fail=%u "
+    kprintf_inv("cap: cdt soft return rate resolve_ok=%u resolve_fail=%u "
             "inst_ok=%u inst_fail=%u mint_ok=%u mint_fail=%u "
             "copy_ok=%u copy_fail=%u move_ok=%u move_fail=%u "
             "del_ok=%u del_fail=%u alloc_ok=%u alloc_fail=%u "
@@ -1280,14 +1280,14 @@ cdt_soft_inventory_log(void)
             g_u32SoftRetCopyFail, g_u32SoftRetMoveOk, g_u32SoftRetMoveFail,
             g_u32SoftRetDelOk, g_u32SoftRetDelFail, g_u32SoftRetAllocOk,
             g_u32SoftRetAllocFail);
-    kprintf("cap: cdt soft retcode ok=1 inval=1 noent=1 perm=1 dead=1 "
+    kprintf_inv("cap: cdt soft retcode ok=1 inval=1 noent=1 perm=1 dead=1 "
             "stale=1 busy=1 quota=1 live_fail=1 other=1 "
             "mint_other=%u copy_other=%u move_other=%u del_other=%u "
             "alloc_other=%u Soft!=product\n",
             g_u32SoftRetMintOther, g_u32SoftRetCopyOther,
             g_u32SoftRetMoveOther, g_u32SoftRetDelOther,
             g_u32SoftRetAllocOther);
-    kprintf("cap: cdt soft retmap "
+    kprintf_inv("cap: cdt soft retmap "
             "resolve=OK|INVAL|NOENT|STALE|DEAD "
             "install=OK|INVAL|DEAD|PERM|BUSY|QUOTA "
             "mint=OK|INVAL|PERM|OTHER copy=OK|INVAL|PERM|OTHER "
@@ -1298,7 +1298,7 @@ cdt_soft_inventory_log(void)
             "soft_ne_product=1 dual=MIT_OR_Apache-2.0 Soft!=product\n");
 
     /* Grep: cap: cdt soft residual (lean rollup; counters not product) */
-    kprintf("cap: cdt soft residual resolve=%u/%u install=%u/%u "
+    kprintf_inv("cap: cdt soft residual resolve=%u/%u install=%u/%u "
             "mint_edge=%u/%u copy_edge=%u/%u move_edge=%u/%u "
             "ret_ok mint=%u copy=%u move=%u del=%u alloc=%u "
             "reply_scaffold=%u lean_ok=%u pool_sz=%u Soft!=product "
@@ -1313,7 +1313,7 @@ cdt_soft_inventory_log(void)
     /*
      * Grep: cap: cdt soft residual lean (C3 behavior selftest rollup)
      */
-    kprintf("cap: cdt soft residual lean runs=%u ok=%u inst=%u mint=%u "
+    kprintf_inv("cap: cdt soft residual lean runs=%u ok=%u inst=%u mint=%u "
             "esc_fail=%u res_stale=%u res_null=%u res_live=%u "
             "root_guard=%u del=%u cross=%u host_subset=%u dead_fail=%u "
             "pkg_cross=%u copy=%u move=%u noent=%u busy=%u quota=%u "
@@ -1333,7 +1333,7 @@ cdt_soft_inventory_log(void)
             g_u32SoftLeanRootMetaSlotOk);
 
     /* Grep: cap: cdt soft path */
-    kprintf("cap: cdt soft path resolve=1 install=1 mint=1 copy=1 move=1 "
+    kprintf_inv("cap: cdt soft path resolve=1 install=1 mint=1 copy=1 move=1 "
             "delete=1 trylock=soft_u32SoftLock quota=soft_hier "
             "return_surface=1 return_rate=1 retcode=1 retmap=1 "
             "residual_lean=1 c3=1 reply_product=0 full_cdt_mutex=0 "
@@ -1345,7 +1345,7 @@ cdt_soft_inventory_log(void)
      * Grep: cap: cdt soft inventory PASS / cap: cdt soft PASS
      * No version stamp. No deepen stamp storm.
      */
-    kprintf("cap: soft residual lean PASS pool_used=%u res_ok=%u "
+    kprintf_inv("cap: soft residual lean PASS pool_used=%u res_ok=%u "
             "inst_ok=%u mint_ok=%u copy_ok=%u move_ok=%u "
             "ddi_n=%u lean_ok=%u reply_product=0 full_cdt_mutex=0 "
             "Soft!=product dual MIT OR Apache-2.0 no_version_stamp "
@@ -1353,11 +1353,11 @@ cdt_soft_inventory_log(void)
             cdt_edge_pool_used(), g_u32SoftResOk, g_u32SoftInstOk,
             g_u32CdtMintEdgeOk, g_u32CdtCopyEdgeOk, g_u32CdtMoveEdgeOk,
             g_u32SoftDdiInst, g_u32SoftLeanOk);
-    kprintf("cap: cdt soft inventory PASS log_n=%u lean_ok=%u "
+    kprintf_inv("cap: cdt soft inventory PASS log_n=%u lean_ok=%u "
             "reply_product=0 full_cdt_mutex=0 soft_ne_mig_reply=1 "
             "Soft!=product G-AC-1=1 c3=1\n",
             g_u32SoftInvLogs, g_u32SoftLeanOk);
-    kprintf("cap: cdt soft PASS Soft!=product lean_ok=%u c3=1 "
+    kprintf_inv("cap: cdt soft PASS Soft!=product lean_ok=%u c3=1 "
             "G-AC-1=1 dual=MIT_OR_Apache-2.0\n",
             g_u32SoftLeanOk);
 
@@ -1367,16 +1367,16 @@ cdt_soft_inventory_log(void)
      * Grep: cap: udx host mint residual | cap: product mint OPEN
      * Grep: cap: udx host mmio|irq|dma residual
      */
-    kprintf("cap: ddi soft residual irq=%u frame=%u untyped=%u notif=%u "
+    kprintf_inv("cap: ddi soft residual irq=%u frame=%u untyped=%u notif=%u "
             "ddi_n=%u mint_product=0 dma_window_product=0 "
             "Soft!=product G-AC-1\n",
             g_u32SoftDdiIrq, g_u32SoftDdiFrame, g_u32SoftDdiUntyped,
             g_u32SoftDdiNotif, g_u32SoftDdiInst);
-    kprintf("cap: ddi soft residual lean PASS mint_product=0 "
+    kprintf_inv("cap: ddi soft residual lean PASS mint_product=0 "
             "Soft!=product dual MIT OR Apache-2.0 storm=0\n");
-    kprintf("cap: udx soft residual lean PASS host_cnode_mint=0 "
+    kprintf_inv("cap: udx soft residual lean PASS host_cnode_mint=0 "
             "Soft!=product G-AC-1 dual MIT OR Apache-2.0 storm=0\n");
-    kprintf("cap: udx host mint residual mint_n=%u cross_n=%u local_n=%u "
+    kprintf_inv("cap: udx host mint residual mint_n=%u cross_n=%u local_n=%u "
             "host_ok_n=%u host_over_n=%u mmio=%u irq=%u notif=%u "
             "untyped=%u dma_shape_ok=%u dma_shape_miss=%u "
             "mint_product=0 Soft!=product G-AC-1\n",
@@ -1385,7 +1385,7 @@ cdt_soft_inventory_log(void)
             g_u32SoftDdiMintRoleMmio, g_u32SoftDdiMintRoleIrq,
             g_u32SoftDdiMintRoleNotif, g_u32SoftDdiMintRoleUntyped,
             g_u32SoftDdiMintDmaShapeOk, g_u32SoftDdiMintDmaShapeMiss);
-    kprintf("cap: udx host mint residual pkg_seen=0x%x pkg_cross=0x%x "
+    kprintf_inv("cap: udx host mint residual pkg_seen=0x%x pkg_cross=0x%x "
             "pkg_mmio_n=%u pkg_irq_n=%u pkg_notif_n=%u "
             "pkg_intended=0x%x pkg_typed=0x%x mint_product=0 "
             "Soft!=product G-AC-1\n",
@@ -1394,19 +1394,19 @@ cdt_soft_inventory_log(void)
             g_u32SoftUdxHostPkgNotifN,
             gj_cap_udx_host_package_roles_intended(),
             gj_cap_udx_host_package_roles_typed());
-    kprintf("cap: udx host mmio residual product=%d role_n=%u pkg_n=%u "
+    kprintf_inv("cap: udx host mmio residual product=%d role_n=%u pkg_n=%u "
             "Soft!=product G-AC-1\n",
             gj_cap_ddi_mmio_product_ready(), g_u32SoftDdiMintRoleMmio,
             g_u32SoftUdxHostPkgMmioN);
-    kprintf("cap: udx host irq residual product=%d role_irq_n=%u "
+    kprintf_inv("cap: udx host irq residual product=%d role_irq_n=%u "
             "role_notif_n=%u Soft!=product G-AC-1\n",
             gj_cap_ddi_irq_notif_product_ready(), g_u32SoftDdiMintRoleIrq,
             g_u32SoftDdiMintRoleNotif);
-    kprintf("cap: udx host dma residual product=%d shape_ok_n=%u "
+    kprintf_inv("cap: udx host dma residual product=%d shape_ok_n=%u "
             "shape_miss_n=%u type_ordinal=0 Soft!=product G-AC-1\n",
             gj_cap_ddi_dma_window_product_ready(),
             g_u32SoftDdiMintDmaShapeOk, g_u32SoftDdiMintDmaShapeMiss);
-    kprintf("cap: product mint OPEN host_cnode_product=%d "
+    kprintf_inv("cap: product mint OPEN host_cnode_product=%d "
             "mmio_product=%d irq_notif_product=%d dma_window_product=%d "
             "Soft!=product dual MIT OR Apache-2.0 storm=0\n",
             gj_cap_udx_host_mint_product_ready(),
@@ -1832,7 +1832,7 @@ cdt_soft_residual_lean_once(void)
      * Grep: cap: cdt soft residual lean c3
      * Grep: cap: soft residual lean PASS
      */
-    kprintf("cap: cdt soft residual lean PASS checks=%u pass=%u all=%d "
+    kprintf_inv("cap: cdt soft residual lean PASS checks=%u pass=%u all=%d "
             "inst=%u mint=%u esc_fail=%u res_stale=%u res_null=%u "
             "res_live=%u root_guard=%u del=%u cross=%u host_subset=%u "
             "dead_fail=%u pkg_cross=%u copy=%u move=%u noent=%u busy=%u "
@@ -1851,7 +1851,7 @@ cdt_soft_residual_lean_once(void)
             g_u32SoftLeanDelStaleOk, g_u32SoftLeanDmaShapeOk,
             g_u32SoftLeanMintNoMintOk, g_u32SoftLeanRootMetaSlotOk,
             g_u32SoftLeanOk);
-    kprintf("cap: cdt soft residual lean c3 "
+    kprintf_inv("cap: cdt soft residual lean c3 "
             "map=root_guard+meta_slot->install_udx->resolve_fail_closed->"
             "noent+busy->cross_pkg_mint_subset+dma_shape->no_escalate+"
             "no_mint->copy->move_stale->quota_charge_exhaust_refund->"
@@ -1861,7 +1861,7 @@ cdt_soft_residual_lean_once(void)
             "host_cnode_product=0 dual_dod_mint=OPEN "
             "(Soft!=product; C3 residual; not product DDI mint complete)\n",
             GJ_CDT_LEAN_UDX_OBJS);
-    kprintf("cap: soft residual lean PASS lean_ok=%u checks=%u pass=%u "
+    kprintf_inv("cap: soft residual lean PASS lean_ok=%u checks=%u pass=%u "
             "c3=1 Soft!=product dual MIT OR Apache-2.0 G-AC-1 "
             "no_version_stamp storm=0 mint_product=0\n",
             g_u32SoftLeanOk, u32Checks, u32Pass);
@@ -1910,7 +1910,7 @@ cdt_soft_coverage_rollup(void)
     }
     g_u8CdtCoverageRollupLogged = 1;
     /* Grep: cap: cdt mint|copy|move ... coverage rollup */
-    kprintf("cap: cdt soft coverage rollup mint=%u/%u copy=%u/%u "
+    kprintf_inv("cap: cdt soft coverage rollup mint=%u/%u copy=%u/%u "
             "move=%u/%u miss_tot=%u pool_used=%u chain_max=%u "
             "audit_match=%u audit_mis=%u soft PASS Soft!=product (once)\n",
             g_u32CdtMintEdgeOk, g_u32CdtMintAttempt, g_u32CdtCopyEdgeOk,
@@ -2005,7 +2005,7 @@ cdt_edge_try_wire(struct gj_obj_hdr *pObj, struct gj_cnode *pCnode,
          */
         if (!g_u8CdtEdgeMissLogged) {
             g_u8CdtEdgeMissLogged = 1;
-            kprintf("cap: cdt %s edge_ok=0 miss=%u attempt=%u ok=%u "
+            kprintf_inv("cap: cdt %s edge_ok=0 miss=%u attempt=%u ok=%u "
                     "slot=%lu slots_left=%u chain=%u pool_used=%u "
                     "Soft!=product (once)\n",
                     szOp, *pMiss, *pAttempt, *pOk, (unsigned long)u64Slot,
@@ -2023,7 +2023,7 @@ cdt_edge_try_wire(struct gj_obj_hdr *pObj, struct gj_cnode *pCnode,
         /* Link refused - soft miss; once-only lamp. */
         if (!g_u8CdtEdgeMissLogged) {
             g_u8CdtEdgeMissLogged = 1;
-            kprintf("cap: cdt %s edge_ok=0 link_st=%d miss=%u attempt=%u "
+            kprintf_inv("cap: cdt %s edge_ok=0 link_st=%d miss=%u attempt=%u "
                     "ok=%u slot=%lu Soft!=product (once)\n",
                     szOp, (int)st, *pMiss, *pAttempt, *pOk,
                     (unsigned long)u64Slot);
@@ -2041,7 +2041,7 @@ cdt_edge_try_wire(struct gj_obj_hdr *pObj, struct gj_cnode *pCnode,
      */
     if (!g_u8CdtEdgeOkLogged) {
         g_u8CdtEdgeOkLogged = 1;
-        kprintf("cap: cdt %s edge_ok=1 ok=%u attempt=%u miss=%u "
+        kprintf_inv("cap: cdt %s edge_ok=1 ok=%u attempt=%u miss=%u "
                 "slot=%lu slots_left=%u chain=%u chain_max=%u "
                 "pool_used=%u Soft!=product (once)\n",
                 szOp, *pOk, *pAttempt, *pMiss, (unsigned long)u64Slot,
@@ -2418,7 +2418,7 @@ gj_cap_move(struct gj_cnode *pCnode, u64 u64SrcSlot, u32 u32SrcGen,
         /* Grep: cap: cdt retarget / cap: cdt move - once-only */
         if (!g_u8CdtRetargetLogged) {
             g_u8CdtRetargetLogged = 1;
-            kprintf("cap: cdt retarget src_slot=%lu dst_slot=%lu "
+            kprintf_inv("cap: cdt retarget src_slot=%lu dst_slot=%lu "
                     "chain_pre=%u pool_used=%u free=%u move_unlink=%u "
                     "Soft!=product (once)\n",
                     (unsigned long)u64SrcSlot,
@@ -2490,7 +2490,7 @@ gj_cap_delete(struct gj_cnode *pCnode, u64 u64Slot, u32 u32SlotGen)
          */
         if (!g_u8CdtDeleteLogged) {
             g_u8CdtDeleteLogged = 1;
-            kprintf("cap: cdt delete slot=%lu had_edge=%d chain_pre=%u "
+            kprintf_inv("cap: cdt delete slot=%lu had_edge=%d chain_pre=%u "
                     "chain_after=%u slots_pre=%u pool_used=%u free=%u "
                     "del_edge=%u del_rf=%u Soft!=product (once)\n",
                     (unsigned long)u64Slot, fHadEdge, u32ChainPre,

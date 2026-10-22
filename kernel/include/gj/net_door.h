@@ -96,6 +96,15 @@
  * STATS: arg1=user u32[4] {arp,udp,icmp,door_calls}. Soft-friendly zeros.
  * Soft residual is init + first-call once (no per-STATS dump). Soft!=product.
  */
+/*
+ * Same numbers as user/udx/include/linux/etherdevice.h.
+ * r8169 is told ETH_DATA_LEN. It does not pick the MTU.
+ * Frame is header plus payload, no FCS. Dual DoD B OPEN.
+ */
+#define GJ_ETH_HLEN       14u
+#define GJ_ETH_DATA_LEN   1500u
+#define GJ_ETH_FRAME_LEN  (GJ_ETH_HLEN + GJ_ETH_DATA_LEN)
+
 #define GJ_NET_OP_STATS  2u
 /**
  * socket: arg1=domain arg2=type arg3=proto -> fd (net_lo / net_tcp).
@@ -252,8 +261,26 @@
  */
 int net_door_udx_tx_soft(const void *pFrame, u32 cb);
 
-/** Live ETH_TX_PULL queue depth (0 = empty). Soft!=product. */
+/** Unpulled :22 keeps (pulled payload seq skipped). 0 = nothing new to ETH_TX_PULL. Soft!=product. */
 u32 net_door_udx_tx_pending(void);
+
+/** Arm trace44 pull lines after the 44-byte confirm send. Log only. */
+void net_door_udx_tx_trace_arm(void);
+
+/**
+ * Drop queued :22 payload the peer already ACKed (seq end <= u32Una).
+ * A full door of those segments kept POLLOUT off after userauth.
+ * Pure ACKs stay. Soft!=product. Dual DoD B OPEN.
+ */
+void net_door_udx_tx_drop_covered(u16 u16Sport, u16 u16Dport, u32 u32Una);
+
+/**
+ * Rewrite the ACK number on queued :22 frames of this 4-tuple to u32Ack
+ * and recompute the TCP checksum. A newer queued ack is left alone.
+ * Call before enqueue: pull sends queued KEX before a later pure ACK.
+ * Soft!=product. Dual DoD B OPEN.
+ */
+void net_door_udx_tx_set_ack(u16 u16Sport, u16 u16Dport, u32 u32Ack);
 
 /** Non-zero when ETH_UDX_READY armed (product UDX L2 soft). Soft!=product. */
 int net_door_udx_ready(void);

@@ -120,6 +120,9 @@ i64 net_tcp_accept(i64 i64Fd);
  * Send: multi-seg when cb > MSS; may short-write on window/RX pressure.
  * Cap per call aligns with door bounce (4 KiB). Allowed in CLOSE_WAIT soft
  * (send remaining data after peer FIN). SHUT_WR / RST -> -EPIPE.
+ * UDX :22: one-unacked MSS/stream; a second small record may enqueue once
+ * last-seg is in ETH_TX_PULL. Ident waiting does not EAGAIN unique next-seq
+ * (KEXINIT). lastseg_keep does not replace aRtx.
  */
 i64 net_tcp_send(i64 i64Fd, const void *pBuf, size_t cb);
 
@@ -163,10 +166,23 @@ i64 net_tcp_getsockname(i64 i64Fd, void *pAddr, u32 *pLen);
 i64 net_tcp_getpeername(i64 i64Fd, void *pAddr, u32 *pLen);
 
 /**
+ * Nonzero after a live :22 has sent past userauth.
+ * The monitor may then beat the listen walker. Dual DoD B OPEN.
+ */
+int net_tcp_ssh_past_kex(void);
+int net_tcp_ssh_post_auth(void);
+
+/**
  * Nonzero if fd is a live net_tcp socket.
  * Ownership test for FD range 96..111 (TCP_MAX slots).
  */
 int net_tcp_fd_ok(i64 i64Fd);
+
+/**
+ * 1 if fd is the product LISTEN :22 park (sshd). Child close of an
+ * inherited listen name must not last-ref this slot. Dual DoD B OPEN.
+ */
+int net_tcp_is_listen(i64 i64Fd);
 
 /**
  * Return Linux-shaped POLLIN/POLLOUT/POLLERR/POLLHUP bits for a TCP fd,
@@ -174,12 +190,28 @@ int net_tcp_fd_ok(i64 i64Fd);
  * Bits: POLLIN=0x1 POLLPRI=0x2 POLLOUT=0x4 POLLERR=0x8 POLLHUP=0x10
  * Readiness from RX ring, accept queue, write window, close states,
  * soft half-close (SHUT_RD EOF / SHUT_WR no OUT / listen SHUT_RD no accept),
- * sticky RST POLLERR. Cold poll/epoll path - no vfs_ram or protonrt.
+ * sticky RST POLLERR. UDX :22 POLLOUT stays after a landed small last-seg
+ * so a second tiny record can write. Cold poll/epoll - no vfs_ram/protonrt.
  */
 u32 net_tcp_poll_mask(i64 i64Fd, u32 u32Want);
 
 /** 1 if any ESTABLISHED AcceptQ child is on TCP port 22. Dual DoD B OPEN. */
 int net_tcp_acceptq_estab22(void);
+
+/** 1 if an established :22 socket already has unread bytes. Dual DoD B OPEN. */
+int net_tcp_estab22_rx_pending(void);
+
+/**
+ * 1 if a live :22 ESTAB still owes the SSH ident enqueue
+ * (SndNxt==RtxSeq / SndUna, or waiting with no land). Dual DoD B OPEN.
+ */
+int net_tcp_ident22_owed(void);
+
+/**
+ * 1 if any live :22 ESTAB ident is waiting (enqueued, not yet peer ACK).
+ * Dual DoD B OPEN.
+ */
+int net_tcp_ident22_waiting_any(void);
 
 /**
  * Demux IPv4 TCP frame (full eth frame from net_eth_poll run-loop).

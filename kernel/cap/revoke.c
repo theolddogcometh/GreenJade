@@ -267,7 +267,7 @@ soft_revoke_inventory_log(void)
      * Soft != GJ_CAP_REPLY product / MIG REPLY product / full CDT mutex.
      */
     /* Grep: cap: revoke soft honesty */
-    kprintf("cap: revoke soft honesty reply_product=0 full_cdt_mutex=0 "
+    kprintf_inv("cap: revoke soft honesty reply_product=0 full_cdt_mutex=0 "
             "soft_lock=u32SoftLock sleep_not_spin=1 r2_partial=1 "
             "soft_ne_mig_reply=1 soft_ne_product=1 dual=MIT_OR_Apache-2.0 "
             "G-AC-1=1 udx_teardown=1 c3_residual=1 host_death_product=0 "
@@ -279,7 +279,7 @@ soft_revoke_inventory_log(void)
             GJ_REVOKE_SOFT_WAVE);
 
     /* Grep: cap: revoke soft inventory */
-    kprintf("cap: revoke soft inventory q_max=%u r2_retry_max=%u "
+    kprintf_inv("cap: revoke soft inventory q_max=%u r2_retry_max=%u "
             "pending=%u peak=%u q_len=%u cursor=%u "
             "spins_avoided=%u retries=%u slots_cleared=%u "
             "log_n=%u areas=%u wave=%u soft_partial\n",
@@ -289,14 +289,14 @@ soft_revoke_inventory_log(void)
             g_u32SoftLogN, GJ_REVOKE_SOFT_AREAS, GJ_REVOKE_SOFT_WAVE);
 
     /* Grep: cap: revoke soft begin */
-    kprintf("cap: revoke soft begin enter=%u ok=%u null=%u dead=%u "
+    kprintf_inv("cap: revoke soft begin enter=%u ok=%u null=%u dead=%u "
             "busy=%u again=%u queue_full=%u wave=%u\n",
             g_u32SoftBeginEnter, g_u32SoftBeginOk, g_u32SoftBeginNull,
             g_u32SoftBeginDead, g_u32SoftBeginBusy, g_u32SoftBeginAgain,
             g_u32SoftQPushFull, GJ_REVOKE_SOFT_WAVE);
 
     /* Grep: cap: revoke soft queue */
-    kprintf("cap: revoke soft queue push=%u new=%u dup=%u full=%u drop=%u "
+    kprintf_inv("cap: revoke soft queue push=%u new=%u dup=%u full=%u drop=%u "
             "pending_sample=%u peak=%u live=%u cursor=%u q_max=%u "
             "wave=%u\n",
             g_u32SoftQPush, g_u32SoftQPushNew, g_u32SoftQPushDup,
@@ -305,7 +305,7 @@ soft_revoke_inventory_log(void)
             GJ_REVOKE_Q_MAX, GJ_REVOKE_SOFT_WAVE);
 
     /* Grep: cap: revoke soft walk */
-    kprintf("cap: revoke soft walk enter=%u nop=%u pass=%u busy_edge=%u "
+    kprintf_inv("cap: revoke soft walk enter=%u nop=%u pass=%u busy_edge=%u "
             "stale=%u visit=%u clean_pass=%u budget_hit=%u visit_cap=%u "
             "inv_clear=%u inv_skip=%u inv_wrong=%u inv_qnull=%u wave=%u\n",
             g_u32SoftWalkEnter, g_u32SoftWalkNop, g_u32SoftWalkPass,
@@ -315,14 +315,14 @@ soft_revoke_inventory_log(void)
             g_u32SoftInvWrongObj, g_u32SoftInvQuotaNull, GJ_REVOKE_SOFT_WAVE);
 
     /* Grep: cap: revoke soft r2 / cap: revoke try-lock soft */
-    kprintf("cap: revoke soft r2 spins_avoided=%u retries=%u "
+    kprintf_inv("cap: revoke soft r2 spins_avoided=%u retries=%u "
             "slots_cleared=%u outer_push=%u trylock_log=%u walk_log=%u "
             "defer_log=%u sleep_not_spin=1 soft_lock=u32SoftLock "
             "product_mutex=OPEN full_cdt_mutex=0 soft_partial wave=%u\n",
             g_u32R2SpinsAvoided, g_u32R2Retries, g_u32R2SlotsCleared,
             g_u32SoftR2OuterPush, g_u32SoftR2TrylockLog, g_u32SoftR2WalkLog,
             g_u32SoftR2DeferLog, GJ_REVOKE_SOFT_WAVE);
-    kprintf("cap: revoke try-lock soft spins_avoided=%u retries=%u "
+    kprintf_inv("cap: revoke try-lock soft spins_avoided=%u retries=%u "
             "slots_cleared=%u busy_edge=%u outer_push=%u "
             "soft_partial wave=%u (inventory; soft != full CDT mutex "
             "product)\n",
@@ -330,7 +330,7 @@ soft_revoke_inventory_log(void)
             g_u32SoftWalkBusyEdge, g_u32SoftR2OuterPush, GJ_REVOKE_SOFT_WAVE);
 
     /* Grep: cap:cdt R2 soft inventory */
-    kprintf("cap:cdt R2 soft inventory spins_avoided=%u retries=%u "
+    kprintf_inv("cap:cdt R2 soft inventory spins_avoided=%u retries=%u "
             "slots_cleared=%u busy_edge=%u outer_push=%u defer_log=%u "
             "trylock_log=%u sleep_not_spin=1 product_mutex=OPEN "
             "full_cdt_mutex=0 soft_partial wave=%u\n",
@@ -339,7 +339,7 @@ soft_revoke_inventory_log(void)
             g_u32SoftR2TrylockLog, GJ_REVOKE_SOFT_WAVE);
 
     /* Grep: cap: revoke soft deferred */
-    kprintf("cap: revoke soft deferred enter=%u nop=%u scan=%u active=%u "
+    kprintf_inv("cap: revoke soft deferred enter=%u nop=%u scan=%u active=%u "
             "walk_call=%u empty_edge=%u hygiene_done=%u stale_q=%u "
             "edge_remain=%u wave=%u\n",
             g_u32SoftDefEnter, g_u32SoftDefNop, g_u32SoftDefScan,
@@ -348,7 +348,7 @@ soft_revoke_inventory_log(void)
             g_u32SoftDefEdgeRemain, GJ_REVOKE_SOFT_WAVE);
 
     /* Grep: cap: revoke soft reclaim */
-    kprintf("cap: revoke soft reclaim ready=%u not=%u ok=%u busy=%u null=%u "
+    kprintf_inv("cap: revoke soft reclaim ready=%u not=%u ok=%u busy=%u null=%u "
             "gate_st=%u gate_slot=%u gate_cdt=%u gate_ref=%u gate_pin=%u "
             "wave=%u\n",
             g_u32SoftReclaimReady, g_u32SoftReclaimNot, g_u32SoftReclaimOk,
@@ -361,7 +361,7 @@ soft_revoke_inventory_log(void)
      * Grep: cap: revoke soft mutex
      * R2 soft lock only - full CDT mutex / turnstile product still OPEN.
      */
-    kprintf("cap: revoke soft mutex soft_lock=u32SoftLock "
+    kprintf_inv("cap: revoke soft mutex soft_lock=u32SoftLock "
             "product_mutex=OPEN full_cdt_mutex=0 turnstile=OPEN "
             "sleep_not_spin=1 spins_avoided=%u retries=%u "
             "wave=%u (soft != full CDT mutex product)\n",
@@ -372,7 +372,7 @@ soft_revoke_inventory_log(void)
      * Revoke path does not mint/consume GJ_CAP_REPLY; door soft table only.
      * Soft != MIG REPLY product.
      */
-    kprintf("cap: revoke soft reply reply_product=0 mig_reply=0 "
+    kprintf_inv("cap: revoke soft reply reply_product=0 mig_reply=0 "
             "cnode_reply_install=0 soft_ne_mig_reply=1 wave=%u "
             "(soft != GJ_CAP_REPLY product; soft != MIG REPLY product; "
             "door REPLY soft table is separate)\n",
@@ -383,7 +383,7 @@ soft_revoke_inventory_log(void)
      * Public return-surface: begin/walk/deferred/reclaim buckets.
      * Soft != product mutex / MIG REPLY / full CDT. Dual MIT OR Apache-2.0.
      */
-    kprintf("cap: revoke soft return begin_ok=%u begin_null=%u "
+    kprintf_inv("cap: revoke soft return begin_ok=%u begin_null=%u "
             "begin_dead=%u begin_busy=%u begin_again=%u "
             "walk_pos=%u walk_zero=%u walk_sum=%u "
             "def_pos=%u def_zero=%u def_sum=%u "
@@ -400,7 +400,7 @@ soft_revoke_inventory_log(void)
      * Grep: cap: revoke soft return rate
      * Ok/fail rate lamps (soft only; never hard-gate). Soft!=product.
      */
-    kprintf("cap: revoke soft return rate "
+    kprintf_inv("cap: revoke soft return rate "
             "begin_ok=%u begin_fail=%u walk_pos=%u walk_zero=%u "
             "def_pos=%u def_zero=%u reclaim_ok=%u reclaim_not=%u "
             "soft_ne_product=1 dual=MIT_OR_Apache-2.0 "
@@ -415,7 +415,7 @@ soft_revoke_inventory_log(void)
      * Grep: cap: revoke soft retcode
      * Observed gj_status class catalog for begin/reclaim (soft lamps).
      */
-    kprintf("cap: revoke soft retcode "
+    kprintf_inv("cap: revoke soft retcode "
             "begin_ok=%u begin_inval=%u begin_dead=%u begin_busy=%u "
             "begin_again=%u reclaim_ok=%u reclaim_inval=%u reclaim_busy=%u "
             "walk_u32=%u def_u32=%u soft_ne_product=1 "
@@ -430,13 +430,13 @@ soft_revoke_inventory_log(void)
      * Lean selftest map: begin->DEAD/gen -> deferred hygiene -> reclaim.
      * Soft!=product - dual MIT OR Apache-2.0 - no version stamp.
      */
-    kprintf("cap: revoke soft return selftest lean_runs=%u lean_ok=%u "
+    kprintf_inv("cap: revoke soft return selftest lean_runs=%u lean_ok=%u "
             "lean_begin_ok=%u lean_reclaim_ok=%u "
             "map=begin_DEAD_gen->deferred->reclaim soft_ne_product=1 "
             "dual=MIT_OR_Apache-2.0 (Soft!=product; no version stamp)\n",
             g_u32SoftLeanRuns, g_u32SoftLeanOk, g_u32SoftLeanBeginOk,
             g_u32SoftLeanReclaimOk);
-    kprintf("cap: revoke soft retmap "
+    kprintf_inv("cap: revoke soft retmap "
             "begin=OK|INVAL|DEAD|BUSY|AGAIN walk=u32_cleared "
             "deferred=u32_cleared reclaim=OK|INVAL|BUSY "
             "phase_a=DEAD_gen_first r2=trylock_defer r7=redrive "
@@ -444,7 +444,7 @@ soft_revoke_inventory_log(void)
             "(Soft!=product; soft retmap only)\n");
 
     /* Grep: cap: revoke soft path */
-    kprintf("cap: revoke soft path phase_a=DEAD_gen_first phase_ap=cdt_walk "
+    kprintf_inv("cap: revoke soft path phase_a=DEAD_gen_first phase_ap=cdt_walk "
             "r2=trylock_defer r7=timer_idle_redrive phase_c=reclaim "
             "lock=soft_u32SoftLock product=PARTIAL "
             "return_surface=1 return_rate=1 retcode=1 "
@@ -466,7 +466,7 @@ soft_revoke_inventory_log(void)
      * C3: S1/S2/R6/Phase-C gate behavior checks (not lamp-only).
      * Product mutex / MIG REPLY / full CDT turnstile / host-death remain OPEN.
      */
-    kprintf("cap: revoke soft residual lean "
+    kprintf_inv("cap: revoke soft residual lean "
             "begin_ok=%u walk_sum=%u def_sum=%u reclaim_ok=%u "
             "spins_avoided=%u retries=%u slots_cleared=%u "
             "lean_runs=%u lean_ok=%u udx_ok=%u udx_begin=%u "
@@ -490,7 +490,7 @@ soft_revoke_inventory_log(void)
             g_u32SoftLeanLagHold, u32Pending);
 
     /* Grep: cap: revoke soft deepen (single line; no stamp storm) */
-    kprintf("cap: revoke soft deepen wave=%u areas=%u pending=%u "
+    kprintf_inv("cap: revoke soft deepen wave=%u areas=%u pending=%u "
             "spins_avoided=%u retries=%u slots_cleared=%u "
             "begin_ok=%u reclaim_ok=%u walk_pos=%u def_pos=%u "
             "lean_ok=%u udx_ok=%u c3_ok=%u log_n=%u ok=1 skip=0\n",
@@ -501,12 +501,12 @@ soft_revoke_inventory_log(void)
             g_u32SoftLeanC3Ok, g_u32SoftLogN);
 
     /* Grep: cap: revoke soft inventory PASS / cap: revoke soft PASS */
-    kprintf("cap: revoke soft inventory PASS log_n=%u wave=%u areas=%u "
+    kprintf_inv("cap: revoke soft inventory PASS log_n=%u wave=%u areas=%u "
             "reply_product=0 full_cdt_mutex=0 soft_ne_mig_reply=1 "
             "soft_ne_product=1 dual=MIT_OR_Apache-2.0 G-AC-1=1 "
             "udx_teardown=1 c3_residual=1\n",
             g_u32SoftLogN, GJ_REVOKE_SOFT_WAVE, GJ_REVOKE_SOFT_AREAS);
-    kprintf("cap: revoke soft PASS wave=%u areas=%u lean_ok=%u udx_ok=%u "
+    kprintf_inv("cap: revoke soft PASS wave=%u areas=%u lean_ok=%u udx_ok=%u "
             "c3_ok=%u G-AC-1=1 udx_teardown=1 c3_residual=1\n",
             GJ_REVOKE_SOFT_WAVE, GJ_REVOKE_SOFT_AREAS, g_u32SoftLeanOk,
             g_u32SoftLeanUdxOk, g_u32SoftLeanC3Ok);
@@ -775,7 +775,7 @@ soft_revoke_residual_lean_once(void)
      * Grep: cap: revoke soft residual lean teardown
      * Grep: cap: revoke soft residual lean c3
      */
-    kprintf("cap: revoke soft residual lean PASS "
+    kprintf_inv("cap: revoke soft residual lean PASS "
             "begin_st=%d reclaim_st=%d ready=%d "
             "lean_runs=%u lean_ok=%u lean_begin_ok=%u lean_reclaim_ok=%u "
             "udx_objs=%u udx_begin=%u udx_reclaim=%u udx_def=%u "
@@ -794,7 +794,7 @@ soft_revoke_residual_lean_once(void)
             g_u32SoftLeanC3Ok);
 
     /* Grep: cap: revoke soft residual lean udx */
-    kprintf("cap: revoke soft residual lean udx "
+    kprintf_inv("cap: revoke soft residual lean udx "
             "objs=%u begin=%u reclaim=%u def=%u def_clr=%u ok=%u "
             "map=begin_DEAD_gen->deferred->reclaim "
             "shape=dma+mmio+irq_standin soft_ne_product=1 "
@@ -806,7 +806,7 @@ soft_revoke_residual_lean_once(void)
             g_u32SoftLeanUdxDefClr, g_u32SoftLeanUdxOk);
 
     /* Grep: cap: revoke soft residual lean teardown */
-    kprintf("cap: revoke soft residual lean teardown "
+    kprintf_inv("cap: revoke soft residual lean teardown "
             "phase_a=DEAD_gen_first phase_ap=deferred phase_c=reclaim "
             "udx_ok=%u c3_ok=%u r2_partial=1 full_cdt_mutex=0 "
             "soft_ne_product=1 dual=MIT_OR_Apache-2.0 G-AC-1=1 dual_dod=OPEN "
@@ -819,7 +819,7 @@ soft_revoke_residual_lean_once(void)
      * Grep: cap: revoke soft residual lean c3 PASS
      * C3 hazard residual - behavior checks only (not lamp-only PASS).
      */
-    kprintf("cap: revoke soft residual lean c3 "
+    kprintf_inv("cap: revoke soft residual lean c3 "
             "s1_dead_gen=%u/%u s2_exact_dead=%u/%u s2_dead_wins=%u/%u "
             "r6_one_revoker=%u/%u gate_pin=%u gate_slot=%u gate_ref=%u "
             "lag_hold=%u/%u udx_ok=%u c3_ok=%u "
@@ -836,7 +836,7 @@ soft_revoke_residual_lean_once(void)
             u32GateRefOk, u32LagHoldOk, GJ_REVOKE_LEAN_UDX_OBJS,
             g_u32SoftLeanUdxOk, g_u32SoftLeanC3Ok);
     if (g_u32SoftLeanC3Ok != 0u) {
-        kprintf("cap: revoke soft residual lean c3 PASS "
+        kprintf_inv("cap: revoke soft residual lean c3 PASS "
                 "s1=%u s2=%u s2_dead_wins=%u r6=%u "
                 "gate_pin=%u gate_slot=%u gate_ref=%u lag_hold=%u "
                 "udx_ok=%u soft_ne_product=1 dual=MIT_OR_Apache-2.0 "
@@ -994,7 +994,7 @@ gj_obj_revoke_begin(struct gj_obj_hdr *pObj)
             soft_inc(&g_u32SoftBeginDead);
             /* Grep: cap: revoke soft begin dead */
             if (g_u32SoftBeginDead == 1u) {
-                kprintf("cap: revoke soft begin concurrent dead/revoking "
+                kprintf_inv("cap: revoke soft begin concurrent dead/revoking "
                         "soft (once)\n");
             }
             return GJ_ERR_DEAD;
@@ -1019,9 +1019,9 @@ gj_obj_revoke_begin(struct gj_obj_hdr *pObj)
     if (revoke_q_push(pObj) != 0) {
         soft_inc(&g_u32SoftBeginAgain);
         /* Grep: revoke: deferred / cap:cdt deferred */
-        kprintf("cap:cdt deferred queue full\n");
+        kprintf_inv("cap:cdt deferred queue full\n");
         /* Grep: cap: revoke soft begin again */
-        kprintf("cap: revoke soft begin again queue_full spins_avoided=%u "
+        kprintf_inv("cap: revoke soft begin again queue_full spins_avoided=%u "
                 "retries=%u soft_partial\n",
                 g_u32R2SpinsAvoided, g_u32R2Retries);
         /* Object is still DEAD - secure; hygiene must be retried (R7). */
@@ -1032,7 +1032,7 @@ gj_obj_revoke_begin(struct gj_obj_hdr *pObj)
     soft_inc(&g_u32SoftBeginOk);
     /* Grep: cap: revoke soft begin ok */
     if (g_u32SoftBeginOk == 1u) {
-        kprintf("cap: revoke soft begin ok dead_gen_first queued=1 "
+        kprintf_inv("cap: revoke soft begin ok dead_gen_first queued=1 "
                 "pending=%u wave=%u soft\n",
                 gj_revoke_deferred_pending(), GJ_REVOKE_SOFT_WAVE);
     }
@@ -1164,7 +1164,7 @@ gj_revoke_cdt_walk_batch(struct gj_obj_hdr *pObj, u32 u32MaxSlots)
             g_u32R2Retries++;
             /* Grep: cap: revoke soft r2 retry */
             if (g_u32R2Retries == 1u) {
-                kprintf("cap: revoke soft r2 retry pass=%u spins_avoided=%u "
+                kprintf_inv("cap: revoke soft r2 retry pass=%u spins_avoided=%u "
                         "soft_partial (once)\n",
                         u32Pass, g_u32R2SpinsAvoided);
             }
@@ -1201,9 +1201,9 @@ gj_revoke_cdt_walk_batch(struct gj_obj_hdr *pObj, u32 u32MaxSlots)
                 if (!g_u8CdtTrylockLogged) {
                     g_u8CdtTrylockLogged = 1;
                     soft_inc(&g_u32SoftR2TrylockLog);
-                    kprintf("cap:cdt trylock busy (once)\n");
+                    kprintf_inv("cap:cdt trylock busy (once)\n");
                     /* Grep: cap: revoke try-lock busy */
-                    kprintf("cap: revoke try-lock busy spins_avoided=%u "
+                    kprintf_inv("cap: revoke try-lock busy spins_avoided=%u "
                             "pass=%u sleep_not_spin soft_partial (once)\n",
                             g_u32R2SpinsAvoided, u32Pass);
                 }
@@ -1266,13 +1266,13 @@ gj_revoke_cdt_walk_batch(struct gj_obj_hdr *pObj, u32 u32MaxSlots)
         (u32Cleared > 0 || g_u32R2SpinsAvoided > 0 || u32Stale > 0)) {
         g_u8RevokeTrylockLogged = 1;
         soft_inc(&g_u32SoftR2WalkLog);
-        kprintf("cap: revoke try-lock walk cleared=%u spins_avoided=%u "
+        kprintf_inv("cap: revoke try-lock walk cleared=%u spins_avoided=%u "
                 "retries=%u slots_cleared=%u busy_left=%u "
                 "soft_partial (once)\n",
                 u32Cleared, g_u32R2SpinsAvoided, g_u32R2Retries,
                 g_u32R2SlotsCleared, u32Busy);
         /* Grep: cap: revoke soft walk summary */
-        kprintf("cap: revoke soft walk summary cleared=%u stale=%u "
+        kprintf_inv("cap: revoke soft walk summary cleared=%u stale=%u "
                 "visited=%u passes=%u busy_left=%u visit_cap=%u "
                 "wave=%u soft_partial\n",
                 u32Cleared, u32Stale, u32Visited, g_u32SoftWalkPass, u32Busy,
@@ -1409,7 +1409,7 @@ gj_revoke_process_deferred(u32 u32MaxSlots)
                 u32Cleared += u32Push;
                 /* Grep: cap: revoke soft r2 outer */
                 if (g_u32SoftR2OuterPush == 1u) {
-                    kprintf("cap: revoke soft r2 outer push cleared=%u "
+                    kprintf_inv("cap: revoke soft r2 outer push cleared=%u "
                             "spins_avoided=%u sleep_not_spin soft_partial "
                             "(once)\n",
                             u32Push, g_u32R2SpinsAvoided);
@@ -1435,13 +1435,13 @@ gj_revoke_process_deferred(u32 u32MaxSlots)
                 if (!g_u8CdtR2SoftLogged) {
                     g_u8CdtR2SoftLogged = 1;
                     soft_inc(&g_u32SoftR2DeferLog);
-                    kprintf("cap:cdt R2 soft defer edges remain "
+                    kprintf_inv("cap:cdt R2 soft defer edges remain "
                             "spins_avoided=%u retries=%u slots_cleared=%u "
                             "soft_partial (once)\n",
                             g_u32R2SpinsAvoided, g_u32R2Retries,
                             g_u32R2SlotsCleared);
                     /* Grep: cap: revoke soft r2 defer */
-                    kprintf("cap: revoke soft r2 defer edges_remain=1 "
+                    kprintf_inv("cap: revoke soft r2 defer edges_remain=1 "
                             "outer_push=%u busy_edge=%u wave=%u "
                             "soft_partial (once)\n",
                             g_u32SoftR2OuterPush, g_u32SoftWalkBusyEdge,
@@ -1462,9 +1462,9 @@ gj_revoke_process_deferred(u32 u32MaxSlots)
             soft_inc(&g_u32SoftDefEmptyEdge);
             if (!g_u8CdtSoftLogged) {
                 g_u8CdtSoftLogged = 1;
-                kprintf("cap:cdt soft empty edges slots_left>0 (once)\n");
+                kprintf_inv("cap:cdt soft empty edges slots_left>0 (once)\n");
                 /* Grep: cap: revoke soft empty-edge */
-                kprintf("cap: revoke soft empty-edge slots_left=%u "
+                kprintf_inv("cap: revoke soft empty-edge slots_left=%u "
                         "pending=%u wave=%u soft\n",
                         pObj->u32SlotsLeft, gj_revoke_deferred_pending(),
                         GJ_REVOKE_SOFT_WAVE);
@@ -1541,7 +1541,7 @@ gj_obj_reclaim(struct gj_obj_hdr *pObj)
         soft_inc(&g_u32SoftReclaimBusy);
         /* Grep: cap: revoke soft reclaim busy */
         if (g_u32SoftReclaimBusy == 1u) {
-            kprintf("cap: revoke soft reclaim busy gate_slot=%u gate_cdt=%u "
+            kprintf_inv("cap: revoke soft reclaim busy gate_slot=%u gate_cdt=%u "
                     "gate_ref=%u gate_pin=%u soft (once)\n",
                     g_u32SoftReclaimGateSlot, g_u32SoftReclaimGateCdt,
                     g_u32SoftReclaimGateRef, g_u32SoftReclaimGatePin);
@@ -1558,7 +1558,7 @@ gj_obj_reclaim(struct gj_obj_hdr *pObj)
     soft_inc(&g_u32SoftReclaimOk);
     /* Grep: cap: revoke soft reclaim ok */
     if (g_u32SoftReclaimOk == 1u) {
-        kprintf("cap: revoke soft reclaim ok wave=%u soft\n",
+        kprintf_inv("cap: revoke soft reclaim ok wave=%u soft\n",
                 GJ_REVOKE_SOFT_WAVE);
     }
     soft_revoke_inventory_maybe_once();

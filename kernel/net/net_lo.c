@@ -557,7 +557,7 @@ lo_soft_print(int fForce)
     }
 
     /* Grep: net: lo soft inventory (one-line; never multi-kprintf storm) */
-    kprintf("net: lo soft inventory used=%u free=%u listen=%u conn=%u "
+    kprintf_inv("net: lo soft inventory used=%u free=%u listen=%u conn=%u "
             "stream=%u dgram=%u pending=%u rx_bytes=%u hwm=%llu ops=%llu "
             "log_n=%u max=%u fd_base=%u buf=%u "
             "l3_soft=1 freestanding_nic=0 freestanding_rtl=0 local_abi=1 "
@@ -578,7 +578,7 @@ lo_soft_print(int fForce)
      * net_tcp multi-seg product path. Dual DoD A/B OPEN (product = UDX/DDI;
      * this residual not_dod_close). G-AC-1. No version stamp storms.
      */
-    kprintf("net: lo soft residual lean "
+    kprintf_inv("net: lo soft residual lean "
             "ok=%u/%u acceptq_pair=1 peer_ring=%u "
             "sock=af_inet|af_unix stream|dgram domain_store=1 "
             "backlog_max=%u sol_socket_subset=1 poll_mask=1 "
@@ -643,7 +643,7 @@ lo_soft_print(int fForce)
      */
     if (u32LeanOk == NET_LO_LEAN_OK_EXPECT) {
         lo_soft_bump(&g_soft.u64LeanPassEmit);
-        kprintf("net: lo soft residual lean PASS "
+        kprintf_inv("net: lo soft residual lean PASS "
                 "ok=%u/%u acceptq_pair=1 peer_ring=%u domain_store=1 "
                 "poll_mask=1 sol_socket_subset=1 soft_err=1 "
                 "ephemeral_bind=1 acceptq_integ=%u "
@@ -925,7 +925,7 @@ net_lo_poll_mask(i64 i64Fd, u32 u32Want)
     /* Grep: net_lo: soft poll_mask (once) */
     if (!g_u8PollMaskOnce) {
         g_u8PollMaskOnce = 1;
-        kprintf("net_lo: soft poll_mask ready=0x%x fd=%lld want=0x%x "
+        kprintf_inv("net_lo: soft poll_mask ready=0x%x fd=%lld want=0x%x "
                 "listen=%u rx=%u pend=%u shut_rd=%u shut_wr=%u\n",
                 (unsigned)u32Got, (long long)i64Fd, (unsigned)u32Want,
                 (unsigned)pS->u8Listening, (unsigned)pS->u32RxLen,

@@ -56,7 +56,7 @@
  * Dispatch contract:
  *   ddi_door_syscall(op, arg1, arg2, arg3) -> i64
  *   Success: 0, positive counts / handle ids / soft VA bits
- *   Errors:  negative GJ_ERR_* (INVAL / NOENT / NODEV / FAULT / NOSUPPORT / PERM)
+ *   Errors:  negative GJ_ERR_* (INVAL / NOENT / NODEV / FAULT / NOSUPPORT / PERM / BUSY)
  *   User pointers: user_range_ok + copy_to_user (kernel smoke HHDM ok).
  *
  * Greppable markers (keep stable; sparse - no stamp storms; no version stamp):
@@ -87,6 +87,8 @@
 
 #include <gj/types.h>
 
+struct gj_process;
+
 /* ---- door opcodes (GJ_SYS_DDI arg0) ------------------------------------ */
 
 /**
@@ -105,6 +107,8 @@
 /**
  * OPEN: arg1=index -> soft handle id (>0) for MAP/CFG/DMA ops.
  * Soft table only; no live cap mint. Product CNode mint remains OPEN.
+ * Inventory OPEN is allowed and does not consume the class-owner slot
+ * (class-owner is claimed on first successful MAP_BAR of that BDF).
  */
 #define DDI_OP_OPEN        3u
 
@@ -116,8 +120,12 @@
  * Soft map note: prefer vmm_map_user_device when process current; else
  *   vmm_map_device_uc for a kernel UC VA.
  * Functional residual: soft map-grant slot per handle+BAR (idempotent);
- *   grant_live table recount / share residual / multi-BAR residual
- *   (not_sole_owner multi-host honesty).
+ *   grant_live table recount / share residual / multi-BAR residual.
+ * Class-owner: first successful MAP_BAR of a BDF claims the slot for the
+ *   calling process (thread_current()->pProc). Later MAP_BAR of that BDF
+ *   from a different process returns GJ_ERR_BUSY (not GJ_ERR_PERM).
+ *   Same process re-MAP_BAR of the same BAR is the existing grant.
+ *   SCAN/GET/CFG/OPEN stay allowed for inventory.
  * Honesty: does not install a product MMIO_FRAME cap (mint OPEN).
  * Returns 0 on success (high UC VAs do not fit positive i64Ret), or low VA.
  * Soft-return of kva+length for same-AS smoke: serial greppable line
@@ -155,7 +163,7 @@
  * multi-slot IRQ unbind via irq_msix_soft_user_unbind (this handle only;
  * never clear-all; exact one-slot drop + multi-host unbind_safe residual),
  * free soft DMA_BUF slots (unmap+sync then dma_buf_ddi_free; map-live/slot--).
- * Product revoke/Phase-A remains OPEN.
+ * Death Phase-A is ddi_phase_a_on_death (process_death), not this opcode.
  * Opcode 8 (matches UDX UDX_DDI_OP_CLOSE).
  * greppable: ddi_door: soft close | ddi_door: soft irq multi-host
  */
@@ -282,3 +290,13 @@ int  ddi_door_ready(void);
 
 /** Soft call count (diagnostics). */
 u32  ddi_door_call_count(void);
+
+/**
+ * Crash Phase-A for a dying process. Call from process_death before CR3
+ * publish 0 / as_destroy. Unbind this process's MSI-X notes (never
+ * clear-all), Command ~BME for 10ec:8168 handles only (never 8086:a12f),
+ * iommu_window_revoke software windows for those BDFs, unmap user BAR
+ * VAs, forget soft handles. Does not punch VT-d identity SLPT [0,1GiB).
+ * Userspace pfnQuiesce is untrusted; kernel does this.
+ */
+void ddi_phase_a_on_death(struct gj_process *pProc);

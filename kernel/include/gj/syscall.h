@@ -46,13 +46,17 @@
  *
  * Native doors/net residual lean (Soft!=product; G-AC-1; dual MIT OR Apache-2.0)
  * -----------------------------------------------------------------------------
- * Frozen NRs used by freestanding embeds / UDX class hosts (do not renumber):
- *   GJ_SYS_NET (96)          - netstackd + sshd door path (net_door)
- *   GJ_SYS_SESSION/STORE/VFS - freestanding server facades
- *   GJ_SYS_DDI (103)         - UDX hosts (rtl8168_udx / xhci_udx / ddi_host_gj)
- *   GJ_SYS_PLATFORM_INFO     - IOMMU / MSI-X inventory (UDX soft bind helpers)
- *   GJ_SYS_NOTIFY_WAIT       - MSI-X badge wait (UDX irq soft path)
- * Soft residual lean is diagnostics only - never product gate; not Linux .ko.
+ * UDX/net private band 480-486 (unused by Linux x86_64: catalog max 471,
+ * GJ_LINUX_NR_TABLE 512, x32 starts 512). LINUX 96/98/99/103 stay
+ * gettimeofday / getrusage / sysinfo / klogctl so UDX can be LINUX.
+ *   GJ_SYS_NET            480  - netstackd + UDX ETH_INJECT (net_door)
+ *   GJ_SYS_PLATFORM_INFO  481  - IOMMU / MSI-X / panel_hold
+ *   GJ_SYS_NOTIFY_WAIT    482  - MSI-X badge wait
+ *   GJ_SYS_DDI            483  - UDX hosts (rtl8168_udx / xhci_udx / ddi_host)
+ *   GJ_SYS_YIELD          484  - park
+ *   GJ_SYS_EXIT           485  - teardown
+ *   GJ_SYS_DEBUG_LOG      486  - printk on LINUX
+ * These NRs always route native (any personality). Soft residual != product.
  *
  * Related headers
  * ---------------
@@ -73,10 +77,10 @@
  * Reserved / stub numbers must return GJ_ERR_NOSUPPORT, not silent success.
  */
 
-/* Diagnostics / scheduling */
-#define GJ_SYS_DEBUG_LOG   0  /* arg0=user buf, arg1=len -> bytes written */
-#define GJ_SYS_YIELD       1  /* voluntary reschedule */
-#define GJ_SYS_EXIT        2  /* terminate current thread/process */
+/* Diagnostics / scheduling — YIELD=484 EXIT=485 DEBUG_LOG=486 (not Linux 0/1/2). */
+#define GJ_SYS_DEBUG_LOG   486  /* arg0=user buf, arg1=len -> bytes written */
+#define GJ_SYS_YIELD       484  /* voluntary reschedule */
+#define GJ_SYS_EXIT        485  /* terminate current thread/process */
 
 /* Door IPC (cold personality / server side) */
 #define GJ_SYS_IPC_CALL   10  /* door_call cold personality with arg payload */
@@ -143,28 +147,8 @@
  *   arg1.. = op-specific (see gj/session_door.h)
  */
 #define GJ_SYS_SESSION           95
-/** Net door: arg0=GJ_NET_OP_* (poll/stats). See gj/net_door.h */
-#define GJ_SYS_NET               96
 /** Storage door: arg0=GJ_STORE_OP_* (stats). See gj/store_door.h */
 #define GJ_SYS_STORE             97
-
-/**
- * Platform info:
- *   arg0=0 -> IOMMU: arg1=user ptr to gj_iommu_info; ret=present
- *   arg0=1 -> MSI-X inventory: ret=count, optional arg1=info array
- *   arg0=2 -> WoW64: arg1=0 query, arg1=1 enable, arg1=2 disable -> calls|enabled
- *   arg0=3 -> MSI-X IRQ notify: soft inject badge=arg1; ret=irq count
- *   arg0=4 -> IOMMU enforce: arg1=0/1 set; ret=enforce
- *   arg0=5 -> IOMMU window grant: arg1=BDF (bus<<16|slot<<8|func) arg2=pa arg3=cb
- */
-#define GJ_SYS_PLATFORM_INFO     98
-
-/**
- * Notification wait (native):
- *   arg0=which (0=MSI-X global) arg1=mask arg2=block(0/1)
- *   -> pending badges cleared and returned
- */
-#define GJ_SYS_NOTIFY_WAIT       99
 
 /**
  * VFS door (multi-client mini-FS):
@@ -193,15 +177,6 @@
 #define GJ_SYS_SCSI              102
 
 /**
- * DDI door (userspace Linux-shaped driver hosts / UDX soft path):
- *   arg0 = DDI_OP_* (see gj/ddi_door.h)
- *   SCAN=1 GET=2 OPEN=3 MAP_BAR=4 CFG_READ=5 DMA_NOTE=6 INVENTORY=7
- *   CFG_WRITE=16 (careful soft)
- * Soft != product grant mint (docs/DDI_SOFT.md).
- */
-#define GJ_SYS_DDI               103
-
-/**
  * Memobj placement Option A (docs/MEM_PLACE_CHANNEL.md; Soft!=product L0):
  *   CREATE_PLACED: arg0=user gj_mem_place_req* arg1=cPages logical
  *                  arg2=user gj_mem_place_out* -> 0 or GJ_ERR_*
@@ -211,6 +186,23 @@
  */
 #define GJ_SYS_MEMOBJ_CREATE_PLACED 104
 #define GJ_SYS_MEMOBJ_MAP_REPLICA   105
+
+/*
+ * Private UDX/net band — unused by Linux x86_64 (catalog max 471).
+ * Always native-routed so LINUX-persona UDX can keep DDI/NET/NOTIFY/PLATFORM
+ * without stealing gettimeofday(96)/getrusage(98)/sysinfo(99)/klogctl(103).
+ * NET=480 PLATFORM=481 NOTIFY=482 DDI=483 (not LINUX 96/98/99/103).
+ */
+#define GJ_SYS_NET               480
+#define GJ_SYS_PLATFORM_INFO     481
+#define GJ_SYS_NOTIFY_WAIT       482
+#define GJ_SYS_DDI               483
+#if (GJ_SYS_NET == LINUX_NR_gettimeofday) || \
+    (GJ_SYS_PLATFORM_INFO == LINUX_NR_getrusage) || \
+    (GJ_SYS_NOTIFY_WAIT == LINUX_NR_sysinfo) || \
+    (GJ_SYS_DDI == LINUX_NR_syslog)
+#error "UDX doors must not collide with Linux gettimeofday/getrusage/sysinfo/klogctl"
+#endif
 
 /*
  * Personality mode for a task (PCB field when tasks exist).

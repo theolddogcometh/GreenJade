@@ -195,10 +195,12 @@ enum udx_dma_data_direction {
 
 /*
  * udx_dma_alloc_coherent flags (Linux attrs-lite residual).
- * Bit0 FORCE32: geometric prefer / note for force32 masters. Host soft
- * path still hands identity cookies; strict force32 pages are DDI
- * DMA_BUF_ALLOC (product freestanding door / host soft slots) or
- * kernel dma_buf_*. Soft!=product: flag does not mint DMA window caps.
+ * Bit0 FORCE32: geometric prefer / note for force32 masters.
+ * Freestanding (!UDX_HOST_LIBC) coherent alloc/map always applies
+ * FORCE32 geometry (refuse cookies outside VT-d identity [0, 1GiB))
+ * even if this bit is omitted. Host libc path unchanged (identity
+ * cookies; flag is a note). Soft!=product: flag does not mint DMA
+ * window caps.
  */
 #define UDX_DMA_F_FORCE32            1u
 
@@ -347,8 +349,10 @@ udx_dma_soft_path_surface(void)
 
 /**
  * Linux dma_alloc_coherent shape.
- * u32Flags: 0 or UDX_DMA_F_FORCE32 (soft note; Soft!=product).
- * Returns CPU VA; *pDmaHandle = identity bus cookie (soft).
+ * u32Flags: 0 or UDX_DMA_F_FORCE32.
+ * Freestanding: FORCE32 [0, 1GiB) even if flags omit the bit.
+ * Host libc: identity cookies; flag is a soft note.
+ * Returns CPU VA; *pDmaHandle = bus cookie (host identity / FS PA).
  * Product hosts: rtl8168_udx ring / xhci_udx TRB residual.
  * greppable residual (impl): udx: dma soft residual coherent
  * greppable residual (impl): udx: dma soft residual mint
@@ -370,6 +374,8 @@ void udx_dma_free_coherent(struct udx_device *pDev, size_t cbSize, void *pCpu,
  * Streaming map: CPU buffer → bus cookie for one transfer window.
  * Soft: identity cookie = (udx_dma_addr_t)(uintptr_t)pCpu.
  * Soft refuse: size > UDX_DMA_MAP_MAX → 0 (mapping_error).
+ * Freestanding: refuse cookies outside VT-d identity [0, 1GiB).
+ * Host libc: identity cookie; no 1GiB refuse.
  * Pair with sync_single_for_{cpu,device} around device ownership.
  * Product hosts: xhci_udx xfer residual / rtl stream later.
  * greppable residual (impl): udx: dma soft residual stream
@@ -386,6 +392,27 @@ udx_dma_addr_t udx_dma_map_single(struct udx_device *pDev, void *pCpu,
  */
 void udx_dma_unmap_single(struct udx_device *pDev, udx_dma_addr_t dmaHandle,
                           size_t cbSize, enum udx_dma_data_direction eDir);
+
+/*
+ * Tiny sg (no Linux scatterlist). nents==1 reuses map_single.
+ * pCpu is the CPU buffer; NULL → dma_address is CPU VA in.
+ * dma_address is bus cookie out. nents!=1 fail-closed (no sg product).
+ */
+struct udx_scatterlist {
+    void *pCpu;
+    u64   dma_address;
+    u32   length;
+};
+
+/**
+ * Linux dma_map_sg shape. nents==1 reuses map_single.
+ * nents!=1 returns 0 (honest: no multi-sg product).
+ * FORCE32: fail-closed outside VT-d identity [0, 1GiB).
+ */
+int  udx_dma_map_sg(struct udx_device *pDev, struct udx_scatterlist *pSg,
+                    int nents, enum udx_dma_data_direction eDir);
+void udx_dma_unmap_sg(struct udx_device *pDev, struct udx_scatterlist *pSg,
+                      int nents, enum udx_dma_data_direction eDir);
 
 /**
  * Linux dma_mapping_error — non-zero means map_single failed.
@@ -579,7 +606,9 @@ u64 udx_dma_get_coherent_mask(struct udx_device *pDev);
 /**
  * Soft DDI DMA_BUF_ALLOC: freestanding GJ_SYS_DDI op10; host soft slots.
  * cPages 0 → 1. u32Flags: UDX_DMA_BUF_F_FORCE32 for identity prefer.
- * Returns PA/cookie as long when ok; negative / -1 on fail. Soft!=product.
+ * Freestanding: refuse PA outside VT-d identity [0, 1GiB); fail-closed 0.
+ * Host libc: identity cookie; no 1GiB refuse.
+ * Returns PA/cookie as long when ok; negative / -1 / 0 on fail. Soft!=product.
  * greppable residual (impl): udx: dma soft residual ddi_buf
  */
 long udx_dma_ddi_buf_alloc(u32 u32Handle, u32 cPages, u32 u32Flags);
@@ -593,7 +622,9 @@ long udx_dma_ddi_buf_free(u32 u32Handle, udx_dma_addr_t pa, u32 cPages);
 
 /**
  * Soft DDI DMA_BUF_MAP: freestanding op12; host soft identity bus=cookie.
- * Returns bus cookie as long when ok; negative / -1 fail.
+ * Freestanding: refuse PA outside VT-d identity [0, 1GiB); fail-closed 0.
+ * Host libc: identity cookie; FORCE32 window_ok only when slot flagged.
+ * Returns bus cookie as long when ok; negative / -1 / 0 fail.
  * Soft!=product: not product IOMMU mint.
  * greppable residual (impl): udx: dma soft residual ddi_buf
  * greppable residual (impl): udx: dma soft residual mint

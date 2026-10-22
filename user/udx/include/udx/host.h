@@ -77,7 +77,7 @@
  * greppable: udx: soft product residual product=UDX+sshd+stack
  *
  * Freestanding bind residual (not host-inject-only):
- *   udx_host_bind_scan() / udx_host_bind_by_id() use GJ_SYS_DDI (103) when
+ *   udx_host_bind_scan() / udx_host_bind_by_id() use GJ_SYS_DDI (483) when
  *   available. Full residual walk (product hosts; matches host.c):
  *     SCAN → INVENTORY → GET → OPEN → CFG_READ → MAP preferred BARs →
  *     MAP_REMAP → DMA_NOTE → IRQ_BIND → window_register →
@@ -407,7 +407,7 @@ void udx_host_rescan_pci(void);
 /**
  * Freestanding soft DDI bind residual: SCAN→GET→OPEN→MAP_BAR install.
  *
- * When !UDX_HOST_LIBC (or GJ_FREESTANDING): GJ_SYS_DDI (103) residual:
+ * When !UDX_HOST_LIBC (or GJ_FREESTANDING): GJ_SYS_DDI (483) residual:
  *   SCAN → INVENTORY → GET(index) → OPEN → CFG_READ → MAP preferred BARs →
  *   MAP_REMAP → DMA_NOTE → IRQ_BIND → window_register →
  *   udx_host_install_granted_pci → pci match/probe.

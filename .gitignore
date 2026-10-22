@@ -32,3 +32,6 @@ __pycache__/
 # QEMU / OVMF local caches
 *.fd
 OVMF*.fd
+
+# Local G752 Ubuntu live-USB lab (VFIO scripts/settings; never commit)
+lab/g752-ubuntu-live/

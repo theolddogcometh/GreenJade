@@ -1126,7 +1126,7 @@ soft_residual_lean_once(void)
      * Grep: host=vfsd|shell|GJ_SYS_VFS
      * Soft!=product dual license; no version stamp; Dual DoD OPEN.
      */
-    kprintf("vfs_door: soft residual lean "
+    kprintf_inv("vfs_door: soft residual lean "
             "host=vfsd|shell|GJ_SYS_VFS "
             "path=claim|fmt|mount|name|fd "
             "path_norm=%u name_eq=%u multi_sec=%u geom=%u data_cap=%u "
@@ -1159,7 +1159,7 @@ soft_residual_lean_once(void)
      * Grep: vfs_door: soft residual lean udx
      * STRONGER UDX/sshd host-path residual lamp (stamp-free).
      */
-    kprintf("vfs_door: soft residual lean udx "
+    kprintf_inv("vfs_door: soft residual lean udx "
             "name_copy=%u host_path=%u claim_inval=%u dual_dod_open=%u "
             "path_norm=%u fd_ops=%u own=%u lic=%u ok=%u/%u "
             "product=UDX+ABI direction=userspace_vfsd_host "
@@ -1175,7 +1175,7 @@ soft_residual_lean_once(void)
 
     /* Grep: vfs_door: soft residual lean PASS | FAIL */
     if (u32Ok == u32Checks && u32Init != 0u) {
-        kprintf("vfs_door: soft residual lean PASS "
+        kprintf_inv("vfs_door: soft residual lean PASS "
                 "host=vfsd|shell|GJ_SYS_VFS ok=%u/%u "
                 "path=%u name_eq=%u multi=%u geom=%u data_cap=%u "
                 "policy=%u fd=%u bounds=%u own=%u lic=%u "
@@ -1389,7 +1389,7 @@ soft_inventory_log(void)
     gj_spin_unlock(&g_lkVfs);
 
     /* Grep: vfs_door: soft inventory */
-    kprintf("vfs_door: soft inventory ver=%u ram=%u calls=%u owned=%u "
+    kprintf_inv("vfs_door: soft inventory ver=%u ram=%u calls=%u owned=%u "
             "token=0x%x mounted=%u files=%u fds=%u ok=%u fail=%u "
             "logs=%u log_cap=%u host=vfsd|shell|GJ_SYS_VFS "
             "soft_ne_product=1\n",
@@ -1397,60 +1397,60 @@ soft_inventory_log(void)
             u32Files, u32Fds, u32Ok, u32Fail, u32Samples,
             (unsigned)VFS_SOFT_LOG_CAP);
     /* Grep: vfs_door: soft claim */
-    kprintf("vfs_door: soft claim first=%u reclaim=%u release=%u "
+    kprintf_inv("vfs_door: soft claim first=%u reclaim=%u release=%u "
             "free_rel=%u busy=%u claim_inval=%u release_inval=%u\n",
             u32Claims, u32Reclaims, u32RelOk, u32RelFree, u32Busy,
             u32ClaimInval, u32RelInval);
     /* Grep: vfs_door: soft layout */
-    kprintf("vfs_door: soft layout inodes=%u fd_max=%u file_max=%u "
+    kprintf_inv("vfs_door: soft layout inodes=%u fd_max=%u file_max=%u "
             "secs=%u data0=%u magic=0x%x\n",
             INODE_MAX, VFS_FD_MAX, FILE_MAX_BYTES, VFS_RAM_SECS, LBA_DATA0,
             VFS_MAGIC);
     /* Grep: vfs_door: soft name */
-    kprintf("vfs_door: soft name create=%u/%u write=%u/%u read=%u/%u "
+    kprintf_inv("vfs_door: soft name create=%u/%u write=%u/%u read=%u/%u "
             "unlink=%u/%u stat=%u/%u list=%u/%u\n",
             u32CreateOk, u32CreateFail, u32WriteOk, u32WriteFail, u32ReadOk,
             u32ReadFail, u32UnlinkOk, u32UnlinkFail, u32StatOk, u32StatFail,
             u32ListOk, u32ListFail);
     /* Grep: vfs_door: soft fd */
-    kprintf("vfs_door: soft fd open=%u/%u close=%u/%u readfd=%u/%u "
+    kprintf_inv("vfs_door: soft fd open=%u/%u close=%u/%u readfd=%u/%u "
             "writefd=%u/%u seekfd=%u/%u\n",
             u32OpenOk, u32OpenFail, u32CloseOk, u32CloseFail, u32ReadfdOk,
             u32ReadfdFail, u32WritefdOk, u32WritefdFail, u32SeekfdOk,
             u32SeekfdFail);
     /* Grep: vfs_door: soft fmt */
-    kprintf("vfs_door: soft fmt ok=%u fail=%u mnt_ok=%u mnt_fail=%u "
+    kprintf_inv("vfs_door: soft fmt ok=%u fail=%u mnt_ok=%u mnt_fail=%u "
             "stats=%u stats_fail=%u auto_fmt=%u auto_mnt=%u\n",
             u32FmtOk, u32FmtFail, u32MntOk, u32MntFail, u32StatsOk,
             u32StatsFail, u32AutoFmt, u32AutoMnt);
     /* Grep: vfs_door: soft deny */
-    kprintf("vfs_door: soft deny inval=%u busy=%u noent=%u nomem=%u "
+    kprintf_inv("vfs_door: soft deny inval=%u busy=%u noent=%u nomem=%u "
             "io=%u nodev=%u nosup=%u fault=%u perm=%u other=%u\n",
             u32DenyInval, u32DenyBusy, u32DenyNoent, u32DenyNomem, u32DenyIo,
             u32DenyNodev, u32DenyNosup, u32DenyFault, u32DenyPerm,
             u32DenyOther);
     /* Grep: vfs_door: soft peak */
-    kprintf("vfs_door: soft peak files=%u fds=%u samples=%u\n", u32FilesPeak,
+    kprintf_inv("vfs_door: soft peak files=%u fds=%u samples=%u\n", u32FilesPeak,
             u32FdPeak, u32Samples);
     /* Grep: vfs_door: soft backend */
-    kprintf("vfs_door: soft backend ram=%u blk=%u sec_ram=%u sec_store=%u "
+    kprintf_inv("vfs_door: soft backend ram=%u blk=%u sec_ram=%u sec_store=%u "
             "sec_fail=%u alloc_ok=%u alloc_fail=%u free=%u\n",
             u32Ram, u32Blk, u32SecRam, u32SecStore, u32SecFail, u32AllocOk,
             u32AllocFail, u32FreeData);
     /* Grep: vfs_door: soft bytes */
-    kprintf("vfs_door: soft bytes read=%u write=%u\n", u32BytesRead,
+    kprintf_inv("vfs_door: soft bytes read=%u write=%u\n", u32BytesRead,
             u32BytesWrite);
     /*
      * Wave 14 exclusive deepen (complementary; never reshapes primary lines).
      */
     /* Grep: vfs_door: soft total (no version stamp; Soft!=product) */
-    kprintf("vfs_door: soft total ok=%u fail=%u calls=%u logs=%u "
+    kprintf_inv("vfs_door: soft total ok=%u fail=%u calls=%u logs=%u "
             "unknown_op=%u not_init=%u soft_ne_product=1\n",
             u32Ok, u32Fail, u32Calls, u32Samples, g_u32SoftUnknownOp,
             g_u32SoftNotInit);
     /* Grep: vfs_door: soft ops */
     /* Indices match GJ_VFS_OP_* (1=CLAIM .. 16=SEEKFD). */
-    kprintf("vfs_door: soft ops "
+    kprintf_inv("vfs_door: soft ops "
             "claim=%u release=%u format=%u mount=%u create=%u read=%u "
             "write=%u unlink=%u stat=%u list=%u stats=%u open=%u close=%u "
             "readfd=%u writefd=%u seekfd=%u\n",
@@ -1461,24 +1461,24 @@ soft_inventory_log(void)
             g_u32SoftOpEnter[13], g_u32SoftOpEnter[14], g_u32SoftOpEnter[15],
             g_u32SoftOpEnter[16]);
     /* Grep: vfs_door: soft last */
-    kprintf("vfs_door: soft last op=%u ret=%ld multi_sec=%u empty_wr=%u "
+    kprintf_inv("vfs_door: soft last op=%u ret=%ld multi_sec=%u empty_wr=%u "
             "name_inval=%u peak_r=%u peak_w=%u\n",
             g_u32SoftLastOp, (long)g_i64SoftLastRet, g_u32SoftMultiSec,
             g_u32SoftEmptyWrite, g_u32SoftNameInval, g_u32SoftPeakBytesR,
             g_u32SoftPeakBytesW);
     /* Grep: vfs_door: soft xfer */
-    kprintf("vfs_door: soft xfer read_b=%u write_b=%u peak_r=%u peak_w=%u "
+    kprintf_inv("vfs_door: soft xfer read_b=%u write_b=%u peak_r=%u peak_w=%u "
             "multi_sec=%u owned_rw=%u unowned_rw=%u\n",
             u32BytesRead, u32BytesWrite, g_u32SoftPeakBytesR,
             g_u32SoftPeakBytesW, g_u32SoftMultiSec, g_u32SoftOwnedRw,
             g_u32SoftUnownedRw);
     /* Grep: vfs_door: soft own */
-    kprintf("vfs_door: soft own live=%u token=0x%x claims=%u reclaims=%u "
+    kprintf_inv("vfs_door: soft own live=%u token=0x%x claims=%u reclaims=%u "
             "release=%u free_rel=%u busy=%u claim_inval=%u release_inval=%u\n",
             u32Owned, u32Token, u32Claims, u32Reclaims, u32RelOk, u32RelFree,
             u32Busy, u32ClaimInval, u32RelInval);
     /* Grep: vfs_door: soft catalog (no version stamp; Soft!=product) */
-    kprintf("vfs_door: soft catalog ver=%u inodes=%u fd_max=%u file_max=%u "
+    kprintf_inv("vfs_door: soft catalog ver=%u inodes=%u fd_max=%u file_max=%u "
             "secs=%u data0=%u magic=0x%x sec=%u soft_ne_product=1\n",
             VFS_VERSION, INODE_MAX, VFS_FD_MAX, FILE_MAX_BYTES, VFS_RAM_SECS,
             LBA_DATA0, VFS_MAGIC, SEC);
@@ -1488,7 +1488,7 @@ soft_inventory_log(void)
      * Product vfsd is the claim owner host; soft residual != product DoD.
      * Grep: vfs_door: soft path
      */
-    kprintf("vfs_door: soft path host=vfsd|shell|GJ_SYS_VFS "
+    kprintf_inv("vfs_door: soft path host=vfsd|shell|GJ_SYS_VFS "
             "claim=vfsd format_mount=free_or_owned "
             "ramdisk_soft=%u store_prefer_blk=%u multi_client=1 "
             "multi_server=0 product_vfsd=OPEN soft_ne_product=1 "
@@ -1518,15 +1518,15 @@ soft_inventory_log(void)
             u32FileHead = (u32)INODE_MAX - u32Files;
         }
         /* Grep: vfs_door: soft ratio */
-        kprintf("vfs_door: soft ratio ok_bp=%u fail_bp=%u files=%u fds=%u "
+        kprintf_inv("vfs_door: soft ratio ok_bp=%u fail_bp=%u files=%u fds=%u "
                 "owned=%u mounted=%u soft_ne_product=1\n",
                 u32OkBp, u32FailBp, u32Files, u32Fds, u32Owned, u32Mounted);
         /* Grep: vfs_door: soft headroom */
-        kprintf("vfs_door: soft headroom file_head=%u fd_head=%u "
+        kprintf_inv("vfs_door: soft headroom file_head=%u fd_head=%u "
                 "inodes=%u fd_max=%u soft_ne_product=1\n",
                 u32FileHead, u32FdHead, (u32)INODE_MAX, (u32)VFS_FD_MAX);
         /* Grep: vfs_door: soft surface */
-        kprintf("vfs_door: soft surface inventory,claim,layout,name,fd,fmt,"
+        kprintf_inv("vfs_door: soft surface inventory,claim,layout,name,fd,fmt,"
                 "deny,peak,backend,bytes,total,ops,last,xfer,own,catalog,"
                 "ratio,headroom,capacity,geom,terminal,return,retmap,deepen,"
                 "residual_lean "
@@ -1534,18 +1534,18 @@ soft_inventory_log(void)
                 "soft_ne_product=1\n",
                 (unsigned)VFS_SOFT_LOG_CAP);
         /* Grep: vfs_door: soft capacity */
-        kprintf("vfs_door: soft capacity inodes=%u fd_max=%u file_max=%u "
+        kprintf_inv("vfs_door: soft capacity inodes=%u fd_max=%u file_max=%u "
                 "secs=%u sec=%u multi_client=1 ramdisk_soft=1 "
                 "soft_ne_product=1\n",
                 (u32)INODE_MAX, (u32)VFS_FD_MAX, (u32)FILE_MAX_BYTES,
                 (u32)VFS_RAM_SECS, (u32)SEC);
         /* Grep: vfs_door: soft geom */
-        kprintf("vfs_door: soft geom ver=%u magic=0x%x lba_super=%u "
+        kprintf_inv("vfs_door: soft geom ver=%u magic=0x%x lba_super=%u "
                 "lba_freemap=%u lba_inodes=%u data0=%u soft_ne_product=1\n",
                 VFS_VERSION, VFS_MAGIC, (u32)LBA_SUPER, (u32)LBA_FREEMAP,
                 (u32)LBA_INODES, (u32)LBA_DATA0);
         /* Grep: vfs_door: soft terminal */
-        kprintf("vfs_door: soft terminal ok=%u fail=%u owned=%u mounted=%u "
+        kprintf_inv("vfs_door: soft terminal ok=%u fail=%u owned=%u mounted=%u "
                 "ram=%u blk=%u soft %s soft_ne_product=1\n",
                 u32Ok, u32Fail, u32Owned, u32Mounted, u32Ram, u32Blk,
                 (u32Ok != 0u || u32Mounted != 0u) ? "PASS" : "INIT");
@@ -1553,16 +1553,16 @@ soft_inventory_log(void)
          * Compact return surface (lean; no retclass/retlane/... cascade).
          * Grep: vfs_door: soft return
          */
-        kprintf("vfs_door: soft return ok=%u fail=%u owned=%u mounted=%u "
+        kprintf_inv("vfs_door: soft return ok=%u fail=%u owned=%u mounted=%u "
                 "claims=%u format_ok=%u mount_ok=%u open_ok=%u "
                 "ram=%u blk=%u product_vfsd=OPEN soft_ne_product=1\n",
                 u32Ok, u32Fail, u32Owned, u32Mounted, u32Claims, u32FmtOk,
                 u32MntOk, u32OpenOk, u32Ram, u32Blk);
         /* Grep: vfs_door: soft retmap */
-        kprintf("vfs_door: soft retmap ok|fail|inval|nodev|busy|nomem "
+        kprintf_inv("vfs_door: soft retmap ok|fail|inval|nodev|busy|nomem "
                 "product_gate=0 soft_only=1 soft_ne_product=1\n");
         /* Grep: vfs_door: soft deepen */
-        kprintf("vfs_door: soft deepen areas=24 host=vfsd|shell|GJ_SYS_VFS "
+        kprintf_inv("vfs_door: soft deepen areas=24 host=vfsd|shell|GJ_SYS_VFS "
                 "ver=%u calls=%u ok=%u fail=%u logs=%u log_cap=%u "
                 "soft_ne_product=1 "
                 "(lean residual; Soft!=product; no ret* cascade)\n",
@@ -1578,12 +1578,12 @@ soft_inventory_log(void)
      */
     fSoftPass = g_fInit ? 1 : 0;
     if (fSoftPass != 0) {
-        kprintf("vfs_door: soft inventory PASS ver=%u logs=%u log_cap=%u "
+        kprintf_inv("vfs_door: soft inventory PASS ver=%u logs=%u log_cap=%u "
                 "mounted=%u ram=%u blk=%u host=vfsd|shell|GJ_SYS_VFS "
                 "soft_ne_product=1\n",
                 VFS_VERSION, u32Samples, (unsigned)VFS_SOFT_LOG_CAP,
                 u32Mounted, u32Ram, u32Blk);
-        kprintf("vfs_door: soft PASS ver=%u soft_ne_product=1 "
+        kprintf_inv("vfs_door: soft PASS ver=%u soft_ne_product=1 "
                 "host=vfsd|shell|GJ_SYS_VFS\n",
                 VFS_VERSION);
     } else {
@@ -1708,7 +1708,7 @@ vfs_door_init(void)
     g_u32SoftLogN = 0;
     g_u32SoftHostHandoffOk = 0;
     gj_spin_init(&g_lkVfs);
-    kprintf("vfs_door: init ver=%u ram=%d inodes=%u file_max=%u secs=%u "
+    kprintf_inv("vfs_door: init ver=%u ram=%d inodes=%u file_max=%u secs=%u "
             "host=vfsd|shell|GJ_SYS_VFS soft_ne_product=1 "
             "dual=MIT_OR_Apache-2.0\n",
             VFS_VERSION, g_fRam, INODE_MAX, FILE_MAX_BYTES, VFS_RAM_SECS);

@@ -145,3 +145,28 @@ u32  except_port_count(const struct gj_process *pProc);
  * Returns 0 on PASS, -1 on FAIL.
  */
 int except_port_smoke(struct gj_process *pProc);
+
+/*
+ * Linux x86_64 signo (ssh -t ISIG / SIGWINCH). Bit N in u64SigPending.
+ * GJ_SIGCHLD (17) lives in process.h. Not a new IRQ path.
+ */
+#define GJ_SIGINT   2u
+#define GJ_SIGQUIT  3u
+#define GJ_SIGTSTP  20u
+#define GJ_SIGWINCH 28u
+
+/**
+ * Post Linux-shaped pending on pProc (same bit as wait4 SIGCHLD).
+ * SIG_IGN (handler==1) skips. Does not reap, does not clear SIGCHLD.
+ * Wakes a BLOCKED USER thr (existing block/wake; not IRQ).
+ * Returns 1 if posted, 0 if skipped / inval.
+ * vfs ISIG / TIOCSWINSZ must call this (or except_send_sig_pgrp).
+ */
+int except_send_sig(struct gj_process *pProc, u32 u32Sig);
+
+/**
+ * Post u32Sig to live PCBs whose pgid matches u32Pgid (0 = caller's pgrp).
+ * Walks current USER, wait-table live USER, and parent links.
+ * Returns count posted.
+ */
+u32 except_send_sig_pgrp(u32 u32Pgid, u32 u32Sig);

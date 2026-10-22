@@ -8,7 +8,7 @@
  * Lean residual (this TU exclusive; Soft!=product dual license / G-AC-1):
  *   Product path: UDX class hosts (udx_host_bind_*; rtl8168_udx; xhci_udx)
  *     dual-license userspace - never in-kernel .ko product (G-AC-1).
- *   Bind residual: SCAN -> GET -> OPEN -> MAP_BAR (GJ_SYS_DDI=103).
+ *   Bind residual: SCAN -> GET -> OPEN -> MAP_BAR (GJ_SYS_DDI=483).
  *   Lifecycle residual (same dual-license hosts; not .ko product):
  *     IRQ_BIND; DMA_NOTE; DMA_BUF_ALLOC|FREE|MAP; CLOSE; CFG_READ|WRITE.
  *   Soft inventory + soft handle + soft UC map note only.
@@ -156,6 +156,11 @@
  *   - Soft MAP_BAR must not claim sole owner or CF8-steal BAR decode
  *     (not_sole_owner=1). Never re-enables freestanding rtl8168 / xhci_msc.
  *   - 8086:a12f soft map is UDX bind smoke only - not BOT/MSC product.
+ *   - I/O vs MEM is per BAR index. 10ec:8168 BAR0 I/O does not refuse MEM BAR2.
+ *   - I/O BARs are not MMIO. MAP uses live CF8 MEM PA only (no inventory
+ *     I/O-port fallback). MEM BARs map a page-cover at a user VA.
+ *   - MAP of 10ec:8168 MEM ORs Command 0x04 MSE|BME (silicon decode).
+ *     Never Command on 8086:a12f (USBCMD.RS stays off).
  *
  * IRQ_BIND honesty: soft-records handle->badge on irq_msix multi-slot table.
  * No hard IRQ in userspace; wait via GJ_SYS_NOTIFY_WAIT on the global MSI-X
@@ -166,8 +171,9 @@
  * Product DMA window cap mint remains OPEN.
  *
  * CFG_WRITE honesty: reject identity (0x00) and BAR (0x10..0x24). Command
- * 0x04 is live CF8 RMW only when CF8 identity is 10ec:8168 (OR MSE|BME;
- * OR IOSE when BAR0 is I/O; Status RW1C high 16 written 0). Never live
+ * 0x04 is live CF8 RMW only when CF8 identity is 10ec:8168 (OR MSE|BME
+ * 0x0006; OR IOSE when BAR0 is I/O; Status RW1C high 16 written 0).
+ * CF8 identity or Command 0xffffffff fail-closed (no poke). Never live
  * Command on 8086:a12f. Other devices/offsets stay soft-note.
  */
 #include <gj/cap.h>
@@ -282,6 +288,7 @@ static u8   g_fSoftMapFailOnce;      /* first MAP_BAR fail lamp (cap storm) */
 static u8   g_fSoftDmaBufOnce;       /* first soft dma_buf residual lamp */
 static u8   g_fSoftDmaNoteOnce;      /* first DMA_NOTE ok lamp (cap storm) */
 static u8   g_fSoftDmaNoteFailOnce;  /* first DMA_NOTE fail lamp */
+static u8   g_fDmaNoteRangeOnce;     /* first PA-window or 03:00.0 DMA note */
 static u8   g_fSoftIrqNoteFailOnce;  /* first IRQ_BIND fail lamp (cap storm) */
 static u8   g_fSoftOpenOnce;         /* first OPEN lamp */
 static u8   g_fSoftCfgWriteRejectOnce;
@@ -436,12 +443,15 @@ static u32  g_u32SoftDmaWinNotesId;  /* notes nz + win_id valid residual */
 /* denser+++ DMA residual (STRONGER denser=3; Soft!=product; mint OPEN). */
 static u32  g_u32SoftDmaWinTeMode;   /* iommu_vtd_te_mode != NONE residual */
 static u32  g_u32SoftDmaWinTeArmed;  /* iommu_vtd_te_armed residual */
-static u32  g_u32SoftDmaWinTeLive;   /* iommu_vtd_te_live_ready residual */
+static u32  g_u32SoftDmaWinTeLive;   /* TE live observe (not te_live_ready) */
 static u32  g_u32SoftDmaWinEnforce;  /* iommu_enforce_get residual */
 static u32  g_u32SoftDmaWinPvmOpen;  /* present+vtd+mint_open triple */
 static u32  g_u32SoftDmaWinNidMint;  /* notes_id+pa_match+mint_open */
 static u32  g_u32SoftDmaWinUdxSafe;  /* iommu_vtd_udx_dma_safety residual */
 static u32  g_u32SoftDmaWinDdiNote;  /* iommu_vtd_ddi_dma_note residual */
+static u8   g_fSoftDmaWinUdxDdiOnce; /* first-only; residuals pulse enforce */
+static u8   g_u8SoftDmaWinUdxSafeLat;
+static u8   g_u8SoftDmaWinDdiNoteLat;
 /* denser+++ STRONGER DMA window composites (mint OPEN; Soft!=product). */
 static u32  g_u32SoftDmaWinTeTriple; /* te_mode+te_armed+te_live triple */
 static u32  g_u32SoftDmaWinPvmNid;   /* pvm_open + nid_mint residual */
@@ -530,8 +540,25 @@ static struct {
     u8  u8IrqBound;
     u16 u16CapPath; /* per-handle OPEN|MAP|IRQ|DMA observe (not CNode) */
     u64 u64IrqBadge;
+    struct gj_process *pProc; /* opener; class-owner tracked per BDF */
     struct ddi_soft_map_grant aMap[GJ_DDI_SOFT_BAR_MAX];
 } g_aHandle[GJ_DDI_SOFT_HANDLE_MAX];
+
+/*
+ * Class-owner MAP_BAR slot: one process per BDF. Claimed on first
+ * successful MAP_BAR. OPEN/SCAN/GET/CFG stay inventory. GJ_ERR_BUSY
+ * if a different process MAP_BARs the same BDF.
+ */
+#define DDI_CLASS_OWNER_MAX GJ_DDI_SOFT_DEV_MAX
+static struct {
+    u8  u8Used;
+    u8  u8Bus;
+    u8  u8Slot;
+    u8  u8Func;
+    struct gj_process *pOwner;
+} g_aClassOwner[DDI_CLASS_OWNER_MAX];
+static u8 g_fClassOwnerBusyOnce;
+static u8 g_fPhaseAOnce;
 
 /* Soft DMA_BUF residual slots (handle-owned; not product quota). */
 static struct {
@@ -607,14 +634,115 @@ ddi_pci_cfg_write32(u8 u8Bus, u8 u8Slot, u8 u8Func, u8 u8Off, u32 u32Val)
 }
 
 /*
+ * Live Command 0x04 RMW: OR MSE|BME (0x0006) only when CF8 identity is
+ * 10ec:8168. OR IOSE when BAR0 is I/O. Status 16-31 write 0 (RW1C).
+ * Phantom 0xffffffff fail-closed (no poke). Never writes 8086:a12f
+ * (Dual DoD A: USBCMD.RS stays off). Other IDs: no live write.
+ * Returns 0 on 8168 poke, 1 on xHCI skip, 2 on other skip, GJ_ERR_IO
+ * on phantom.
+ */
+static int
+ddi_soft_pci_cmd_mse_bme_rtl(u8 u8Bus, u8 u8Slot, u8 u8Func)
+{
+    u32 u32Id;
+    u32 u32Cur;
+    u32 u32Bar0;
+    u32 u32Or;
+    u32 u32Cmd;
+    u16 u16Vend;
+    u16 u16Dev;
+
+    u32Id = ddi_pci_cfg_read32(u8Bus, u8Slot, u8Func,
+                               (u8)DDI_SOFT_CFG_OFF_IDENT);
+    if (u32Id == 0xffffffffu || (u32Id & 0xffffu) == 0xffffu) {
+        return GJ_ERR_IO;
+    }
+    u16Vend = (u16)(u32Id & 0xffffu);
+    u16Dev = (u16)((u32Id >> 16) & 0xffffu);
+
+    /* Dual DoD A: never live Command on 8086:a12f (USBCMD.RS). */
+    if (u16Vend == DDI_SOFT_XHCI_VEND && u16Dev == DDI_SOFT_XHCI_DEV) {
+        return 1;
+    }
+    if (u16Vend != DDI_SOFT_RTL_VEND || u16Dev != DDI_SOFT_RTL_DEV) {
+        return 2;
+    }
+
+    u32Cur = ddi_pci_cfg_read32(u8Bus, u8Slot, u8Func,
+                                (u8)DDI_SOFT_CFG_OFF_CMDST);
+    if (u32Cur == 0xffffffffu) {
+        return GJ_ERR_IO;
+    }
+    u32Or = DDI_PCI_CMD_MEM | DDI_PCI_CMD_MASTER; /* 0x0006 */
+    u32Bar0 = ddi_pci_cfg_read32(u8Bus, u8Slot, u8Func, 0x10u);
+    if (u32Bar0 != 0xffffffffu && u32Bar0 != 0u &&
+        (u32Bar0 & 1u) != 0u) {
+        u32Or |= DDI_PCI_CMD_IO;
+    }
+    /* Status high 16 write 0 (RW1C). Never drop BME. */
+    u32Cmd = (u32Cur & 0x0000ffffu) | u32Or;
+    u32Cmd |= DDI_PCI_CMD_MASTER;
+    u32Cmd &= 0x0000ffffu;
+    ddi_pci_cfg_write32(u8Bus, u8Slot, u8Func,
+                        (u8)DDI_SOFT_CFG_OFF_CMDST, u32Cmd);
+    return 0;
+}
+
+/*
+ * Phase-A inverse of MAP_BAR MSE|BME: clear Command bits 1|2 for
+ * 10ec:8168 only. process_death only (not CLOSE / not live UDX).
+ * Re-reads CF8 identity. Phantom fail-closed. Never writes 8086:a12f
+ * (USBCMD.RS stays off). Returns 0 on 8168 poke, 1 on xHCI skip, 2 on
+ * other skip, GJ_ERR_IO on phantom.
+ */
+static int
+ddi_soft_pci_cmd_clr_bme_rtl(u8 u8Bus, u8 u8Slot, u8 u8Func)
+{
+    u32 u32Id;
+    u32 u32Cur;
+    u32 u32Cmd;
+    u16 u16Vend;
+    u16 u16Dev;
+
+    u32Id = ddi_pci_cfg_read32(u8Bus, u8Slot, u8Func,
+                               (u8)DDI_SOFT_CFG_OFF_IDENT);
+    if (u32Id == 0xffffffffu || (u32Id & 0xffffu) == 0xffffu) {
+        return GJ_ERR_IO;
+    }
+    u16Vend = (u16)(u32Id & 0xffffu);
+    u16Dev = (u16)((u32Id >> 16) & 0xffffu);
+
+    /* Dual DoD A: never live Command on 8086:a12f (USBCMD.RS). */
+    if (u16Vend == DDI_SOFT_XHCI_VEND && u16Dev == DDI_SOFT_XHCI_DEV) {
+        return 1;
+    }
+    if (u16Vend != DDI_SOFT_RTL_VEND || u16Dev != DDI_SOFT_RTL_DEV) {
+        return 2;
+    }
+
+    u32Cur = ddi_pci_cfg_read32(u8Bus, u8Slot, u8Func,
+                                (u8)DDI_SOFT_CFG_OFF_CMDST);
+    if (u32Cur == 0xffffffffu) {
+        return GJ_ERR_IO;
+    }
+    /* Status high 16 write 0 (RW1C). Inverse of MAP_BAR MSE|BME. */
+    u32Cmd = (u32Cur & 0x0000ffffu) &
+             ~(DDI_PCI_CMD_MEM | DDI_PCI_CMD_MASTER);
+    ddi_pci_cfg_write32(u8Bus, u8Slot, u8Func,
+                        (u8)DDI_SOFT_CFG_OFF_CMDST, u32Cmd);
+    return 0;
+}
+
+/*
  * Soft BAR size probe: write all-1s, read back, restore saved BAR.
  * Restore is mandatory -- the all-1s write is not a product BAR rewrite.
- * I/O BARs (bit0) use bits 31:2; MMIO uses bits 31:4. I/O size is
- * clamped to 64 KiB (x86 I/O space).
+ * I/O vs MEM is this index only (BAR0 I/O does not classify BAR2).
+ * I/O: bits 31:2, size clamped to 64 KiB. MEM: bits 31:4; 64-bit type
+ * consumes the next dword and probes both halves.
  */
 static void
-ddi_soft_bar_probe(u8 u8Bus, u8 u8Slot, u8 u8Func, u8 u8BarIdx,
-                   u64 *pPa, u64 *pCb)
+ddi_soft_bar_probe_ex(u8 u8Bus, u8 u8Slot, u8 u8Func, u8 u8BarIdx,
+                      u64 *pPa, u64 *pCb, int *pfIo, int *pfMem64)
 {
     u8  u8Off = (u8)(0x10u + (u8BarIdx * 4u));
     u32 u32Raw;
@@ -622,13 +750,20 @@ ddi_soft_bar_probe(u8 u8Bus, u8 u8Slot, u8 u8Func, u8 u8BarIdx,
     u32 u32Size;
     u64 u64Pa = 0;
     u64 u64Cb = 0;
-    int fIo;
+    int fIo = 0;
+    int fMem64 = 0;
 
     if (pPa != NULL) {
         *pPa = 0;
     }
     if (pCb != NULL) {
         *pCb = 0;
+    }
+    if (pfIo != NULL) {
+        *pfIo = 0;
+    }
+    if (pfMem64 != NULL) {
+        *pfMem64 = 0;
     }
     if (u8BarIdx >= GJ_DDI_SOFT_BAR_MAX) {
         return;
@@ -642,27 +777,49 @@ ddi_soft_bar_probe(u8 u8Bus, u8 u8Slot, u8 u8Func, u8 u8BarIdx,
     fIo = ((u32Save & 1u) != 0u) ? 1 : 0;
     if (fIo != 0) {
         u64Pa = (u64)(u32Save & ~3u);
-    } else {
-        /* Memory BAR: 64-bit type bit2:1 == 10b may consume next dword. */
-        u64Pa = (u64)(u32Save & ~0xfu);
-        if (((u32Save >> 1) & 3u) == 2u &&
-            u8BarIdx + 1u < GJ_DDI_SOFT_BAR_MAX) {
-            u32 u32Hi = ddi_pci_cfg_read32(u8Bus, u8Slot, u8Func,
-                                           (u8)(u8Off + 4u));
-            u64Pa |= ((u64)u32Hi << 32);
+        ddi_pci_cfg_write32(u8Bus, u8Slot, u8Func, u8Off, 0xffffffffu);
+        u32Raw = ddi_pci_cfg_read32(u8Bus, u8Slot, u8Func, u8Off);
+        ddi_pci_cfg_write32(u8Bus, u8Slot, u8Func, u8Off, u32Save);
+        u32Size = u32Raw & ~3u;
+        if (u32Size != 0u) {
+            u64Cb = (u64)((~u32Size) + 1u);
+            if (u64Cb > 0x10000ull) {
+                u64Cb = 0x10000ull;
+            }
         }
-    }
+    } else {
+        u32 u32Type = (u32Save >> 1) & 3u;
 
-    /* Size probe (32-bit low dword). Restore saved BAR immediately. */
-    ddi_pci_cfg_write32(u8Bus, u8Slot, u8Func, u8Off, 0xffffffffu);
-    u32Raw = ddi_pci_cfg_read32(u8Bus, u8Slot, u8Func, u8Off);
-    ddi_pci_cfg_write32(u8Bus, u8Slot, u8Func, u8Off, u32Save);
+        u64Pa = (u64)(u32Save & ~0xfu);
+        if (u32Type == 2u && u8BarIdx + 1u < GJ_DDI_SOFT_BAR_MAX) {
+            u8  u8OffHi = (u8)(u8Off + 4u);
+            u32 u32SaveHi;
+            u32 u32RawHi;
+            u64 u64Mask;
 
-    u32Size = (fIo != 0) ? (u32Raw & ~3u) : (u32Raw & ~0xfu);
-    if (u32Size != 0u) {
-        u64Cb = (u64)((~u32Size) + 1u);
-        if (fIo != 0 && u64Cb > 0x10000ull) {
-            u64Cb = 0x10000ull;
+            u32SaveHi = ddi_pci_cfg_read32(u8Bus, u8Slot, u8Func, u8OffHi);
+            fMem64 = 1;
+            u64Pa |= ((u64)u32SaveHi << 32);
+
+            ddi_pci_cfg_write32(u8Bus, u8Slot, u8Func, u8Off, 0xffffffffu);
+            ddi_pci_cfg_write32(u8Bus, u8Slot, u8Func, u8OffHi, 0xffffffffu);
+            u32Raw = ddi_pci_cfg_read32(u8Bus, u8Slot, u8Func, u8Off);
+            u32RawHi = ddi_pci_cfg_read32(u8Bus, u8Slot, u8Func, u8OffHi);
+            ddi_pci_cfg_write32(u8Bus, u8Slot, u8Func, u8Off, u32Save);
+            ddi_pci_cfg_write32(u8Bus, u8Slot, u8Func, u8OffHi, u32SaveHi);
+
+            u64Mask = ((u64)u32RawHi << 32) | (u64)(u32Raw & ~0xfu);
+            if (u64Mask != 0ull) {
+                u64Cb = (~u64Mask) + 1ull;
+            }
+        } else {
+            ddi_pci_cfg_write32(u8Bus, u8Slot, u8Func, u8Off, 0xffffffffu);
+            u32Raw = ddi_pci_cfg_read32(u8Bus, u8Slot, u8Func, u8Off);
+            ddi_pci_cfg_write32(u8Bus, u8Slot, u8Func, u8Off, u32Save);
+            u32Size = u32Raw & ~0xfu;
+            if (u32Size != 0u) {
+                u64Cb = (u64)((~u32Size) + 1u);
+            }
         }
     }
 
@@ -671,6 +828,12 @@ ddi_soft_bar_probe(u8 u8Bus, u8 u8Slot, u8 u8Func, u8 u8BarIdx,
     }
     if (pCb != NULL) {
         *pCb = u64Cb;
+    }
+    if (pfIo != NULL) {
+        *pfIo = fIo;
+    }
+    if (pfMem64 != NULL) {
+        *pfMem64 = fMem64;
     }
 }
 
@@ -703,24 +866,38 @@ ddi_fill_dev_from_bdf(struct gj_ddi_dev_info *pDev,
                                   0x08);
     pDev->u32Class = u32Class;
 
-    ddi_soft_bar_probe(pBdf->u8Bus, pBdf->u8Slot, pBdf->u8Func, 0, &pa, &cb);
-    pDev->u64Bar0Pa = pa;
-    pDev->u64Bar0Cb = cb;
-    ddi_soft_bar_probe(pBdf->u8Bus, pBdf->u8Slot, pBdf->u8Func, 1, &pa, &cb);
-    pDev->u64Bar1Pa = pa;
-    pDev->u64Bar1Cb = cb;
-    ddi_soft_bar_probe(pBdf->u8Bus, pBdf->u8Slot, pBdf->u8Func, 2, &pa, &cb);
-    pDev->u64Bar2Pa = pa;
-    pDev->u64Bar2Cb = cb;
-    ddi_soft_bar_probe(pBdf->u8Bus, pBdf->u8Slot, pBdf->u8Func, 3, &pa, &cb);
-    pDev->u64Bar3Pa = pa;
-    pDev->u64Bar3Cb = cb;
-    ddi_soft_bar_probe(pBdf->u8Bus, pBdf->u8Slot, pBdf->u8Func, 4, &pa, &cb);
-    pDev->u64Bar4Pa = pa;
-    pDev->u64Bar4Cb = cb;
-    ddi_soft_bar_probe(pBdf->u8Bus, pBdf->u8Slot, pBdf->u8Func, 5, &pa, &cb);
-    pDev->u64Bar5Pa = pa;
-    pDev->u64Bar5Cb = cb;
+    {
+        u8  iBar;
+        int fSkip = 0;
+
+        for (iBar = 0u; iBar < GJ_DDI_SOFT_BAR_MAX; iBar++) {
+            int fIo = 0;
+            int fMem64 = 0;
+
+            pa = 0;
+            cb = 0;
+            if (fSkip != 0) {
+                /* High dword of prior 64-bit MEM BAR. */
+                fSkip = 0;
+            } else {
+                ddi_soft_bar_probe_ex(pBdf->u8Bus, pBdf->u8Slot, pBdf->u8Func,
+                                      iBar, &pa, &cb, &fIo, &fMem64);
+                if (fMem64 != 0) {
+                    fSkip = 1;
+                }
+                (void)fIo;
+            }
+            switch (iBar) {
+            case 0: pDev->u64Bar0Pa = pa; pDev->u64Bar0Cb = cb; break;
+            case 1: pDev->u64Bar1Pa = pa; pDev->u64Bar1Cb = cb; break;
+            case 2: pDev->u64Bar2Pa = pa; pDev->u64Bar2Cb = cb; break;
+            case 3: pDev->u64Bar3Pa = pa; pDev->u64Bar3Cb = cb; break;
+            case 4: pDev->u64Bar4Pa = pa; pDev->u64Bar4Cb = cb; break;
+            case 5: pDev->u64Bar5Pa = pa; pDev->u64Bar5Cb = cb; break;
+            default: break;
+            }
+        }
+    }
 }
 
 /* Convert D1 inventory row -> door packed info (prefer over local CF8 probe). */
@@ -748,13 +925,17 @@ ddi_from_devmgr_fn(u32 u32Idx, struct gj_ddi_dev_info *pOut)
         u64 pa = fn.aBar[b].u64Pa;
         u64 cb = fn.aBar[b].u64Cb;
 
-        /* D1 may leave I/O BAR cb=0; size from all-1s probe, restore BAR. */
-        if (cb == 0ull && pa != 0ull) {
+        /*
+         * MEM size-fill only. I/O BAR0 cb=0 must not look like MMIO
+         * (host MAP skips pa&&cb empty; BAR2 remains independently mappable).
+         */
+        if (cb == 0ull && pa != 0ull && fn.aBar[b].u8Mem != 0u) {
             u64 cbProbe = 0;
+            int fIoProbe = 0;
 
-            ddi_soft_bar_probe(fn.bdf.u8Bus, fn.bdf.u8Slot, fn.bdf.u8Func,
-                               (u8)b, NULL, &cbProbe);
-            if (cbProbe != 0ull) {
+            ddi_soft_bar_probe_ex(fn.bdf.u8Bus, fn.bdf.u8Slot, fn.bdf.u8Func,
+                                  (u8)b, NULL, &cbProbe, &fIoProbe, NULL);
+            if (fIoProbe == 0 && cbProbe != 0ull) {
                 cb = cbProbe;
             }
         }
@@ -767,6 +948,27 @@ ddi_from_devmgr_fn(u32 u32Idx, struct gj_ddi_dev_info *pOut)
         case 4: pOut->u64Bar4Pa = pa; pOut->u64Bar4Cb = cb; break;
         case 5: pOut->u64Bar5Pa = pa; pOut->u64Bar5Cb = cb; break;
         default: break;
+        }
+    }
+    /*
+     * 10ec:8168 silicon-common MMIO is BAR2. Live-fill so GET reports it
+     * even when D1 left BAR2 empty (BAR0 I/O size 0 is not a MAP skip for 2).
+     */
+    if (pOut->u16Vend == DDI_SOFT_RTL_VEND &&
+        pOut->u16Dev == DDI_SOFT_RTL_DEV) {
+        u64 pa2 = 0;
+        u64 cb2 = 0;
+        int fIo2 = 0;
+
+        ddi_soft_bar_probe_ex(pOut->u8Bus, pOut->u8Slot, pOut->u8Func, 2u,
+                              &pa2, &cb2, &fIo2, NULL);
+        if (fIo2 == 0 && pa2 != 0ull) {
+            pOut->u64Bar2Pa = pa2;
+            if (cb2 != 0ull) {
+                pOut->u64Bar2Cb = cb2;
+            } else if (pOut->u64Bar2Cb == 0ull) {
+                pOut->u64Bar2Cb = 0x1000ull;
+            }
         }
     }
     return 0;
@@ -809,6 +1011,120 @@ ddi_handle_lookup(u32 u32Handle, u32 *pIdxOut)
     return 1;
 }
 
+static struct gj_process *
+ddi_caller_proc(void)
+{
+    struct gj_thread *pThr = thread_current();
+
+    if (pThr == NULL) {
+        return NULL;
+    }
+    return pThr->pProc;
+}
+
+static void
+ddi_class_owner_busy_lamp(u8 u8Bus, u8 u8Slot, u8 u8Func)
+{
+    if (g_fClassOwnerBusyOnce == 0u) {
+        g_fClassOwnerBusyOnce = 1u;
+        kprintf("ddi_door: class-owner BUSY bdf=%u:%u.%u\n",
+                (unsigned)u8Bus, (unsigned)u8Slot, (unsigned)u8Func);
+    }
+}
+
+static int
+ddi_class_owner_is_busy(u8 u8Bus, u8 u8Slot, u8 u8Func,
+                        struct gj_process *pProc)
+{
+    u32 i;
+
+    for (i = 0u; i < DDI_CLASS_OWNER_MAX; i++) {
+        if (g_aClassOwner[i].u8Used == 0u) {
+            continue;
+        }
+        if (g_aClassOwner[i].u8Bus == u8Bus &&
+            g_aClassOwner[i].u8Slot == u8Slot &&
+            g_aClassOwner[i].u8Func == u8Func) {
+            if (g_aClassOwner[i].pOwner != NULL &&
+                g_aClassOwner[i].pOwner != pProc) {
+                ddi_class_owner_busy_lamp(u8Bus, u8Slot, u8Func);
+                return 1;
+            }
+            return 0;
+        }
+    }
+    return 0;
+}
+
+static void
+ddi_class_owner_claim(u8 u8Bus, u8 u8Slot, u8 u8Func,
+                      struct gj_process *pProc)
+{
+    u32 i;
+    u32 iFree = DDI_CLASS_OWNER_MAX;
+
+    if (pProc == NULL) {
+        return;
+    }
+    for (i = 0u; i < DDI_CLASS_OWNER_MAX; i++) {
+        if (g_aClassOwner[i].u8Used != 0u &&
+            g_aClassOwner[i].u8Bus == u8Bus &&
+            g_aClassOwner[i].u8Slot == u8Slot &&
+            g_aClassOwner[i].u8Func == u8Func) {
+            if (g_aClassOwner[i].pOwner == NULL) {
+                g_aClassOwner[i].pOwner = pProc;
+            }
+            return;
+        }
+        if (g_aClassOwner[i].u8Used == 0u && iFree == DDI_CLASS_OWNER_MAX) {
+            iFree = i;
+        }
+    }
+    if (iFree < DDI_CLASS_OWNER_MAX) {
+        g_aClassOwner[iFree].u8Used = 1u;
+        g_aClassOwner[iFree].u8Bus = u8Bus;
+        g_aClassOwner[iFree].u8Slot = u8Slot;
+        g_aClassOwner[iFree].u8Func = u8Func;
+        g_aClassOwner[iFree].pOwner = pProc;
+    }
+}
+
+static void
+ddi_class_owner_release_bdf(struct gj_process *pProc, u8 u8Bus, u8 u8Slot,
+                            u8 u8Func)
+{
+    u32 i;
+
+    if (pProc == NULL) {
+        return;
+    }
+    for (i = 0u; i < DDI_CLASS_OWNER_MAX; i++) {
+        if (g_aClassOwner[i].u8Used != 0u &&
+            g_aClassOwner[i].pOwner == pProc &&
+            g_aClassOwner[i].u8Bus == u8Bus &&
+            g_aClassOwner[i].u8Slot == u8Slot &&
+            g_aClassOwner[i].u8Func == u8Func) {
+            memset(&g_aClassOwner[i], 0, sizeof(g_aClassOwner[i]));
+        }
+    }
+}
+
+static void
+ddi_class_owner_release_proc(struct gj_process *pProc)
+{
+    u32 i;
+
+    if (pProc == NULL) {
+        return;
+    }
+    for (i = 0u; i < DDI_CLASS_OWNER_MAX; i++) {
+        if (g_aClassOwner[i].u8Used != 0u &&
+            g_aClassOwner[i].pOwner == pProc) {
+            memset(&g_aClassOwner[i], 0, sizeof(g_aClassOwner[i]));
+        }
+    }
+}
+
 static void
 ddi_bar_pa_cb(const struct gj_ddi_dev_info *pDev, u32 u32Bar,
               u64 *pPa, u64 *pCb)
@@ -839,6 +1155,36 @@ ddi_bar_pa_cb(const struct gj_ddi_dev_info *pDev, u32 u32Bar,
     }
     if (pCb != NULL) {
         *pCb = cb;
+    }
+}
+
+/*
+ * MEM MAP unit: page-cover [pa, pa+cb) so vmm_map_user_device (4KiB PA/VA)
+ * can install a 256-byte BAR. Offset is the intra-page BAR start.
+ */
+static void
+ddi_soft_map_page_cover(u64 u64Pa, u64 u64Cb, u64 *pPaMap, u64 *pCbMap,
+                        u64 *pOff)
+{
+    u64 u64Off = u64Pa & 0xfffull;
+    u64 u64PaMap = u64Pa & ~0xfffull;
+    u64 u64Need = u64Off + u64Cb;
+
+    if (u64Need == 0ull) {
+        u64Need = 0x1000ull;
+    }
+    u64Need = (u64Need + 0xfffull) & ~0xfffull;
+    if (u64Need == 0ull) {
+        u64Need = 0x1000ull;
+    }
+    if (pOff != NULL) {
+        *pOff = u64Off;
+    }
+    if (pPaMap != NULL) {
+        *pPaMap = u64PaMap;
+    }
+    if (pCbMap != NULL) {
+        *pCbMap = u64Need;
     }
 }
 
@@ -1624,8 +1970,10 @@ ddi_soft_irq_multi_host_denser(u32 u32Handle, u32 u32LiveAfter, int fMulti)
  * denser++: iommu_present; vtd_ready; identity_covers; bm+pair;
  * multi-page+align; notes+id pair. Soft!=product; window mint OPEN
  * (never false close); Dual DoD OPEN.
- * denser+++: te_mode/te_armed/te_live; enforce; present+vtd+mint_open;
- * notes_id+pa_match+mint_open; udx_dma_safety/ddi_dma_note residual.
+ * denser+++: te_mode/te_armed/te_live observe; enforce get;
+ * present+vtd+mint_open; notes_id+pa_match+mint_open;
+ * udx_dma_safety/ddi_dma_note residual (first DMA_NOTE/MAP only).
+ * Never iommu_vtd_te_live_ready() here (re-arm + enforce pulse).
  * denser+++ STRONGER DMA window composites: te_triple; pvm_nid; udx_ddi;
  * en_mint; ident_open; pair_mint. Soft!=product; window mint OPEN.
  */
@@ -1771,8 +2119,8 @@ ddi_soft_dma_window_honesty_denser(int stDev, int stIommu,
     }
     /*
      * denser+++ DMA residual (STRONGER denser=3; Soft!=product; mint OPEN):
-     * te_mode/te_armed/te_live; enforce; present+vtd+mint_open;
-     * notes_id+pa_match+mint_open; udx_dma_safety/ddi_dma_note residual.
+     * te_mode/te_armed/te_live observe; enforce get; present+vtd+mint_open;
+     * notes_id+pa_match+mint_open; udx/ddi residual (latched).
      * Dual DoD A/B remain OPEN; never claims product window mint close.
      */
     if (iommu_vtd_te_mode() != GJ_IOMMU_TE_NONE) {
@@ -1787,7 +2135,12 @@ ddi_soft_dma_window_honesty_denser(int stDev, int stIommu,
             g_u32SoftDmaWinTeArmed++;
         }
     }
-    if (iommu_vtd_te_live_ready() != 0) {
+    /*
+     * Observe TE live from armed+mode+tables. Do not call
+     * iommu_vtd_te_live_ready(): it re-arms TE and pulses
+     * iommu_enforce_set via eng busmaster on every DMA_NOTE/MAP.
+     */
+    if (fTeArmed != 0 && fTeMode != 0 && fVtd != 0) {
         fTeLive = 1;
         if (g_u32SoftDmaWinTeLive < 0xfffffffeu) {
             g_u32SoftDmaWinTeLive++;
@@ -1811,13 +2164,23 @@ ddi_soft_dma_window_honesty_denser(int stDev, int stIommu,
             g_u32SoftDmaWinNidMint++;
         }
     }
-    if (iommu_vtd_udx_dma_safety_residual() != 0) {
+    /* Residuals pulse enforce (eng busmaster). Latch first probe only. */
+    if (g_fSoftDmaWinUdxDdiOnce == 0u) {
+        g_fSoftDmaWinUdxDdiOnce = 1u;
+        if (iommu_vtd_udx_dma_safety_residual() != 0) {
+            g_u8SoftDmaWinUdxSafeLat = 1u;
+        }
+        if (iommu_vtd_ddi_dma_note_residual() != 0) {
+            g_u8SoftDmaWinDdiNoteLat = 1u;
+        }
+    }
+    if (g_u8SoftDmaWinUdxSafeLat != 0u) {
         fUdxSafe = 1;
         if (g_u32SoftDmaWinUdxSafe < 0xfffffffeu) {
             g_u32SoftDmaWinUdxSafe++;
         }
     }
-    if (iommu_vtd_ddi_dma_note_residual() != 0) {
+    if (g_u8SoftDmaWinDdiNoteLat != 0u) {
         fDdiNote = 1;
         if (g_u32SoftDmaWinDdiNote < 0xfffffffeu) {
             g_u32SoftDmaWinDdiNote++;
@@ -1876,7 +2239,7 @@ ddi_soft_life_or(u32 u32Bit)
     }
     g_fSoftLifeCoreOnce = 1u;
     /* Grep: ddi_door: soft residual life */
-    kprintf("ddi_door: soft residual life CORE_DOOR "
+    kprintf_inv("ddi_door: soft residual life CORE_DOOR "
             "life=0x%x peak=0x%x "
             "core=SCAN|GET|OPEN|MAP "
             "side=CFG_R|REMAP|DMA_NOTE|IRQ|DMA_BUF|CLOSE "
@@ -1928,7 +2291,7 @@ ddi_soft_pref_complete_note(u32 iSlot, u16 u16Vend, u16 u16Dev)
     }
     g_fSoftPrefCompleteOnce = 1u;
     /* Grep: ddi_door: soft residual pref_complete */
-    kprintf("ddi_door: soft residual pref_complete "
+    kprintf_inv("ddi_door: soft residual pref_complete "
             "host=%s dual_dod=%s id=%04x:%04x "
             "rtl0=%u rtl2=%u xhci0=%u complete=%u "
             "soft=1 product=0 Soft!=product "
@@ -1961,7 +2324,7 @@ ddi_soft_map_remap_note(u32 u32Handle, u32 u32Bar, u64 u64Va, int fVaMatch)
     }
     g_fSoftMapRemapOnce = 1u;
     /* Grep: ddi_door: soft residual MAP_REMAP */
-    kprintf("ddi_door: soft residual MAP_REMAP "
+    kprintf_inv("ddi_door: soft residual MAP_REMAP "
             "handle=%u bar=%u va=0x%lx va_match=%d "
             "idem=%u remap_va_ok=%u grant_live=%u "
             "soft=1 product=0 Soft!=product "
@@ -2008,7 +2371,7 @@ ddi_soft_cfg_ident_match_note(u32 u32Idx, u32 u32Cfg0)
     }
     g_fSoftCfgIdentMatchOnce = 1u;
     /* Grep: ddi_door: soft residual CFG_IDENT */
-    kprintf("ddi_door: soft residual CFG_IDENT "
+    kprintf_inv("ddi_door: soft residual CFG_IDENT "
             "idx=%u cfg0=0x%x inv=%04x:%04x match=%d "
             "match_n=%u mismatch_n=%u "
             "soft=1 product=0 Soft!=product "
@@ -2228,7 +2591,7 @@ ddi_soft_cap_mint_honesty_note(u32 u32PathBit, u32 u32Handle)
     if (g_fSoftCapMintOnce == 0u) {
         g_fSoftCapMintOnce = 1u;
         /* Grep: ddi_door: soft residual cap_mint OPEN */
-        kprintf("ddi_door: soft residual cap_mint OPEN "
+        kprintf_inv("ddi_door: soft residual cap_mint OPEN "
                 "step=%s handle=%u role=%u pkg=0x%x pkg_seen=0x%x "
                 "pkg_bit=0x%x pkg_bit_ok=%d scheme_a_null=%d typed_gap=%d "
                 "rights=0x%x rights_ok=%d ready_zero=%d "
@@ -2264,7 +2627,7 @@ ddi_soft_cap_mint_honesty_note(u32 u32PathBit, u32 u32Handle)
     if (g_fSoftCapMintHostFullOnce == 0u &&
         (u32HandlePath & DDI_SOFT_CAP_PATH_FULL) == DDI_SOFT_CAP_PATH_FULL) {
         g_fSoftCapMintHostFullOnce = 1u;
-        kprintf("ddi_door: soft residual cap_mint OPEN host_path_full "
+        kprintf_inv("ddi_door: soft residual cap_mint OPEN host_path_full "
                 "handle=%u hpath=0x%x path=0x%x pkg_seen=0x%x "
                 "intended=0x%x typed=0x%x typed_gap=%d scheme_a_null=%d "
                 "pkg_bit_ok_n=%u rights_ok=%u ready_zero=%u "
@@ -2296,7 +2659,7 @@ ddi_soft_cap_mint_honesty_note(u32 u32PathBit, u32 u32Handle)
         (g_u32SoftCapMintPath & DDI_SOFT_CAP_PATH_FULL) ==
             DDI_SOFT_CAP_PATH_FULL) {
         g_fSoftCapMintPathOnce = 1u;
-        kprintf("ddi_door: soft residual cap_mint OPEN path_full "
+        kprintf_inv("ddi_door: soft residual cap_mint OPEN path_full "
                 "path=0x%x pkg_seen=0x%x intended=0x%x typed=0x%x "
                 "pkg_full=%u typed_gap_n=%u scheme_a_null_n=%u "
                 "pkg_bit_ok_n=%u handle_full_n=%u "
@@ -2487,6 +2850,176 @@ ddi_soft_dma_buf_free_handle(u32 u32Handle)
     (void)ddi_soft_dma_map_live_count();
 }
 
+/* 1 if some other open handle still has a live map on this BDF. */
+static int
+ddi_other_live_map_bdf(u32 iSlot, u8 u8Bus, u8 u8Slot, u8 u8Func)
+{
+    u32 i;
+    u32 b;
+
+    for (i = 0u; i < GJ_DDI_SOFT_HANDLE_MAX; i++) {
+        u32 u32Idx;
+
+        if (i == iSlot || g_aHandle[i].u8Open == 0u) {
+            continue;
+        }
+        u32Idx = g_aHandle[i].u32Idx;
+        if (u32Idx >= GJ_DDI_SOFT_DEV_MAX) {
+            continue;
+        }
+        if (g_aDev[u32Idx].u8Bus != u8Bus ||
+            g_aDev[u32Idx].u8Slot != u8Slot ||
+            g_aDev[u32Idx].u8Func != u8Func) {
+            continue;
+        }
+        for (b = 0u; b < GJ_DDI_SOFT_BAR_MAX; b++) {
+            if (g_aHandle[i].aMap[b].u8Live != 0u) {
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+/*
+ * Drop this handle's user BAR maps. If it is the last live map on the
+ * BDF: Command ~BME on 10ec:8168 first, then iommu_window_revoke, then
+ * unmap. A peer map keeps BME and the software window. Never Command
+ * on 8086:a12f. Does not punch VT-d identity SLPT.
+ * fDeath is unused; last-mapper decides ~BME (CLOSE and death).
+ * Returns 1 if 8168 ~BME was written.
+ */
+static int
+ddi_phase_a_bme_iommu_unmap(u32 iSlot, int fDeath)
+{
+    u32 b;
+    u32 u32Idx;
+    int fHadMap = 0;
+    int fLast = 0;
+    int fClrBme = 0;
+    struct gj_process *pProc;
+    u8 u8Bus;
+    u8 u8DevSlot;
+    u8 u8Func;
+    u16 u16Vend;
+    u16 u16Dev;
+
+    if (iSlot >= GJ_DDI_SOFT_HANDLE_MAX || g_aHandle[iSlot].u8Open == 0u) {
+        return 0;
+    }
+    pProc = g_aHandle[iSlot].pProc;
+    u32Idx = g_aHandle[iSlot].u32Idx;
+    if (u32Idx >= GJ_DDI_SOFT_DEV_MAX) {
+        return 0;
+    }
+    u8Bus = g_aDev[u32Idx].u8Bus;
+    u8DevSlot = g_aDev[u32Idx].u8Slot;
+    u8Func = g_aDev[u32Idx].u8Func;
+    u16Vend = g_aDev[u32Idx].u16Vend;
+    u16Dev = g_aDev[u32Idx].u16Dev;
+
+    for (b = 0u; b < GJ_DDI_SOFT_BAR_MAX; b++) {
+        if (g_aHandle[iSlot].aMap[b].u8Live != 0u) {
+            fHadMap = 1;
+            break;
+        }
+    }
+    if (fHadMap == 0) {
+        return 0;
+    }
+    (void)fDeath;
+
+    fLast = (ddi_other_live_map_bdf(iSlot, u8Bus, u8DevSlot, u8Func) == 0);
+    /* Last mapper: stop bus-master before the window and VA go away. */
+    if (fLast != 0 &&
+        u16Vend == DDI_SOFT_RTL_VEND && u16Dev == DDI_SOFT_RTL_DEV) {
+        if (ddi_soft_pci_cmd_clr_bme_rtl(u8Bus, u8DevSlot, u8Func) == 0) {
+            static int s_fBmeLog;
+
+            fClrBme = 1;
+            if (s_fBmeLog == 0) {
+                s_fBmeLog = 1;
+                kprintf("ddi: last-map ~BME 8168 %u:%u.%u death=%d\n",
+                        (unsigned)u8Bus, (unsigned)u8DevSlot,
+                        (unsigned)u8Func, fDeath);
+            }
+        }
+    }
+    if (fLast != 0) {
+        iommu_window_revoke(u8Bus, u8DevSlot, u8Func);
+    }
+
+    for (b = 0u; b < GJ_DDI_SOFT_BAR_MAX; b++) {
+        struct ddi_soft_map_grant *pG = &g_aHandle[iSlot].aMap[b];
+        u64 u64VaMap;
+        u64 u64CbMap;
+
+        if (pG->u8Live == 0u || pG->u8User == 0u || pG->u64Va == 0ull ||
+            pProc == NULL) {
+            continue;
+        }
+        ddi_soft_map_page_cover(pG->u64Pa, pG->u64Cb, NULL, &u64CbMap, NULL);
+        u64VaMap = pG->u64Va & ~0xfffull;
+        (void)vmm_unmap_user_device(pProc, u64VaMap, u64CbMap);
+    }
+
+    if (fLast != 0) {
+        ddi_class_owner_release_bdf(pProc, u8Bus, u8DevSlot, u8Func);
+    }
+    return fClrBme;
+}
+
+void
+ddi_phase_a_on_death(struct gj_process *pProc)
+{
+    u32 i;
+    int fDid = 0;
+    int fClrBme = 0;
+    u32 u32Pid;
+
+    if (pProc == NULL) {
+        return;
+    }
+    u32Pid = process_wait_pid_of(pProc);
+    for (i = 0u; i < GJ_DDI_SOFT_HANDLE_MAX; i++) {
+        u32 u32Handle;
+
+        if (g_aHandle[i].u8Open == 0u || g_aHandle[i].pProc != pProc) {
+            continue;
+        }
+        fDid = 1;
+        u32Handle = i + 1u;
+        if (g_aHandle[i].u8IrqBound != 0u) {
+            (void)irq_msix_soft_user_unbind(u32Handle);
+            g_aHandle[i].u8IrqBound = 0u;
+            g_aHandle[i].u64IrqBadge = 0ull;
+        }
+        if (ddi_phase_a_bme_iommu_unmap(i, 1) != 0) {
+            fClrBme = 1;
+        }
+        ddi_soft_map_grant_clear_slot(i);
+        ddi_soft_dma_buf_free_handle(u32Handle);
+        g_aHandle[i].u8Open = 0u;
+        g_aHandle[i].u32Idx = 0u;
+        g_aHandle[i].u16CapPath = 0u;
+        g_aHandle[i].u64IrqBadge = 0ull;
+        g_aHandle[i].pProc = NULL;
+        if (g_u32Handles > 0u) {
+            g_u32Handles--;
+        }
+    }
+    ddi_class_owner_release_proc(pProc);
+    if (fDid != 0 && g_fPhaseAOnce == 0u) {
+        g_fPhaseAOnce = 1u;
+        if (fClrBme != 0) {
+            kprintf("ddi_door: phase-a unmap pid=%u ~BME\n",
+                    (unsigned)u32Pid);
+        } else {
+            kprintf("ddi_door: phase-a unmap pid=%u\n", (unsigned)u32Pid);
+        }
+    }
+}
+
 static int
 ddi_soft_dma_buf_slot_find(u32 u32Handle, gj_paddr_t pa)
 {
@@ -2524,6 +3057,7 @@ ddi_door_init(void)
     memset(g_aDev, 0, sizeof(g_aDev));
     memset(g_aHandle, 0, sizeof(g_aHandle));
     memset(g_aDmaSlot, 0, sizeof(g_aDmaSlot));
+    memset(g_aClassOwner, 0, sizeof(g_aClassOwner));
     memset(&g_lastMap, 0, sizeof(g_lastMap));
     g_u32DevCount = 0u;
     g_u32Handles = 0u;
@@ -2706,7 +3240,7 @@ ddi_door_init(void)
     }
 
     /* Grep: ddi_door: soft init - dual license Soft!=product (no version stamp). */
-    kprintf("ddi_door: soft init PASS (dev_max=%u handle_max=%u "
+    kprintf_inv("ddi_door: soft init PASS (dev_max=%u handle_max=%u "
             "dual=MIT|Apache-2.0 Soft!=product)\n",
             (unsigned)GJ_DDI_SOFT_DEV_MAX,
             (unsigned)GJ_DDI_SOFT_HANDLE_MAX);
@@ -2986,7 +3520,7 @@ ddi_soft_residual_lean_once(void)
      * Grep: ddi_door: soft residual lean
      * Two lean residual lines max - Soft!=product dual license; no version stamp.
      */
-    kprintf("ddi_door: soft residual lean "
+    kprintf_inv("ddi_door: soft residual lean "
             "ops=%u bounds=%u layout=%u policy=%u cap=%u no_fs=%u "
             "hot_cold=%u pref_bar=%u dual_dod_open=%u life_bits=%u "
             "cap_mint_h=%u "
@@ -3017,7 +3551,7 @@ ddi_soft_residual_lean_once(void)
 
     /* Grep: ddi_door: soft residual lean PASS | FAIL */
     if (u32Ok == u32Checks && u32Init != 0u) {
-        kprintf("ddi_door: soft residual lean PASS "
+        kprintf_inv("ddi_door: soft residual lean PASS "
                 "ok=%u/%u soft_ne_product=1 dual=MIT_OR_Apache-2.0 "
                 "product_hosts=UDX never_fs_rtl_usb=1 "
                 "cap_mint=OPEN window_mint=OPEN "
@@ -3029,7 +3563,7 @@ ddi_soft_residual_lean_once(void)
                 (unsigned)u32LifeBits, (unsigned)u32CapMint,
                 (unsigned)g_u32SoftLife);
     } else {
-        kprintf("ddi_door: soft residual lean FAIL "
+        kprintf_inv("ddi_door: soft residual lean FAIL "
                 "ok=%u/%u init=%u (soft residual only; not product gate; "
                 "Soft!=product; never freestanding rtl/usb class re-enable; "
                 "Dual DoD A/B remain OPEN)\n",
@@ -3049,7 +3583,7 @@ ddi_soft_residual_once(void)
         return;
     }
     g_fSoftResidualOnce = 1u;
-    kprintf("ddi_door: soft residual UDX hosts "
+    kprintf_inv("ddi_door: soft residual UDX hosts "
             "SCAN/GET/OPEN/MAP_BAR+grant/IRQ/DMA_BUF soft->product caps "
             "(MMIO_FRAME/IRQ_Notification/DMA_window mint OPEN) "
             "cap_path=OPEN/MAP/IRQ/DMA_BUF observe "
@@ -3080,7 +3614,7 @@ ddi_soft_udx_product_path_once(void)
         return;
     }
     g_fSoftUdxPathOnce = 1u;
-    kprintf("ddi_door: soft residual UDX product path lean "
+    kprintf_inv("ddi_door: soft residual UDX product path lean "
             "bind=SCAN->GET->OPEN->MAP_BAR "
             "life=IRQ_BIND/DMA_NOTE/DMA_BUF/CLOSE "
             "scan=%u get=%u open=%u map_enter=%u map_ok=%u grant_live=%u "
@@ -3173,7 +3707,7 @@ ddi_soft_pref_bar_note(u16 u16Vend, u16 u16Dev, u32 u32Bar)
         return;
     }
     g_fSoftPrefBarOnce = 1u;
-    kprintf("ddi_door: soft residual pref_bar "
+    kprintf_inv("ddi_door: soft residual pref_bar "
             "id=%04x:%04x bar=%u "
             "rtl0=%u rtl2=%u xhci0=%u "
             "soft=1 product=0 Soft!=product "
@@ -3219,7 +3753,7 @@ ddi_soft_dual_dod_product_residual_once(void)
         pszXhci = "UNSET";
     }
 
-    kprintf("ddi_door: soft residual dual_dod OPEN "
+    kprintf_inv("ddi_door: soft residual dual_dod OPEN "
             "dual_dod_A=OPEN dual_dod_B=OPEN "
             "A_usb=xhci_udx B_nic=rtl8168_udx "
             "found_10ec:8168=%s found_8086:a12f=%s "
@@ -3414,7 +3948,7 @@ ddi_soft_denser_residual_bar75_once(void)
     g_u8SoftDenserResidualBar75Best = u8Rank;
 
     /* greppable: ddi_door: soft denser residual */
-    kprintf("ddi_door: soft denser residual denser=1 denser_prove=%u "
+    kprintf_inv("ddi_door: soft denser residual denser=1 denser_prove=%u "
             "denser_residual=%u never_mint_held=%u denser residual bar "
             "bar=" DDI_SOFT_BAR_HONESTY " stamp_free=%u "
             "denser_arms=%u/%u denser_min=%u denser_ok=%u prove_ok=%u "
@@ -3449,7 +3983,7 @@ ddi_soft_denser_residual_bar75_once(void)
             (unsigned)DDI_SOFT_AGENT_NE_CLOSE);
 
     /* greppable: ddi_door: soft denser residual arms */
-    kprintf("ddi_door: soft denser residual arms denser=1 "
+    kprintf_inv("ddi_door: soft denser residual arms denser=1 "
             "denser_arms=%u/%u denser_min=%u denser_ok=%u prove_ok=%u "
             "arm_scan=%u arm_open=%u arm_map=%u arm_irq=%u arm_dma=%u "
             "arm_cap_mint_open=%u arm_dual_dod=%u arm_denser3=%u "
@@ -3468,7 +4002,7 @@ ddi_soft_denser_residual_bar75_once(void)
             (unsigned)DDI_SOFT_STAMP_FREE);
 
     /* greppable: ddi_door: soft denser residual lean */
-    kprintf("ddi_door: soft denser residual lean denser=1 denser_ok=%u "
+    kprintf_inv("ddi_door: soft denser residual lean denser=1 denser_ok=%u "
             "prove_ok=%u denser_prove=%u denser_residual=%u "
             "never_mint_held=%u denser_arms=%u/%u denser3=%u "
             "map_d3=%u irq_d3=%u dma_d3=%u "
@@ -3487,7 +4021,7 @@ ddi_soft_denser_residual_bar75_once(void)
             (unsigned)DDI_SOFT_STAMP_FREE);
 
     /* greppable: ddi_door: soft denser residual prove */
-    kprintf("ddi_door: soft denser residual prove "
+    kprintf_inv("ddi_door: soft denser residual prove "
             "ok=%u denser_prove=%u denser_residual=%u denser=1 "
             "never_mint_held=%u never_mint=1 product_mint=0 mint=OPEN "
             "would_mint=0 denser_arms=%u/%u denser_min=%u denser_ok=%u "
@@ -3511,7 +4045,7 @@ ddi_soft_denser_residual_bar75_once(void)
             (unsigned)DDI_SOFT_STAMP_FREE);
 
     /* greppable: ddi_door: soft denser residual VERDICT */
-    kprintf("ddi_door: soft denser residual VERDICT %s "
+    kprintf_inv("ddi_door: soft denser residual VERDICT %s "
             "denser=1 denser_ok=%u prove_ok=%u "
             "denser_prove=%u denser_residual=%u never_mint_held=%u "
             "denser_arms=%u/%u denser_min=%u denser3=%u "
@@ -3741,7 +4275,7 @@ ddi_soft_map_irq_dma_stronger_once(void)
     (void)ddi_soft_dma_slot_live_count();
     (void)ddi_soft_dma_map_live_count();
     /* Grep: ddi_door: soft residual MAP/IRQ/DMA STRONGER */
-    kprintf("ddi_door: soft residual MAP/IRQ/DMA STRONGER "
+    kprintf_inv("ddi_door: soft residual MAP/IRQ/DMA STRONGER "
             "map_pa_match=%u map_va_hint=%u map_align=%u "
             "map_live_honest=%u map_share_refresh=%u "
             "map_live_cfg=%u map_cfg_inv_both=%u map_cfg_mem=%u "
@@ -3939,7 +4473,7 @@ ddi_soft_map_irq_dma_deepen_once(void)
     (void)ddi_soft_map_grant_live_recount();
     (void)ddi_soft_dma_slot_live_count();
     (void)ddi_soft_dma_map_live_count();
-    kprintf("ddi_door: soft residual MAP/IRQ/DMA "
+    kprintf_inv("ddi_door: soft residual MAP/IRQ/DMA "
             "map_ok=%u map_fail=%u grant_live=%u grant_id=%u idem=%u "
             "remap_va_ok=%u "
             "grant_forget=%u map_user=%u share_note=%u share_forget=%u "
@@ -4029,6 +4563,37 @@ ddi_soft_map_irq_dma_deepen_once(void)
     ddi_soft_map_irq_dma_stronger_once();
 }
 
+/*
+ * First DMA window note in [0x30000000, 0x40000000) or on BDF 03:00.0 /
+ * 10ec:8168. Observe only; does not change the grant.
+ */
+static void
+ddi_dma_note_range_once(u8 u8Bus, u8 u8Slot, u8 u8Func,
+                        u16 u16Vend, u16 u16Dev, u64 u64Pa, u64 u64Cb)
+{
+    int fHit;
+
+    if (g_fDmaNoteRangeOnce != 0u) {
+        return;
+    }
+    fHit = 0;
+    if (u64Pa >= 0x30000000ull && u64Pa < 0x40000000ull) {
+        fHit = 1;
+    }
+    if (u8Bus == 3u && u8Slot == 0u && u8Func == 0u) {
+        fHit = 1;
+    }
+    if (u16Vend == DDI_SOFT_RTL_VEND && u16Dev == DDI_SOFT_RTL_DEV) {
+        fHit = 1;
+    }
+    if (fHit == 0) {
+        return;
+    }
+    g_fDmaNoteRangeOnce = 1u;
+    kprintf("ddi: dma note pa=0x%lx cb=0x%lx\n",
+            (unsigned long)u64Pa, (unsigned long)u64Cb);
+}
+
 int
 ddi_door_ready(void)
 {
@@ -4085,7 +4650,7 @@ ddi_door_syscall(u32 u32Op, u64 u64Arg1, u64 u64Arg2, u64 u64Arg3)
          */
         if (g_fSoftScanOnce == 0u) {
             g_fSoftScanOnce = 1u;
-            kprintf("ddi_door: soft scan count=%u (devmgr_soft_pci_scan) "
+            kprintf_inv("ddi_door: soft scan count=%u (devmgr_soft_pci_scan) "
                     "soft=1 product=0 Soft!=product dual=MIT|Apache-2.0\n",
                     (unsigned)g_u32DevCount);
             ddi_soft_residual_once();
@@ -4100,7 +4665,7 @@ ddi_door_syscall(u32 u32Op, u64 u64Arg1, u64 u64Arg2, u64 u64Arg3)
                         if (g_fSoftFoundRtl == 0u) {
                             g_fSoftFoundRtl = 1u;
                             /* Grep: ddi_door: soft found 10ec:8168 */
-                            kprintf("ddi_door: soft found 10ec:8168 @ "
+                            kprintf_inv("ddi_door: soft found 10ec:8168 @ "
                                     "%02x:%02x.%u soft=1 product=0 Soft!=product "
                                     "(not TX/RX; not sole BAR owner; "
                                     "not freestanding rtl re-enable; "
@@ -4117,7 +4682,7 @@ ddi_door_syscall(u32 u32Op, u64 u64Arg1, u64 u64Arg2, u64 u64Arg3)
                         if (g_fSoftFoundXhci == 0u) {
                             g_fSoftFoundXhci = 1u;
                             /* Grep: ddi_door: soft found 8086:a12f */
-                            kprintf("ddi_door: soft found 8086:a12f @ "
+                            kprintf_inv("ddi_door: soft found 8086:a12f @ "
                                     "%02x:%02x.%u soft=1 product=0 Soft!=product "
                                     "(not BOT/MSC; not freestanding usb re-enable; "
                                     "product_hosts=UDX dual_dod_A=OPEN "
@@ -4131,12 +4696,12 @@ ddi_door_syscall(u32 u32Op, u64 u64Arg1, u64 u64Arg2, u64 u64Arg3)
                 /* MISS once when residual first runs and target absent. */
                 if (!fRtl && g_fSoftFoundRtl == 0u) {
                     g_fSoftFoundRtl = 2u; /* 2 = MISS latched */
-                    kprintf("ddi_door: soft found 10ec:8168 MISS "
+                    kprintf_inv("ddi_door: soft found 10ec:8168 MISS "
                             "soft=1 product=0 Soft!=product dual_dod_B=OPEN\n");
                 }
                 if (!fXhci && g_fSoftFoundXhci == 0u) {
                     g_fSoftFoundXhci = 2u;
-                    kprintf("ddi_door: soft found 8086:a12f MISS "
+                    kprintf_inv("ddi_door: soft found 8086:a12f MISS "
                             "soft=1 product=0 Soft!=product dual_dod_A=OPEN\n");
                 }
                 /* Dual DoD OPEN residual once after HIT/MISS latch. */
@@ -4180,6 +4745,7 @@ ddi_door_syscall(u32 u32Op, u64 u64Arg1, u64 u64Arg2, u64 u64Arg3)
     case DDI_OP_OPEN: {
         u32 u32Idx = (u32)u64Arg1;
         u32 i;
+        struct gj_process *pProc = ddi_caller_proc();
 
         if (g_u32SoftOpenEnter < 0xfffffffeu) {
             g_u32SoftOpenEnter++;
@@ -4190,10 +4756,15 @@ ddi_door_syscall(u32 u32Op, u64 u64Arg1, u64 u64Arg2, u64 u64Arg3)
         if (u32Idx >= g_u32DevCount) {
             return GJ_ERR_NOENT;
         }
-        /* Re-open same index: return existing handle if present (quiet). */
+        /*
+         * Re-open same index for THIS process: existing handle (quiet).
+         * Inventory OPEN of another process does not share the handle
+         * and does not consume the class-owner MAP_BAR slot.
+         */
         for (i = 0u; i < GJ_DDI_SOFT_HANDLE_MAX; i++) {
             if (g_aHandle[i].u8Open != 0u &&
-                g_aHandle[i].u32Idx == u32Idx) {
+                g_aHandle[i].u32Idx == u32Idx &&
+                g_aHandle[i].pProc == pProc) {
                 ddi_soft_life_or(DDI_SOFT_LIFE_OPEN);
                 /*
                  * Cap-mint honesty: re-OPEN still observes soft-handle !=
@@ -4211,6 +4782,7 @@ ddi_door_syscall(u32 u32Op, u64 u64Arg1, u64 u64Arg2, u64 u64Arg3)
                 g_aHandle[i].u8IrqBound = 0u;
                 g_aHandle[i].u16CapPath = 0u; /* fresh host package path */
                 g_aHandle[i].u64IrqBadge = 0ull;
+                g_aHandle[i].pProc = pProc;
                 ddi_soft_map_grant_clear_slot(i);
                 g_u32Handles++;
                 ddi_soft_life_or(DDI_SOFT_LIFE_OPEN);
@@ -4228,7 +4800,7 @@ ddi_door_syscall(u32 u32Op, u64 u64Arg1, u64 u64Arg2, u64 u64Arg3)
                  */
                 if (g_fSoftOpenOnce == 0u) {
                     g_fSoftOpenOnce = 1u;
-                    kprintf("ddi_door: soft open handle=%u idx=%u bdf=%u:%u.%u "
+                    kprintf_inv("ddi_door: soft open handle=%u idx=%u bdf=%u:%u.%u "
                             "id=%04x:%04x soft=1 product=0 Soft!=product "
                             "dual=MIT|Apache-2.0 (no CNode mint; "
                             "soft!=Scheme A ref) "
@@ -4262,7 +4834,7 @@ ddi_door_syscall(u32 u32Op, u64 u64Arg1, u64 u64Arg2, u64 u64Arg3)
         u64 u64Pa;
         u64 u64Cb;
         gj_vaddr_t vaOut = 0;
-        gj_status_t st;
+        gj_status_t st = GJ_ERR_FAULT;
         struct gj_thread *pThr;
         struct gj_process *pProc = NULL;
         u64 u64UserVa = 0;
@@ -4282,6 +4854,25 @@ ddi_door_syscall(u32 u32Op, u64 u64Arg1, u64 u64Arg2, u64 u64Arg3)
         }
         iSlot = u32Handle - 1u;
         pGrant = &g_aHandle[iSlot].aMap[u32Bar];
+        pProc = ddi_caller_proc();
+        /*
+         * Class-owner MAP_BAR: first successful map claims the BDF for
+         * this process. A different process (inventory ddi_host included)
+         * gets GJ_ERR_BUSY — before any Command RMW / ChipCmd poke.
+         * Same-process re-MAP of a live grant stays idempotent below.
+         */
+        if (g_aHandle[iSlot].pProc != NULL && pProc != NULL &&
+            g_aHandle[iSlot].pProc != pProc) {
+            ddi_class_owner_busy_lamp(g_aDev[u32Idx].u8Bus,
+                                      g_aDev[u32Idx].u8Slot,
+                                      g_aDev[u32Idx].u8Func);
+            return GJ_ERR_BUSY;
+        }
+        if (ddi_class_owner_is_busy(g_aDev[u32Idx].u8Bus,
+                                    g_aDev[u32Idx].u8Slot,
+                                    g_aDev[u32Idx].u8Func, pProc)) {
+            return GJ_ERR_BUSY;
+        }
 
         /*
          * arg3 dual use (soft functional residual):
@@ -4369,6 +4960,9 @@ ddi_door_syscall(u32 u32Op, u64 u64Arg1, u64 u64Arg2, u64 u64Arg3)
             ddi_soft_cap_mint_honesty_note(DDI_SOFT_CAP_PATH_MAP, u32Handle);
             /* STRONGER lifecycle: re-try once lamp on MAP_REMAP residual. */
             ddi_soft_map_irq_dma_stronger_once();
+            ddi_class_owner_claim(g_aDev[u32Idx].u8Bus,
+                                  g_aDev[u32Idx].u8Slot,
+                                  g_aDev[u32Idx].u8Func, pProc);
             if (pGrant->u64Va <= 0x7fffffffffffffffull) {
                 return (i64)pGrant->u64Va;
             }
@@ -4376,45 +4970,97 @@ ddi_door_syscall(u32 u32Op, u64 u64Arg1, u64 u64Arg2, u64 u64Arg3)
         }
 
         ddi_bar_pa_cb(&g_aDev[u32Idx], u32Bar, &u64Pa, &u64Cb);
-        if (u64Cb == 0ull && u32Idx < GJ_DDI_SOFT_DEV_MAX) {
-            u64 paProbe = 0;
-            u64 cbProbe = 0;
+        {
+            u64 u64PaLive = 0;
+            u64 u64CbLive = 0;
+            u64 u64PaMap = 0;
+            u64 u64CbMap = 0;
+            u64 u64VaOff = 0;
+            int fIoLive = 0;
 
-            ddi_soft_bar_probe(g_aDev[u32Idx].u8Bus, g_aDev[u32Idx].u8Slot,
-                               g_aDev[u32Idx].u8Func, (u8)u32Bar,
-                               &paProbe, &cbProbe);
-            if (cbProbe != 0ull) {
-                u64Cb = cbProbe;
-                if (u64Pa == 0ull) {
-                    u64Pa = paProbe;
+            /*
+             * Live CF8 for THIS index. BAR0 I/O does not refuse MEM BAR2.
+             * I/O is port space - not MMIO. No inventory I/O-port fallback.
+             */
+            ddi_soft_bar_probe_ex(g_aDev[u32Idx].u8Bus,
+                                  g_aDev[u32Idx].u8Slot,
+                                  g_aDev[u32Idx].u8Func, (u8)u32Bar,
+                                  &u64PaLive, &u64CbLive, &fIoLive, NULL);
+            if (fIoLive != 0 || u64PaLive == 0ull) {
+                g_u32SoftMapFail++;
+                return GJ_ERR_NODEV;
+            }
+            u64Pa = u64PaLive;
+            if (u64CbLive != 0ull) {
+                u64Cb = u64CbLive;
+            }
+            if (u64Cb == 0ull) {
+                u64Cb = 0x1000ull;
+            }
+            /*
+             * 10ec:8168 MEM: Command 0x04 MSE|BME so BAR decode is live.
+             * Helper re-reads CF8 identity; never pokes 8086:a12f.
+             */
+            if (g_aDev[u32Idx].u16Vend == DDI_SOFT_RTL_VEND &&
+                g_aDev[u32Idx].u16Dev == DDI_SOFT_RTL_DEV) {
+                int nCmd;
+
+                nCmd = ddi_soft_pci_cmd_mse_bme_rtl(g_aDev[u32Idx].u8Bus,
+                                                    g_aDev[u32Idx].u8Slot,
+                                                    g_aDev[u32Idx].u8Func);
+                /* 0 = 8168 poke. Read Command back once; do not rewrite. */
+                if (nCmd == 0) {
+                    static u8 f8168BmeRbOnce;
+
+                    if (f8168BmeRbOnce == 0u) {
+                        u32 u32CmdRb;
+
+                        f8168BmeRbOnce = 1u;
+                        u32CmdRb = ddi_pci_cfg_read32(
+                            g_aDev[u32Idx].u8Bus,
+                            g_aDev[u32Idx].u8Slot,
+                            g_aDev[u32Idx].u8Func,
+                            (u8)DDI_SOFT_CFG_OFF_CMDST);
+                        kprintf("ddi: 8168 bme cmd=0x%04x mse=%u master=%u\n",
+                                (unsigned)(u32CmdRb & 0xffffu),
+                                (unsigned)((u32CmdRb & DDI_PCI_CMD_MEM) != 0u),
+                                (unsigned)((u32CmdRb & DDI_PCI_CMD_MASTER) != 0u));
+                    }
                 }
             }
-        }
-        if (u64Pa == 0 || u64Cb == 0) {
-            g_u32SoftMapFail++;
-            return GJ_ERR_NODEV;
-        }
 
-        pThr = thread_current();
-        if (pThr != NULL) {
-            pProc = pThr->pProc;
-        }
-        if (pProc != NULL) {
-            if (u64UserVa == 0) {
-                /* Soft fixed band for driver hosts (page-aligned). */
-                u64UserVa = 0x0000000070000000ull +
-                            ((u64)u32Handle << 20) + ((u64)u32Bar << 16);
+            ddi_soft_map_page_cover(u64Pa, u64Cb, &u64PaMap, &u64CbMap,
+                                    &u64VaOff);
+            /* Page 0 after align is not a valid MMIO PA. */
+            if (u64PaMap == 0ull) {
+                g_u32SoftMapFail++;
+                return GJ_ERR_NODEV;
             }
-            st = vmm_map_user_device(pProc, u64UserVa, (gj_paddr_t)u64Pa,
-                                     u64Cb,
-                                     GJ_VMM_PROT_READ | GJ_VMM_PROT_WRITE);
-            if (st == GJ_OK) {
-                vaOut = (gj_vaddr_t)u64UserVa;
-                fUserMap = 1;
+
+            pThr = thread_current();
+            if (pThr != NULL) {
+                pProc = pThr->pProc;
             }
-        }
-        if (!fUserMap) {
-            st = vmm_map_device_uc((gj_paddr_t)u64Pa, u64Cb, &vaOut);
+            if (pProc != NULL) {
+                if (u64UserVa == 0) {
+                    /* Soft fixed band for driver hosts (page-aligned). */
+                    u64UserVa = 0x0000000070000000ull +
+                                ((u64)u32Handle << 20) + ((u64)u32Bar << 16);
+                }
+                st = vmm_map_user_device(pProc, u64UserVa,
+                                         (gj_paddr_t)u64PaMap, u64CbMap,
+                                         GJ_VMM_PROT_READ | GJ_VMM_PROT_WRITE);
+                if (st == GJ_OK) {
+                    vaOut = (gj_vaddr_t)(u64UserVa + u64VaOff);
+                    fUserMap = 1;
+                }
+            }
+            if (!fUserMap) {
+                st = vmm_map_device_uc((gj_paddr_t)u64PaMap, u64CbMap, &vaOut);
+                if (st == GJ_OK && vaOut != 0) {
+                    vaOut = (gj_vaddr_t)((u64)vaOut + u64VaOff);
+                }
+            }
         }
 
         memset(&g_lastMap, 0, sizeof(g_lastMap));
@@ -4428,7 +5074,7 @@ ddi_door_syscall(u32 u32Op, u64 u64Arg1, u64 u64Arg2, u64 u64Arg3)
             /* Fail path once only - multi-host bind must not stamp-storm. */
             if (g_fSoftMapFailOnce == 0u) {
                 g_fSoftMapFailOnce = 1u;
-                kprintf("ddi_door: soft map bar FAIL handle=%u bar=%u pa=0x%lx "
+                kprintf_inv("ddi_door: soft map bar FAIL handle=%u bar=%u pa=0x%lx "
                         "cb=0x%lx st=%d soft=1 product=0 Soft!=product\n",
                         (unsigned)u32Handle, (unsigned)u32Bar,
                         (unsigned long)u64Pa, (unsigned long)u64Cb, (int)st);
@@ -4446,6 +5092,9 @@ ddi_door_syscall(u32 u32Op, u64 u64Arg1, u64 u64Arg2, u64 u64Arg3)
         pGrant->u64Pa = u64Pa;
         pGrant->u64Cb = u64Cb;
         pGrant->u64Va = (u64)vaOut;
+        ddi_class_owner_claim(g_aDev[u32Idx].u8Bus,
+                              g_aDev[u32Idx].u8Slot,
+                              g_aDev[u32Idx].u8Func, pProc);
         if (fUserMap && g_u32SoftMapUserOk < 0xfffffffeu) {
             g_u32SoftMapUserOk++;
         }
@@ -4481,7 +5130,7 @@ ddi_door_syscall(u32 u32Op, u64 u64Arg1, u64 u64Arg2, u64 u64Arg3)
                 g_u32SoftMapAlignOk++;
             }
             if (fVaHint != 0 && fUserMap != 0 &&
-                (u64)vaOut == u64UserVa &&
+                (((u64)vaOut) & ~0xfffull) == u64UserVa &&
                 g_u32SoftMapVaHintOk < 0xfffffffeu) {
                 g_u32SoftMapVaHintOk++;
             }
@@ -4527,7 +5176,7 @@ ddi_door_syscall(u32 u32Op, u64 u64Arg1, u64 u64Arg2, u64 u64Arg3)
 
         if (g_fSoftMapGrantOnce == 0u) {
             g_fSoftMapGrantOnce = 1u;
-            kprintf("ddi_door: soft map grant handle=%u bar=%u pa=0x%lx "
+            kprintf_inv("ddi_door: soft map grant handle=%u bar=%u pa=0x%lx "
                     "cb=0x%lx va=0x%lx user=%d grant_id=%u grant_live=%u "
                     "share=%u bars=%u id=%04x:%04x soft=1 product=0 "
                     "not_sole_owner=1 mint=OPEN Soft!=product dual=MIT|Apache-2.0 "
@@ -4622,6 +5271,9 @@ ddi_door_syscall(u32 u32Op, u64 u64Arg1, u64 u64Arg2, u64 u64Arg3)
         bdf.u8Bus  = g_aDev[u32Idx].u8Bus;
         bdf.u8Slot = g_aDev[u32Idx].u8Slot;
         bdf.u8Func = g_aDev[u32Idx].u8Func;
+        ddi_dma_note_range_once(bdf.u8Bus, bdf.u8Slot, bdf.u8Func,
+                                g_aDev[u32Idx].u16Vend,
+                                g_aDev[u32Idx].u16Dev, u64Pa, u64Cb);
 
         memset(&grant, 0, sizeof(grant));
         stDev = devmgr_soft_dma_window_note(&bdf, u64Pa, u64Cb, 0x3u, &grant);
@@ -4633,7 +5285,7 @@ ddi_door_syscall(u32 u32Op, u64 u64Arg1, u64 u64Arg2, u64 u64Arg3)
             /* Grep: ddi_door: soft dma - fail once only (cap kprintf hard). */
             if (g_fSoftDmaNoteFailOnce == 0u) {
                 g_fSoftDmaNoteFailOnce = 1u;
-                kprintf("ddi_door: soft dma note FAIL handle=%u pa=0x%lx "
+                kprintf_inv("ddi_door: soft dma note FAIL handle=%u pa=0x%lx "
                         "cb=0x%lx\n",
                         (unsigned)u32Handle, (unsigned long)u64Pa,
                         (unsigned long)u64Cb);
@@ -4671,7 +5323,7 @@ ddi_door_syscall(u32 u32Op, u64 u64Arg1, u64 u64Arg2, u64 u64Arg3)
          */
         if (g_fSoftDmaNoteOnce == 0u) {
             g_fSoftDmaNoteOnce = 1u;
-            kprintf("ddi_door: soft dma note handle=%u bdf=%u:%u.%u pa=0x%lx "
+            kprintf_inv("ddi_door: soft dma note handle=%u bdf=%u:%u.%u pa=0x%lx "
                     "cb=0x%lx devmgr=%d iommu=%d win=%u "
                     "(soft_ne_cap mint=OPEN Soft!=product window_mint=OPEN "
                     "product_hosts=UDX dual_dod_A=OPEN dual_dod_B=OPEN "
@@ -4691,7 +5343,7 @@ ddi_door_syscall(u32 u32Op, u64 u64Arg1, u64 u64Arg2, u64 u64Arg3)
         if (!g_fInventoryOnce) {
             g_fInventoryOnce = 1;
             /* Grep: ddi_door: soft product surface PASS - Soft!=product dual. */
-            kprintf("ddi_door: soft product surface PASS "
+            kprintf_inv("ddi_door: soft product surface PASS "
                     "ops=scan,get,open,map_bar,cfg_r,dma,inv,close,"
                     "irq_bind,dma_buf,cfg_w "
                     "sys=GJ_SYS_DDI soft=1 product=0 Soft!=product "
@@ -4734,6 +5386,14 @@ ddi_door_syscall(u32 u32Op, u64 u64Arg1, u64 u64Arg2, u64 u64Arg3)
             return GJ_ERR_INVAL;
         }
         iSlot = u32Handle - 1u;
+        {
+            struct gj_process *pCaller = ddi_caller_proc();
+
+            if (g_aHandle[iSlot].pProc != NULL && pCaller != NULL &&
+                g_aHandle[iSlot].pProc != pCaller) {
+                return GJ_ERR_INVAL;
+            }
+        }
 
         /*
          * Soft IRQ unbind: multi-slot safe. Use irq_msix_soft_user_unbind
@@ -4776,7 +5436,7 @@ ddi_door_syscall(u32 u32Op, u64 u64Arg1, u64 u64Arg2, u64 u64Arg3)
                 if (g_fSoftIrqMultiHostOnce == 0u) {
                     g_fSoftIrqMultiHostOnce = 1u;
                     /* Grep: ddi_door: soft irq multi-host */
-                    kprintf("ddi_door: soft irq multi-host unbind safe "
+                    kprintf_inv("ddi_door: soft irq multi-host unbind safe "
                             "handle=%u live_before=%u live_after=%u "
                             "exact_drop=1 mh_safe=%u->%u "
                             "soft=1 product=0 mint=OPEN Soft!=product "
@@ -4792,7 +5452,10 @@ ddi_door_syscall(u32 u32Op, u64 u64Arg1, u64 u64Arg2, u64 u64Arg3)
         }
         (void)fIrqWasBound;
 
-        /* Soft-forget map grants (product Phase-A revoke remains OPEN). */
+        /* Last 8168 mapper: ~BME, then revoke, then unmap. */
+        (void)ddi_phase_a_bme_iommu_unmap(iSlot, 0);
+
+        /* Soft-forget map grants. */
         ddi_soft_map_grant_clear_slot(iSlot);
 
         /* Free soft DMA_BUF pages owned by handle (unmap + dma_buf_ddi free). */
@@ -4807,6 +5470,7 @@ ddi_door_syscall(u32 u32Op, u64 u64Arg1, u64 u64Arg2, u64 u64Arg3)
             g_aHandle[iSlot].u8Open = 0u;
             g_aHandle[iSlot].u32Idx = 0u;
             g_aHandle[iSlot].u16CapPath = 0u; /* package path forget */
+            g_aHandle[iSlot].pProc = NULL;
             if (g_u32Handles > 0u) {
                 g_u32Handles--;
             }
@@ -4814,7 +5478,7 @@ ddi_door_syscall(u32 u32Op, u64 u64Arg1, u64 u64Arg2, u64 u64Arg3)
             ddi_soft_life_or(DDI_SOFT_LIFE_CLOSE);
             /* Cap kprintf: quiet CLOSE after first (functional residual). */
             if (g_u32SoftClose == 1u) {
-                kprintf("ddi_door: soft close handle=%u (map grant forget; "
+                kprintf_inv("ddi_door: soft close handle=%u (map grant forget; "
                         "irq multi-slot unbind; dma_buf free; "
                         "cap_path forget) "
                         "hpath_was=0x%x grant_forget=%u share_forget=%u "
@@ -4873,7 +5537,7 @@ ddi_door_syscall(u32 u32Op, u64 u64Arg1, u64 u64Arg2, u64 u64Arg3)
             /* Cap kprintf: first FAIL only (multi-host bind must not storm). */
             if (g_fSoftIrqNoteFailOnce == 0u) {
                 g_fSoftIrqNoteFailOnce = 1u;
-                kprintf("ddi: soft irq note FAIL handle=%u badge=0x%lx "
+                kprintf_inv("ddi: soft irq note FAIL handle=%u badge=0x%lx "
                         "(irq_msix not ready) soft=1 product=0 Soft!=product\n",
                         (unsigned)u32Handle, (unsigned long)u64Badge);
             }
@@ -4967,7 +5631,7 @@ ddi_door_syscall(u32 u32Op, u64 u64Arg1, u64 u64Arg2, u64 u64Arg3)
         /* Grep: ddi: soft irq note PASS - once only (cap kprintf hard). */
         if (g_fSoftIrqNotePass == 0u) {
             g_fSoftIrqNotePass = 1u;
-            kprintf("ddi: soft irq note PASS handle=%u idx=%u "
+            kprintf_inv("ddi: soft irq note PASS handle=%u idx=%u "
                     "badge=0x%lx bdf=%u:%u.%u "
                     "wait=GJ_SYS_NOTIFY_WAIT which=0 mask=0x%lx "
                     "block=1 live=%u->%u cap=%u rebind=%d multi=%u "
@@ -5099,7 +5763,7 @@ ddi_door_syscall(u32 u32Op, u64 u64Arg1, u64 u64Arg2, u64 u64Arg3)
          */
         if (g_fSoftDmaBufOnce == 0u) {
             g_fSoftDmaBufOnce = 1u;
-            kprintf("ddi_door: soft dma_buf alloc handle=%u pa=0x%lx "
+            kprintf_inv("ddi_door: soft dma_buf alloc handle=%u pa=0x%lx "
                     "pages=%u force32=%d low=%d vtd_id=%d live=%u "
                     "ddi_path=1 soft=1 product=0 mint=OPEN "
                     "Soft!=product dual=MIT|Apache-2.0 "
@@ -5294,6 +5958,9 @@ ddi_door_syscall(u32 u32Op, u64 u64Arg1, u64 u64Arg2, u64 u64Arg3)
         bdf.u8Bus  = g_aDev[u32Idx].u8Bus;
         bdf.u8Slot = g_aDev[u32Idx].u8Slot;
         bdf.u8Func = g_aDev[u32Idx].u8Func;
+        ddi_dma_note_range_once(bdf.u8Bus, bdf.u8Slot, bdf.u8Func,
+                                g_aDev[u32Idx].u16Vend,
+                                g_aDev[u32Idx].u16Dev, u64Pa, u64Cb);
         memset(&grant, 0, sizeof(grant));
         stDev = devmgr_soft_dma_window_note(&bdf, u64Pa, u64Cb, 0x3u, &grant);
         stIommu = iommu_window_grant(bdf.u8Bus, bdf.u8Slot, bdf.u8Func,
@@ -5330,7 +5997,7 @@ ddi_door_syscall(u32 u32Op, u64 u64Arg1, u64 u64Arg2, u64 u64Arg3)
         /* Cap kprintf: reuse once lamp family; no per-map storm. */
         if (g_fSoftDmaBufOnce == 0u) {
             g_fSoftDmaBufOnce = 1u;
-            kprintf("ddi_door: soft dma_buf map handle=%u pa=0x%lx cb=0x%lx "
+            kprintf_inv("ddi_door: soft dma_buf map handle=%u pa=0x%lx cb=0x%lx "
                     "bus=0x%lx win=%u force32=%d vtd_id=%d map_live=%u "
                     "ddi_path=1 soft=1 product=0 mint=OPEN "
                     "Soft!=product dual=MIT|Apache-2.0 "
@@ -5383,7 +6050,7 @@ ddi_door_syscall(u32 u32Op, u64 u64Arg1, u64 u64Arg2, u64 u64Arg3)
             /* Grep: ddi_door: soft cfg write - reject once (cap kprintf). */
             if (g_fSoftCfgWriteRejectOnce == 0u) {
                 g_fSoftCfgWriteRejectOnce = 1u;
-                kprintf("ddi_door: soft cfg write REJECT handle=%u off=0x%x "
+                kprintf_inv("ddi_door: soft cfg write REJECT handle=%u off=0x%x "
                         "val=0x%x (unsafe identity/BAR)\n",
                         (unsigned)u32Handle, (unsigned)u32Off,
                         (unsigned)u32Val);
@@ -5394,59 +6061,40 @@ ddi_door_syscall(u32 u32Op, u64 u64Arg1, u64 u64Arg2, u64 u64Arg3)
         /*
          * Command/Status 0x04: live CF8 RMW only when CF8 identity is
          * 10ec:8168 (confirm even if inventory vend is populated-but-wrong).
-         * Always OR MSE|BME (val=0 must not leave master off). OR IOSE when
-         * BAR0 is I/O. Status 16-31 is RW1C - write 0. Never live-write
-         * 8086:a12f Command.
+         * Always OR MSE|BME 0x0006 (val=0 must not leave master off). OR
+         * IOSE when BAR0 is I/O. Status 16-31 is RW1C - write 0. Phantom
+         * 0xffffffff fail-closed (no poke). Never live-write 8086:a12f.
          */
-        if (u32Off == DDI_SOFT_CFG_OFF_CMDST &&
-            u32Idx < GJ_DDI_SOFT_DEV_MAX) {
-            u8  u8Bus = g_aDev[u32Idx].u8Bus;
-            u8  u8Slot = g_aDev[u32Idx].u8Slot;
-            u8  u8Func = g_aDev[u32Idx].u8Func;
-            u32 u32Id;
-            u16 u16Cf8Vend;
-            u16 u16Cf8Dev;
-            int fCf8Rtl;
-            int fCf8Xhci;
+        if (u32Off == DDI_SOFT_CFG_OFF_CMDST) {
+            int nCmd;
 
-            u32Id = ddi_pci_cfg_read32(u8Bus, u8Slot, u8Func,
-                                       (u8)DDI_SOFT_CFG_OFF_IDENT);
-            u16Cf8Vend = (u16)(u32Id & 0xffffu);
-            u16Cf8Dev = (u16)((u32Id >> 16) & 0xffffu);
-            fCf8Rtl = (u16Cf8Vend == DDI_SOFT_RTL_VEND &&
-                       u16Cf8Dev == DDI_SOFT_RTL_DEV) ? 1 : 0;
-            fCf8Xhci = (u16Cf8Vend == DDI_SOFT_XHCI_VEND &&
-                        u16Cf8Dev == DDI_SOFT_XHCI_DEV) ? 1 : 0;
-
-            if (fCf8Xhci == 0 && fCf8Rtl != 0) {
-                u32 u32Cur;
-                u32 u32Bar0;
-                u32 u32Or;
-                u32 u32Cmd;
-
-                u32Cur = ddi_pci_cfg_read32(u8Bus, u8Slot, u8Func,
-                                            (u8)DDI_SOFT_CFG_OFF_CMDST);
-                if (u32Cur != 0xffffffffu) {
-                    u32Or = DDI_PCI_CMD_MEM | DDI_PCI_CMD_MASTER;
-                    u32Bar0 = ddi_pci_cfg_read32(u8Bus, u8Slot, u8Func, 0x10u);
-                    if (u32Bar0 != 0xffffffffu && u32Bar0 != 0u &&
-                        (u32Bar0 & 1u) != 0u) {
-                        u32Or |= DDI_PCI_CMD_IO;
-                    }
-                    /* Status high 16 write 0 (RW1C). */
-                    u32Cmd = (u32Cur & 0x0000ffffu) | u32Or;
-                    ddi_pci_cfg_write32(u8Bus, u8Slot, u8Func,
-                                        (u8)DDI_SOFT_CFG_OFF_CMDST,
-                                        u32Cmd);
-                    return 0;
-                }
+            if (u32Idx >= GJ_DDI_SOFT_DEV_MAX) {
+                return GJ_ERR_NODEV;
             }
+            /* Do not steal ChipCmd while another process holds MAP_BAR. */
+            if (ddi_class_owner_is_busy(g_aDev[u32Idx].u8Bus,
+                                        g_aDev[u32Idx].u8Slot,
+                                        g_aDev[u32Idx].u8Func,
+                                        ddi_caller_proc())) {
+                return GJ_ERR_BUSY;
+            }
+            nCmd = ddi_soft_pci_cmd_mse_bme_rtl(g_aDev[u32Idx].u8Bus,
+                                                g_aDev[u32Idx].u8Slot,
+                                                g_aDev[u32Idx].u8Func);
+            if (nCmd < 0) {
+                return (i64)nCmd;
+            }
+            /* 0 = 8168 poke, 1 = xHCI skip (USBCMD.RS off). */
+            if (nCmd == 0 || nCmd == 1) {
+                return 0;
+            }
+            /* Other IDs: soft-note below. */
         }
 
         g_u32SoftCfgWriteNotes++;
         /* Cap: first note only (quiet thereafter). */
         if (g_u32SoftCfgWriteNotes == 1u) {
-            kprintf("ddi_door: soft cfg write note handle=%u bdf=%u:%u.%u "
+            kprintf_inv("ddi_door: soft cfg write note handle=%u bdf=%u:%u.%u "
                     "off=0x%x val=0x%x (soft-note only; no live poke)\n",
                     (unsigned)u32Handle, (unsigned)g_aDev[u32Idx].u8Bus,
                     (unsigned)g_aDev[u32Idx].u8Slot,

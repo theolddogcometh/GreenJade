@@ -2675,7 +2675,9 @@ host_ddi_map_remap_residual(long h, u32 u32Bar, u64 u64PriorVa,
 }
 
 /**
- * Soft DMA_NOTE residual on first preferred non-empty BAR PA/Cb.
+ * Soft DMA_NOTE residual (door iommu_window_grant).
+ * 10ec:8168 uses FORCE32 identity [0, 1GiB) — pa=0 is the identity base,
+ * not empty. Other hosts still pass a preferred BAR PA/Cb.
  * Soft inventory only; never DMA window / CNode mint.
  * greppable: udx: soft ddi residual DMA_NOTE
  */
@@ -2689,7 +2691,7 @@ host_ddi_dma_note_residual(long h, u64 u64Pa, u64 u64Cb, const char *szHost)
         szHost = "udx";
     }
     host_soft_inc(&g_u32DdiResDmaNote);
-    if (u64Pa == 0 || u64Cb == 0) {
+    if (u64Cb == 0) {
         host_soft_emit("udx: soft ddi residual DMA_NOTE host=%s "
                        "SKIP why=empty mint=0 soft=1 Soft!=product\n",
                        szHost);
@@ -4238,22 +4240,30 @@ host_ddi_open_map_install_idx(long iIdx,
     }
 
     /*
-     * Soft DMA_NOTE residual on first preferred non-empty BAR PA/Cb.
-     * Soft inventory only; never product DMA window mint.
+     * 10ec:8168: DMA_NOTE FORCE32 identity [0, 1GiB). BAR PA is MMIO
+     * (BAR0 I/O may be size 0). rtl already iommu_grants ring/slot pages.
+     * Stub window_request does not mint. Other IDs: first preferred BAR.
      */
     u64DmaPa = 0;
     u64DmaCb = 0;
-    for (iPref = 0; iPref < u32PrefN && iPref < UDX_DDI_PREF_BAR_MAX; iPref++) {
-        u32 u32B;
+    if (pInfo->u16Vend == (u16)UDX_DDI_G752_RTL8168_VEND &&
+        pInfo->u16Dev == (u16)UDX_DDI_G752_RTL8168_DEV) {
+        u64DmaPa = 0;
+        u64DmaCb = UDX_DMA_VTD_IDENTITY_LIMIT;
+    } else {
+        for (iPref = 0; iPref < u32PrefN && iPref < UDX_DDI_PREF_BAR_MAX;
+             iPref++) {
+            u32 u32B;
 
-        u32B = (u32)aPref[iPref];
-        if (u32B >= UDX_DDI_BAR_MAX) {
-            continue;
-        }
-        if (aBarPhys[u32B] != 0 && aBarLen[u32B] != 0) {
-            u64DmaPa = aBarPhys[u32B];
-            u64DmaCb = aBarLen[u32B];
-            break;
+            u32B = (u32)aPref[iPref];
+            if (u32B >= UDX_DDI_BAR_MAX) {
+                continue;
+            }
+            if (aBarPhys[u32B] != 0 && aBarLen[u32B] != 0) {
+                u64DmaPa = aBarPhys[u32B];
+                u64DmaCb = aBarLen[u32B];
+                break;
+            }
         }
     }
     u32DmaNoteOk = 0;
@@ -4275,6 +4285,38 @@ host_ddi_open_map_install_idx(long iIdx,
     u32DmaBufOk = (g_u32DdiResDmaBufOk > u32DmaBufBefore) ? 1u : 0u;
     u32DmaBufMap = (g_u32DdiResDmaBufMap > u32DmaBufMapBefore) ? 1u : 0u;
     u32DmaBufFree = (g_u32DdiResDmaBufFree > u32DmaBufFreeBefore) ? 1u : 0u;
+
+    /*
+     * r8169 pci_iomap runs inside install_granted's probe. The window
+     * must exist first. Only a BAR with a mapped VA is memory; 8168
+     * BAR0 is I/O and must not win pci_select_bars.
+     */
+    for (iBar = 0; iBar < 6u; iBar++) {
+        aBarIsMem[iBar] = (apVa[iBar] != NULL && aBarLen[iBar] != 0 &&
+                           aBarPhys[iBar] != 0) ? 1u : 0u;
+    }
+    for (iBar = 0; iBar < UDX_DDI_BAR_MAX; iBar++) {
+        if (apVa[iBar] != NULL && aBarPhys[iBar] != 0 && aBarLen[iBar] != 0) {
+            udx_host_window_register(aBarPhys[iBar], apVa[iBar],
+                                     aBarLen[iBar]);
+            host_soft_inc(&g_u32DdiResWin);
+            u32Life |= UDX_DDI_LIFE_WIN;
+            if (pInfo->u16Vend == (u16)UDX_DDI_G752_RTL8168_VEND &&
+                pInfo->u16Dev == (u16)UDX_DDI_G752_RTL8168_DEV) {
+                udx_printk("linux: r8169: mmio win bar=%u pa=0x%llx "
+                           "len=0x%llx mem=%u\n",
+                           (unsigned)iBar,
+                           (unsigned long long)aBarPhys[iBar],
+                           (unsigned long long)aBarLen[iBar],
+                           (unsigned)aBarIsMem[iBar]);
+            }
+        }
+    }
+    if (pInfo->u16Vend == (u16)UDX_DDI_G752_RTL8168_VEND &&
+        pInfo->u16Dev == (u16)UDX_DDI_G752_RTL8168_DEV &&
+        (u32Life & UDX_DDI_LIFE_WIN) == 0u) {
+        udx_printk("linux: r8169: mmio win n=0 FAIL\n");
+    }
 
     u8Devfn = (u8)((pInfo->u8Slot << 3) | (pInfo->u8Func & 7u));
     st = udx_host_install_granted_pci(
@@ -4339,21 +4381,6 @@ host_ddi_open_map_install_idx(long iIdx,
                        szHost,
                        (unsigned)pInfo->u16Vend,
                        (unsigned)pInfo->u16Dev);
-    }
-
-    /*
-     * Window-register every preferred BAR VA residual (BAR0 already
-     * wired by install_granted when pBar0Va set; re-register is update).
-     * Critical for rtl8168_udx BAR2 silicon-common MMIO ioremap.
-     * Functional denser: count every preferred WIN register (incl BAR0).
-     */
-    for (iBar = 0; iBar < UDX_DDI_BAR_MAX; iBar++) {
-        if (apVa[iBar] != NULL && aBarPhys[iBar] != 0 && aBarLen[iBar] != 0) {
-            udx_host_window_register(aBarPhys[iBar], apVa[iBar],
-                                     aBarLen[iBar]);
-            host_soft_inc(&g_u32DdiResWin);
-            u32Life |= UDX_DDI_LIFE_WIN;
-        }
     }
 
     /*

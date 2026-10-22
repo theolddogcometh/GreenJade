@@ -46,6 +46,7 @@
  * Freestanding pure C; no GPL Linux serial paste.
  */
 #include <gj/console.h>
+#include <gj/klog.h>
 #include <gj/types.h>
 
 #ifndef GJ_AARCH64_UART_BASE
@@ -214,12 +215,14 @@ aarch64_uart_puts(const char *sz)
 void
 console_putchar(char chOut)
 {
+    klog_putc(chOut);
     aarch64_uart_putchar(chOut);
 }
 
 void
 console_write(const char *szText)
 {
+    klog_write(szText);
     aarch64_uart_puts(szText);
 }
 

@@ -347,29 +347,52 @@ pool_free(struct gj_memobj *pObj)
     }
 }
 
+/* Identity VA=PA is [0,4GiB) only (186 class). */
+#define MEMOBJ_IDENT_PA_MAX  0x100000000ull
+
+/**
+ * Kernel VA of a frame. HHDM if ready; else identity VA=PA for PA<4GiB.
+ * NULL if !hhdm_ready and PA>=4GiB.
+ */
+static void *
+memobj_frame_kva(gj_paddr_t pa)
+{
+    if (hhdm_ready()) {
+        return (void *)hhdm_to_virt(pa);
+    }
+    if ((u64)pa >= MEMOBJ_IDENT_PA_MAX) {
+        return NULL;
+    }
+    return (void *)(gj_vaddr_t)pa;
+}
+
 /**
  * Zero a freshly allocated frame.
  * Prefer HHDM (shared kernel half - safe under any CR3). Without HHDM,
- * switch to kernel CR3 so low-PA identity maps are present.
+ * identity VA=PA is only [0,4GiB); refuse PA>=4GiB (186 class).
  */
-static void
+static gj_status_t
 memobj_zero_frame(gj_paddr_t pa)
 {
     void *pVa;
 
     if (hhdm_ready()) {
-        pVa = (void *)hhdm_to_virt(pa);
+        pVa = memobj_frame_kva(pa);
         memset(pVa, 0, GJ_PAGE_SIZE);
-        return;
+        return GJ_OK;
+    }
+    pVa = memobj_frame_kva(pa);
+    if (pVa == NULL) {
+        return GJ_ERR_NOMEM;
     }
     {
         u64 u64Saved = cpu_read_cr3();
 
         cpu_load_cr3(vmm_kernel_cr3());
-        pVa = (void *)(gj_vaddr_t)pa;
         memset(pVa, 0, GJ_PAGE_SIZE);
         cpu_load_cr3(u64Saved);
     }
+    return GJ_OK;
 }
 
 /** Non-zero if [va, va+cb) lies fully in the product user window. */
@@ -590,6 +613,19 @@ memobj_create_anon(u32 cPages)
     pObj->u32Flags = GJ_MEMOBJ_F_ZEROED;
     for (iPage = 0; iPage < cPages; iPage++) {
         pa = pmm_alloc();
+        /* Identity VA=PA when !hhdm_ready cannot cover PA>=4GiB (186 class). */
+        if (pa != 0 && !hhdm_ready() && (u64)pa >= MEMOBJ_IDENT_PA_MAX) {
+            pmm_free(pa);
+            pa = 0;
+        }
+        if (pa != 0) {
+            pObj->aPa[iPage] = pa;
+            if (memobj_zero_frame(pa) != GJ_OK) {
+                pmm_free(pa);
+                pObj->aPa[iPage] = 0;
+                pa = 0;
+            }
+        }
         if (pa == 0) {
             while (iPage > 0) {
                 iPage--;
@@ -600,8 +636,6 @@ memobj_create_anon(u32 cPages)
             g_cSoftCreateAnonFail++;
             return NULL;
         }
-        pObj->aPa[iPage] = pa;
-        memobj_zero_frame(pa);
     }
     soft_pool_peak_note();
     g_cSoftCreateAnonOk++;
@@ -641,7 +675,18 @@ memobj_create_file(u32 cPages)
             return NULL;
         }
         pObj->aPa[iPage] = pa;
-        memobj_zero_frame(pa);
+        if (memobj_zero_frame(pa) != GJ_OK) {
+            pmm_free(pa);
+            pObj->aPa[iPage] = 0;
+            while (iPage > 0) {
+                iPage--;
+                pmm_free(pObj->aPa[iPage]);
+                pObj->aPa[iPage] = 0;
+            }
+            pool_free(pObj);
+            g_cSoftCreateFileFail++;
+            return NULL;
+        }
     }
     soft_pool_peak_note();
     g_cSoftCreateFileOk++;
@@ -991,14 +1036,27 @@ memobj_fill_from_fd(struct gj_memobj *pObj, i64 i64Fd, u64 u64Off)
         u64 u64PageOff = u64Off + (u64)iPage * (u64)GJ_PAGE_SIZE;
 
         if (hhdm_ready()) {
-            pVa = (void *)hhdm_to_virt(pObj->aPa[iPage]);
+            pVa = memobj_frame_kva(pObj->aPa[iPage]);
         } else {
+            /* Identity VA=PA when !hhdm_ready cannot cover PA>=4GiB (186). */
+            if ((u64)pObj->aPa[iPage] >= MEMOBJ_IDENT_PA_MAX) {
+                if (fSwitched) {
+                    cpu_load_cr3(u64SavedCr3);
+                }
+                return -1;
+            }
             if (!fSwitched) {
                 u64SavedCr3 = cpu_read_cr3();
                 cpu_load_cr3(vmm_kernel_cr3());
                 fSwitched = 1;
             }
-            pVa = (void *)(gj_vaddr_t)pObj->aPa[iPage];
+            pVa = memobj_frame_kva(pObj->aPa[iPage]);
+        }
+        if (pVa == NULL) {
+            if (fSwitched) {
+                cpu_load_cr3(u64SavedCr3);
+            }
+            return -1;
         }
         /* Frames already zeroed: short/EOF pread leaves tail zero. */
         i64N = vfs_ram_pread(i64Fd, pVa, (size_t)GJ_PAGE_SIZE, u64PageOff);
@@ -1094,7 +1152,7 @@ memobj_map_file_fd(struct gj_process *pProc, i64 i64Fd, u64 u64Hint,
      * Detail row remains: memobj: file map soft ...
      */
     if (g_cSoftMapFileOk == 1u) {
-        kprintf("memobj: soft map_file PASS va=0x%lx pages=%u fd=%ld "
+        kprintf_inv("memobj: soft map_file PASS va=0x%lx pages=%u fd=%ld "
                 "off=0x%lx size=%ld\n",
                 (unsigned long)vaBase, (unsigned)cPages, (long)i64Fd,
                 (unsigned long)u64Off, (long)st.i64Size);
@@ -1687,7 +1745,20 @@ memobj_create_placed(u32 cPagesLogical, const struct gj_mem_place_req *pReq)
                 return NULL;
             }
             pObj->aPa[u32Base + iPage] = pa;
-            memobj_zero_frame(pa);
+            if (memobj_zero_frame(pa) != GJ_OK) {
+                u32 iDone = u32Base + iPage + 1u;
+                while (iDone > 0u) {
+                    iDone--;
+                    if (pObj->aPa[iDone] != 0) {
+                        pmm_free(pObj->aPa[iDone]);
+                        pObj->aPa[iDone] = 0;
+                    }
+                }
+                pool_free(pObj);
+                g_stPlaceLast = GJ_ERR_NOMEM;
+                g_cSoftPlaceCreateFail++;
+                return NULL;
+            }
             if (iPage == 0u) {
                 u32UsedMask |= (1u << (u32Cls & 7u));
             }
@@ -1994,7 +2065,7 @@ soft_inventory_log(void)
     extern u32 serial_thre_dead(void);
 
     if (serial_thre_dead() != 0u) {
-        kprintf("memobj: soft inventory SKIP (no COM1; panel path)\n");
+        kprintf_inv("memobj: soft inventory SKIP (no COM1; panel path)\n");
         return;
     }
     soft_inventory_scan();
@@ -2048,7 +2119,7 @@ soft_inventory_log(void)
      * Freestanding soft residual is NOT product / 1TiB product.
      * Dual license MIT OR Apache-2.0; Soft!=product; G-AC-1 no .ko.
      */
-    kprintf("memobj: soft honesty not-product not-1TiB-product "
+    kprintf_inv("memobj: soft honesty not-product not-1TiB-product "
             "product_tib=0 file_kind=OPEN wine_shm=soft "
             "cap_memory_object_mint=OPEN udx_mmap_cap_eng=1 "
             "soft_ne_product=1 dual=MIT_OR_Apache-2.0 G-AC-1 storm=0 "
@@ -2056,7 +2127,7 @@ soft_inventory_log(void)
             "no .ko product)\n");
 
     /* Grep: memobj: soft inventory - single rollup lamp */
-    kprintf("memobj: soft inventory pool=%u/%u named=%u/%u pages=%u mapped=%u "
+    kprintf_inv("memobj: soft inventory pool=%u/%u named=%u/%u pages=%u mapped=%u "
             "peak_pool=%u peak_named=%u multi=%u idle=%u "
             "create_ok=%u map_ok=%u map_fail=%u destroy=%u reclaim=%u "
             "logs=%u (sparse; Soft!=product; not 1TiB product)\n",
@@ -2073,7 +2144,7 @@ soft_inventory_log(void)
      * full_file_pager=OPEN remains; product_tib=0; MEMORY_OBJECT mint OPEN.
      * G-AC-1: no .ko. Soft residual != product UDX DMA/MMIO window mint.
      */
-    kprintf("memobj: soft residual lean "
+    kprintf_inv("memobj: soft residual lean "
             "anon_ok=%u named_ok=%u share_ok=%u file_ok=%u "
             "user_map=%u user_va_rej=%u region_full=%u reuse=%u overlap=%u "
             "wine_create=%u wine_map=%u wine_live=%u "
@@ -2107,14 +2178,14 @@ soft_inventory_log(void)
      * Grep: memobj: soft PASS | PARTIAL | INIT | NONE | inventory PASS
      * Never "product PASS" / "1TiB product PASS". No version stamp.
      */
-    kprintf("memobj: soft %s pool=%u named=%u map_ok=%u map_fail=%u "
+    kprintf_inv("memobj: soft %s pool=%u named=%u map_ok=%u map_fail=%u "
             "create_ok=%u lean_ok=%u logs=%u "
             "(soft residual; Soft!=product; G-AC-1; not 1TiB product)\n",
             szVerdict, g_u32SoftPoolUsed, g_u32SoftNamedUsed, cMapOk, cMapFail,
             cCreateOk, g_u32SoftResidualLeanOk, g_u32SoftInvSamples);
     if (cCreateOk != 0u || cMapOk != 0u) {
         /* Grep: memobj: soft inventory PASS (activity PASS only). */
-        kprintf("memobj: soft inventory PASS pool=%u named=%u map_ok=%u "
+        kprintf_inv("memobj: soft inventory PASS pool=%u named=%u map_ok=%u "
                 "logs=%u (soft residual; Soft!=product; not 1TiB product)\n",
                 g_u32SoftPoolUsed, g_u32SoftNamedUsed, cMapOk,
                 g_u32SoftInvSamples);
@@ -2238,7 +2309,7 @@ soft_residual_lean_once(void)
      * Grep: memobj: soft residual lean (self-check summary; once)
      * Two lean residual lines max for self-check path.
      */
-    kprintf("memobj: soft residual lean "
+    kprintf_inv("memobj: soft residual lean "
             "window=%u bounds=%u kinds=%u flags=%u user_map=%u "
             "layout=%u policy=%u ok=%u/%u lean_runs=%u lean_ok=%u "
             "user_va_base=0x%lx user_va_end=0x%lx "
@@ -2259,13 +2330,13 @@ soft_residual_lean_once(void)
 
     /* Grep: memobj: soft residual lean PASS | FAIL */
     if (u32Ok == u32Checks) {
-        kprintf("memobj: soft residual lean PASS "
+        kprintf_inv("memobj: soft residual lean PASS "
                 "ok=%u/%u udx_mmap_cap_eng=1 mint=OPEN "
                 "soft_ne_product=1 dual=MIT_OR_Apache-2.0 G-AC-1 "
                 "(Soft!=product; no version stamp; not product gate)\n",
                 (unsigned)u32Ok, (unsigned)u32Checks);
     } else {
-        kprintf("memobj: soft residual lean FAIL "
+        kprintf_inv("memobj: soft residual lean FAIL "
                 "ok=%u/%u (soft residual only; not product gate; "
                 "Soft!=product)\n",
                 (unsigned)u32Ok, (unsigned)u32Checks);
@@ -2291,7 +2362,7 @@ soft_udx_mmap_cap_residual_once(void)
         return;
     }
     /* Grep: memobj: soft residual UDX mmap/cap windows */
-    kprintf("memobj: soft residual UDX mmap/cap windows "
+    kprintf_inv("memobj: soft residual UDX mmap/cap windows "
             "user_window=[0x%lx,0x%lx) G-MAP-2 force_USER=1 "
             "share_multi_map=G-MO-3 private_as=G-AS-1 "
             "cap=GJ_CAP_MEMORY_OBJECT mint=OPEN "
@@ -2430,7 +2501,7 @@ soft_named_udx_host_maps_residual_once(void)
      * Grep: memobj: soft residual named UDX host maps
      * Two lean lines max (summary + PASS/FAIL). Soft!=product dual.
      */
-    kprintf("memobj: soft residual named UDX host maps "
+    kprintf_inv("memobj: soft residual named UDX host maps "
             "kind=%u flags=%u named_bound=%u window=%u user_map=%u "
             "sticky=%u policy=%u ok=%u/%u lean_runs=%u lean_ok=%u "
             "named_max=%u name_max=%u pool=%u region=%u max_pages=%u "
@@ -2461,7 +2532,7 @@ soft_named_udx_host_maps_residual_once(void)
 
     /* Grep: memobj: soft residual named PASS | FAIL */
     if (u32Ok == u32Checks) {
-        kprintf("memobj: soft residual named PASS "
+        kprintf_inv("memobj: soft residual named PASS "
                 "ok=%u/%u path=create_named|lookup|map_named|map_share|unlink "
                 "G-MO-3 G-MAP-2 mint=OPEN udx_host_maps=1 "
                 "soft_ne_product=1 dual=MIT_OR_Apache-2.0 G-AC-1 "
@@ -2469,7 +2540,7 @@ soft_named_udx_host_maps_residual_once(void)
                 "no version stamp; not product gate)\n",
                 (unsigned)u32Ok, (unsigned)u32Checks);
     } else {
-        kprintf("memobj: soft residual named FAIL "
+        kprintf_inv("memobj: soft residual named FAIL "
                 "ok=%u/%u (soft residual only; not product gate; "
                 "Soft!=product; dual MIT OR Apache-2.0)\n",
                 (unsigned)u32Ok, (unsigned)u32Checks);
@@ -2495,7 +2566,7 @@ soft_mint_honesty_once(void)
         return;
     }
     /* Grep: memobj: soft mint honesty */
-    kprintf("memobj: soft mint honesty mint=OPEN "
+    kprintf_inv("memobj: soft mint honesty mint=OPEN "
             "cap=GJ_CAP_MEMORY_OBJECT cnode_cap=0 "
             "dma_window_cap=0 mmio_frame_cap=0 "
             "product_MEMORY_OBJECT_mint=OPEN "
@@ -2770,7 +2841,7 @@ soft_c2_product_path_residual_once(void)
      * Two lean residual lines max on PASS (summary already counted).
      * Stamp-free. Soft!=product. No stamp storms.
      */
-    kprintf("memobj: soft residual C2 product path "
+    kprintf_inv("memobj: soft residual C2 product path "
             "claim_class=C2 "
             "product=UDX+ABI "
             "direction=userspace_udx_host_mmap_over_memobj "
@@ -2820,7 +2891,7 @@ soft_c2_product_path_residual_once(void)
     /* Grep: memobj: soft c2 product path */
     /* Grep: Dual_DoD_A=OPEN Dual_DoD_B=OPEN */
     if (u32Ok == u32Checks) {
-        kprintf("memobj: soft residual C2 PASS "
+        kprintf_inv("memobj: soft residual C2 PASS "
                 "ok=%u/%u claim_class=C2 "
                 "path=as_ensure|create_*|map_*|unmap|page_pa "
                 "G-MO-3 G-MAP-2 mint=OPEN udx_host_mmap=1 "
@@ -2837,7 +2908,7 @@ soft_c2_product_path_residual_once(void)
                 (unsigned)u32UnmapMiss, (unsigned)u32RegionMiss,
                 (unsigned)u32Wine, (unsigned)u32Sticky,
                 (unsigned)u32DualDod);
-        kprintf("memobj: soft c2 product path "
+        kprintf_inv("memobj: soft c2 product path "
                 "claim_class=C2 product=UDX+ABI "
                 "userspace_udx=1 memobj_maps=1 "
                 "cap_memory_object=OPEN dma_window=OPEN mmio_frame=OPEN "
@@ -2846,7 +2917,7 @@ soft_c2_product_path_residual_once(void)
                 "MEMOBJ_C2_PRODUCT_PATH=1 "
                 "soft_scaffold_ne_product_ac=1 Soft!=product G-AC-1\n");
     } else {
-        kprintf("memobj: soft residual C2 FAIL "
+        kprintf_inv("memobj: soft residual C2 FAIL "
                 "ok=%u/%u claim_class=C2 "
                 "Dual_DoD_A=OPEN Dual_DoD_B=OPEN dual_dod=OPEN "
                 "(soft residual only; not product gate; Soft!=product; "
@@ -2929,7 +3000,7 @@ soft_place_residual_once(void)
      * Soft!=product L0 striping; L2 DRAM channel map OPEN.
      * MEM_PLACE_NO_PA_LEAK; MEM_PLACE_OPTION_B_STUB.
      */
-    kprintf("memobj: soft place CHAN_STRIPED residual "
+    kprintf_inv("memobj: soft place CHAN_STRIPED residual "
             "max_rep=%u soft_chans=%u flags=%u layout=%u abi=%u "
             "ok=%u/%u create_ok=%u create_fail=%u map_ok=%u map_fail=%u "
             "diversify=%u diversify_fail=%u "
@@ -2950,14 +3021,14 @@ soft_place_residual_once(void)
 
     /* Grep: memobj: soft place PASS | FAIL */
     if (u32Ok == u32Checks) {
-        kprintf("memobj: soft place PASS "
+        kprintf_inv("memobj: soft place PASS "
                 "ok=%u/%u option=A MEM_PLACE_L0 CHAN_STRIPED "
                 "MEM_PLACE_L2_OPEN MEM_PLACE_NO_PA_LEAK "
                 "soft_ne_product=1 dual=MIT_OR_Apache-2.0 G-AC-1 "
                 "(Soft!=product; place residual only; not product gate)\n",
                 (unsigned)u32Ok, (unsigned)u32Checks);
     } else {
-        kprintf("memobj: soft place FAIL "
+        kprintf_inv("memobj: soft place FAIL "
                 "ok=%u/%u (soft residual only; Soft!=product; "
                 "not product gate)\n",
                 (unsigned)u32Ok, (unsigned)u32Checks);

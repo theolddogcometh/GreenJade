@@ -371,12 +371,12 @@ x2apic_icr_soft_note(u64 u64Icr, int fSelf)
     if (u32N < X2APIC_ICR_SOFT_LOG_MAX) {
         g_u32IcrSoftLogged = u32N + 1u;
         /* Legacy: x2apic: icr soft ... */
-        kprintf("x2apic: icr soft write n=%u dest=%u mode=%u vec=%u "
+        kprintf_inv("x2apic: icr soft write n=%u dest=%u mode=%u vec=%u "
                 "val=0x%lx\n",
                 u32N + 1u, u32Dest, (unsigned)u8Mode, (unsigned)u8Vec,
                 (unsigned long)u64Icr);
         /* Wave 15: x2apic: soft ... */
-        kprintf("x2apic: soft icr write n=%u dest=%u mode=%u vec=%u "
+        kprintf_inv("x2apic: soft icr write n=%u dest=%u mode=%u vec=%u "
                 "level=%u trig=%u dm=%u sh=%u val=0x%lx wave=%u\n",
                 u32N + 1u, u32Dest, (unsigned)u8Mode, (unsigned)u8Vec,
                 (unsigned)u8Level, (unsigned)u8Trig, (unsigned)u8Dm,
@@ -508,7 +508,7 @@ x2apic_soft_inventory(void)
      * greppable: x2apic: soft honesty
      * greppable: soft != full ICR/timer replace
      */
-    kprintf("x2apic: soft honesty soft=1 icr_replace=0 timer_replace=0 "
+    kprintf_inv("x2apic: soft honesty soft=1 icr_replace=0 timer_replace=0 "
             "mmio_icr_product=1 apic_timer_product=1 hard_gate=0 "
             "product_complete=0 multi_server=0 no_net_eth_poll=1 "
             "net_eth_irq=0 hot_eoi_kprintf=0 hot_eoi_soft_inv=0 "
@@ -527,7 +527,7 @@ x2apic_soft_inventory(void)
      * outcome/api/note/deepen on top of Wave 13 msr/slots/... surfaces.
      */
     /* Grep: x2apic: soft inventory */
-    kprintf("x2apic: soft inventory slots=%u msr_icr=0x%x msr_self=0x%x "
+    kprintf_inv("x2apic: soft inventory slots=%u msr_icr=0x%x msr_self=0x%x "
             "msr_eoi=0x%x msr_apic_base=0x%x x2bit=10 glob_en_bit=11 "
             "modes=fixed,lowpri,smi,nmi,init,startup,extint "
             "cpuid_leaf1_ecx21=1 p_irq1=1 p_smp3=1 "
@@ -543,7 +543,7 @@ x2apic_soft_inventory(void)
             (unsigned)X2APIC_SOFT_DEEPEN_WAVE);
 
     /* Grep: x2apic: soft stats */
-    kprintf("x2apic: soft stats probe=%lu enable_ok=%lu enable_fail=%lu "
+    kprintf_inv("x2apic: soft stats probe=%lu enable_ok=%lu enable_fail=%lu "
             "enable_already=%lu eoi=%lu ipi_fixed=%lu ipi_raw=%lu "
             "self_ipi=%lu inv_log=%lu icr_rate_logged=%u "
             "query=%lu log_api=%lu note=%lu wave=%u\n",
@@ -563,7 +563,7 @@ x2apic_soft_inventory(void)
             (unsigned)X2APIC_SOFT_DEEPEN_WAVE);
 
     /* Grep: x2apic: soft mode */
-    kprintf("x2apic: soft mode supported=%d enabled=%d cpu=%u "
+    kprintf_inv("x2apic: soft mode supported=%d enabled=%d cpu=%u "
             "enabled_slots=%u free_slots=%u apic_base=0x%lx x2bit=%u "
             "glob_en=%u peak_slots=%lu wave=%u\n",
             fSupp, fEn, u32Slot, cEn, cFree,
@@ -572,7 +572,7 @@ x2apic_soft_inventory(void)
             (unsigned)X2APIC_SOFT_DEEPEN_WAVE);
 
     /* Grep: x2apic: soft icr */
-    kprintf("x2apic: soft icr writes=%lu fixed=%lu init=%lu sipi=%lu "
+    kprintf_inv("x2apic: soft icr writes=%lu fixed=%lu init=%lu sipi=%lu "
             "self=%lu other=%lu rate_logged=%u rate_max=%u "
             "peak_dest=%lu peak_vec=%lu wave=%u\n",
             (unsigned long)g_u64IcrWrites, (unsigned long)g_u64IcrFixed,
@@ -585,7 +585,7 @@ x2apic_soft_inventory(void)
             (unsigned)X2APIC_SOFT_DEEPEN_WAVE);
 
     /* Grep: x2apic: soft last */
-    kprintf("x2apic: soft last dest=%u mode=%u vec=%u level=%u trig=%u "
+    kprintf_inv("x2apic: soft last dest=%u mode=%u vec=%u level=%u trig=%u "
             "dm=%u sh=%u val=0x%lx wave=%u\n",
             g_u32IcrLastDest, (unsigned)g_u8IcrLastMode,
             (unsigned)g_u8IcrLastVec, (unsigned)g_u8IcrLastLevel,
@@ -594,7 +594,7 @@ x2apic_soft_inventory(void)
             (unsigned)X2APIC_SOFT_DEEPEN_WAVE);
 
     /* Grep: x2apic: soft bringup */
-    kprintf("x2apic: soft bringup %s init=%lu sipi=%lu writes=%lu "
+    kprintf_inv("x2apic: soft bringup %s init=%lu sipi=%lu writes=%lu "
             "self=%lu fixed=%lu other=%lu enabled_slots=%u wave=%u\n",
             szBringup,
             (unsigned long)g_u64IcrInit, (unsigned long)g_u64IcrSipi,
@@ -603,14 +603,14 @@ x2apic_soft_inventory(void)
             cEn, (unsigned)X2APIC_SOFT_DEEPEN_WAVE);
 
     /* Grep: x2apic: soft eoi - counter only on hot IRQ; inventory never here */
-    kprintf("x2apic: soft eoi count=%lu msr=0x%x hot_inv=0 hot_kprintf=0 "
+    kprintf_inv("x2apic: soft eoi count=%lu msr=0x%x hot_inv=0 hot_kprintf=0 "
             "no_net_eth_poll=1 net_eth_irq=0 dual_dod_b_irq_safe=1 "
             "(counter+wrmsr only on IRQ; H1) wave=%u\n",
             (unsigned long)g_u64SoftEoi, (unsigned)X2APIC_MSR_EOI,
             (unsigned)X2APIC_SOFT_DEEPEN_WAVE);
 
     /* Grep: x2apic: soft msr - fixed MSR surface */
-    kprintf("x2apic: soft msr icr=0x%x self_ipi=0x%x eoi=0x%x "
+    kprintf_inv("x2apic: soft msr icr=0x%x self_ipi=0x%x eoi=0x%x "
             "apic_base=0x%x x2bit=10 glob_en_bit=11 "
             "cpuid_leaf=1 ecx_bit=21 apic_base_live=0x%lx "
             "x2bit_live=%u glob_en_live=%u wave=%u\n",
@@ -620,14 +620,14 @@ x2apic_soft_inventory(void)
             (unsigned)X2APIC_SOFT_DEEPEN_WAVE);
 
     /* Grep: x2apic: soft slots - per-CPU enable occupancy */
-    kprintf("x2apic: soft slots max=%u used=%u free=%u peak=%lu "
+    kprintf_inv("x2apic: soft slots max=%u used=%u free=%u peak=%lu "
             "bitmap=0x%x cpu=%u this_en=%d wave=%u\n",
             (unsigned)X2APIC_SOFT_CPU_SLOTS, cEn, cFree,
             (unsigned long)g_u64SoftPeakEnabledSlots, u32Bitmap,
             u32Slot, fEn, (unsigned)X2APIC_SOFT_DEEPEN_WAVE);
 
     /* Grep: x2apic: soft probe - detect path tallies */
-    kprintf("x2apic: soft probe enter=%lu supp=%lu unsupp=%lu "
+    kprintf_inv("x2apic: soft probe enter=%lu supp=%lu unsupp=%lu "
             "supported=%d last_cpu=%u enable=after_smp wave=%u\n",
             (unsigned long)g_u64SoftProbe,
             (unsigned long)g_u64SoftProbeSupp,
@@ -635,7 +635,7 @@ x2apic_soft_inventory(void)
             fSupp, u32Slot, (unsigned)X2APIC_SOFT_DEEPEN_WAVE);
 
     /* Grep: x2apic: soft enable - enable path reason split */
-    kprintf("x2apic: soft enable ok=%lu fail=%lu already=%lu "
+    kprintf_inv("x2apic: soft enable ok=%lu fail=%lu already=%lu "
             "fail_unsupp=%lu fail_apic=%lu fail_msr=%lu "
             "enabled_slots=%u peak_slots=%lu wave=%u\n",
             (unsigned long)g_u64SoftEnableOk,
@@ -648,7 +648,7 @@ x2apic_soft_inventory(void)
             (unsigned)X2APIC_SOFT_DEEPEN_WAVE);
 
     /* Grep: x2apic: soft ipi - fixed/raw entry tallies */
-    kprintf("x2apic: soft ipi fixed=%lu raw=%lu self=%lu "
+    kprintf_inv("x2apic: soft ipi fixed=%lu raw=%lu self=%lu "
             "icr_writes=%lu icr_fixed=%lu path=msr_0x830 wave=%u\n",
             (unsigned long)g_u64SoftIpiFixed,
             (unsigned long)g_u64SoftIpiRaw,
@@ -658,13 +658,13 @@ x2apic_soft_inventory(void)
             (unsigned)X2APIC_SOFT_DEEPEN_WAVE);
 
     /* Grep: x2apic: soft self - self-IPI MSR surface */
-    kprintf("x2apic: soft self count=%lu msr=0x%x last_vec=%u "
+    kprintf_inv("x2apic: soft self count=%lu msr=0x%x last_vec=%u "
             "last_dest=0 path=self_ipi_vector_only wave=%u\n",
             (unsigned long)g_u64IcrSelf, (unsigned)X2APIC_MSR_SELF_IPI,
             (unsigned)g_u8IcrLastVec, (unsigned)X2APIC_SOFT_DEEPEN_WAVE);
 
     /* Grep: x2apic: soft modes - delivery-mode decode rollup */
-    kprintf("x2apic: soft modes fixed=%lu lowpri=%lu smi=%lu nmi=%lu "
+    kprintf_inv("x2apic: soft modes fixed=%lu lowpri=%lu smi=%lu nmi=%lu "
             "init=%lu sipi=%lu extint=%lu reserved=%lu other=%lu "
             "catalog=fixed,lowpri,smi,nmi,init,startup,extint wave=%u\n",
             (unsigned long)g_u64IcrFixed,
@@ -679,7 +679,7 @@ x2apic_soft_inventory(void)
             (unsigned)X2APIC_SOFT_DEEPEN_WAVE);
 
     /* Grep: x2apic: soft query - soft API accessor samples */
-    kprintf("x2apic: soft query enabled=%lu supported=%lu icr_api=%lu "
+    kprintf_inv("x2apic: soft query enabled=%lu supported=%lu icr_api=%lu "
             "log_api=%lu inv_log=%lu wave=%u\n",
             (unsigned long)g_u64SoftEnabledQuery,
             (unsigned long)g_u64SoftSupportedQuery,
@@ -689,7 +689,7 @@ x2apic_soft_inventory(void)
             (unsigned)X2APIC_SOFT_DEEPEN_WAVE);
 
     /* Grep: x2apic: soft fields - ICR field decode rollup (Wave 15) */
-    kprintf("x2apic: soft fields level=%lu trigger=%lu logical_dm=%lu "
+    kprintf_inv("x2apic: soft fields level=%lu trigger=%lu logical_dm=%lu "
             "sh_none=%lu sh_self=%lu sh_all=%lu sh_others=%lu "
             "last_level=%u last_trig=%u last_dm=%u last_sh=%u wave=%u\n",
             (unsigned long)g_u64SoftFieldLevel,
@@ -704,7 +704,7 @@ x2apic_soft_inventory(void)
             (unsigned)X2APIC_SOFT_DEEPEN_WAVE);
 
     /* Grep: x2apic: soft dest - dest class rollup (Wave 15) */
-    kprintf("x2apic: soft dest zero=%lu unicast=%lu bcast=%lu "
+    kprintf_inv("x2apic: soft dest zero=%lu unicast=%lu bcast=%lu "
             "self_ipi=%lu peak_dest=%lu last_dest=%u wave=%u\n",
             (unsigned long)g_u64SoftDestZero,
             (unsigned long)g_u64SoftDestUnicast,
@@ -715,7 +715,7 @@ x2apic_soft_inventory(void)
             (unsigned)X2APIC_SOFT_DEEPEN_WAVE);
 
     /* Grep: x2apic: soft note - soft-note path tallies (Wave 15) */
-    kprintf("x2apic: soft note enter=%lu raw=%lu self=%lu "
+    kprintf_inv("x2apic: soft note enter=%lu raw=%lu self=%lu "
             "rate_logged=%u rate_max=%u wave=%u\n",
             (unsigned long)g_u64SoftIcrNote,
             (unsigned long)g_u64SoftIcrNoteRaw,
@@ -725,7 +725,7 @@ x2apic_soft_inventory(void)
             (unsigned)X2APIC_SOFT_DEEPEN_WAVE);
 
     /* Grep: x2apic: soft outcome - enable+bringup rollup (Wave 15) */
-    kprintf("x2apic: soft outcome lamp=%s bringup=%s enable_ok=%lu "
+    kprintf_inv("x2apic: soft outcome lamp=%s bringup=%s enable_ok=%lu "
             "enable_fail=%lu enable_already=%lu init=%lu sipi=%lu "
             "enabled_slots=%u wave=%u\n",
             szLamp, szBringup,
@@ -737,7 +737,7 @@ x2apic_soft_inventory(void)
             cEn, (unsigned)X2APIC_SOFT_DEEPEN_WAVE);
 
     /* Grep: x2apic: soft api - soft accessor surface (Wave 15) */
-    kprintf("x2apic: soft api supported=1 enabled=1 enable=1 probe=1 "
+    kprintf_inv("x2apic: soft api supported=1 enabled=1 enable=1 probe=1 "
             "send_ipi=1 send_raw=1 self_ipi=1 eoi=1 "
             "icr_soft_writes=1 icr_soft_fixed=1 icr_soft_init=1 "
             "icr_soft_sipi=1 icr_soft_self=1 icr_soft_other=1 "
@@ -745,7 +745,7 @@ x2apic_soft_inventory(void)
             (unsigned)X2APIC_SOFT_DEEPEN_WAVE);
 
     /* Grep: x2apic: soft catalog - API + MSR + mode soft catalog */
-    kprintf("x2apic: soft catalog msr_icr=1 msr_self=1 msr_eoi=1 "
+    kprintf_inv("x2apic: soft catalog msr_icr=1 msr_self=1 msr_eoi=1 "
             "msr_apic_base=1 mode_fixed=1 mode_init=1 mode_sipi=1 "
             "mode_lowpri=1 mode_smi=1 mode_nmi=1 mode_extint=1 "
             "mode_reserved_soft=1 field_decode=1 dest_class=1 "
@@ -753,7 +753,7 @@ x2apic_soft_inventory(void)
             (unsigned)X2APIC_SOFT_DEEPEN_WAVE);
 
     /* Grep: x2apic: soft capacity - fixed table / rate / inv_cap lamps */
-    kprintf("x2apic: soft capacity cpu_slots=%u rate_log_max=%u "
+    kprintf_inv("x2apic: soft capacity cpu_slots=%u rate_log_max=%u "
             "inv_cap=%u areas=%u heap=0 hard_gate=0 locks=0 "
             "no_net_eth_poll=1 net_eth_irq=0 dual_dod_b_irq_safe=1 "
             "wave=%u\n",
@@ -764,14 +764,14 @@ x2apic_soft_inventory(void)
             (unsigned)X2APIC_SOFT_DEEPEN_WAVE);
 
     /* Grep: x2apic: soft claim - product claim bounds */
-    kprintf("x2apic: soft claim msr_icr=1 self_ipi=1 eoi=1 "
+    kprintf_inv("x2apic: soft claim msr_icr=1 self_ipi=1 eoi=1 "
             "dest=32bit_apic_id cpuid_ecx21=1 p_irq1=1 p_smp3=1 "
             "mmio_icr=0 full_icr_replace=0 full_timer_replace=0 "
             " wave=%u\n",
             (unsigned)X2APIC_SOFT_DEEPEN_WAVE);
 
     /* Grep: x2apic: soft path - honesty / product claim bounds */
-    kprintf("x2apic: soft path claim=msr_icr+self_ipi+eoi "
+    kprintf_inv("x2apic: soft path claim=msr_icr+self_ipi+eoi "
             "dest=32bit_apic_id cpuid_ecx21=1 p_irq1=1 p_smp3=1 "
             "mmio_icr=0 hard_gate=0 rate_log_max=%u slots=%u "
             "icr_replace=0 timer_replace=0 no_net_eth_poll=1 "
@@ -787,7 +787,7 @@ x2apic_soft_inventory(void)
      * Wave 16 complementary sub-lines (kept; never reshape primary).
      */
     /* Grep: x2apic: soft exclusive · Soft!=product · dual_dod_b_irq_safe */
-    kprintf("x2apic: soft exclusive wave=%u exclusive=1 soft=1 "
+    kprintf_inv("x2apic: soft exclusive wave=%u exclusive=1 soft=1 "
             "unit=x2apic.c hard_gate=0 multi_server=0 "
             "full_icr_replace=0 full_timer_replace=0 "
             "soft_ne_full_replace=1 no_net_eth_poll=1 net_eth_irq=0 "
@@ -799,7 +799,7 @@ x2apic_soft_inventory(void)
             (unsigned)X2APIC_SOFT_DEEPEN_AREAS);
 
     /* Grep: x2apic: soft ratio - probe/enable/icr/eoi path ratios */
-    kprintf("x2apic: soft ratio probe=%lu enable_ok=%lu enable_fail=%lu "
+    kprintf_inv("x2apic: soft ratio probe=%lu enable_ok=%lu enable_fail=%lu "
             "icr_writes=%lu icr_self=%lu eoi=%lu note=%lu "
             "inv_log=%lu slots_en=%u wave=%u\n",
             (unsigned long)g_u64SoftProbe,
@@ -819,7 +819,7 @@ x2apic_soft_inventory(void)
      * (inv_cap). Soft!=product | ret* stamp storms removed | G-AC-1.
      */
     /* Grep: x2apic: soft h1 */
-    kprintf("x2apic: soft h1 hazard=H1 eoi_path=counter+wrmsr "
+    kprintf_inv("x2apic: soft h1 hazard=H1 eoi_path=counter+wrmsr "
             "hot_eoi_kprintf=0 hot_eoi_soft_inv=0 hot_eoi_maybe_once=0 "
             "no_net_eth_poll=1 net_eth_irq=0 net_eth_poll=run_loop_only "
             "fault_class=irq_stack_smash_pf dual_dod_b_irq_safe=1 "
@@ -829,7 +829,7 @@ x2apic_soft_inventory(void)
             (unsigned)X2APIC_SOFT_DEEPEN_WAVE);
 
     /* Grep: x2apic: soft irq - hot path contract; EOI never net_eth_poll */
-    kprintf("x2apic: soft irq eoi=%lu hot_path=eoi_msr_only "
+    kprintf_inv("x2apic: soft irq eoi=%lu hot_path=eoi_msr_only "
             "hot_kprintf=0 hot_soft_inv=0 hot_maybe_once=0 "
             "no_net_eth_poll=1 net_eth_irq=0 dual_dod_b_irq_safe=1 "
             "h1_irq_eth_forbidden=1 soft_ne_product=1 Soft!=product "
@@ -848,7 +848,7 @@ x2apic_soft_inventory(void)
      * Grep: dual_dod_b_irq_safe Soft!=product | no_net_eth_poll | G-AC-1
      */
     /* Grep: x2apic: soft eth */
-    kprintf("x2apic: soft eth net_eth_poll=run_loop_only net_eth_irq=0 "
+    kprintf_inv("x2apic: soft eth net_eth_poll=run_loop_only net_eth_irq=0 "
             "eoi_path=0 send_ipi_path=0 self_ipi_path=0 probe_path=0 "
             "owner=scheduler_run stack=thr fault_class=H1_irq_stack_smash "
             "no_net_eth_poll=1 dual_dod_b_irq_safe=1 "
@@ -856,7 +856,7 @@ x2apic_soft_inventory(void)
             "G-AC-1=1 dual_license=MIT_OR_Apache-2.0\n");
 
     /* Grep: x2apic: soft residual */
-    kprintf("x2apic: soft residual dual_dod_b=OPEN dual_dod_b_irq_safe=1 "
+    kprintf_inv("x2apic: soft residual dual_dod_b=OPEN dual_dod_b_irq_safe=1 "
             "no_net_eth_poll=1 net_eth_irq=0 owner=scheduler_run "
             "never_on_eoi=1 never_on_timer_irq=1 never_on_ipi_irq=1 "
             "hot_eoi_soft_inv=0 hot_eoi_kprintf=0 "
@@ -866,7 +866,7 @@ x2apic_soft_inventory(void)
             "(C0 residual lean; Soft!=product; Dual DoD OPEN; inv_cap only)\n");
 
     /* Grep: x2apic: soft deepen */
-    kprintf("x2apic: soft deepen wave=%u areas=%u inv_log=%lu "
+    kprintf_inv("x2apic: soft deepen wave=%u areas=%u inv_log=%lu "
             "inv_cap=%u probe=%lu enable_ok=%lu icr_writes=%lu self=%lu "
             "eoi=%lu note=%lu ok=1 skip=0 "
             "no_net_eth_poll=1 net_eth_irq=0 hot_eoi_soft_inv=0 "
@@ -887,14 +887,14 @@ x2apic_soft_inventory(void)
             (unsigned long)g_u64SoftIcrNote);
 
     /* Grep: x2apic: soft inventory PASS|FAIL|idle */
-    kprintf("x2apic: soft inventory %s supported=%d enabled_slots=%u "
+    kprintf_inv("x2apic: soft inventory %s supported=%d enabled_slots=%u "
             "areas=%u wave=%u\n",
             szLamp, fSupp, cEn,
             (unsigned)X2APIC_SOFT_DEEPEN_AREAS,
             (unsigned)X2APIC_SOFT_DEEPEN_WAVE);
 
     /* Grep: x2apic: soft PASS | FAIL | idle */
-    kprintf("x2apic: soft %s supported=%d enabled_slots=%u "
+    kprintf_inv("x2apic: soft %s supported=%d enabled_slots=%u "
             "enable_ok=%lu enable_fail=%lu bringup=%s wave=%u\n",
             szLamp, fSupp, cEn,
             (unsigned long)g_u64SoftEnableOk,
@@ -902,15 +902,15 @@ x2apic_soft_inventory(void)
             szBringup, (unsigned)X2APIC_SOFT_DEEPEN_WAVE);
     if (szLamp[0] == 'P') {
         /* Grep: x2apic: soft PASS */
-        kprintf("x2apic: soft PASS wave=%u\n",
+        kprintf_inv("x2apic: soft PASS wave=%u\n",
                 (unsigned)X2APIC_SOFT_DEEPEN_WAVE);
     } else if (szLamp[0] == 'F') {
         /* Grep: x2apic: soft FAIL */
-        kprintf("x2apic: soft FAIL wave=%u\n",
+        kprintf_inv("x2apic: soft FAIL wave=%u\n",
                 (unsigned)X2APIC_SOFT_DEEPEN_WAVE);
     } else {
         /* Grep: x2apic: soft idle */
-        kprintf("x2apic: soft idle wave=%u\n",
+        kprintf_inv("x2apic: soft idle wave=%u\n",
                 (unsigned)X2APIC_SOFT_DEEPEN_WAVE);
     }
 }
@@ -1000,11 +1000,11 @@ x2apic_enable(void)
         g_u64SoftEnableFail++;
         g_u64SoftEnableFailUnsupp++;
         /* Grep: x2apic: soft mode (enable reject) */
-        kprintf("x2apic: soft mode enable FAIL reason=unsupported cpu=%u "
+        kprintf_inv("x2apic: soft mode enable FAIL reason=unsupported cpu=%u "
                 "wave=%u\n",
                 u32Slot, (unsigned)X2APIC_SOFT_DEEPEN_WAVE);
         /* Grep: x2apic: soft enable */
-        kprintf("x2apic: soft enable FAIL reason=unsupported cpu=%u "
+        kprintf_inv("x2apic: soft enable FAIL reason=unsupported cpu=%u "
                 "fail_unsupp=%lu wave=%u\n",
                 u32Slot, (unsigned long)g_u64SoftEnableFailUnsupp,
                 (unsigned)X2APIC_SOFT_DEEPEN_WAVE);
@@ -1017,7 +1017,7 @@ x2apic_enable(void)
     if (g_aEnabled[u32Slot]) {
         g_u64SoftEnableAlready++;
         /* Grep: x2apic: soft enable */
-        kprintf("x2apic: soft enable already cpu=%u enabled_slots=%u "
+        kprintf_inv("x2apic: soft enable already cpu=%u enabled_slots=%u "
                 "wave=%u\n",
                 u32Slot, x2apic_soft_enabled_slots(),
                 (unsigned)X2APIC_SOFT_DEEPEN_WAVE);
@@ -1026,10 +1026,10 @@ x2apic_enable(void)
     if (!apic_ready()) {
         g_u64SoftEnableFail++;
         g_u64SoftEnableFailApic++;
-        kprintf("x2apic: soft mode enable FAIL reason=apic_not_ready "
+        kprintf_inv("x2apic: soft mode enable FAIL reason=apic_not_ready "
                 "cpu=%u wave=%u\n",
                 u32Slot, (unsigned)X2APIC_SOFT_DEEPEN_WAVE);
-        kprintf("x2apic: soft enable FAIL reason=apic_not_ready cpu=%u "
+        kprintf_inv("x2apic: soft enable FAIL reason=apic_not_ready cpu=%u "
                 "fail_apic=%lu wave=%u\n",
                 u32Slot, (unsigned long)g_u64SoftEnableFailApic,
                 (unsigned)X2APIC_SOFT_DEEPEN_WAVE);
@@ -1048,11 +1048,11 @@ x2apic_enable(void)
         g_u64SoftEnableFail++;
         g_u64SoftEnableFailMsr++;
         kprintf("x2apic: enable failed cpu=%u\n", u32Slot);
-        kprintf("x2apic: soft mode enable FAIL reason=msr_reject cpu=%u "
+        kprintf_inv("x2apic: soft mode enable FAIL reason=msr_reject cpu=%u "
                 "apic_base=0x%lx wave=%u\n",
                 u32Slot, (unsigned long)u64Base,
                 (unsigned)X2APIC_SOFT_DEEPEN_WAVE);
-        kprintf("x2apic: soft enable FAIL reason=msr_reject cpu=%u "
+        kprintf_inv("x2apic: soft enable FAIL reason=msr_reject cpu=%u "
                 "apic_base=0x%lx fail_msr=%lu wave=%u\n",
                 u32Slot, (unsigned long)u64Base,
                 (unsigned long)g_u64SoftEnableFailMsr,
@@ -1064,18 +1064,18 @@ x2apic_enable(void)
     g_u64SoftEnableOk++;
     cEn = x2apic_soft_enabled_slots();
     x2apic_soft_note_enabled_peak(cEn);
-    kprintf("x2apic: mode enabled cpu=%u\n", u32Slot);
+    kprintf_inv("x2apic: mode enabled cpu=%u\n", u32Slot);
     /* Soft: ICR path is live on this CPU (MSR 0x830). */
-    kprintf("x2apic: icr soft ready cpu=%u writes=%lu\n", u32Slot,
+    kprintf_inv("x2apic: icr soft ready cpu=%u writes=%lu\n", u32Slot,
             (unsigned long)g_u64IcrWrites);
     /* Grep: x2apic: soft mode */
-    kprintf("x2apic: soft mode enable PASS cpu=%u apic_base=0x%lx "
+    kprintf_inv("x2apic: soft mode enable PASS cpu=%u apic_base=0x%lx "
             "enabled_slots=%u writes=%lu wave=%u\n",
             u32Slot, (unsigned long)u64Base, cEn,
             (unsigned long)g_u64IcrWrites,
             (unsigned)X2APIC_SOFT_DEEPEN_WAVE);
     /* Grep: x2apic: soft enable */
-    kprintf("x2apic: soft enable PASS cpu=%u apic_base=0x%lx "
+    kprintf_inv("x2apic: soft enable PASS cpu=%u apic_base=0x%lx "
             "enabled_slots=%u peak_slots=%lu wave=%u\n",
             u32Slot, (unsigned long)u64Base, cEn,
             (unsigned long)g_u64SoftPeakEnabledSlots,
@@ -1150,14 +1150,14 @@ x2apic_probe(void)
     }
 
     /* Detect only - enable after timer calibrate + AP bring-up (safer order). */
-    kprintf("x2apic: supported=%d (enable after SMP)\n", f);
-    kprintf("x2apic: icr soft counters armed (writes=0 until mode+ICR)\n");
+    kprintf_inv("x2apic: supported=%d (enable after SMP)\n", f);
+    kprintf_inv("x2apic: icr soft counters armed (writes=0 until mode+ICR)\n");
     /* Grep: x2apic: soft mode (probe) */
-    kprintf("x2apic: soft mode probe supported=%d cpu=%u "
+    kprintf_inv("x2apic: soft mode probe supported=%d cpu=%u "
             "enable=after_smp wave=%u\n",
             f, cpu_id(), (unsigned)X2APIC_SOFT_DEEPEN_WAVE);
     /* Grep: x2apic: soft probe */
-    kprintf("x2apic: soft probe supported=%d cpu=%u enter=%lu "
+    kprintf_inv("x2apic: soft probe supported=%d cpu=%u enter=%lu "
             "supp=%lu unsupp=%lu wave=%u\n",
             f, cpu_id(),
             (unsigned long)g_u64SoftProbe,
@@ -1250,22 +1250,22 @@ x2apic_icr_soft_log(void)
      *   x2apic: icr soft writes=... fixed=... init=... sipi=... self=... other=...
      *   x2apic: icr soft last dest=... mode=... vec=... val=0x...
      */
-    kprintf("x2apic: icr soft writes=%lu fixed=%lu init=%lu sipi=%lu "
+    kprintf_inv("x2apic: icr soft writes=%lu fixed=%lu init=%lu sipi=%lu "
             "self=%lu other=%lu\n",
             (unsigned long)g_u64IcrWrites, (unsigned long)g_u64IcrFixed,
             (unsigned long)g_u64IcrInit, (unsigned long)g_u64IcrSipi,
             (unsigned long)g_u64IcrSelf, (unsigned long)g_u64IcrOther);
-    kprintf("x2apic: icr soft last dest=%u mode=%u vec=%u val=0x%lx\n",
+    kprintf_inv("x2apic: icr soft last dest=%u mode=%u vec=%u val=0x%lx\n",
             g_u32IcrLastDest, (unsigned)g_u8IcrLastMode,
             (unsigned)g_u8IcrLastVec, (unsigned long)g_u64IcrLast);
     if (g_u64IcrInit != 0 || g_u64IcrSipi != 0) {
         /* Bring-up path observed INIT and/or SIPI via x2APIC ICR. */
-        kprintf("x2apic: icr soft bringup PASS init=%lu sipi=%lu\n",
+        kprintf_inv("x2apic: icr soft bringup PASS init=%lu sipi=%lu\n",
                 (unsigned long)g_u64IcrInit, (unsigned long)g_u64IcrSipi);
     } else if (g_u64IcrWrites == 0 && g_u64IcrSelf == 0) {
-        kprintf("x2apic: icr soft idle (no MSR ICR yet)\n");
+        kprintf_inv("x2apic: icr soft idle (no MSR ICR yet)\n");
     } else {
-        kprintf("x2apic: icr soft active (no INIT/SIPI - fixed/self only)\n");
+        kprintf_inv("x2apic: icr soft active (no INIT/SIPI - fixed/self only)\n");
     }
 
     /* Wave 15: full soft inventory under greppable "x2apic: soft ...". */

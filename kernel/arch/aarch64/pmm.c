@@ -1005,7 +1005,7 @@ pmm_soft_inventory(const struct pmm_soft_snap *pSnap)
      * Sub-surfaces: reject/scrub/payload/double/restore/total (resid_surf).
      * G-AC-1: soft residual != product AC. Dual DoD remains OPEN.
      */
-    kprintf("aarch64: pmm soft residual lean %s "
+    kprintf_inv("aarch64: pmm soft residual lean %s "
             "order0=1 hier=0 neon=0 hhdm=0 zones=0 "
             "free=%u total=%u pool_pages=%u "
             "resid_free0=%u resid_free1=%u "
@@ -1036,18 +1036,18 @@ pmm_soft_inventory(const struct pmm_soft_snap *pSnap)
             (unsigned)PMM_SOFT_AREAS);
 
     /* Grep: aarch64: pmm soft residual reject|scrub|payload|double */
-    kprintf("aarch64: pmm soft residual reject ok=%u free0=%u free1=%u "
+    kprintf_inv("aarch64: pmm soft residual reject ok=%u free0=%u free1=%u "
             "total0=%u total1=%u\n",
             (unsigned)pSnap->u8ResidRejectOk, pSnap->cResidFree0,
             pSnap->cResidFree1, pSnap->cResidTotal0, pSnap->cResidTotal1);
-    kprintf("aarch64: pmm soft residual scrub ok=%u pa=0x%lx\n",
+    kprintf_inv("aarch64: pmm soft residual scrub ok=%u pa=0x%lx\n",
             (unsigned)pSnap->u8ResidScrubOk,
             (unsigned long)pSnap->u64ResidPa);
-    kprintf("aarch64: pmm soft residual payload ok=%u off=%lu mark=0x%x\n",
+    kprintf_inv("aarch64: pmm soft residual payload ok=%u off=%lu mark=0x%x\n",
             (unsigned)pSnap->u8ResidPayloadOk,
             (unsigned long)PMM_SOFT_PAYLOAD_OFF,
             (unsigned)PMM_SOFT_PAYLOAD_MARK);
-    kprintf("aarch64: pmm soft residual double ok=%u pa_a=0x%lx pa_b=0x%lx "
+    kprintf_inv("aarch64: pmm soft residual double ok=%u pa_a=0x%lx pa_b=0x%lx "
             "surf=0x%x\n",
             (unsigned)pSnap->u8ResidDoubleOk,
             (unsigned long)pSnap->u64ResidPa,
@@ -1061,7 +1061,7 @@ pmm_soft_inventory(const struct pmm_soft_snap *pSnap)
             (unsigned)PMM_SOFT_AREAS);
 
     /* Grep: aarch64: pmm soft inventory */
-    kprintf("aarch64: pmm soft inventory gates=%u free=%u total=%u "
+    kprintf_inv("aarch64: pmm soft inventory gates=%u free=%u total=%u "
             "pool_pages=%u logs=%u ok_sum=%u areas=%u soft_only=1\n",
             cGates, pSnap->cFree, pSnap->cTotal,
             pSnap->cPoolPages, g_cPmmSoftLogs, cGates,

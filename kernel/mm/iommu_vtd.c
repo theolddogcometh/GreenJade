@@ -112,6 +112,7 @@
 #define VTD_2MIB           (2ull * 1024ull * 1024ull)
 #define VTD_CTX_ENTRIES    256u /* bus0: 32 slots x 8 funcs */
 #define VTD_DRHD_MAP_CB    (2ull * 1024ull * 1024ull)
+#define VTD_DRHD_EXTRA_MAX 16u /* extra units; primary stays first-wins */
 #define VTD_GSTS_SPINS     10000u
 /* Minimum pages: root + context + PDPT + PD */
 #define VTD_PAGES_MIN      4u
@@ -213,6 +214,8 @@ static gj_paddr_t g_paContext;
 static gj_paddr_t g_paPdpt;
 static gj_paddr_t g_paPd0; /* first 1 GiB of 2 MiB pages */
 static u64        g_u64Drhd;
+static u64        g_aDrhdExtra[VTD_DRHD_EXTRA_MAX];
+static u32        g_cDrhdExtra;
 static int        g_fVtdReady;
 static int        g_fTeArmed;
 static int        g_nTeMode; /* GJ_IOMMU_TE_* */
@@ -292,8 +295,12 @@ static int g_nDmaPathResidLast; /* last dma path residual return */
 static int g_fUdxHostResidDone; /* W10 live UDX host residual once */
 static int g_nUdxHostResidLast; /* last live UDX host residual return */
 static int g_fNicGrantLogged;  /* first NIC grant lamp emitted */
+static int g_fGrantHiLogged;   /* first [0x30000000,0x40000000) grant */
+static int g_fNicWinLive;      /* 03:00.0 software window in grant table */
+static u8  g_fNicTesArmOnce;   /* skip-disarm TES-off te_arm once */
 static int g_fUsbGrantLogged;  /* first USB grant lamp emitted */
 static int g_fSoftInvLogged;   /* lean vtd soft inventory once */
+static u8  g_fInvLogged;       /* first context+IOTLB inv lamps */
 /*
  * denser multi-arm residual tallies (H2 once; Soft!=product; Dual DoD OPEN).
  * greppable: iommu: soft residual denser | denser_arms= | denser_ok=
@@ -548,7 +555,7 @@ vtd_te_identity_preflight(void)
     int fOk;
 
     if (!g_fVtdReady) {
-        kprintf("iommu: vtd TE preflight FAIL not_ready\n");
+        kprintf_inv("iommu: vtd TE preflight FAIL not_ready\n");
         return 0;
     }
     cRoot = vtd_root_buses_p_count();
@@ -573,7 +580,7 @@ vtd_te_identity_preflight(void)
      * Grep: bus3_p (G752 03:00.0 root cover)
      * Grep: did0 (NIC identity DID=0)
      */
-    kprintf("iommu: vtd TE preflight root_buses=%u bus0_p=%d bus3_p=%d "
+    kprintf_inv("iommu: vtd TE preflight root_buses=%u bus0_p=%d bus3_p=%d "
             "ctx_00_p=%d id_lo=%d id_hi=%d nic_did0=%d nic_did=%u "
             "did0_ctx=%u limit=0x%lx ok=%d "
             "(G752 NIC 03:00.0 needs bus3_p=1 did0; force32 DMA in [0,1GiB))\n",
@@ -674,7 +681,9 @@ vtd_soft_eng_busmaster_ok(int fBareCheck, int *pNicOk, int *pUsbOk,
     }
 
     fPrior = iommu_enforce_get();
-    iommu_enforce_set(1);
+    if (fPrior == 0) {
+        iommu_enforce_set(1);
+    }
     /*
      * Eng BDF with soft windows granted by residual must allow under enforce.
      * Bare BDF (no window) must deny - product no-open-busmaster honesty.
@@ -692,7 +701,9 @@ vtd_soft_eng_busmaster_ok(int fBareCheck, int *pNicOk, int *pUsbOk,
     } else {
         fBareDeny = 1; /* not checked; do not fail silent reaffirm */
     }
-    iommu_enforce_set(fPrior);
+    if (fPrior == 0) {
+        iommu_enforce_set(0);
+    }
 
     if (pNicOk != NULL) {
         *pNicOk = (fNic != 0) ? 1 : 0;
@@ -754,7 +765,7 @@ vtd_soft_grant_g752_nic(void)
      */
     if (g_fNicGrantLogged == 0) {
         g_fNicGrantLogged = 1;
-        kprintf("iommu: vtd nic identity bdf=%u:%u.%u cover=%d full=%d "
+        kprintf_inv("iommu: vtd nic identity bdf=%u:%u.%u cover=%d full=%d "
                 "bus3_p=%d ctx_p=%d did=%u "
                 "(pre-TE grant; force32 rings need PA in [0,1GiB))\n",
                 (unsigned)VTD_G752_NIC_BUS, (unsigned)VTD_G752_NIC_SLOT,
@@ -829,10 +840,10 @@ iommu_vtd_bus3_identity_residual(void)
      */
     if (!fHasVtd && !g_fVtdReady) {
         /* Grep: iommu: soft bus3 soft-skip no_vtd | soft identity residual */
-        kprintf("iommu: soft bus3 soft-skip no_vtd present=%d Soft!=product\n",
+        kprintf_inv("iommu: soft bus3 soft-skip no_vtd present=%d Soft!=product\n",
                 fPresent);
-        kprintf("iommu: soft identity residual soft-skip no_vtd Soft!=product\n");
-        kprintf("iommu: soft bus3 residual SKIP no_vtd Soft!=product\n");
+        kprintf_inv("iommu: soft identity residual soft-skip no_vtd Soft!=product\n");
+        kprintf_inv("iommu: soft bus3 residual SKIP no_vtd Soft!=product\n");
         g_fBus3ResidDone = 1;
         g_nBus3ResidLast = 0;
         return 0;
@@ -841,15 +852,15 @@ iommu_vtd_bus3_identity_residual(void)
     if (!g_fVtdReady) {
         if (iommu_vtd_init_tables() != 0) {
             if (!fHasVtd) {
-                kprintf("iommu: soft bus3 residual SKIP no_tables Soft!=product\n");
-                kprintf("iommu: soft identity residual soft-skip no_tables "
+                kprintf_inv("iommu: soft bus3 residual SKIP no_tables Soft!=product\n");
+                kprintf_inv("iommu: soft identity residual soft-skip no_tables "
                         "Soft!=product\n");
                 g_fBus3ResidDone = 1;
                 g_nBus3ResidLast = 0;
                 return 0;
             }
-            kprintf("iommu: soft bus3 residual FAIL tables Soft!=product\n");
-            kprintf("iommu: soft identity residual FAIL tables Soft!=product\n");
+            kprintf_inv("iommu: soft bus3 residual FAIL tables Soft!=product\n");
+            kprintf_inv("iommu: soft identity residual FAIL tables Soft!=product\n");
             g_fBus3ResidDone = 1;
             g_nBus3ResidLast = -1;
             return -1;
@@ -877,18 +888,18 @@ iommu_vtd_bus3_identity_residual(void)
      * Grep: iommu: soft identity residual
      * Grep: iommu: soft dma residual (Dual DoD B freestanding rtl rings)
      */
-    kprintf("iommu: soft bus3 residual bdf=%u:%u.%u bus3_p=%d root_buses=%u "
+    kprintf_inv("iommu: soft bus3 residual bdf=%u:%u.%u bus3_p=%d root_buses=%u "
             "preflight=%d did0=%d ctx_did=%u soft_did=%u Soft!=product\n",
             (unsigned)VTD_G752_NIC_BUS, (unsigned)VTD_G752_NIC_SLOT,
             (unsigned)VTD_G752_NIC_FUNC, fBus3, cRoot, fPre, fDid0, u32NicDid,
             u32SoftDid);
-    kprintf("iommu: soft bus3 preflight ok=%d bus3_p=%d root_buses=%u "
+    kprintf_inv("iommu: soft bus3 preflight ok=%d bus3_p=%d root_buses=%u "
             "did0=%d id_lo=%d id_hi=%d Soft!=product\n",
             fPre, fBus3, cRoot, fDid0, fIdLo, fIdHi);
-    kprintf("iommu: soft identity residual map=1g bus3_p=%d id_lo=%d "
+    kprintf_inv("iommu: soft identity residual map=1g bus3_p=%d id_lo=%d "
             "id_hi=%d root_buses=%u did0=%d rx_climb=1 Soft!=product\n",
             fBus3, fIdLo, fIdHi, cRoot, fDid0);
-    kprintf("iommu: soft dma residual force32=1 map=%d bus3_p=%d did0=%d "
+    kprintf_inv("iommu: soft dma residual force32=1 map=%d bus3_p=%d did0=%d "
             "root_buses=%u Soft!=product\n",
             fMap, fBus3, fDid0, cRoot);
     (void)fPresent;
@@ -897,25 +908,25 @@ iommu_vtd_bus3_identity_residual(void)
         !fMap) {
         if (!fHasVtd) {
             /* Soft tables partial without inventory: honest soft-skip. */
-            kprintf("iommu: soft bus3 residual SKIP partial Soft!=product\n");
-            kprintf("iommu: soft identity residual SKIP partial Soft!=product\n");
+            kprintf_inv("iommu: soft bus3 residual SKIP partial Soft!=product\n");
+            kprintf_inv("iommu: soft identity residual SKIP partial Soft!=product\n");
             g_fBus3ResidDone = 1;
             g_nBus3ResidLast = 0;
             return 0;
         }
-        kprintf("iommu: soft bus3 residual FAIL preflight Soft!=product\n");
-        kprintf("iommu: soft identity residual FAIL preflight Soft!=product\n");
+        kprintf_inv("iommu: soft bus3 residual FAIL preflight Soft!=product\n");
+        kprintf_inv("iommu: soft identity residual FAIL preflight Soft!=product\n");
         g_fBus3ResidDone = 1;
         g_nBus3ResidLast = -1;
         return -1;
     }
 
-    kprintf("iommu: soft bus3 residual PASS bus3_p=1 root_buses=256 did0=1 "
+    kprintf_inv("iommu: soft bus3 residual PASS bus3_p=1 root_buses=256 did0=1 "
             "Soft!=product\n");
-    kprintf("iommu: soft identity residual PASS bus3_p=1 did0=1 id_limit=0x%lx "
+    kprintf_inv("iommu: soft identity residual PASS bus3_p=1 did0=1 id_limit=0x%lx "
             "Soft!=product\n",
             (unsigned long)VTD_IDENTITY_LIMIT);
-    kprintf("iommu: soft dma residual PASS force32=1 map=1g Soft!=product\n");
+    kprintf_inv("iommu: soft dma residual PASS force32=1 map=1g Soft!=product\n");
     g_fBus3ResidDone = 1;
     g_nBus3ResidLast = 1;
     return 1;
@@ -969,7 +980,7 @@ vtd_soft_grant_g752_xhci(void)
      */
     if (g_fUsbGrantLogged == 0) {
         g_fUsbGrantLogged = 1;
-        kprintf("iommu: vtd usb identity bdf=%u:%u.%u cover=%d full=%d "
+        kprintf_inv("iommu: vtd usb identity bdf=%u:%u.%u cover=%d full=%d "
                 "bus0_p=%d ctx_14_p=%d did=%u "
                 "(pre-TE grant; TRB/DMA buf need PA in [0,1GiB))\n",
                 (unsigned)VTD_G752_XHCI_BUS, (unsigned)VTD_G752_XHCI_SLOT,
@@ -1027,10 +1038,10 @@ iommu_vtd_usb_identity_residual(void)
      * Grep: iommu: soft usb soft-skip no_vtd
      */
     if (!fHasVtd && !g_fVtdReady) {
-        kprintf("iommu: soft usb soft-skip no_vtd present=%d drhd=0 "
+        kprintf_inv("iommu: soft usb soft-skip no_vtd present=%d drhd=0 "
                 "Soft!=product\n",
                 fPresent);
-        kprintf("iommu: soft usb residual SKIP no_vtd Soft!=product\n");
+        kprintf_inv("iommu: soft usb residual SKIP no_vtd Soft!=product\n");
         g_fUsbResidDone = 1;
         g_nUsbResidLast = 0;
         return 0;
@@ -1039,12 +1050,12 @@ iommu_vtd_usb_identity_residual(void)
     if (!g_fVtdReady) {
         if (iommu_vtd_init_tables() != 0) {
             if (!fHasVtd) {
-                kprintf("iommu: soft usb residual SKIP no_tables Soft!=product\n");
+                kprintf_inv("iommu: soft usb residual SKIP no_tables Soft!=product\n");
                 g_fUsbResidDone = 1;
                 g_nUsbResidLast = 0;
                 return 0;
             }
-            kprintf("iommu: soft usb residual FAIL tables Soft!=product\n");
+            kprintf_inv("iommu: soft usb residual FAIL tables Soft!=product\n");
             g_fUsbResidDone = 1;
             g_nUsbResidLast = -1;
             return -1;
@@ -1068,7 +1079,7 @@ iommu_vtd_usb_identity_residual(void)
          * DID0 honesty: soft attach + shared-CT hardware DID must both be 0.
          * force32 map: Dual DoD A UDX (xhci_udx) TRB/DMA need [0,1GiB).
          */
-        kprintf("iommu: soft usb residual bdf=%u:%u.%u bus0_p=%d ctx_14_p=%d "
+        kprintf_inv("iommu: soft usb residual bdf=%u:%u.%u bus0_p=%d ctx_14_p=%d "
                 "soft_did=%u ctx_did=%u id_lo=%d id_hi=%d map=%d present=%d "
                 "Soft!=product\n",
                 (unsigned)VTD_G752_XHCI_BUS, (unsigned)VTD_G752_XHCI_SLOT,
@@ -1078,19 +1089,19 @@ iommu_vtd_usb_identity_residual(void)
         if (!fBus0 || !fCtx14 || !fIdLo || !fIdHi || !fMap || u32Did != 0u ||
             u32CtxDid != 0u) {
             if (!fHasVtd) {
-                kprintf("iommu: soft usb residual SKIP partial Soft!=product\n");
+                kprintf_inv("iommu: soft usb residual SKIP partial Soft!=product\n");
                 g_fUsbResidDone = 1;
                 g_nUsbResidLast = 0;
                 return 0;
             }
-            kprintf("iommu: soft usb residual FAIL preflight Soft!=product\n");
+            kprintf_inv("iommu: soft usb residual FAIL preflight Soft!=product\n");
             g_fUsbResidDone = 1;
             g_nUsbResidLast = -1;
             return -1;
         }
     }
 
-    kprintf("iommu: soft usb residual PASS bus0_p=1 ctx_14_p=1 did0=1 "
+    kprintf_inv("iommu: soft usb residual PASS bus0_p=1 ctx_14_p=1 did0=1 "
             "force32_1g=1 Soft!=product\n");
     g_fUsbResidDone = 1;
     g_nUsbResidLast = 1;
@@ -1173,17 +1184,17 @@ iommu_vtd_nic_usb_eng_residual(void)
      * Grep: iommu: soft all-bus identity residual (eng surface honesty)
      * Never claim product close; dual_dod OPEN product_hosts=UDX.
      */
-    kprintf("iommu: soft eng residual nic=%d usb=%d bus3_p=%d ctx_14_p=%d "
+    kprintf_inv("iommu: soft eng residual nic=%d usb=%d bus3_p=%d ctx_14_p=%d "
             "root_buses=%u did0_eng=%d nic_did=%u usb_did=%u did0_ctx=%u "
             "force32_1g=%d has_vtd=%d host_8168=1 host_a12f=1 "
             "product_hosts=UDX dual_dod=OPEN Soft!=product\n",
             nNic, nUsb, fBus3, fCtx14, cRoot, fDid0Eng, u32NicDid, u32UsbDid,
             cDid0, fIdForce32, fHasVtd);
-    kprintf("iommu: soft did0 residual root_buses=%u did0_eng=%d did0_ctx=%u "
+    kprintf_inv("iommu: soft did0 residual root_buses=%u did0_eng=%d did0_ctx=%u "
             "nic_did=%u usb_did=%u product_hosts=UDX dual_dod=OPEN "
             "Soft!=product\n",
             cRoot, fDid0Eng, cDid0, u32NicDid, u32UsbDid);
-    kprintf("iommu: soft all-bus identity residual eng_surface=1 "
+    kprintf_inv("iommu: soft all-bus identity residual eng_surface=1 "
             "root_buses=%u want=256 did0_eng=%d did0_ctx=%u "
             "bus3_p=%d ctx_14_p=%d force32_1g=%d map=%d "
             "product_hosts=UDX dual_dod=OPEN Soft!=product G-AC-1 "
@@ -1192,20 +1203,20 @@ iommu_vtd_nic_usb_eng_residual(void)
             cRoot, fDid0Eng, cDid0, fBus3, fCtx14, fIdForce32, fIdForce32);
 
     if (nNic < 0 || nUsb < 0) {
-        kprintf("iommu: soft eng residual FAIL nic=%d usb=%d "
+        kprintf_inv("iommu: soft eng residual FAIL nic=%d usb=%d "
                 "product_hosts=UDX dual_dod=OPEN Soft!=product\n",
                 nNic, nUsb);
-        kprintf("iommu: soft all-bus identity residual FAIL eng_surface "
+        kprintf_inv("iommu: soft all-bus identity residual FAIL eng_surface "
                 "product_hosts=UDX dual_dod=OPEN Soft!=product\n");
         g_fEngResidDone = 1;
         g_nEngResidLast = -1;
         return -1;
     }
     if (nNic == 0 && nUsb == 0) {
-        kprintf("iommu: soft eng residual SKIP no_vtd product_hosts=UDX "
+        kprintf_inv("iommu: soft eng residual SKIP no_vtd product_hosts=UDX "
                 "dual_dod=OPEN Soft!=product\n");
-        kprintf("iommu: soft did0 residual SKIP no_vtd Soft!=product\n");
-        kprintf("iommu: soft all-bus identity residual SKIP no_vtd "
+        kprintf_inv("iommu: soft did0 residual SKIP no_vtd Soft!=product\n");
+        kprintf_inv("iommu: soft all-bus identity residual SKIP no_vtd "
                 "product_hosts=UDX dual_dod=OPEN Soft!=product\n");
         g_fEngResidDone = 1;
         g_nEngResidLast = 0;
@@ -1218,10 +1229,10 @@ iommu_vtd_nic_usb_eng_residual(void)
      */
     if (cRoot != 256u || !fDid0Eng || !fIdForce32) {
         if (!fHasVtd) {
-            kprintf("iommu: soft eng residual SKIP partial product_hosts=UDX "
+            kprintf_inv("iommu: soft eng residual SKIP partial product_hosts=UDX "
                     "dual_dod=OPEN Soft!=product\n");
-            kprintf("iommu: soft did0 residual SKIP partial Soft!=product\n");
-            kprintf("iommu: soft all-bus identity residual SKIP partial "
+            kprintf_inv("iommu: soft did0 residual SKIP partial Soft!=product\n");
+            kprintf_inv("iommu: soft all-bus identity residual SKIP partial "
                     "root_buses=%u did0_eng=%d product_hosts=UDX "
                     "dual_dod=OPEN Soft!=product\n",
                     cRoot, fDid0Eng);
@@ -1229,11 +1240,11 @@ iommu_vtd_nic_usb_eng_residual(void)
             g_nEngResidLast = 0;
             return 0;
         }
-        kprintf("iommu: soft eng residual FAIL did0 root_buses=%u did0_eng=%d "
+        kprintf_inv("iommu: soft eng residual FAIL did0 root_buses=%u did0_eng=%d "
                 "map=%d product_hosts=UDX dual_dod=OPEN Soft!=product\n",
                 cRoot, fDid0Eng, fIdForce32);
-        kprintf("iommu: soft did0 residual FAIL Soft!=product\n");
-        kprintf("iommu: soft all-bus identity residual FAIL root_buses=%u "
+        kprintf_inv("iommu: soft did0 residual FAIL Soft!=product\n");
+        kprintf_inv("iommu: soft all-bus identity residual FAIL root_buses=%u "
                 "did0_eng=%d map=%d product_hosts=UDX dual_dod=OPEN "
                 "Soft!=product\n",
                 cRoot, fDid0Eng, fIdForce32);
@@ -1241,13 +1252,13 @@ iommu_vtd_nic_usb_eng_residual(void)
         g_nEngResidLast = -1;
         return -1;
     }
-    kprintf("iommu: soft eng residual PASS nic=%d usb=%d force32_1g=%d "
+    kprintf_inv("iommu: soft eng residual PASS nic=%d usb=%d force32_1g=%d "
             "did0_eng=1 root_buses=256 host_8168=1 host_a12f=1 "
             "product_hosts=UDX dual_dod=OPEN Soft!=product\n",
             nNic, nUsb, fIdForce32);
-    kprintf("iommu: soft did0 residual PASS root_buses=256 did0_eng=1 "
+    kprintf_inv("iommu: soft did0 residual PASS root_buses=256 did0_eng=1 "
             "product_hosts=UDX dual_dod=OPEN Soft!=product\n");
-    kprintf("iommu: soft all-bus identity residual PASS eng_surface=1 "
+    kprintf_inv("iommu: soft all-bus identity residual PASS eng_surface=1 "
             "root_buses=256 did0_eng=1 force32_1g=1 product_hosts=UDX "
             "dual_dod=OPEN Soft!=product G-AC-1 "
             "(all-bus identity residual honesty; never product close)\n");
@@ -1362,21 +1373,16 @@ iommu_vtd_udx_dma_safety_residual(void)
 
     /*
      * Lean re-entry: after first UDX + dma path residual PASS, silent when
-     * eng map honesty + soft windows + FUNCTIONAL eng busmaster still hold
-     * (soft-probe / TE arm / xhci_identity). Soft!=product / Dual DoD C2.
-     * Require both eng BDF soft windows live (cWin >= 2 after NIC+USB grant)
-     * and eng busmaster under temporary enforce (no bare deny stamp growth).
+     * eng map honesty + soft windows still hold. Do not pulse enforce or
+     * walk all 256 roots on the DMA_NOTE poll path. Soft!=product.
      */
     if (g_fUdxResidDone != 0 && g_nUdxResidLast > 0 &&
-        g_fDmaPathResidDone != 0 && g_nDmaPathResidLast > 0 &&
-        vtd_root_buses_p_count() == 256u && vtd_eng_did0_ok() != 0 &&
-        vtd_soft_identity_map_ok() != 0 &&
+        g_fDmaPathResidDone != 0 && g_nDmaPathResidLast > 0 && g_fVtdReady &&
         vtd_soft_bdf_identity_ready(VTD_G752_NIC_BUS, VTD_G752_NIC_SLOT,
                                     VTD_G752_NIC_FUNC) != 0 &&
         vtd_soft_bdf_identity_ready(VTD_G752_XHCI_BUS, VTD_G752_XHCI_SLOT,
                                     VTD_G752_XHCI_FUNC) != 0 &&
-        iommu_window_count() >= 2u &&
-        vtd_soft_eng_busmaster_ok(0, NULL, NULL, NULL) != 0) {
+        iommu_window_count() >= 2u) {
         return 1;
     }
     if (g_fUdxResidDone != 0 && g_nUdxResidLast == 0 &&
@@ -1575,14 +1581,14 @@ iommu_vtd_udx_dma_safety_residual(void)
      * UDX (not .ko / not freestanding class product). G-AC-1.
      * Soft residual != product close; dual_dod OPEN always.
      */
-    kprintf("iommu: soft udx residual eng=%d nic_ready=%d usb_ready=%d "
+    kprintf_inv("iommu: soft udx residual eng=%d nic_ready=%d usb_ready=%d "
             "bus3_p=%d ctx_14_p=%d root_buses=%u did0_eng=%d nic_did=%u "
             "usb_did=%u soft_nic=%u soft_usb=%u map=%d win=%u eng_bm=%d "
             "path=userspace product=UDX+ABI product_hosts=UDX "
             "dual_dod=OPEN Soft!=product G-AC-1\n",
             nEng, fNicReady, fUsbReady, fBus3, fCtx14, cRoot, fDid0Eng,
             u32NicDid, u32UsbDid, u32SoftNic, u32SoftUsb, fMap, cWin, fBmOk);
-    kprintf("iommu: soft udx dma force32=%d cover=1g nic_sample=%d "
+    kprintf_inv("iommu: soft udx dma force32=%d cover=1g nic_sample=%d "
             "usb_sample=%d nic_bdf=%u:%u.%u usb_bdf=%u:%u.%u "
             "udx_nic=rtl8168_udx udx_usb=xhci_udx host_8168=1 host_a12f=1 "
             "nic_cover=%d usb_cover=%d product_hosts=UDX dual_dod=OPEN "
@@ -1591,7 +1597,7 @@ iommu_vtd_udx_dma_safety_residual(void)
             (unsigned)VTD_G752_NIC_SLOT, (unsigned)VTD_G752_NIC_FUNC,
             (unsigned)VTD_G752_XHCI_BUS, (unsigned)VTD_G752_XHCI_SLOT,
             (unsigned)VTD_G752_XHCI_FUNC, fNicCover, fUsbCover);
-    kprintf("iommu: soft udx bm residual eng_bm=%d nic_ok=%d usb_ok=%d "
+    kprintf_inv("iommu: soft udx bm residual eng_bm=%d nic_ok=%d usb_ok=%d "
             "bare_deny=%d enforce_probe=1 product_hosts=UDX dual_dod=OPEN "
             "Soft!=product G-AC-1\n",
             fBmOk, fBmNic, fBmUsb, fBmBareDeny);
@@ -1606,7 +1612,7 @@ iommu_vtd_udx_dma_safety_residual(void)
      * Grep: iommu: soft all-bus identity residual
      * Grep: Soft!=product | dual_dod=OPEN | product_hosts=UDX
      */
-    kprintf("iommu: soft busmaster_ok residual "
+    kprintf_inv("iommu: soft busmaster_ok residual "
             "host_8168=rtl8168_udx bdf=%u:%u.%u nic_ok=%d "
             "host_a12f=xhci_udx bdf=%u:%u.%u usb_ok=%d "
             "bare_deny=%d eng_bm=%d enforce_probe=1 "
@@ -1619,7 +1625,7 @@ iommu_vtd_udx_dma_safety_residual(void)
             (unsigned)VTD_G752_NIC_FUNC, fBmNic,
             (unsigned)VTD_G752_XHCI_BUS, (unsigned)VTD_G752_XHCI_SLOT,
             (unsigned)VTD_G752_XHCI_FUNC, fBmUsb, fBmBareDeny, fBmOk);
-    kprintf("iommu: soft window_grant residual "
+    kprintf_inv("iommu: soft window_grant residual "
             "host_8168=rtl8168_udx nic_sample=%d nic_cover=%d "
             "host_a12f=xhci_udx usb_sample=%d usb_cover=%d "
             "win=%u force32=%d win_ok=%d path=iommu_window_grant "
@@ -1629,7 +1635,7 @@ iommu_vtd_udx_dma_safety_residual(void)
             "soft residual != product close)\n",
             fNicSample, fNicCover, fUsbSample, fUsbCover, cWin, fForce32,
             fWinOk);
-    kprintf("iommu: soft all-bus identity residual "
+    kprintf_inv("iommu: soft all-bus identity residual "
             "root_buses=%u want=256 did0_eng=%d map=%d "
             "bus3_p=%d ctx_14_p=%d force32=%d id_limit=0x%lx "
             "product_hosts=UDX dual_dod=OPEN Soft!=product G-AC-1 "
@@ -1649,7 +1655,7 @@ iommu_vtd_udx_dma_safety_residual(void)
      */
     if (g_fUdxDenseOnce == 0u) {
         g_fUdxDenseOnce = 1u;
-        kprintf("iommu: soft residual denser %s denser=1 denser_arms=%u "
+        kprintf_inv("iommu: soft residual denser %s denser=1 denser_arms=%u "
                 "denser_ok=%u denser_min=%u denser_fail=%u "
                 "eng_ready=%d root_256=%d did0_eng=%d force32_1g=%d "
                 "eng_bm=%d win_ok=%d bare_deny=%d dual_dod_open=%d "
@@ -1670,7 +1676,7 @@ iommu_vtd_udx_dma_safety_residual(void)
                 fDenseEngBm, fDenseWinOk, fDenseBareDeny, fDenseDodOpen,
                 fDenseSample, fDenseProductOpen, fDodAReady, fDodBReady,
                 fBmNic, fBmUsb, cWin, fTe, nTeMode);
-        kprintf("iommu: soft busmaster_ok residual denser %s denser=1 "
+        kprintf_inv("iommu: soft busmaster_ok residual denser %s denser=1 "
                 "denser_arms=%u denser_ok=%u eng_bm=%d nic_ok=%d usb_ok=%d "
                 "bare_deny=%d host_8168=rtl8168_udx host_a12f=xhci_udx "
                 "path=iommu_busmaster_ok product_hosts=UDX dual_dod=OPEN "
@@ -1678,7 +1684,7 @@ iommu_vtd_udx_dma_safety_residual(void)
                 "G-AC-1 (denser busmaster_ok residual; not Dual DoD close)\n",
                 szDenseVerdict, (unsigned)u32Dense, (unsigned)u32DenseOk,
                 fDenseEngBm, fBmNic, fBmUsb, fBmBareDeny);
-        kprintf("iommu: soft window_grant residual denser %s denser=1 "
+        kprintf_inv("iommu: soft window_grant residual denser %s denser=1 "
                 "denser_arms=%u denser_ok=%u win_ok=%d force32=%d "
                 "nic_cover=%d usb_cover=%d sample=%d win=%u "
                 "window_mint=OPEN path=iommu_window_grant "
@@ -1687,7 +1693,7 @@ iommu_vtd_udx_dma_safety_residual(void)
                 szDenseVerdict, (unsigned)u32Dense, (unsigned)u32DenseOk,
                 fDenseWinOk, fForce32, fNicCover, fUsbCover, fDenseSample,
                 cWin);
-        kprintf("iommu: soft all-bus identity residual denser %s denser=1 "
+        kprintf_inv("iommu: soft all-bus identity residual denser %s denser=1 "
                 "denser_arms=%u denser_ok=%u root_256=%d did0_eng=%d "
                 "map=%d force32_1g=%d bus3_p=%d ctx_14_p=%d "
                 "product_hosts=UDX dual_dod=OPEN Soft!=product G-AC-1 "
@@ -1696,7 +1702,7 @@ iommu_vtd_udx_dma_safety_residual(void)
                 fDenseRoot256, fDenseDid0, fMap, fDenseForce32, fBus3,
                 fCtx14);
         if (u32DenseOk != 0u) {
-            kprintf("iommu: soft residual denser PASS denser=1 denser_arms=%u "
+            kprintf_inv("iommu: soft residual denser PASS denser=1 denser_arms=%u "
                     "denser_ok=1 product_hosts=UDX dual_dod=OPEN "
                     "Soft!=product G-AC-1 "
                     "(denser residual honesty; not Dual DoD close)\n",
@@ -1713,7 +1719,7 @@ iommu_vtd_udx_dma_safety_residual(void)
      * a_ready/b_ready: per-path eng honesty; Dual DoD stays OPEN (not close).
      * eng_bm: FUNCTIONAL eng busmaster under temporary enforce.
      */
-    kprintf("iommu: soft dma path residual dual_dod_a=OPEN_UDX "
+    kprintf_inv("iommu: soft dma path residual dual_dod_a=OPEN_UDX "
             "dual_dod_b=OPEN_UDX dual_dod=OPEN freestanding_product=SKIP "
             "product=UDX+ABI product_hosts=UDX eng=%d a_ready=%d b_ready=%d "
             "nic_ready=%d usb_ready=%d force32=%d map=%d win_ok=%d eng_bm=%d "
@@ -1723,19 +1729,19 @@ iommu_vtd_udx_dma_safety_residual(void)
             fMap, fWinOk, fBmOk, cWin, fTe, nTeMode);
 
     if (nEng < 0) {
-        kprintf("iommu: soft udx residual FAIL eng=%d product_hosts=UDX "
+        kprintf_inv("iommu: soft udx residual FAIL eng=%d product_hosts=UDX "
                 "dual_dod=OPEN Soft!=product G-AC-1\n",
                 nEng);
-        kprintf("iommu: soft udx bm residual FAIL eng product_hosts=UDX "
+        kprintf_inv("iommu: soft udx bm residual FAIL eng product_hosts=UDX "
                 "Soft!=product\n");
-        kprintf("iommu: soft busmaster_ok residual FAIL eng "
+        kprintf_inv("iommu: soft busmaster_ok residual FAIL eng "
                 "host_8168=rtl8168_udx host_a12f=xhci_udx "
                 "product_hosts=UDX dual_dod=OPEN Soft!=product\n");
-        kprintf("iommu: soft window_grant residual FAIL eng "
+        kprintf_inv("iommu: soft window_grant residual FAIL eng "
                 "product_hosts=UDX dual_dod=OPEN Soft!=product\n");
-        kprintf("iommu: soft all-bus identity residual FAIL eng "
+        kprintf_inv("iommu: soft all-bus identity residual FAIL eng "
                 "product_hosts=UDX dual_dod=OPEN Soft!=product\n");
-        kprintf("iommu: soft dma path residual FAIL eng "
+        kprintf_inv("iommu: soft dma path residual FAIL eng "
                 "dual_dod_a=OPEN_UDX dual_dod_b=OPEN_UDX dual_dod=OPEN "
                 "product_hosts=UDX window_mint=OPEN Soft!=product G-AC-1\n");
         g_fUdxResidDone = 1;
@@ -1746,22 +1752,22 @@ iommu_vtd_udx_dma_safety_residual(void)
     }
     if (nEng == 0) {
         /* Grep: iommu: soft udx residual soft-skip no_vtd */
-        kprintf("iommu: soft udx residual soft-skip no_vtd Soft!=product\n");
-        kprintf("iommu: soft udx residual SKIP no_vtd product_hosts=UDX "
+        kprintf_inv("iommu: soft udx residual soft-skip no_vtd Soft!=product\n");
+        kprintf_inv("iommu: soft udx residual SKIP no_vtd product_hosts=UDX "
                 "dual_dod=OPEN Soft!=product G-AC-1\n");
-        kprintf("iommu: soft udx bm residual SKIP no_vtd Soft!=product\n");
-        kprintf("iommu: soft busmaster_ok residual SKIP no_vtd "
+        kprintf_inv("iommu: soft udx bm residual SKIP no_vtd Soft!=product\n");
+        kprintf_inv("iommu: soft busmaster_ok residual SKIP no_vtd "
                 "host_8168=rtl8168_udx host_a12f=xhci_udx "
                 "product_hosts=UDX dual_dod=OPEN Soft!=product\n");
-        kprintf("iommu: soft window_grant residual SKIP no_vtd "
+        kprintf_inv("iommu: soft window_grant residual SKIP no_vtd "
                 "product_hosts=UDX dual_dod=OPEN Soft!=product\n");
-        kprintf("iommu: soft all-bus identity residual SKIP no_vtd "
+        kprintf_inv("iommu: soft all-bus identity residual SKIP no_vtd "
                 "product_hosts=UDX dual_dod=OPEN Soft!=product\n");
-        kprintf("iommu: soft dma path residual soft-skip no_vtd "
+        kprintf_inv("iommu: soft dma path residual soft-skip no_vtd "
                 "dual_dod_a=OPEN_UDX dual_dod_b=OPEN_UDX dual_dod=OPEN "
                 "freestanding_product=SKIP product=UDX+ABI "
                 "product_hosts=UDX window_mint=OPEN Soft!=product G-AC-1\n");
-        kprintf("iommu: soft dma path residual SKIP no_vtd "
+        kprintf_inv("iommu: soft dma path residual SKIP no_vtd "
                 "dual_dod_a=OPEN_UDX dual_dod_b=OPEN_UDX dual_dod=OPEN "
                 "product_hosts=UDX window_mint=OPEN Soft!=product G-AC-1\n");
         g_fUdxResidDone = 1;
@@ -1780,23 +1786,23 @@ iommu_vtd_udx_dma_safety_residual(void)
     if (!fMap || !fDid0Eng || cRoot != 256u || !fNicReady || !fUsbReady ||
         !fWinOk || !fDodAReady || !fDodBReady || !fForce32 || !fBmOk) {
         if (iommu_present() == 0 && g_u64Drhd == 0) {
-            kprintf("iommu: soft udx residual SKIP partial product_hosts=UDX "
+            kprintf_inv("iommu: soft udx residual SKIP partial product_hosts=UDX "
                     "dual_dod=OPEN Soft!=product\n");
-            kprintf("iommu: soft udx bm residual SKIP partial "
+            kprintf_inv("iommu: soft udx bm residual SKIP partial "
                     "eng_bm=%d nic_ok=%d usb_ok=%d Soft!=product\n",
                     fBmOk, fBmNic, fBmUsb);
-            kprintf("iommu: soft busmaster_ok residual SKIP partial "
+            kprintf_inv("iommu: soft busmaster_ok residual SKIP partial "
                     "nic_ok=%d usb_ok=%d product_hosts=UDX dual_dod=OPEN "
                     "Soft!=product\n",
                     fBmNic, fBmUsb);
-            kprintf("iommu: soft window_grant residual SKIP partial "
+            kprintf_inv("iommu: soft window_grant residual SKIP partial "
                     "win_ok=%d product_hosts=UDX dual_dod=OPEN Soft!=product\n",
                     fWinOk);
-            kprintf("iommu: soft all-bus identity residual SKIP partial "
+            kprintf_inv("iommu: soft all-bus identity residual SKIP partial "
                     "root_buses=%u did0_eng=%d product_hosts=UDX "
                     "dual_dod=OPEN Soft!=product\n",
                     cRoot, fDid0Eng);
-            kprintf("iommu: soft dma path residual SKIP partial "
+            kprintf_inv("iommu: soft dma path residual SKIP partial "
                     "a_ready=%d b_ready=%d win_ok=%d eng_bm=%d "
                     "product_hosts=UDX dual_dod=OPEN window_mint=OPEN "
                     "Soft!=product G-AC-1\n",
@@ -1807,27 +1813,27 @@ iommu_vtd_udx_dma_safety_residual(void)
             g_nDmaPathResidLast = 0;
             return 0;
         }
-        kprintf("iommu: soft udx residual FAIL map=%d did0=%d root=%u "
+        kprintf_inv("iommu: soft udx residual FAIL map=%d did0=%d root=%u "
                 "nic=%d usb=%d win_ok=%d eng_bm=%d a_ready=%d b_ready=%d "
                 "product_hosts=UDX dual_dod=OPEN Soft!=product G-AC-1\n",
                 fMap, fDid0Eng, cRoot, fNicReady, fUsbReady, fWinOk, fBmOk,
                 fDodAReady, fDodBReady);
-        kprintf("iommu: soft udx bm residual FAIL eng_bm=%d nic_ok=%d "
+        kprintf_inv("iommu: soft udx bm residual FAIL eng_bm=%d nic_ok=%d "
                 "usb_ok=%d bare_deny=%d Soft!=product\n",
                 fBmOk, fBmNic, fBmUsb, fBmBareDeny);
-        kprintf("iommu: soft busmaster_ok residual FAIL eng_bm=%d "
+        kprintf_inv("iommu: soft busmaster_ok residual FAIL eng_bm=%d "
                 "host_8168=%d host_a12f=%d bare_deny=%d product_hosts=UDX "
                 "dual_dod=OPEN Soft!=product\n",
                 fBmOk, fBmNic, fBmUsb, fBmBareDeny);
-        kprintf("iommu: soft window_grant residual FAIL win_ok=%d "
+        kprintf_inv("iommu: soft window_grant residual FAIL win_ok=%d "
                 "nic_cover=%d usb_cover=%d product_hosts=UDX dual_dod=OPEN "
                 "Soft!=product\n",
                 fWinOk, fNicCover, fUsbCover);
-        kprintf("iommu: soft all-bus identity residual FAIL root_buses=%u "
+        kprintf_inv("iommu: soft all-bus identity residual FAIL root_buses=%u "
                 "did0_eng=%d map=%d product_hosts=UDX dual_dod=OPEN "
                 "Soft!=product\n",
                 cRoot, fDid0Eng, fMap);
-        kprintf("iommu: soft dma path residual FAIL a_ready=%d b_ready=%d "
+        kprintf_inv("iommu: soft dma path residual FAIL a_ready=%d b_ready=%d "
                 "win_ok=%d eng_bm=%d dual_dod_a=OPEN_UDX dual_dod_b=OPEN_UDX "
                 "dual_dod=OPEN product_hosts=UDX window_mint=OPEN "
                 "Soft!=product G-AC-1\n",
@@ -1839,25 +1845,25 @@ iommu_vtd_udx_dma_safety_residual(void)
         return -1;
     }
 
-    kprintf("iommu: soft udx residual PASS eng=1 nic_ready=1 usb_ready=1 "
+    kprintf_inv("iommu: soft udx residual PASS eng=1 nic_ready=1 usb_ready=1 "
             "force32_1g=1 did0_eng=1 eng_bm=1 path=userspace product=UDX+ABI "
             "product_hosts=UDX dual_dod=OPEN Soft!=product G-AC-1\n");
-    kprintf("iommu: soft udx dma PASS force32=1 cover=1g nic_cover=1 "
+    kprintf_inv("iommu: soft udx dma PASS force32=1 cover=1g nic_cover=1 "
             "usb_cover=1 host_8168=1 host_a12f=1 product_hosts=UDX "
             "dual_dod=OPEN Soft!=product G-AC-1\n");
-    kprintf("iommu: soft udx bm residual PASS eng_bm=1 nic_ok=1 usb_ok=1 "
+    kprintf_inv("iommu: soft udx bm residual PASS eng_bm=1 nic_ok=1 usb_ok=1 "
             "bare_deny=1 product_hosts=UDX dual_dod=OPEN Soft!=product "
             "G-AC-1\n");
-    kprintf("iommu: soft busmaster_ok residual PASS "
+    kprintf_inv("iommu: soft busmaster_ok residual PASS "
             "host_8168=rtl8168_udx nic_ok=1 host_a12f=xhci_udx usb_ok=1 "
             "bare_deny=1 eng_bm=1 path=iommu_busmaster_ok product_hosts=UDX "
             "dual_dod=OPEN Soft!=product G-AC-1\n");
-    kprintf("iommu: soft window_grant residual PASS "
+    kprintf_inv("iommu: soft window_grant residual PASS "
             "host_8168=rtl8168_udx nic_cover=1 host_a12f=xhci_udx "
             "usb_cover=1 force32_1g=1 win_ok=1 path=iommu_window_grant "
             "window_mint=OPEN product_hosts=UDX dual_dod=OPEN "
             "Soft!=product G-AC-1\n");
-    kprintf("iommu: soft all-bus identity residual PASS root_buses=256 "
+    kprintf_inv("iommu: soft all-bus identity residual PASS root_buses=256 "
             "did0_eng=1 map=1 force32_1g=1 product_hosts=UDX dual_dod=OPEN "
             "Soft!=product G-AC-1 "
             "(all-bus identity residual honesty; never product close)\n");
@@ -1869,7 +1875,7 @@ iommu_vtd_udx_dma_safety_residual(void)
      * window_mint=OPEN: software window table only - not CNode cap mint.
      * product_hosts=UDX dual_dod=OPEN Soft!=product. G-AC-1. No version stamp.
      */
-    kprintf("iommu: soft dma path residual PASS dual_dod_a=OPEN_UDX "
+    kprintf_inv("iommu: soft dma path residual PASS dual_dod_a=OPEN_UDX "
             "dual_dod_b=OPEN_UDX dual_dod=OPEN freestanding_product=SKIP "
             "product=UDX+ABI product_hosts=UDX a_ready=1 b_ready=1 "
             "force32_1g=1 win_ok=1 eng_bm=1 win=%u te=%d te_mode=%d "
@@ -1892,7 +1898,7 @@ iommu_vtd_udx_dma_safety_residual(void)
                    fDodBReady != 0 && fForce32 != 0)
                       ? 1
                       : 0;
-        kprintf("iommu: soft udx host residual "
+        kprintf_inv("iommu: soft udx host residual "
                 "hosts=rtl8168_udx|xhci_udx product=UDX+ABI product_hosts=UDX "
                 "host_8168=1 host_a12f=1 force32=%d sample=%d full_1g=%d "
                 "eng_bm=%d nic_ok=%d usb_ok=%d bare_deny=%d "
@@ -1906,7 +1912,7 @@ iommu_vtd_udx_dma_safety_residual(void)
                 fForce32, fSample, fFull, fBmOk, fBmNic, fBmUsb, fBmBareDeny,
                 fDodAReady, fDodBReady, cWin, fTe, nTeMode, fHostOk);
         if (fHostOk != 0) {
-            kprintf("iommu: soft udx host residual PASS "
+            kprintf_inv("iommu: soft udx host residual PASS "
                     "hosts=rtl8168_udx|xhci_udx product_hosts=UDX "
                     "host_8168=1 host_a12f=1 force32_1g=1 eng_bm=1 "
                     "dual_dod_a=OPEN_UDX dual_dod_b=OPEN_UDX dual_dod=OPEN "
@@ -1914,7 +1920,7 @@ iommu_vtd_udx_dma_safety_residual(void)
             g_fUdxHostResidDone = 1;
             g_nUdxHostResidLast = 1;
         } else {
-            kprintf("iommu: soft udx host residual FAIL host_ok=0 "
+            kprintf_inv("iommu: soft udx host residual FAIL host_ok=0 "
                     "product_hosts=UDX dual_dod=OPEN Soft!=product G-AC-1 "
                     "Dual_DoD_A=OPEN Dual_DoD_B=OPEN\n");
             g_fUdxHostResidDone = 1;
@@ -1999,13 +2005,13 @@ iommu_vtd_ddi_dma_note_residual(void)
      * Grep: iommu: soft ddi residual | soft dma_note residual
      */
     if (!fHasVtd && !g_fVtdReady) {
-        kprintf("iommu: soft ddi residual soft-skip no_vtd present=%d "
+        kprintf_inv("iommu: soft ddi residual soft-skip no_vtd present=%d "
                 "window_mint=OPEN Soft!=product\n",
                 fPresent);
-        kprintf("iommu: soft dma_note residual soft-skip no_vtd "
+        kprintf_inv("iommu: soft dma_note residual soft-skip no_vtd "
                 "window_mint=OPEN Soft!=product\n");
-        kprintf("iommu: soft ddi residual SKIP no_vtd Soft!=product\n");
-        kprintf("iommu: soft dma_note residual SKIP no_vtd Soft!=product\n");
+        kprintf_inv("iommu: soft ddi residual SKIP no_vtd Soft!=product\n");
+        kprintf_inv("iommu: soft dma_note residual SKIP no_vtd Soft!=product\n");
         g_fDdiResidDone = 1;
         g_nDdiResidLast = 0;
         return 0;
@@ -2014,16 +2020,16 @@ iommu_vtd_ddi_dma_note_residual(void)
     if (!g_fVtdReady) {
         if (iommu_vtd_init_tables() != 0) {
             if (!fHasVtd) {
-                kprintf("iommu: soft ddi residual SKIP no_tables "
+                kprintf_inv("iommu: soft ddi residual SKIP no_tables "
                         "window_mint=OPEN Soft!=product\n");
-                kprintf("iommu: soft dma_note residual SKIP no_tables "
+                kprintf_inv("iommu: soft dma_note residual SKIP no_tables "
                         "window_mint=OPEN Soft!=product\n");
                 g_fDdiResidDone = 1;
                 g_nDdiResidLast = 0;
                 return 0;
             }
-            kprintf("iommu: soft ddi residual FAIL tables Soft!=product\n");
-            kprintf("iommu: soft dma_note residual FAIL tables Soft!=product\n");
+            kprintf_inv("iommu: soft ddi residual FAIL tables Soft!=product\n");
+            kprintf_inv("iommu: soft dma_note residual FAIL tables Soft!=product\n");
             g_fDdiResidDone = 1;
             g_nDdiResidLast = -1;
             return -1;
@@ -2051,40 +2057,40 @@ iommu_vtd_ddi_dma_note_residual(void)
      * Grep: iommu: soft dma_note residual
      * Grep: window_mint=OPEN
      */
-    kprintf("iommu: soft ddi residual grant=%d cover=%d map=%d win=%u->%u "
+    kprintf_inv("iommu: soft ddi residual grant=%d cover=%d map=%d win=%u->%u "
             "root_buses=%u bdf=%u:%u.%u pa=0x%lx cb=0x%lx "
             "window_mint=OPEN Soft!=product\n",
             fGrantOk, fCovered, fMap, cWin0, cWin1, cRoot,
             (unsigned)VTD_DDI_NOTE_BUS, (unsigned)VTD_DDI_NOTE_SLOT,
             (unsigned)VTD_DDI_NOTE_FUNC, (unsigned long)VTD_DDI_NOTE_PA,
             (unsigned long)VTD_DDI_NOTE_CB);
-    kprintf("iommu: soft dma_note residual op=6 path=iommu_window_grant "
+    kprintf_inv("iommu: soft dma_note residual op=6 path=iommu_window_grant "
             "grant=%d cover=%d identity_1g=%d window_mint=OPEN "
             "Soft!=product G-AC-1\n",
             fGrantOk, fCovered, fMap);
 
     if (!fGrantOk || !fCovered || !fMap) {
         if (!fHasVtd) {
-            kprintf("iommu: soft ddi residual SKIP partial "
+            kprintf_inv("iommu: soft ddi residual SKIP partial "
                     "window_mint=OPEN Soft!=product\n");
-            kprintf("iommu: soft dma_note residual SKIP partial "
+            kprintf_inv("iommu: soft dma_note residual SKIP partial "
                     "window_mint=OPEN Soft!=product\n");
             g_fDdiResidDone = 1;
             g_nDdiResidLast = 0;
             return 0;
         }
-        kprintf("iommu: soft ddi residual FAIL grant=%d cover=%d map=%d "
+        kprintf_inv("iommu: soft ddi residual FAIL grant=%d cover=%d map=%d "
                 "Soft!=product\n",
                 fGrantOk, fCovered, fMap);
-        kprintf("iommu: soft dma_note residual FAIL Soft!=product\n");
+        kprintf_inv("iommu: soft dma_note residual FAIL Soft!=product\n");
         g_fDdiResidDone = 1;
         g_nDdiResidLast = -1;
         return -1;
     }
 
-    kprintf("iommu: soft ddi residual PASS grant=1 cover=1 map=1g "
+    kprintf_inv("iommu: soft ddi residual PASS grant=1 cover=1 map=1g "
             "window_mint=OPEN Soft!=product\n");
-    kprintf("iommu: soft dma_note residual PASS window_mint=OPEN "
+    kprintf_inv("iommu: soft dma_note residual PASS window_mint=OPEN "
             "Soft!=product\n");
     g_fDdiResidDone = 1;
     g_nDdiResidLast = 1;
@@ -2199,28 +2205,35 @@ vtd_build_slpt_identity_1g(void)
     return 0;
 }
 
-/** Map DRHD for soft CAP read or HW program; 0 on fail. */
+/** Map one DRHD for CAP read or HW program; 0 on fail. */
 static gj_vaddr_t
-vtd_drhd_va(void)
+vtd_drhd_va_at(u64 u64Base)
 {
     gj_vaddr_t vaDrhd;
 
-    if (g_u64Drhd == 0) {
+    if (u64Base == 0) {
         return 0;
     }
-    if (g_u64Drhd >= 0xf0000000ull) {
-        if (vmm_map_device((gj_paddr_t)g_u64Drhd, VTD_DRHD_MAP_CB) != GJ_OK) {
+    if (u64Base >= 0xf0000000ull) {
+        if (vmm_map_device((gj_paddr_t)u64Base, VTD_DRHD_MAP_CB) != GJ_OK) {
             kprintf("iommu: DRHD map failed base=0x%lx\n",
-                    (unsigned long)g_u64Drhd);
+                    (unsigned long)u64Base);
             return 0;
         }
     }
-    if (hhdm_ready() && g_u64Drhd < 0x100000000ull) {
-        vaDrhd = (gj_vaddr_t)(GJ_HHDM_BASE + g_u64Drhd);
+    if (hhdm_ready() && u64Base < 0x100000000ull) {
+        vaDrhd = (gj_vaddr_t)(GJ_HHDM_BASE + u64Base);
     } else {
-        vaDrhd = (gj_vaddr_t)g_u64Drhd;
+        vaDrhd = (gj_vaddr_t)u64Base;
     }
     return vaDrhd;
+}
+
+/** Map primary DRHD; 0 on fail. */
+static gj_vaddr_t
+vtd_drhd_va(void)
+{
+    return vtd_drhd_va_at(g_u64Drhd);
 }
 
 /**
@@ -2250,7 +2263,7 @@ vtd_soft_cap_load(void)
         if (g_cSoftCapSynth < 0xffffffffu) {
             g_cSoftCapSynth++;
         }
-        kprintf("iommu: vtd CAP soft synthetic (DRHD map fail)\n");
+        kprintf_inv("iommu: vtd CAP soft synthetic (DRHD map fail)\n");
         return;
     }
     pMmio = (volatile u32 *)va;
@@ -2267,7 +2280,7 @@ vtd_soft_cap_load(void)
         if (g_cSoftCapSynth < 0xffffffffu) {
             g_cSoftCapSynth++;
         }
-        kprintf("iommu: vtd CAP soft synthetic (DRHD non-responsive)\n");
+        kprintf_inv("iommu: vtd CAP soft synthetic (DRHD non-responsive)\n");
         return;
     }
     g_u64Cap = u64Cap;
@@ -2276,7 +2289,7 @@ vtd_soft_cap_load(void)
     if (g_cSoftCapMmioHit < 0xffffffffu) {
         g_cSoftCapMmioHit++;
     }
-    kprintf("iommu: vtd CAP=0x%lx ECAP=0x%lx (MMIO soft-read)\n",
+    kprintf_inv("iommu: vtd CAP=0x%lx ECAP=0x%lx (MMIO soft-read)\n",
             (unsigned long)g_u64Cap, (unsigned long)g_u64Ecap);
 }
 
@@ -2301,7 +2314,7 @@ vtd_soft_verify_tables(void)
         if (g_cSoftRootPClear < 0xffffffffu) {
             g_cSoftRootPClear++;
         }
-        kprintf("iommu: vtd soft-probe root P clear\n");
+        kprintf_inv("iommu: vtd soft-probe root P clear\n");
         return 0;
     }
     if (g_cSoftRootPOk < 0xffffffffu) {
@@ -2428,7 +2441,7 @@ iommu_vtd_init_tables(void)
      * Grep: iommu: vtd ctx TT=multi_level
      * All-bus root P + shared-CT multi-level identity (G752 NIC under TE).
      */
-    kprintf("iommu: vtd root=0x%lx ctx=0x%lx slpt=0x%lx pages=%u ctx_dev=%u "
+    kprintf_inv("iommu: vtd root=0x%lx ctx=0x%lx slpt=0x%lx pages=%u ctx_dev=%u "
             "root_buses=%u bus0_p=%d bus3_p=%d ctx_00_p=%d did0_ctx=%u "
             "tt=multi_level aw=39 slptptr=1 "
             "(identity [0,1GiB) for Own under TE; Soft!=product Dual DoD B)\n",
@@ -2441,24 +2454,48 @@ iommu_vtd_init_tables(void)
     return 0;
 }
 
+static void
+vtd_drhd_record_extra(u64 u64Base)
+{
+    u32 iExtra;
+
+    if (u64Base == 0 || u64Base == g_u64Drhd) {
+        return;
+    }
+    for (iExtra = 0; iExtra < g_cDrhdExtra; iExtra++) {
+        if (g_aDrhdExtra[iExtra] == u64Base) {
+            return;
+        }
+    }
+    if (g_cDrhdExtra >= VTD_DRHD_EXTRA_MAX) {
+        return;
+    }
+    g_aDrhdExtra[g_cDrhdExtra] = u64Base;
+    g_cDrhdExtra++;
+}
+
 void
 iommu_vtd_set_drhd(u64 u64Base)
 {
     /* Accept page-aligned non-zero only; ignore junk firmware values */
     if (u64Base != 0 && (u64Base & 0xfffull) != 0) {
-        kprintf("iommu: DRHD reject unaligned=0x%lx\n",
+        kprintf_inv("iommu: DRHD reject unaligned=0x%lx\n",
                 (unsigned long)u64Base);
         return;
     }
-    /* First accepted base wins (multi-DRHD: soft inventory counts all) */
+    /* Primary first-wins; extra units recorded for same-root SRTP+TES. */
     if (g_u64Drhd != 0 && u64Base != 0 && g_u64Drhd != u64Base) {
-        kprintf("iommu: DRHD soft extra base=0x%lx (keep 0x%lx)\n",
+        vtd_drhd_record_extra(u64Base);
+        kprintf_inv("iommu: DRHD soft extra base=0x%lx (keep 0x%lx)\n",
                 (unsigned long)u64Base, (unsigned long)g_u64Drhd);
         return;
     }
     g_u64Drhd = u64Base;
     if (u64Base != 0) {
-        kprintf("iommu: DRHD base=0x%lx\n", (unsigned long)u64Base);
+        kprintf_inv("iommu: DRHD base=0x%lx\n", (unsigned long)u64Base);
+    } else {
+        g_cDrhdExtra = 0;
+        memset(g_aDrhdExtra, 0, sizeof(g_aDrhdExtra));
     }
 }
 
@@ -2493,6 +2530,20 @@ vtd_hw_tes_live(volatile u32 *pMmio)
     return ((pMmio[VTD_REG_GSTS / 4u] & VTD_GSTS_TES) != 0u) ? 1 : 0;
 }
 
+/* Reject all-zero / all-ones CAP (unmapped extra DRHD). Avoid GSTS spin. */
+static int
+vtd_hw_unit_responsive(volatile u32 *pMmio)
+{
+    u64 u64Cap;
+
+    if (pMmio == NULL) {
+        return 0;
+    }
+    u64Cap = (u64)pMmio[VTD_REG_CAP / 4u] |
+             ((u64)pMmio[(VTD_REG_CAP + 4u) / 4u] << 32);
+    return (u64Cap != 0ull && u64Cap != ~0ull) ? 1 : 0;
+}
+
 /**
  * Clear GCMD.TE and wait GSTS.TES=0. Returns 1 if TES clear (or no MMIO).
  * Used to drop firmware TE before SRTP and for te_disarm product honesty.
@@ -2521,6 +2572,34 @@ vtd_hw_te_clear(volatile u32 *pMmio)
 }
 
 /**
+ * Drop TES on extra DRHDs (firmware foreign root, or our identity after
+ * program_hw). Soft-arm / te_disarm must not leave extra TES live.
+ * No extra lamps. Soft!=product dual_dod_b=OPEN.
+ */
+static void
+vtd_hw_extra_te_clear(void)
+{
+    u32 iExtra;
+    gj_vaddr_t vaDrhd;
+    volatile u32 *pMmio;
+
+    for (iExtra = 0; iExtra < g_cDrhdExtra; iExtra++) {
+        if (g_aDrhdExtra[iExtra] == 0 || g_aDrhdExtra[iExtra] == g_u64Drhd) {
+            continue;
+        }
+        vaDrhd = vtd_drhd_va_at(g_aDrhdExtra[iExtra]);
+        if (vaDrhd == 0) {
+            continue;
+        }
+        pMmio = (volatile u32 *)vaDrhd;
+        if (!vtd_hw_unit_responsive(pMmio)) {
+            continue;
+        }
+        (void)vtd_hw_te_clear(pMmio);
+    }
+}
+
+/**
  * Global context-cache + IOTLB invalidate after SRTP (register path).
  * Required before TE so walks use our root/ctx/SLPT (not stale/firmware).
  * QI-capable units: register inv may still complete; if stuck, lamp + continue.
@@ -2541,10 +2620,11 @@ vtd_hw_global_invalidate(volatile u32 *pMmio)
     if (pMmio == NULL) {
         return;
     }
-    u64Ecap = g_u64Ecap;
-    if (g_fCapFromMmio == 0) {
-        u64Ecap = (u64)pMmio[VTD_REG_ECAP / 4u] |
-                  ((u64)pMmio[(VTD_REG_ECAP + 4u) / 4u] << 32);
+    /* Per-unit ECAP (IRO differs across DRHDs; do not reuse primary). */
+    u64Ecap = (u64)pMmio[VTD_REG_ECAP / 4u] |
+              ((u64)pMmio[(VTD_REG_ECAP + 4u) / 4u] << 32);
+    if (u64Ecap == ~0ull) {
+        u64Ecap = 0ull; /* non-responsive: IRO=0 skips IOTLB */
     }
 
     /* Context-cache global invalidate via CCMD (public). */
@@ -2558,16 +2638,21 @@ vtd_hw_global_invalidate(volatile u32 *pMmio)
             break;
         }
     }
-    /* greppable: iommu: vtd inv context */
-    kprintf("iommu: vtd inv context %s qi=%d Soft!=product dual_dod_b=OPEN\n",
-            (u32Spins < VTD_GSTS_SPINS) ? "PASS" : "TIMEOUT",
-            ((u64Ecap & VTD_ECAP_QI) != 0ull) ? 1 : 0);
+    /* greppable: iommu: vtd inv context - first program only (no poll UART). */
+    if (g_fInvLogged == 0u) {
+        kprintf("iommu: vtd inv context %s qi=%d Soft!=product dual_dod_b=OPEN\n",
+                (u32Spins < VTD_GSTS_SPINS) ? "PASS" : "TIMEOUT",
+                ((u64Ecap & VTD_ECAP_QI) != 0ull) ? 1 : 0);
+    }
 
     /* IOTLB global invalidate at ECAP.IRO * 16. */
     u32Iro = (u32)((u64Ecap >> VTD_ECAP_IRO_SHIFT) & VTD_ECAP_IRO_MASK);
     if (u32Iro == 0u) {
         /* greppable: iommu: vtd inv iotlb */
-        kprintf("iommu: vtd inv iotlb SKIP iro=0 Soft!=product\n");
+        if (g_fInvLogged == 0u) {
+            g_fInvLogged = 1u;
+            kprintf("iommu: vtd inv iotlb SKIP iro=0 Soft!=product\n");
+        }
         return;
     }
     u32IotlbOff = u32Iro * 16u;
@@ -2582,38 +2667,53 @@ vtd_hw_global_invalidate(volatile u32 *pMmio)
         }
     }
     /* greppable: iommu: vtd inv iotlb */
-    kprintf("iommu: vtd inv iotlb %s iro=%u Soft!=product dual_dod_b=OPEN\n",
-            (u32Spins < VTD_GSTS_SPINS) ? "PASS" : "TIMEOUT",
-            (unsigned)u32Iro);
+    if (g_fInvLogged == 0u) {
+        g_fInvLogged = 1u;
+        kprintf("iommu: vtd inv iotlb %s iro=%u Soft!=product dual_dod_b=OPEN\n",
+                (u32Spins < VTD_GSTS_SPINS) ? "PASS" : "TIMEOUT",
+                (unsigned)u32Iro);
+    }
 }
 
 /**
- * Attempt to program RTADDR + GCMD.TE on DRHD when base known.
- * Product sequence (glass Own-stuck dig):
- *   1) clear firmware TES if live
- *   2) RTADDR + SRTP
- *   3) global context + IOTLB invalidate
- *   4) TE after bus3/identity preflight
- * Safe no-op if no DRHD (typical QEMU without -device intel-iommu).
- * Returns 1 if MMIO written, 0 if software-only / map fail.
+ * Program one DRHD: RTADDR + SRTP + global inv + TE with g_paRoot.
+ * fPreflight: primary runs identity preflight before TE (existing).
+ * TES is re-armed after SRTP; this is not te_disarm.
+ * Returns 1 if GSTS.TES live.
  */
-int
-iommu_vtd_program_hw(void)
+static int
+vtd_hw_program_unit(u64 u64Base, int fPreflight)
 {
     volatile u32 *pMmio;
     u64 u64Rt;
+    u64 u64RtLive;
     u32 u32Spins;
     gj_vaddr_t vaDrhd;
     int fFwTes;
 
-    if (!g_fVtdReady || g_u64Drhd == 0 || g_paRoot == 0) {
+    if (u64Base == 0 || g_paRoot == 0) {
         return 0;
     }
-    vaDrhd = vtd_drhd_va();
+    vaDrhd = vtd_drhd_va_at(u64Base);
     if (vaDrhd == 0) {
         return 0;
     }
     pMmio = (volatile u32 *)vaDrhd;
+    if (!vtd_hw_unit_responsive(pMmio)) {
+        return 0;
+    }
+
+    /*
+     * Already TES with our root: poll-path no-op (skip SRTP + global inv).
+     * Foreign TES still falls through to firmware clear.
+     */
+    u64RtLive = (u64)pMmio[VTD_REG_RTADDR / 4u] |
+                ((u64)pMmio[(VTD_REG_RTADDR + 4u) / 4u] << 32);
+    if (vtd_hw_tes_live(pMmio) &&
+        (u64RtLive & VTD_CTX_SLPT_MASK) ==
+            ((u64)g_paRoot & VTD_CTX_SLPT_MASK)) {
+        return 1;
+    }
 
     /*
      * Firmware often leaves TES=1 with a foreign root. SRTP while TE is
@@ -2624,7 +2724,7 @@ iommu_vtd_program_hw(void)
     if (fFwTes != 0) {
         kprintf("iommu: vtd TE firmware TES=1 DRHD=0x%lx "
                 "(clear before SRTP; Soft!=product dual_dod_b=OPEN)\n",
-                (unsigned long)g_u64Drhd);
+                (unsigned long)u64Base);
         if (!vtd_hw_te_clear(pMmio)) {
             kprintf("iommu: vtd TE firmware disarm FAIL Soft!=product\n");
             return 0;
@@ -2645,7 +2745,7 @@ iommu_vtd_program_hw(void)
     }
     if (u32Spins >= VTD_GSTS_SPINS) {
         kprintf("iommu: vtd SRTP timeout DRHD=0x%lx\n",
-                (unsigned long)g_u64Drhd);
+                (unsigned long)u64Base);
         return 0;
     }
     /* Walks must see our multi-level identity CT + SLPT, not stale cache. */
@@ -2653,8 +2753,9 @@ iommu_vtd_program_hw(void)
     /*
      * Arm TE only after identity preflight (all 256 root buses + bus3).
      * Without bus3 root P, G752 03:00.0 DMA faults -> freestanding OWN-stuck.
+     * Extra units share the same tables; skip a second preflight lamp.
      */
-    if (!vtd_te_identity_preflight()) {
+    if (fPreflight != 0 && !vtd_te_identity_preflight()) {
         kprintf("iommu: vtd MMIO TE abort preflight FAIL (NIC OWN risk)\n");
         return 0;
     }
@@ -2667,16 +2768,50 @@ iommu_vtd_program_hw(void)
     }
     if (u32Spins >= VTD_GSTS_SPINS) {
         kprintf("iommu: vtd TES timeout DRHD=0x%lx (TE not live; soft fallback)\n",
-                (unsigned long)g_u64Drhd);
+                (unsigned long)u64Base);
+        return 0;
+    }
+    kprintf("iommu: vtd MMIO programmed DRHD=0x%lx RT=0x%lx TES=1 "
+            "bus3_p=%d root_buses=%u tt=multi_level inv=1 fw_tes_was=%d\n",
+            (unsigned long)u64Base, (unsigned long)u64Rt,
+            vtd_root_bus_p(VTD_G752_NIC_BUS), vtd_root_buses_p_count(),
+            fFwTes);
+    return 1;
+}
+
+/**
+ * Attempt to program RTADDR + GCMD.TE on DRHD when base known.
+ * Product sequence (glass Own-stuck dig):
+ *   1) clear firmware TES if live
+ *   2) RTADDR + SRTP
+ *   3) global context + IOTLB invalidate
+ *   4) TE after bus3/identity preflight
+ * Extra DRHD units get the same identity root (SRTP + inv + TES).
+ * Safe no-op if no DRHD (typical QEMU without -device intel-iommu).
+ * Returns 1 if primary MMIO programmed, 0 if software-only / map fail.
+ */
+int
+iommu_vtd_program_hw(void)
+{
+    u32 iExtra;
+    int fPrimary;
+
+    if (!g_fVtdReady || g_u64Drhd == 0 || g_paRoot == 0) {
+        return 0;
+    }
+    fPrimary = vtd_hw_program_unit(g_u64Drhd, 1);
+    if (fPrimary == 0) {
         return 0;
     }
     g_fTeArmed = 1;
     g_nTeMode = GJ_IOMMU_TE_HW;
-    kprintf("iommu: vtd MMIO programmed DRHD=0x%lx RT=0x%lx TES=1 "
-            "bus3_p=%d root_buses=%u tt=multi_level inv=1 fw_tes_was=%d\n",
-            (unsigned long)g_u64Drhd, (unsigned long)u64Rt,
-            vtd_root_bus_p(VTD_G752_NIC_BUS), vtd_root_buses_p_count(),
-            fFwTes);
+    /* Same identity root; per-unit ECAP IRO; no second preflight lamp. */
+    for (iExtra = 0; iExtra < g_cDrhdExtra; iExtra++) {
+        if (g_aDrhdExtra[iExtra] == 0 || g_aDrhdExtra[iExtra] == g_u64Drhd) {
+            continue;
+        }
+        (void)vtd_hw_program_unit(g_aDrhdExtra[iExtra], 0);
+    }
     return 1;
 }
 
@@ -2687,18 +2822,9 @@ iommu_vtd_te_arm(void)
     int fEngBm = 0;
 
     if (g_fTeArmed && g_nTeMode != GJ_IOMMU_TE_NONE) {
-        /*
-         * Already armed: silent reaffirm UDX identity residual (eng map +
-         * FUNCTIONAL eng busmaster) so post-TE greps stay honest without
-         * stamp storms. Soft!=product / Dual DoD OPEN_UDX.
-         * Grep: iommu: vtd TE arm already
-         */
-        (void)vtd_soft_udx_dma_safety_residual();
-        fEngBm = vtd_soft_eng_busmaster_ok(0, NULL, NULL, NULL);
-        kprintf("iommu: vtd TE arm already mode=%d bus3_p=%d root_buses=%u "
-                "eng_bm=%d Soft!=product\n",
-                g_nTeMode, vtd_root_bus_p(VTD_G752_NIC_BUS),
-                vtd_root_buses_p_count(), fEngBm);
+        /* Already armed: no residual, no enforce pulse, no invalidate. */
+        kprintf_inv("iommu: vtd TE arm already mode=%d Soft!=product\n",
+                    g_nTeMode);
         vtd_te_status_hold_once(0);
         return 1;
     }
@@ -2727,7 +2853,7 @@ iommu_vtd_te_arm(void)
          * Incomplete root/identity: refuse HW TE (OWN killer). Soft-arm still
          * records policy when tables partial - but log FAIL-soft for greps.
          */
-        kprintf("iommu: vtd TE arm preflight WARN bus3 incomplete "
+        kprintf_inv("iommu: vtd TE arm preflight WARN bus3 incomplete "
                 "(refuse HW TE; soft-arm if tables partial)\n");
     }
 
@@ -2777,13 +2903,14 @@ iommu_vtd_te_arm(void)
                 }
             }
         }
+        vtd_hw_extra_te_clear();
     }
 
     /* Soft TE: policy armed; HW TES should be off when DRHD present. */
     g_fTeArmed = 1;
     g_nTeMode = GJ_IOMMU_TE_SOFT;
     fEngBm = vtd_soft_eng_busmaster_ok(0, NULL, NULL, NULL);
-    kprintf("iommu: vtd TE soft-armed root=0x%lx pages=%u bus3_p=%d "
+    kprintf_inv("iommu: vtd TE soft-armed root=0x%lx pages=%u bus3_p=%d "
             "root_buses=%u preflight=%d eng_bm=%d\n",
             (unsigned long)g_paRoot, g_u32VtdPages,
             vtd_root_bus_p(VTD_G752_NIC_BUS), vtd_root_buses_p_count(), fPre,
@@ -2929,16 +3056,82 @@ vtd_te_status_hold_once(int fDisarm)
 
     /* Persist hold2 — never 0/6/13/14/15. Soft!=product. */
     fb_console_hold(2u, szHold);
-    /* greppable: iommu: vtd TE hold2 */
-    kprintf("iommu: vtd TE hold2 \"%s\" Soft!=product dual_dod_b=OPEN\n",
+    /* greppable: iommu: vtd TE hold2 — persist hold2; no COM1/GOP flood */
+    kprintf_inv("iommu: vtd TE hold2 \"%s\" Soft!=product dual_dod_b=OPEN\n",
             szHold);
 }
 
 /**
+ * Non-zero if G752 NIC 03:00.0 software window is live (this TU).
+ * Grant latch + attach slot + FORCE32 identity ready. Product UDX DMA
+ * (rtl8168_udx identity [0,1GiB)) needs GSTS.TES — te_disarm must refuse.
+ * No net_door include; no extra lamps. Soft!=product. Dual DoD B OPEN.
+ */
+static int
+vtd_nic_window_live(void)
+{
+    u32 iAtt;
+
+    if (g_fNicWinLive != 0 || g_fNicGrantLogged != 0) {
+        return 1;
+    }
+    for (iAtt = 0; iAtt < VTD_SOFT_ATTACH_MAX; iAtt++) {
+        if (g_aAtt[iAtt].u8Used != 0 &&
+            g_aAtt[iAtt].u8Bus == VTD_G752_NIC_BUS &&
+            g_aAtt[iAtt].u8Slot == VTD_G752_NIC_SLOT &&
+            g_aAtt[iAtt].u8Func == VTD_G752_NIC_FUNC) {
+            return 1;
+        }
+    }
+    if (vtd_soft_bdf_identity_ready(VTD_G752_NIC_BUS, VTD_G752_NIC_SLOT,
+                                    VTD_G752_NIC_FUNC) != 0) {
+        return 1;
+    }
+    return 0;
+}
+
+/**
+ * Skip-disarm TES-off: identity DMA needs GSTS.TES. If DRHD is mapped,
+ * NIC 03:00.0 window is live, and vtd_hw_tes_live==0, te_arm once.
+ * No DRHD / no window / TES already live → no-op. Do not clear TES.
+ * Do not punch SLPT. Existing te_arm once-lamp only.
+ * Soft!=product dual_dod_b=OPEN.
+ */
+static void
+vtd_nic_window_te_arm_once(void)
+{
+    gj_vaddr_t vaDrhd;
+    volatile u32 *pMmio;
+
+    if (g_fNicTesArmOnce != 0) {
+        return;
+    }
+    if (g_u64Drhd == 0 || vtd_nic_window_live() == 0) {
+        return;
+    }
+    vaDrhd = vtd_drhd_va();
+    if (vaDrhd == 0) {
+        return;
+    }
+    pMmio = (volatile u32 *)vaDrhd;
+    if (!vtd_hw_unit_responsive(pMmio)) {
+        return;
+    }
+    if (vtd_hw_tes_live(pMmio) != 0) {
+        return;
+    }
+    g_fNicTesArmOnce = 1;
+    /* Software TE with GSTS.TES=0 is not live; te_arm takes HW. */
+    g_fTeArmed = 0;
+    g_nTeMode = GJ_IOMMU_TE_NONE;
+    (void)iommu_vtd_te_arm();
+}
+
+/**
  * Dual DoD B Own-stuck dig: turn TE off so NIC DMA is not remapped.
- * Always clears DRHD GSTS.TES when mapped — even if software mode was
- * SOFT/NONE (firmware TE residual; glass 0.1.122 te_disarm gap).
- * Soft!=product — lab dig only; not product always-on IOMMU claim.
+ * Clears DRHD GSTS.TES when mapped unless a NIC 03:00.0 software window
+ * is live (UDX FORCE32 identity needs TES). Soft/NONE still drop firmware
+ * TES when no NIC window (glass 0.1.122 gap). Soft!=product — lab dig only.
  * greppable: iommu: vtd TE disarm
  * greppable: PLATFORM_INFO op9 te_disarm
  */
@@ -2951,25 +3144,54 @@ iommu_vtd_te_disarm(void)
     int fWasLive = 0;
     int fSoftWas = g_fTeArmed;
 
+    /*
+     * Guard: 03:00.0 software window live → refuse TES clear.
+     * If DRHD mapped and GSTS.TES=0, identity DMA never completes —
+     * te_arm once. No DRHD / TES already live → no-op.
+     * Soft!=product dual_dod_b=OPEN.
+     */
+    if (vtd_nic_window_live() != 0) {
+        vtd_nic_window_te_arm_once();
+        return 0;
+    }
+
+    /*
+     * VFIO 282-285: first te_disarm paints hold2 TE_DISARM then
+     * program_try calls it again after TE|RE; second GSTS/extra
+     * DRHD wait never returns (last=sshd live, TX=0). Skip MMIO
+     * when already off. Dual DoD B OPEN.
+     */
+    if (g_fTeHoldDisarmOnce != 0 && g_fTeArmed == 0) {
+        return 1;
+    }
+
     if (g_u64Drhd != 0) {
         vaDrhd = vtd_drhd_va();
         if (vaDrhd != 0) {
             pMmio = (volatile u32 *)vaDrhd;
             fWasLive = vtd_hw_tes_live(pMmio);
             if (fWasLive != 0) {
-                fHwClear = vtd_hw_te_clear(pMmio);
-                if (!fHwClear) {
-                    kprintf("iommu: vtd TE disarm TES timeout Soft!=product "
-                            "dual_dod_b=OPEN\n");
-                    return 0;
-                }
+                /*
+                 * Write TE=0; do not wait GSTS. VFIO 282-287 hung in
+                 * the 10000-spin GSTS/extra-DRHD wait (last=sshd live).
+                 * Dual DoD B OPEN.
+                 */
+                pMmio[VTD_REG_GCMD / 4u] = 0u;
+                fHwClear = 1;
             }
         }
     }
+    if (!fHwClear) {
+        kprintf("iommu: vtd TE disarm TES timeout Soft!=product "
+                "dual_dod_b=OPEN\n");
+        return 0;
+    }
     g_fTeArmed = 0;
     g_nTeMode = GJ_IOMMU_TE_NONE;
-    /* greppable: iommu: vtd TE disarm */
-    kprintf("iommu: vtd TE disarm PASS hw_tes_was=%d soft_was=%d "
+    /* greppable: iommu: vtd TE disarm
+     * VFIO 274–276: this lamp + hold2 + op9 kprintf stalled GOP after
+     * serial already had the line; park never ran. kprintf_inv. */
+    kprintf_inv("iommu: vtd TE disarm PASS hw_tes_was=%d soft_was=%d "
             "Soft!=product dual_dod_b=OPEN "
             "(Own dig: NIC DMA without remapping)\n",
             fWasLive, fSoftWas);
@@ -2996,10 +3218,11 @@ iommu_vtd_te_mode(void)
 }
 
 /**
- * Live TE readiness smoke: tables + TE arm + identity cover + mode report.
- * Without DRHD: soft mode is "live-ready" for product path validation.
- * With DRHD: verifies MMIO program path when GSTS responds.
- * Logs iommu: vtd TE live-ready PASS.
+ * Live TE readiness: tables + TE arm + identity cover.
+ * Poll path (DDI DMA_NOTE): observe only - no te_arm, no window grant,
+ * no global invalidate. Re-arm here would undo rtl L2 te_disarm and
+ * hammer CCMD/IOTLB every tick. First bring-up may still arm.
+ * Logs iommu: vtd TE live-ready PASS (kprintf_inv; first shot only).
  */
 int
 iommu_vtd_te_live_ready(void)
@@ -3007,14 +3230,24 @@ iommu_vtd_te_live_ready(void)
     int fCovered = 0;
     int nMode;
 
+    if (g_fVtdReady && g_fTeArmed && g_nTeMode != GJ_IOMMU_TE_NONE &&
+        iommu_vtd_identity_covers(0x2000ull, 0x1000ull) &&
+        vtd_root_bus_p(VTD_G752_NIC_BUS) != 0) {
+        return 1;
+    }
+    /* After first arm/disarm: observe only (do not undo te_disarm). */
+    if (g_fTeHoldArmOnce != 0 || g_fTeHoldDisarmOnce != 0) {
+        return 0;
+    }
+
     if (!g_fVtdReady) {
         if (iommu_vtd_init_tables() != 0) {
-            kprintf("iommu: vtd TE live-ready tables FAIL\n");
+            kprintf_inv("iommu: vtd TE live-ready tables FAIL\n");
             return 0;
         }
     }
     if (!iommu_vtd_te_arm()) {
-        kprintf("iommu: vtd TE live-ready arm FAIL\n");
+        kprintf_inv("iommu: vtd TE live-ready arm FAIL\n");
         return 0;
     }
     nMode = iommu_vtd_te_mode();
@@ -3023,24 +3256,24 @@ iommu_vtd_te_live_ready(void)
     }
     if (iommu_vtd_window_grant(0, 0, 0, 0x2000, 0x1000, &fCovered) != 0 ||
         !fCovered) {
-        kprintf("iommu: vtd TE live-ready cover FAIL\n");
+        kprintf_inv("iommu: vtd TE live-ready cover FAIL\n");
         return 0;
     }
     /* Bus3 cover is part of live-ready for freestanding G752 NIC. */
     if (!vtd_root_bus_p(VTD_G752_NIC_BUS) || vtd_root_buses_p_count() != 256u) {
-        kprintf("iommu: vtd TE live-ready bus3 FAIL bus3_p=%d root_buses=%u\n",
+        kprintf_inv("iommu: vtd TE live-ready bus3 FAIL bus3_p=%d root_buses=%u\n",
                 vtd_root_bus_p(VTD_G752_NIC_BUS), vtd_root_buses_p_count());
         return 0;
     }
     if (nMode == GJ_IOMMU_TE_HW) {
-        kprintf("iommu: vtd TE live HW mode DRHD=0x%lx bus3_p=1\n",
+        kprintf_inv("iommu: vtd TE live HW mode DRHD=0x%lx bus3_p=1\n",
                 (unsigned long)g_u64Drhd);
     } else {
-        kprintf("iommu: vtd TE live soft mode (no DRHD; set GJ_INTEL_IOMMU=1) "
+        kprintf_inv("iommu: vtd TE live soft mode (no DRHD; set GJ_INTEL_IOMMU=1) "
                 "bus3_p=1\n");
     }
     /* Grep: iommu: vtd TE live-ready PASS */
-    kprintf("iommu: vtd TE live-ready PASS mode=%d pages=%u bus3_p=%d "
+    kprintf_inv("iommu: vtd TE live-ready PASS mode=%d pages=%u bus3_p=%d "
             "root_buses=%u\n",
             nMode, g_u32VtdPages, vtd_root_bus_p(VTD_G752_NIC_BUS),
             vtd_root_buses_p_count());
@@ -3094,8 +3327,16 @@ int
 iommu_vtd_window_grant(u8 bus, u8 slot, u8 func, u64 pa, u64 cb, int *pCovered)
 {
     int fCovered = 0;
+    int nSt;
 
-    if (iommu_window_grant(bus, slot, func, pa, cb) != 0) {
+    nSt = iommu_window_grant(bus, slot, func, pa, cb);
+    /* Once: report iommu_window_grant for a high PA. Does not change nSt. */
+    if (g_fGrantHiLogged == 0 && pa >= 0x30000000ull && pa < 0x40000000ull) {
+        g_fGrantHiLogged = 1;
+        kprintf("iommu: grant hi pa=0x%lx cb=0x%lx st=%d\n",
+                (unsigned long)pa, (unsigned long)cb, nSt);
+    }
+    if (nSt != 0) {
         if (pCovered != NULL) {
             *pCovered = 0;
         }
@@ -3103,11 +3344,20 @@ iommu_vtd_window_grant(u8 bus, u8 slot, u8 func, u64 pa, u64 cb, int *pCovered)
          * greppable: iommu: vtd window_grant FAIL
          * Soft software window reject (full/bad); not product mint.
          */
-        kprintf("iommu: vtd window_grant FAIL soft_win %u:%u.%u "
+        kprintf_inv("iommu: vtd window_grant FAIL soft_win %u:%u.%u "
                 "pa=0x%lx cb=0x%lx cover=0 product_window_mint=OPEN "
                 "Soft!=product dual_dod_b=OPEN\n",
                 bus, slot, func, (unsigned long)pa, (unsigned long)cb);
         return -1;
+    }
+    /* Grant table row live for 03:00.0 — UDX FORCE32 needs TES. */
+    if (bus == VTD_G752_NIC_BUS && slot == VTD_G752_NIC_SLOT &&
+        func == VTD_G752_NIC_FUNC) {
+        g_fNicWinLive = 1;
+        /* Boot residuals: hold pin still 0. Later TES-off → te_arm once. */
+        if (g_fTeHoldArmOnce != 0) {
+            vtd_nic_window_te_arm_once();
+        }
     }
     if (iommu_vtd_ready()) {
         fCovered = iommu_vtd_identity_covers(pa, cb);
@@ -3118,7 +3368,7 @@ iommu_vtd_window_grant(u8 bus, u8 slot, u8 func, u64 pa, u64 cb, int *pCovered)
              * Soft residual: Own stick under TE if identity miss.
              * Soft!=product; not inventing full VT-d product program.
              */
-            kprintf("iommu: vtd identity cover FAIL cover=0 %u:%u.%u "
+            kprintf_inv("iommu: vtd identity cover FAIL cover=0 %u:%u.%u "
                     "pa=0x%lx cb=0x%lx te_armed=%d soft_window=1 "
                     "product_window_mint=OPEN full_vtd=0 "
                     "residual=Own_stick_under_TE_if_identity_miss "
@@ -3127,7 +3377,7 @@ iommu_vtd_window_grant(u8 bus, u8 slot, u8 func, u64 pa, u64 cb, int *pCovered)
                     iommu_vtd_te_armed());
         } else {
             /* greppable: iommu: vtd identity cover */
-            kprintf("iommu: vtd identity cover=%d %u:%u.%u pa=0x%lx "
+            kprintf_inv("iommu: vtd identity cover=%d %u:%u.%u pa=0x%lx "
                     "cb=0x%lx soft_window=1 product_window_mint=OPEN "
                     "Soft!=product\n",
                     fCovered, bus, slot, func, (unsigned long)pa,
@@ -3220,7 +3470,7 @@ vtd_soft_inventory_log(void)
     u32Feat = g_Soft.u32Feat;
 
     /* Grep: vtd: soft inventory */
-    kprintf("vtd: soft inventory ready=%d pages=%u ctx=%u dom=%u/%u "
+    kprintf_inv("vtd: soft inventory ready=%d pages=%u ctx=%u dom=%u/%u "
             "feat=0x%x te_mode=%s drhd=0x%lx Soft!=product\n",
             fReady, g_u32VtdPages, g_Soft.u32CtxPresent, g_u32DomUsed,
             (unsigned)GJ_IOMMU_DOMAIN_MAX, u32Feat, szMode,
@@ -3231,7 +3481,7 @@ vtd_soft_inventory_log(void)
      * Grep: bus3_p (G752 03:00.0 10ec:8168 UDX eng cover)
      * Identity/map honesty for Dual DoD UDX force32 DMA.
      */
-    kprintf("vtd: soft identity limit=0x%lx id_lo=%d id_hi=%d map=%d "
+    kprintf_inv("vtd: soft identity limit=0x%lx id_lo=%d id_hi=%d map=%d "
             "bus3_p=%d root_buses=%u did0_eng=%d te=%d Soft!=product\n",
             (unsigned long)VTD_IDENTITY_LIMIT, fIdLo, fIdHi, fMap,
             vtd_root_bus_p(VTD_G752_NIC_BUS), vtd_root_buses_p_count(),
@@ -3255,7 +3505,7 @@ vtd_soft_inventory_log(void)
         if (fReady != 0) {
             fEngBm = vtd_soft_eng_busmaster_ok(0, NULL, NULL, NULL);
         }
-        kprintf("vtd: soft path tables=ram_identity_1g te=soft_or_hw "
+        kprintf_inv("vtd: soft path tables=ram_identity_1g te=soft_or_hw "
                 "always_on_product=OPEN udx_dma_safety=eng eng_bm=%d "
                 "dual_dod_a=OPEN_UDX dual_dod_b=OPEN_UDX dual_dod=OPEN "
                 "freestanding_product=SKIP product=UDX+ABI product_hosts=UDX "
@@ -3266,9 +3516,9 @@ vtd_soft_inventory_log(void)
     }
 
     /* Grep: vtd: soft inventory PASS | vtd: soft PASS */
-    kprintf("vtd: soft inventory PASS ready=%d pages=%u Soft!=product\n",
+    kprintf_inv("vtd: soft inventory PASS ready=%d pages=%u Soft!=product\n",
             fReady, g_u32VtdPages);
-    kprintf("vtd: soft PASS always_on_product=OPEN window_mint=OPEN "
+    kprintf_inv("vtd: soft PASS always_on_product=OPEN window_mint=OPEN "
             "dual_dod_a=OPEN_UDX dual_dod_b=OPEN_UDX dual_dod=OPEN "
             "product=UDX+ABI product_hosts=UDX Soft!=product G-AC-1 "
             "(soft residual dual_dod OPEN product_hosts=UDX)\n");
@@ -3305,7 +3555,7 @@ vtd_product_default_soft(void)
 
     if (!g_fVtdReady) {
         if (iommu_vtd_init_tables() != 0) {
-            kprintf("iommu: enforce default soft tables FAIL\n");
+            kprintf_inv("iommu: enforce default soft tables FAIL\n");
             return 0;
         }
     }
@@ -3316,7 +3566,7 @@ vtd_product_default_soft(void)
 
     /* Arm production-default enforce (soft policy; not HW product close). */
     iommu_enforce_set(1);
-    kprintf("iommu: enforce default soft arm prior=%d te_mode=%d "
+    kprintf_inv("iommu: enforce default soft arm prior=%d te_mode=%d "
             "production_default_open_bus=%d\n",
             fPrior, iommu_vtd_te_mode(), fOpenBus);
 
@@ -3328,7 +3578,7 @@ vtd_product_default_soft(void)
                                    VTD_PROD_SOFT_FUNC);
     u32Denies1 = iommu_deny_count();
     if (fDenyBare != 0 || u32Denies1 <= u32Denies0) {
-        kprintf("iommu: enforce default soft deny-path FAIL ok=%d "
+        kprintf_inv("iommu: enforce default soft deny-path FAIL ok=%d "
                 "denies=%u->%u\n",
                 fDenyBare, u32Denies0, u32Denies1);
         iommu_enforce_set(fPrior);
@@ -3340,7 +3590,7 @@ vtd_product_default_soft(void)
     if (iommu_vtd_window_grant(VTD_PROD_SOFT_BUS, VTD_PROD_SOFT_SLOT,
                                VTD_PROD_SOFT_FUNC, VTD_PROD_SOFT_PA,
                                VTD_PROD_SOFT_CB, &fCovered) != 0) {
-        kprintf("iommu: enforce default soft grant FAIL\n");
+        kprintf_inv("iommu: enforce default soft grant FAIL\n");
         iommu_enforce_set(fPrior);
         return 0;
     }
@@ -3352,7 +3602,7 @@ vtd_product_default_soft(void)
                                     VTD_PROD_DENY_FUNC);
     u32Denies2 = iommu_deny_count();
     if (!fOk || fDenyOther != 0 || u32Denies2 <= u32Denies1) {
-        kprintf("iommu: enforce default soft grant-check FAIL ok=%d deny=%d "
+        kprintf_inv("iommu: enforce default soft grant-check FAIL ok=%d deny=%d "
                 "denies=%u->%u\n",
                 fOk, fDenyOther, u32Denies1, u32Denies2);
         iommu_window_revoke(VTD_PROD_SOFT_BUS, VTD_PROD_SOFT_SLOT,
@@ -3366,7 +3616,7 @@ vtd_product_default_soft(void)
      * Honesty line: when enforce is the intended production default,
      * open bus-master is 0 (no free-form DMA without a window).
      */
-    kprintf("iommu: enforce default soft armed=%u denies=%u soft_denies=%u "
+    kprintf_inv("iommu: enforce default soft armed=%u denies=%u soft_denies=%u "
             "windows=%u cover=%d te_mode=%d production_default_open_bus=%d\n",
             iommu_enforce_get() ? 1u : 0u, u32Denies2,
             g_u32ProdSoftDeny - u32SoftDeny0, iommu_window_count(), fCovered,
@@ -3381,7 +3631,7 @@ vtd_product_default_soft(void)
      * Soft PASS without requiring DRHD / intel-iommu. Soft != product close:
      * production no-open-bus-master default remains a soft path only here.
      */
-    kprintf("iommu: no open bus-master soft PASS soft_denies=%u\n",
+    kprintf_inv("iommu: no open bus-master soft PASS soft_denies=%u\n",
             g_u32ProdSoftDeny);
     return 1;
 }
@@ -3405,7 +3655,7 @@ iommu_vtd_soft_probe(void)
 
     if (!g_fVtdReady) {
         if (iommu_vtd_init_tables() != 0) {
-            kprintf("iommu: vtd soft-probe tables FAIL\n");
+            kprintf_inv("iommu: vtd soft-probe tables FAIL\n");
             g_fSoftProbed = 0;
             return 0;
         }
@@ -3417,10 +3667,10 @@ iommu_vtd_soft_probe(void)
     vtd_soft_cap_load();
     u32CtxPresent = vtd_soft_verify_tables();
     if (u32CtxPresent == 0 || u32CtxPresent < VTD_CTX_ENTRIES) {
-        kprintf("iommu: vtd soft-probe ctx present=%u want=%u\n", u32CtxPresent,
+        kprintf_inv("iommu: vtd soft-probe ctx present=%u want=%u\n", u32CtxPresent,
                 VTD_CTX_ENTRIES);
         if (u32CtxPresent == 0) {
-            kprintf("iommu: vtd soft-probe FAIL\n");
+            kprintf_inv("iommu: vtd soft-probe FAIL\n");
             g_fSoftProbed = 0;
             return 0;
         }
@@ -3430,7 +3680,7 @@ iommu_vtd_soft_probe(void)
           iommu_vtd_identity_covers(VTD_IDENTITY_LIMIT - VTD_2MIB, VTD_2MIB) &&
           !iommu_vtd_identity_covers(VTD_IDENTITY_LIMIT, 0x1000);
     if (!fId) {
-        kprintf("iommu: vtd soft-probe identity bounds FAIL\n");
+        kprintf_inv("iommu: vtd soft-probe identity bounds FAIL\n");
         g_fSoftProbed = 0;
         return 0;
     }
@@ -3442,16 +3692,16 @@ iommu_vtd_soft_probe(void)
     vtd_soft_snapshot_fill(u32CtxPresent);
     g_fSoftProbed = 1;
 
-    kprintf("iommu: vtd soft-probe feat=0x%x pages=%u ctx=%u dom=%u/%u "
+    kprintf_inv("iommu: vtd soft-probe feat=0x%x pages=%u ctx=%u dom=%u/%u "
             "cap%s=0x%lx\n",
             g_Soft.u32Feat, g_Soft.u32Pages, g_Soft.u32CtxPresent,
             g_Soft.u32Domains, g_Soft.u32DomainMax,
             g_fCapFromMmio ? "" : ".soft", (unsigned long)g_Soft.u64Cap);
-    kprintf("iommu: vtd soft-probe dmar drhd=%u rmrr=%u atsr=%u rhsa=%u "
+    kprintf_inv("iommu: vtd soft-probe dmar drhd=%u rmrr=%u atsr=%u rhsa=%u "
             "other=%u\n",
             g_Soft.u32DrhdCount, g_Soft.u32RmrrCount, g_Soft.u32AtsrCount,
             g_Soft.u32RhsaCount, g_Soft.u32OtherCount);
-    kprintf("iommu: vtd soft-probe PASS\n");
+    kprintf_inv("iommu: vtd soft-probe PASS\n");
     /*
      * Production-default soft (P-DMA-4): no open bus-master when enforce
      * intended. Soft-only; independent of existing soft-probe PASS.
@@ -3526,7 +3776,7 @@ iommu_vtd_domain_create(void)
                 g_cSoftDomCreate++;
             }
             vtd_soft_note_att_peak();
-            kprintf("iommu: vtd domain soft create did=%u used=%u\n", iDom,
+            kprintf_inv("iommu: vtd domain soft create did=%u used=%u\n", iDom,
                     g_u32DomUsed);
             return iDom;
         }
@@ -3534,7 +3784,7 @@ iommu_vtd_domain_create(void)
     if (g_cSoftDomCreateFail < 0xffffffffu) {
         g_cSoftDomCreateFail++;
     }
-    kprintf("iommu: vtd domain soft create FULL\n");
+    kprintf_inv("iommu: vtd domain soft create FULL\n");
     return GJ_IOMMU_DOMAIN_INVALID;
 }
 
@@ -3557,7 +3807,7 @@ iommu_vtd_domain_destroy(u32 u32Did)
         if (g_cSoftDomDestroyFail < 0xffffffffu) {
             g_cSoftDomDestroyFail++;
         }
-        kprintf("iommu: vtd domain soft destroy busy did=%u ref=%u\n", u32Did,
+        kprintf_inv("iommu: vtd domain soft destroy busy did=%u ref=%u\n", u32Did,
                 (u32)g_aDom[u32Did].u16Ref);
         return -1;
     }
@@ -3569,7 +3819,7 @@ iommu_vtd_domain_destroy(u32 u32Did)
     if (g_cSoftDomDestroy < 0xffffffffu) {
         g_cSoftDomDestroy++;
     }
-    kprintf("iommu: vtd domain soft destroy did=%u used=%u\n", u32Did,
+    kprintf_inv("iommu: vtd domain soft destroy did=%u used=%u\n", u32Did,
             g_u32DomUsed);
     return 0;
 }
@@ -3613,7 +3863,7 @@ iommu_vtd_domain_attach(u32 u32Did, u8 bus, u8 slot, u8 func)
                 if (g_cSoftCtxDidFail < 0xffffffffu) {
                     g_cSoftCtxDidFail++;
                 }
-                kprintf("iommu: vtd domain soft ctx DID write fail\n");
+                kprintf_inv("iommu: vtd domain soft ctx DID write fail\n");
             } else if (g_fVtdReady) {
                 if (g_cSoftCtxDidWrite < 0xffffffffu) {
                     g_cSoftCtxDidWrite++;
@@ -3623,7 +3873,7 @@ iommu_vtd_domain_attach(u32 u32Did, u8 bus, u8 slot, u8 func)
                 g_cSoftAttRebind++;
             }
             vtd_soft_note_att_peak();
-            kprintf("iommu: vtd domain soft rebind %u:%u.%u did=%u\n", bus,
+            kprintf_inv("iommu: vtd domain soft rebind %u:%u.%u did=%u\n", bus,
                     slot, func, u32Did);
             return 0;
         }
@@ -3635,7 +3885,7 @@ iommu_vtd_domain_attach(u32 u32Did, u8 bus, u8 slot, u8 func)
         if (g_cSoftAttFail < 0xffffffffu) {
             g_cSoftAttFail++;
         }
-        kprintf("iommu: vtd domain soft attach FULL\n");
+        kprintf_inv("iommu: vtd domain soft attach FULL\n");
         return -1;
     }
     g_aAtt[iFree].u8Used = 1;
@@ -3650,7 +3900,7 @@ iommu_vtd_domain_attach(u32 u32Did, u8 bus, u8 slot, u8 func)
         if (g_cSoftCtxDidFail < 0xffffffffu) {
             g_cSoftCtxDidFail++;
         }
-        kprintf("iommu: vtd domain soft ctx DID write fail\n");
+        kprintf_inv("iommu: vtd domain soft ctx DID write fail\n");
     } else if (g_fVtdReady) {
         if (g_cSoftCtxDidWrite < 0xffffffffu) {
             g_cSoftCtxDidWrite++;
@@ -3660,7 +3910,7 @@ iommu_vtd_domain_attach(u32 u32Did, u8 bus, u8 slot, u8 func)
         g_cSoftAttOk++;
     }
     vtd_soft_note_att_peak();
-    kprintf("iommu: vtd domain soft attach %u:%u.%u did=%u ref=%u\n", bus, slot,
+    kprintf_inv("iommu: vtd domain soft attach %u:%u.%u did=%u ref=%u\n", bus, slot,
             func, u32Did, (u32)g_aDom[u32Did].u16Ref);
     return 0;
 }
@@ -3695,7 +3945,7 @@ iommu_vtd_domain_detach(u8 bus, u8 slot, u8 func)
             if (g_cSoftDetOk < 0xffffffffu) {
                 g_cSoftDetOk++;
             }
-            kprintf("iommu: vtd domain soft detach %u:%u.%u (was did=%u)\n",
+            kprintf_inv("iommu: vtd domain soft detach %u:%u.%u (was did=%u)\n",
                     bus, slot, func, u32Did);
             return 0;
         }
@@ -3750,7 +4000,7 @@ iommu_vtd_domain_soft_smoke(void)
 
     if (!g_fVtdReady) {
         if (iommu_vtd_init_tables() != 0) {
-            kprintf("iommu: vtd domain soft tables FAIL\n");
+            kprintf_inv("iommu: vtd domain soft tables FAIL\n");
             return 0;
         }
     }
@@ -3760,18 +4010,18 @@ iommu_vtd_domain_soft_smoke(void)
 
     u32Did = iommu_vtd_domain_create();
     if (u32Did == GJ_IOMMU_DOMAIN_INVALID || u32Did == 0) {
-        kprintf("iommu: vtd domain soft create FAIL\n");
+        kprintf_inv("iommu: vtd domain soft create FAIL\n");
         return 0;
     }
     /* Attach bring-up BDF 0:3.0 (unused by enforce smoke's 0:2.0) */
     if (iommu_vtd_domain_attach(u32Did, 0, 3, 0) != 0) {
-        kprintf("iommu: vtd domain soft attach FAIL\n");
+        kprintf_inv("iommu: vtd domain soft attach FAIL\n");
         (void)iommu_vtd_domain_destroy(u32Did);
         return 0;
     }
     u32Look = iommu_vtd_domain_lookup(0, 3, 0);
     if (u32Look != u32Did) {
-        kprintf("iommu: vtd domain soft lookup FAIL got=%u want=%u\n", u32Look,
+        kprintf_inv("iommu: vtd domain soft lookup FAIL got=%u want=%u\n", u32Look,
                 u32Did);
         (void)iommu_vtd_domain_detach(0, 3, 0);
         (void)iommu_vtd_domain_destroy(u32Did);
@@ -3783,7 +4033,7 @@ iommu_vtd_domain_soft_smoke(void)
         u32Idx = vtd_ctx_index(3, 0);
         u64Hi = pCtx[u32Idx * 2u + 1u];
         if (((u64Hi >> VTD_CTX_DID_SHIFT) & 0xffffull) != (u64)u32Did) {
-            kprintf("iommu: vtd domain soft ctx DID FAIL hi=0x%lx did=%u\n",
+            kprintf_inv("iommu: vtd domain soft ctx DID FAIL hi=0x%lx did=%u\n",
                     (unsigned long)u64Hi, u32Did);
             (void)iommu_vtd_domain_detach(0, 3, 0);
             (void)iommu_vtd_domain_destroy(u32Did);
@@ -3791,35 +4041,35 @@ iommu_vtd_domain_soft_smoke(void)
         }
     }
     if (iommu_vtd_domain_destroy(u32Did) == 0) {
-        kprintf("iommu: vtd domain soft destroy busy-check FAIL\n");
+        kprintf_inv("iommu: vtd domain soft destroy busy-check FAIL\n");
         (void)iommu_vtd_domain_detach(0, 3, 0);
         (void)iommu_vtd_domain_destroy(u32Did);
         return 0;
     }
     if (iommu_vtd_domain_detach(0, 3, 0) != 0) {
-        kprintf("iommu: vtd domain soft detach FAIL\n");
+        kprintf_inv("iommu: vtd domain soft detach FAIL\n");
         return 0;
     }
     u32Look = iommu_vtd_domain_lookup(0, 3, 0);
     if (u32Look != 0) {
-        kprintf("iommu: vtd domain soft post-detach lookup FAIL got=%u\n",
+        kprintf_inv("iommu: vtd domain soft post-detach lookup FAIL got=%u\n",
                 u32Look);
         return 0;
     }
     if (iommu_vtd_domain_destroy(u32Did) != 0) {
-        kprintf("iommu: vtd domain soft destroy FAIL\n");
+        kprintf_inv("iommu: vtd domain soft destroy FAIL\n");
         return 0;
     }
     /* Reject bad BDF / invalid DID */
     if (iommu_vtd_domain_attach(0, 0, 32, 0) == 0 ||
         iommu_vtd_domain_attach(GJ_IOMMU_DOMAIN_MAX, 0, 1, 0) == 0) {
-        kprintf("iommu: vtd domain soft reject FAIL\n");
+        kprintf_inv("iommu: vtd domain soft reject FAIL\n");
         return 0;
     }
 
-    kprintf("iommu: vtd domain soft count=%u max=%u\n", iommu_vtd_domain_count(),
+    kprintf_inv("iommu: vtd domain soft count=%u max=%u\n", iommu_vtd_domain_count(),
             GJ_IOMMU_DOMAIN_MAX);
-    kprintf("iommu: vtd domain soft PASS\n");
+    kprintf_inv("iommu: vtd domain soft PASS\n");
     return 1;
 }
 
@@ -3841,7 +4091,7 @@ iommu_vtd_xhci_identity(u8 bus, u8 slot, u8 func)
     const u64 u64CbSample = 0x1000ull;
 
     if (!vtd_bdf_ok(bus, slot, func)) {
-        kprintf("iommu: xhci identity bdf=%u:%u.%u FAIL bad_bdf "
+        kprintf_inv("iommu: xhci identity bdf=%u:%u.%u FAIL bad_bdf "
                 "Soft!=product\n",
                 (unsigned)bus, (unsigned)slot, (unsigned)func);
         return -1;
@@ -3858,15 +4108,15 @@ iommu_vtd_xhci_identity(u8 bus, u8 slot, u8 func)
              * Grep: iommu: soft ... soft-skip if no VT-d
              */
             if (!fPresent && g_u64Drhd == 0) {
-                kprintf("iommu: soft xhci identity bdf=%u:%u.%u soft-skip "
+                kprintf_inv("iommu: soft xhci identity bdf=%u:%u.%u soft-skip "
                         "no_vtd Soft!=product\n",
                         (unsigned)bus, (unsigned)slot, (unsigned)func);
-                kprintf("iommu: xhci identity bdf=%u:%u.%u SKIP no_tables "
+                kprintf_inv("iommu: xhci identity bdf=%u:%u.%u SKIP no_tables "
                         "no_dmar Soft!=product\n",
                         (unsigned)bus, (unsigned)slot, (unsigned)func);
                 return 0;
             }
-            kprintf("iommu: xhci identity bdf=%u:%u.%u FAIL tables "
+            kprintf_inv("iommu: xhci identity bdf=%u:%u.%u FAIL tables "
                     "Soft!=product\n",
                     (unsigned)bus, (unsigned)slot, (unsigned)func);
             return -1;
@@ -3885,7 +4135,7 @@ iommu_vtd_xhci_identity(u8 bus, u8 slot, u8 func)
              * Attach soft-fail is non-fatal when slots full; still try window.
              * Log and continue - window + cover is the DMA policy surface.
              */
-            kprintf("iommu: xhci identity bdf=%u:%u.%u attach soft-miss "
+            kprintf_inv("iommu: xhci identity bdf=%u:%u.%u attach soft-miss "
                     "(continue window)\n",
                     (unsigned)bus, (unsigned)slot, (unsigned)func);
         }
@@ -3893,13 +4143,13 @@ iommu_vtd_xhci_identity(u8 bus, u8 slot, u8 func)
 
     if (iommu_vtd_window_grant(bus, slot, func, u64PaSample, u64CbSample,
                                &fCovered) != 0) {
-        kprintf("iommu: xhci identity bdf=%u:%u.%u FAIL grant\n",
+        kprintf_inv("iommu: xhci identity bdf=%u:%u.%u FAIL grant\n",
                 (unsigned)bus, (unsigned)slot, (unsigned)func);
         return -1;
     }
 
     if (!fCovered || !iommu_vtd_identity_covers(u64PaSample, u64CbSample)) {
-        kprintf("iommu: xhci identity bdf=%u:%u.%u FAIL cover "
+        kprintf_inv("iommu: xhci identity bdf=%u:%u.%u FAIL cover "
                 "limit=0x%lx sample=0x%lx\n",
                 (unsigned)bus, (unsigned)slot, (unsigned)func,
                 (unsigned long)VTD_IDENTITY_LIMIT, (unsigned long)u64PaSample);
@@ -3917,7 +4167,7 @@ iommu_vtd_xhci_identity(u8 bus, u8 slot, u8 func)
         (void)iommu_vtd_window_grant(bus, slot, func, 0, VTD_IDENTITY_LIMIT,
                                      &fFull);
         if (!fFull || !iommu_vtd_identity_covers(0, VTD_IDENTITY_LIMIT)) {
-            kprintf("iommu: xhci identity bdf=%u:%u.%u FAIL full_cover "
+            kprintf_inv("iommu: xhci identity bdf=%u:%u.%u FAIL full_cover "
                     "limit=0x%lx Soft!=product\n",
                     (unsigned)bus, (unsigned)slot, (unsigned)func,
                     (unsigned long)VTD_IDENTITY_LIMIT);
@@ -3935,7 +4185,7 @@ iommu_vtd_xhci_identity(u8 bus, u8 slot, u8 func)
         (bus == VTD_G752_XHCI_BUS && slot == VTD_G752_XHCI_SLOT &&
          func == VTD_G752_XHCI_FUNC)) {
         if (vtd_soft_bdf_identity_ready(bus, slot, func) == 0) {
-            kprintf("iommu: xhci identity bdf=%u:%u.%u FAIL eng_ready "
+            kprintf_inv("iommu: xhci identity bdf=%u:%u.%u FAIL eng_ready "
                     "root_p=%d ctx_p=%d Soft!=product\n",
                     (unsigned)bus, (unsigned)slot, (unsigned)func,
                     vtd_root_bus_p(bus), vtd_ctx_devfn_p(slot, func));
@@ -3949,7 +4199,7 @@ iommu_vtd_xhci_identity(u8 bus, u8 slot, u8 func)
      * Root buses=256: non-bus-0 BDF (G752 03:00.0 10ec:8168) is covered.
      * Grep: bus3_p= when BDF bus==3
      */
-    kprintf("iommu: xhci identity bdf=%u:%u.%u cover=1 limit=0x%lx "
+    kprintf_inv("iommu: xhci identity bdf=%u:%u.%u cover=1 limit=0x%lx "
             "did=%u te_mode=%d drhd=%d root_all_buses=1 "
             "root_bus_p=%d bus3_p=%d root_buses=%u PASS Soft!=product\n",
             (unsigned)bus, (unsigned)slot, (unsigned)func,

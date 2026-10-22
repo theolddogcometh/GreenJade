@@ -218,6 +218,7 @@ int  iommu_vtd_te_mode(void);
  * Dual DoD B dig: clear DRHD GSTS.TES whenever mapped (firmware residual
  * included) and drop software TE flags. Glass gap: soft-arm mode used to
  * skip GCMD writes so firmware TES stayed live. Soft!=product.
+ * Refuse (return 0; no TES clear; no te_arm) if 03:00.0 software window live.
  * Returns 1 if TE now off, 0 if HW TES clear timed out.
  * Once-updates persist STATUS hold2 with tes=0 te_disarm (not UDX hold14).
  * greppable: iommu: vtd TE disarm | PLATFORM_INFO op9 te_disarm

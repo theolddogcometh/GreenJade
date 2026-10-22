@@ -40,6 +40,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <gj/arch.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -50,10 +51,10 @@ extern "C" {
  * (sparse blocks by subsystem; do not renumber after userland ships).
  * ======================================================================== */
 
-/* Diagnostics / scheduling */
-#define GJ_SYS_DEBUG_LOG         0  /* arg0=user buf arg1=len → bytes written */
-#define GJ_SYS_YIELD             1  /* voluntary reschedule; args ignored */
-#define GJ_SYS_EXIT              2  /* arg0=status; terminate current task */
+/* Diagnostics / scheduling — private band (not Linux read/write/open). */
+#define GJ_SYS_DEBUG_LOG         486  /* arg0=user buf arg1=len → bytes written */
+#define GJ_SYS_YIELD             484  /* voluntary reschedule; args ignored */
+#define GJ_SYS_EXIT              485  /* arg0=status; terminate current task */
 
 /* Door IPC (cold personality / server side) */
 #define GJ_SYS_IPC_CALL         10  /* door_call cold personality + payload */
@@ -113,21 +114,15 @@ extern "C" {
 /** Session door: arg0=GJ_SESS_OP_*; see session_door.h / ops below. */
 #define GJ_SYS_SESSION           95
 /**
- * Net door: arg0=GJ_NET_OP_*; see net_door.h / ops below.
- * Product residual seed (Soft!=product; Dual DoD B OPEN):
- *   freestanding leftover netstackd + product sshd use GJ_SYS_NET for CLAIM/SOCKET/BIND/
- *   LISTEN/ACCEPT/SEND/RECV + virtio/UDX ring ops. product=UDX+sshd+stack
- *   chain = rtl8168_udx → stack (this door) → sshd :22. Soft door success
- *   != Dual DoD B close (close = interactive SSH login). T0 QEMU = virtio-net;
- *   laptop wire = rtl8168_udx. Fly v0.1.178.
+ * Net door (nr 480). LINUX 96 is gettimeofday — this door is 480.
  * greppable: GJ_SYS_NET product=UDX+sshd+stack Dual_DoD_B=OPEN
  */
-#define GJ_SYS_NET               96
+#define GJ_SYS_NET               480
 /** Storage door: arg0=GJ_STORE_OP_*; see store_door.h / ops below. */
 #define GJ_SYS_STORE             97
 
 /**
- * Platform info (nr 98):
+ * Platform info (nr 481):
  *   arg0=0 → IOMMU: arg1=user ptr to info; ret=present
  *   arg0=1 → MSI-X inventory: ret=count, optional arg1=info array
  *   arg0=2 → WoW64: arg1=0 query, 1 enable, 2 disable → calls|enabled
@@ -142,17 +137,19 @@ extern "C" {
  *   arg0=11 → panel_hold: arg1=line arg2=user ptr arg3=len
  * Soft!=product; Dual DoD A/B OPEN (named residual != close).
  * Match kernel native.c + UDX UDX_GJ_PLAT_* (do not invent NRs).
+ * LINUX 98 is getrusage — this door is 481.
  */
-#define GJ_SYS_PLATFORM_INFO     98
+#define GJ_SYS_PLATFORM_INFO     481
 
 /**
- * Notification wait (nr 99) — native MSI-X / IRQ badge delivery:
+ * Notification wait (nr 482) — native MSI-X / IRQ badge delivery:
  *   arg0 = which (GJ_NOTIFY_WHICH_MSIX_GLOBAL=0 only today)
  *   arg1 = mask (pending & mask; 0 = any non-zero pending)
  *   arg2 = block (0=poll, 1=block until signal)
  *   → pending badges cleared and returned (unsigned in rax)
+ * LINUX 99 is sysinfo — this door is 482.
  */
-#define GJ_SYS_NOTIFY_WAIT       99
+#define GJ_SYS_NOTIFY_WAIT       482
 /** VFS door: arg0=GJ_VFS_OP_*; multi-client mini-FS (vfs_door.h). */
 #define GJ_SYS_VFS               100
 /** Console: arg0=GJ_CONSOLE_OP_* poll/getc/read. */
@@ -170,14 +167,14 @@ extern "C" {
 #define GJ_SYS_SCSI              102
 
 /**
- * Soft DDI door (nr 103) — userspace Linux-shaped driver hosts.
+ * Soft DDI door (nr 483) — userspace Linux-shaped driver hosts.
  * Kernel source of truth: kernel/include/gj/syscall.h + gj/ddi_door.h.
  * Soft!=product: scan/get/open/map_bar/cfg/dma notes (docs/DDI_SOFT.md).
  * G-AC-1: no .ko product AC. Dual DoD A/B OPEN (soft DDI != UDX close).
  *   arg0 = GJ_DDI_OP_* / DDI_OP_* (match kernel ddi_door.h)
  * Greppable: Soft!=product, G-AC-1, Dual DoD OPEN, GJ_SYS_DDI, gj_ddi
  */
-#define GJ_SYS_DDI               103
+#define GJ_SYS_DDI               483
 
 /**
  * Memobj placement Option A (nr 104/105) — docs/MEM_PLACE_CHANNEL.md.
@@ -402,6 +399,8 @@ struct gj_mem_place_out {
 #define GJ_PLAT_OP_TE_DISARM       9u /* TE off dig; Soft!=product */
 #define GJ_PLAT_OP_PHYS_READ32    10u /* arg1=bus PA → u32 */
 #define GJ_PLAT_OP_PANEL_HOLD     11u /* arg1=line arg2=ptr arg3=len */
+#define GJ_PLAT_OP_DMA_USER_MAP   12u /* arg1=pages → user VA */
+#define GJ_PLAT_OP_DMA_USER_UNMAP 13u /* arg1=va arg2=pages */
 
 /* ---- Console ops (arg0 of GJ_SYS_CONSOLE) ---- */
 #define GJ_CONSOLE_OP_POLL  0u /* → 1 if char ready, else 0 */
@@ -638,14 +637,14 @@ static inline void gj_yield(void)
 }
 /**
  * Terminate current task with status code (GJ_SYS_EXIT).
- * Noreturn: if the kernel returns, spin on hlt (should not happen).
+ * Noreturn: if the kernel returns, spin with pause/yield (never hlt in ring-3).
  */
 static inline void gj_exit(int code) __attribute__((noreturn));
 static inline void gj_exit(int code)
 {
     (void)gj_syscall1(GJ_SYS_EXIT, (long)code);
     for (;;) {
-        __asm__ volatile ("hlt");
+        gj_arch_cpu_relax();
     }
 }
 /**
@@ -1143,7 +1142,7 @@ static inline long gj_scsi_stats(void *pU32x2)
 }
 
 /**
- * Soft DDI door (GJ_SYS_DDI nr 103).
+ * Soft DDI door (GJ_SYS_DDI nr 483).
  * Multiplex: op = GJ_DDI_OP_*; match kernel ddi_door.h.
  * Dual MIT OR Apache-2.0. Soft!=product (no live MMIO/IRQ/DMA cap mint).
  * G-AC-1: no .ko product AC. Dual DoD A/B OPEN (soft lamps != product close).
@@ -1462,13 +1461,13 @@ static inline long linux_gettid(void)
 {
     return gj_syscall0(LINUX_NR_gettid);
 }
-/** Exit current thread (noreturn; hlt spin if kernel returns). */
+/** Exit current thread (noreturn; pause/yield spin if kernel returns). */
 static inline void linux_exit(int code) __attribute__((noreturn));
 static inline void linux_exit(int code)
 {
     (void)gj_syscall1(LINUX_NR_exit, (long)code);
     for (;;) {
-        __asm__ volatile ("hlt");
+        gj_arch_cpu_relax();
     }
 }
 /** Exit entire thread group (noreturn). Prefer for process-wide teardown. */
@@ -1477,7 +1476,7 @@ static inline void linux_exit_group(int code)
 {
     (void)gj_syscall1(LINUX_NR_exit_group, (long)code);
     for (;;) {
-        __asm__ volatile ("hlt");
+        gj_arch_cpu_relax();
     }
 }
 static inline long linux_sched_yield(void)
@@ -1798,6 +1797,16 @@ static inline long linux_lseek(int fd, long off, int whence)
     return gj_syscall3(LINUX_NR_lseek, (long)fd, off, (long)whence);
 }
 /** pStat = struct stat-shaped buffer. */
+static inline long linux_stat(const char *path, void *pStat)
+{
+    return gj_syscall2(LINUX_NR_stat, (long)(uintptr_t)path,
+                       (long)(uintptr_t)pStat);
+}
+static inline long linux_lstat(const char *path, void *pStat)
+{
+    return gj_syscall2(LINUX_NR_lstat, (long)(uintptr_t)path,
+                       (long)(uintptr_t)pStat);
+}
 static inline long linux_fstat(int fd, void *pStat)
 {
     return gj_syscall2(LINUX_NR_fstat, (long)fd, (long)(uintptr_t)pStat);

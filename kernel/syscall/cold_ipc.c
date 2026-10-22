@@ -468,7 +468,7 @@ residual_func_selfcheck(void)
      * Grep: cold_ipc: soft residual functional
      * Audience: sshd + UDX/DDI userspace hosts over cold ABI/doors.
      */
-    kprintf("cold_ipc: residual functional "
+    kprintf_inv("cold_ipc: residual functional "
             "ok=%u/%u pass=%u "
             "host_wake=%llu doors_bringup_yield=%llu fair_q_drain=%llu "
             "door_ok=%llu reply_wake=%llu post_wake=%llu "
@@ -492,7 +492,7 @@ residual_func_selfcheck(void)
             (unsigned long long)g_u64PathWinSvc,
             (unsigned long long)g_u64PathWinDoor,
             (unsigned long long)g_u64PathWinQueue);
-    kprintf("cold_ipc: soft residual functional "
+    kprintf_inv("cold_ipc: soft residual functional "
             "ok=%u/%u pass=%u host_wake=%llu fair_q_drain=%llu "
             "apps=sshd hosts=rtl8168_udx,xhci_udx "
             "dual_dod_a=OPEN dual_dod_b=OPEN dual_dod_close=0 "
@@ -503,7 +503,7 @@ residual_func_selfcheck(void)
             (unsigned long long)g_u64HostWake,
             (unsigned long long)g_u64FairQueueDrain);
     if (u32Ok == COLD_IPC_FUNC_SELF_OK_N) {
-        kprintf("cold_ipc: residual functional PASS ok=%u/%u "
+        kprintf_inv("cold_ipc: residual functional PASS ok=%u/%u "
                 "apps=sshd udx=1 dual_dod_a=OPEN dual_dod_b=OPEN "
                 "agent_ne_close=1 soft_ne_product=1 G-AC-1=1\n",
                 u32Ok, (unsigned)COLD_IPC_FUNC_SELF_OK_N);
@@ -572,7 +572,7 @@ residual_c2_selfcheck(void)
      * Grep: cold_ipc: residual c2 selfcheck
      * Grep: cold_ipc: residual c2
      */
-    kprintf("cold_ipc: residual c2 selfcheck ok=%u/%u pass=%u "
+    kprintf_inv("cold_ipc: residual c2 selfcheck ok=%u/%u pass=%u "
             "depth=%u mode_def=0x%x "
             "states=FREE/PENDING/DONE/CLAIMED tags=caller!=wait "
             "single_server=1 multi_server=0 "
@@ -602,7 +602,7 @@ residual_c2_selfcheck(void)
             (unsigned long long)g_u64UnregSvcMiss,
             (unsigned long long)g_u64UnregQMiss,
             (unsigned long long)g_u64NextIdWrap);
-    kprintf("cold_ipc: residual c2 "
+    kprintf_inv("cold_ipc: residual c2 "
             "ok=%u/%u path_win_svc=%llu path_win_door=%llu "
             "path_win_queue=%llu path_win_enosys=%llu "
             "reply_on_pending=%llu reply_on_claimed=%llu "
@@ -617,7 +617,7 @@ residual_c2_selfcheck(void)
             (unsigned long long)g_u64ReplyOnPending,
             (unsigned long long)g_u64ReplyOnClaimed);
     if (u32Ok == COLD_IPC_C2_SELF_OK_N) {
-        kprintf("cold_ipc: residual c2 selfcheck PASS ok=%u/%u "
+        kprintf_inv("cold_ipc: residual c2 selfcheck PASS ok=%u/%u "
                 "dual_dod_a=OPEN dual_dod_b=OPEN agent_ne_close=1 "
                 "soft_ne_product=1 G-AC-1=1\n",
                 u32Ok, (unsigned)COLD_IPC_C2_SELF_OK_N);
@@ -627,7 +627,7 @@ residual_c2_selfcheck(void)
                 u32Ok, (unsigned)COLD_IPC_C2_SELF_OK_N);
     }
     /* Grep: cold_ipc: soft residual c2 */
-    kprintf("cold_ipc: soft residual c2 "
+    kprintf_inv("cold_ipc: soft residual c2 "
             "ok=%u/%u pass=%u dual_dod_a=OPEN dual_dod_b=OPEN "
             "dual_dod_close=0 agent_ne_close=1 cold_abi=1 "
             "product=UDX_DDI_hot_cold_ABI freestanding_class=SKIP "
@@ -685,7 +685,7 @@ residual_note_once(void)
      * Host path: Linux personality + UDX/DDI userspace driver hosts.
      * Product = UDX/DDI + hot/cold ABI; this unit is cold ABI residual.
      */
-    kprintf("cold_ipc: soft residual lean host=userspace_driver "
+    kprintf_inv("cold_ipc: soft residual lean host=userspace_driver "
             "host=udx_personality personality=1 udx=1 ddi=1 apps=1 "
             "apps=sshd doors=%u service=%u queue=%u call/reply/notify "
             "single_server=1 multi_server=0 order=%s "
@@ -736,7 +736,7 @@ residual_note_once(void)
      * Grep: cold_ipc: residual
      * Compact twin - call/reply/notify honesty for personality + UDX apps.
      */
-    kprintf("cold_ipc: residual "
+    kprintf_inv("cold_ipc: residual "
             "call/reply/notify single_server=1 multi_server=0 "
             "personality=1 udx=1 apps=1 apps=sshd order=%s "
             "door_ok=%llu reply_wake=%llu post_wake=%llu host_wake=%llu "
@@ -763,7 +763,7 @@ residual_note_once(void)
      * Dual DoD A/B direction honesty - OPEN until USB path / interactive SSH login.
      * Soft residual lamps != Dual DoD close (agent != close).
      */
-    kprintf("cold_ipc: residual dual_dod "
+    kprintf_inv("cold_ipc: residual dual_dod "
             "A=xhci_udx status=OPEN B=rtl8168_udx status=OPEN "
             "ddi_host=ddi_host_gj status=OPEN "
             "product=UDX_DDI_hot_cold_ABI cold_abi=1 "
@@ -780,7 +780,7 @@ residual_note_once(void)
             (unsigned long long)g_u64DoorSkipDead,
             (unsigned long long)g_u64HostWake,
             (unsigned long long)g_u64FairQueueDrain);
-    kprintf("cold_ipc: soft residual dual_dod "
+    kprintf_inv("cold_ipc: soft residual dual_dod "
             "dual_dod_a=OPEN dual_dod_b=OPEN dual_dod_close=0 "
             "agent_ne_close=1 product=UDX_DDI_hot_cold_ABI "
             "cold_abi=1 freestanding_class=SKIP G-AC-1=1 "
@@ -846,7 +846,7 @@ soft_inventory_log(void)
     }
 
     /* Grep: cold_ipc: soft inventory - single rollup (no version stamp) */
-    kprintf("cold_ipc: soft inventory depth=%u free=%u pending=%u "
+    kprintf_inv("cold_ipc: soft inventory depth=%u free=%u pending=%u "
             "claimed=%u done=%u attached=%u svc_bound=%u mode=0x%x "
             "order=%s svc_u=%u door_u=%u queue_u=%u "
             "submits=%llu hits_svc=%llu hits_door=%llu hits_queue=%llu "
@@ -875,7 +875,7 @@ soft_inventory_log(void)
      * Lean residual honesty - Soft!=product dual license; no version stamp.
      * Dual DoD A/B OPEN (agent != close); freestanding class SKIP.
      */
-    kprintf("cold_ipc: soft residual lean host=userspace_driver "
+    kprintf_inv("cold_ipc: soft residual lean host=userspace_driver "
             "host=udx_personality personality=1 udx=1 ddi=1 apps=1 "
             "apps=sshd doors=%u service=%u queue=%u order=%s "
             "single_server=1 multi_server=0 park=thread_block timeout=mono "
@@ -914,7 +914,7 @@ soft_inventory_log(void)
      * Grep: cold_ipc: soft residual c2
      * C2 deepen rollup inside CAP-capped inventory (not a stamp storm).
      */
-    kprintf("cold_ipc: soft residual c2 "
+    kprintf_inv("cold_ipc: soft residual c2 "
             "ok=%u/%u pass=%u path_win_svc=%llu path_win_door=%llu "
             "path_win_queue=%llu path_win_enosys=%llu "
             "reply_pend=%llu reply_claim=%llu "
@@ -942,7 +942,7 @@ soft_inventory_log(void)
      * Grep: cold_ipc: soft residual functional
      * CAP-capped functional residual rollup (UDX+sshd cold IPC/doors).
      */
-    kprintf("cold_ipc: soft residual functional "
+    kprintf_inv("cold_ipc: soft residual functional "
             "ok=%u/%u pass=%u host_wake=%llu doors_bringup_yield=%llu "
             "fair_q_drain=%llu path_win_door=%llu path_win_queue=%llu "
             "apps=sshd hosts=rtl8168_udx,xhci_udx "
@@ -959,7 +959,7 @@ soft_inventory_log(void)
             (unsigned long long)g_u64PathWinQueue);
 
     /* Grep: cold_ipc: soft inventory PASS | cold: soft inventory PASS */
-    kprintf("cold_ipc: soft inventory PASS logs=%u submits=%llu "
+    kprintf_inv("cold_ipc: soft inventory PASS logs=%u submits=%llu "
             "svc_bound=%u single_server=1 udx=1 apps=1 apps=sshd "
             "soft_ne_product=1 dual=MIT_OR_Apache-2.0 host=userspace_driver "
             "host=udx_personality dual_dod_a=OPEN dual_dod_b=OPEN "
@@ -967,7 +967,7 @@ soft_inventory_log(void)
             g_u32SoftLogN, (unsigned long long)g_u64Submits, u32SvcBound,
             g_u32C2SelfOk, (unsigned)COLD_IPC_C2_SELF_OK_N,
             g_u32FuncSelfOk, (unsigned)COLD_IPC_FUNC_SELF_OK_N);
-    kprintf("cold: soft inventory PASS logs=%u submits=%llu "
+    kprintf_inv("cold: soft inventory PASS logs=%u submits=%llu "
             "single_server=1 udx=1 apps=sshd dual_dod_a=OPEN dual_dod_b=OPEN "
             "soft_ne_product=1 G-AC-1=1 c2_ok=%u/%u func_ok=%u/%u\n",
             g_u32SoftLogN, (unsigned long long)g_u64Submits,

@@ -35,9 +35,10 @@
  *     death -> wait reap. Covers long-lived multi-thr UDX hosts
  *     (rtl8168_udx / xhci_udx / ddi_host_gj) and sshd session children.
  *   keep_live / refuse-kill (product UDX hosts; Soft!=product):
- *     process_death refuses external kill/reap of native wait-registered
- *     catalog hosts while a product embed is present (rtl8168_udx hold4
- *     park). Self-exit of the host still deaths. never_kill_embed.
+ *     process_death refuses external kill/reap of LINUX catalog hosts
+ *     (rtl8168_udx / xhci_udx / ddi_host) while live. Catalog persona is
+ *     LINUX; do not force NATIVE=0 (doors 480-483 always-native). Self-exit
+ *     of the host still deaths. never_kill_embed.
  *     process_spawn_host_launch class hosts stay keep_live when host
  *     ELF embed is present (main: soft residual host_launch live). This
  *     unit must NEVER thrash as_destroy while product host thr are live
@@ -136,6 +137,7 @@
  */
 #include <gj/cap.h>
 #include <gj/cpu.h>
+#include <gj/ddi_door.h>
 #include <gj/door.h>
 #include <gj/klog.h>
 #include <gj/linux_cold_net.h>
@@ -144,6 +146,7 @@
 #include <gj/string.h>
 #include <gj/thread.h>
 #include <gj/user_access.h>
+#include <gj/vfs_ram.h>
 #include <gj/vmm.h>
 
 void vfs_ram_fork_dup_fds(struct gj_process *pChild);
@@ -171,7 +174,9 @@ extern char gj_xhci_udx_elf_blob_end[] __attribute__((weak));
 #define GJ_SEAL_SOFT_LOG_MAX   8u
 
 /* Forward: wait table lives later; soft census snapshots used/zombie/free. */
+#ifndef GJ_WAIT_SLOTS
 #define GJ_WAIT_SLOTS 64u
+#endif
 #define GJ_WAIT_PID_BASE 100u
 /* Soft fork stub pool (shell pipelines later; not product process table). */
 #define GJ_FORK_STUBS 32u
@@ -363,7 +368,7 @@ process_soft_inventory(const char *szVia)
     }
 
     /* Grep: process: soft inventory */
-    kprintf("process: soft inventory via=%s wave=%u areas=%u logs=%u "
+    kprintf_inv("process: soft inventory via=%s wave=%u areas=%u logs=%u "
             "wait_used=%u wait_zombie=%u wait_live=%u wait_free=%u "
             "init_ok=%u root_meta_ok=%u death=%u "
             "(soft inventory only)\n",
@@ -372,7 +377,7 @@ process_soft_inventory(const char *szVia)
             g_u32SoftInitOk, g_u32SoftRootMetaOk, g_u32SoftDeathEnter);
 
     /* Grep: process: soft stats */
-    kprintf("process: soft stats init_ok=%u init_null=%u root_ok=%u "
+    kprintf_inv("process: soft stats init_ok=%u init_null=%u root_ok=%u "
             "root_fail=%u root_busy=%u confine=%u pager_set=%u "
             "pager_fail=%u death=%u wait_reg=%u wait_reap=%u "
             "fork_ok=%u logs=%u wave=%u\n",
@@ -383,21 +388,21 @@ process_soft_inventory(const char *szVia)
             g_u32SoftLogN, GJ_PROCESS_SOFT_WAVE);
 
     /* Grep: process: soft init */
-    kprintf("process: soft init ok=%u null=%u wave=%u\n",
+    kprintf_inv("process: soft init ok=%u null=%u wave=%u\n",
             g_u32SoftInitOk, g_u32SoftInitNull, GJ_PROCESS_SOFT_WAVE);
 
     /* Grep: process: soft seal */
-    kprintf("process: soft seal root_ok=%u root_fail=%u root_busy=%u "
+    kprintf_inv("process: soft seal root_ok=%u root_fail=%u root_busy=%u "
             "wave=%u (checklist via process: bootstrap seal soft)\n",
             g_u32SoftRootMetaOk, g_u32SoftRootMetaFail, g_u32SoftRootMetaBusy,
             GJ_PROCESS_SOFT_WAVE);
 
     /* Grep: process: soft confine */
-    kprintf("process: soft confine n=%u null=%u wave=%u\n",
+    kprintf_inv("process: soft confine n=%u null=%u wave=%u\n",
             g_u32SoftConfineN, g_u32SoftConfineNull, GJ_PROCESS_SOFT_WAVE);
 
     /* Grep: process: soft pager */
-    kprintf("process: soft pager set_ok=%u set_fail=%u clear=%u "
+    kprintf_inv("process: soft pager set_ok=%u set_fail=%u clear=%u "
             "refresh_clear=%u refresh_keep=%u mirror_ok=%u "
             "has_hit=%u has_miss=%u wave=%u\n",
             g_u32SoftPagerSetOk, g_u32SoftPagerSetFail, g_u32SoftPagerClear,
@@ -406,7 +411,7 @@ process_soft_inventory(const char *szVia)
             GJ_PROCESS_SOFT_WAVE);
 
     /* Grep: process: soft fault */
-    kprintf("process: soft fault enter=%u no_pager=%u wx_deny=%u busy=%u "
+    kprintf_inv("process: soft fault enter=%u no_pager=%u wx_deny=%u busy=%u "
             "again=%u wave=%u\n",
             g_u32SoftFaultEnter, g_u32SoftFaultNoPager, g_u32SoftFaultWxDeny,
             g_u32SoftFaultBusy, g_u32SoftFaultAgain, GJ_PROCESS_SOFT_WAVE);
@@ -416,7 +421,7 @@ process_soft_inventory(const char *szVia)
      * ABI-first reaper for shell/sshd later: wait4/waitid WNOHANG + reap.
      * Product incomplete (no stop/continue; fixed table; soft poll budget).
      */
-    kprintf("process: soft wait reg_ok=%u reg_idem=%u reg_full=%u "
+    kprintf_inv("process: soft wait reg_ok=%u reg_idem=%u reg_full=%u "
             "reg_null=%u zombie=%u reap=%u nowait=%u reparent=%u "
             "forget=%u wait4_enter=%u echild=%u nohang0=%u "
             "live_timeout=%u reap_pid=%u reap_any=%u "
@@ -437,7 +442,7 @@ process_soft_inventory(const char *szVia)
             GJ_PROCESS_SOFT_WAVE);
 
     /* Grep: process: soft death | process: death thr_exit */
-    kprintf("process: soft death enter=%u thr_exit=%llu thr_early=%llu "
+    kprintf_inv("process: soft death enter=%u thr_exit=%llu thr_early=%llu "
             "thr_bar=%llu thr_bar_calls=%llu thr_cur_scrub=%llu "
             "h3_order=%llu fork_stub_h3=%llu cr3_pub=%llu "
             "wave=%u (H3 thr_exit before as_destroy; Soft!=product)\n",
@@ -461,7 +466,7 @@ process_soft_inventory(const char *szVia)
      */
     if (g_fH3ResLeanOnce == 0) {
         g_fH3ResLeanOnce = 1;
-        kprintf("process: soft death residual lean H3 thr_exit_before_as_destroy=1 "
+        kprintf_inv("process: soft death residual lean H3 thr_exit_before_as_destroy=1 "
                 "early+barrier=1 cur_scrub=1 cr3_pub=1 fork_stub=1 "
                 "udx_host_multi_thr=1 udx_host_teardown=1 H3=death_residual "
                 "never_as_destroy_while_thr_live=1 product_host_live=1 "
@@ -469,7 +474,7 @@ process_soft_inventory(const char *szVia)
                 "soft_ne_product=1 Soft!=product dual=MIT/Apache "
                 "dual_dod=OPEN denser=1 wave=%u bar=v2026.08.04.75\n",
                 GJ_PROCESS_SOFT_WAVE);
-        kprintf("process: soft residual lean H3 order=alive0,thr_exit_early,"
+        kprintf_inv("process: soft residual lean H3 order=alive0,thr_exit_early,"
                 "cur_scrub,pager_region_cnode,thr_exit_barrier,cur_scrub,"
                 "cr3_pub,as_destroy pe32_clone_vm=1 udx_host=1 dual_belt=1 "
                 "cr3_pub_before_as_destroy=1 never_as_destroy_while_thr_live=1 "
@@ -489,7 +494,7 @@ process_soft_inventory(const char *szVia)
      */
     if (g_fLifecycleResLeanOnce == 0) {
         g_fLifecycleResLeanOnce = 1;
-        kprintf("process: soft residual lifecycle exit_pid_death=1 "
+        kprintf_inv("process: soft residual lifecycle exit_pid_death=1 "
                 "wait_nohang_yield=1 wait_block_yield=1 wait_live_heal=1 "
                 "need_death_broad=1 thr_exit_before_as_destroy=1 "
                 "udx_host_teardown=1 hosts=rtl8168_udx|xhci_udx|ddi_host_gj "
@@ -502,7 +507,7 @@ process_soft_inventory(const char *szVia)
                 "lifecycle=1 live_host_path=1 not_immediate_kill=1 wave=%u "
                 "bar=v2026.08.04.75\n",
                 GJ_PROCESS_SOFT_WAVE);
-        kprintf("process: soft residual lifecycle path="
+        kprintf_inv("process: soft residual lifecycle path="
                 "wait_reg,live_run,soft_wait_poll,"
                 "exit_pid_or_wait_heal,death_H3_thr_exit_before_as_destroy,"
                 "wait_reap "
@@ -541,7 +546,7 @@ process_soft_inventory(const char *szVia)
      */
     if (g_fKeepLiveResLeanOnce == 0) {
         g_fKeepLiveResLeanOnce = 1;
-        kprintf("process: soft residual keep_live product_host_live=1 "
+        kprintf_inv("process: soft residual keep_live product_host_live=1 "
                 "keep_live=1 keep_live_rock=1 thr_live=1 "
                 "never_kill_embed=1 kill_on_embed=0 "
                 "hosts=rtl8168_udx|xhci_udx|ddi_host_gj "
@@ -559,7 +564,7 @@ process_soft_inventory(const char *szVia)
                 "denser keep_live residual; never thrash as_destroy while thr "
                 "live; agent!=close)\n",
                 GJ_PROCESS_SOFT_WAVE);
-        kprintf("process: soft residual product_host_live "
+        kprintf_inv("process: soft residual product_host_live "
                 "product_host_live=1 keep_live=1 keep_live_rock=1 thr_live=1 "
                 "path=wait_reg|live_run|soft_wait_poll|keep_live|"
                 "exit_or_heal|death_H3_thr_exit_before_as_destroy|wait_reap "
@@ -571,7 +576,7 @@ process_soft_inventory(const char *szVia)
                 "product_host_live honesty residual denser=1 "
                 "hosts=rtl8168_udx,xhci_udx,ddi_host_gj product_hosts=UDX "
                 "bar=v2026.08.04.75 stamp-free\n");
-        kprintf("process: soft residual denser keep_live "
+        kprintf_inv("process: soft residual denser keep_live "
                 "keep_live=1 product_host_live=1 keep_live_rock=1 thr_live=1 "
                 "never_kill_embed=1 soft_ne_product=1 product_hosts=UDX "
                 "axes=keep_live|product_host_live|thr_live|keep_live_rock|"
@@ -587,7 +592,7 @@ process_soft_inventory(const char *szVia)
                 "(denser keep_live residual; denser thr_live residual; "
                 "denser != Dual DoD close; agent!=close; G-AC-1)\n",
                 GJ_PROCESS_SOFT_WAVE);
-        kprintf("process: soft residual denser product_host_live "
+        kprintf_inv("process: soft residual denser product_host_live "
                 "product_host_live=1 keep_live=1 keep_live_rock=1 thr_live=1 "
                 "hosts=rtl8168_udx|xhci_udx|ddi_host_gj product_hosts=UDX "
                 "companion=main_host_launch_live "
@@ -596,7 +601,7 @@ process_soft_inventory(const char *szVia)
                 "dual_dod=OPEN dual_dod_a=OPEN dual_dod_b=OPEN denser=1 "
                 "Soft!=product denser residual product_host_live honesty "
                 "bar=v2026.08.04.75 stamp-free\n");
-        kprintf("process: soft residual denser thr_live "
+        kprintf_inv("process: soft residual denser thr_live "
                 "thr_live=1 keep_live=1 keep_live_rock=1 product_host_live=1 "
                 "product_hosts=UDX hosts=rtl8168_udx|xhci_udx|ddi_host_gj "
                 "never_as_destroy_while_thr_live=1 "
@@ -609,7 +614,7 @@ process_soft_inventory(const char *szVia)
                 "(denser thr_live residual; denser thr_exit_before_as_destroy "
                 "residual; denser != Dual DoD close; G-AC-1)\n",
                 GJ_PROCESS_SOFT_WAVE);
-        kprintf("process: soft residual denser dual_dod "
+        kprintf_inv("process: soft residual denser dual_dod "
                 "dual_dod=OPEN dual_dod_a=OPEN dual_dod_b=OPEN "
                 "keep_live=1 thr_live=1 product_host_live=1 keep_live_rock=1 "
                 "product_hosts=UDX soft_no_close=1 dod_close=0 "
@@ -622,7 +627,7 @@ process_soft_inventory(const char *szVia)
                 "(denser dual_dod residual; Dual DoD OPEN Soft!=product; "
                 "agent!=close; denser residual != Dual DoD close)\n",
                 GJ_PROCESS_SOFT_WAVE);
-        kprintf("process: soft residual keep_live honesty "
+        kprintf_inv("process: soft residual keep_live honesty "
                 "Soft!=product soft residual dual_dod=OPEN "
                 "product_host_live=1 keep_live=1 keep_live_rock=1 thr_live=1 "
                 "process_spawn_host_launch=1 integration_hold=1 "
@@ -644,7 +649,7 @@ process_soft_inventory(const char *szVia)
      * usable child pid + deferred/vfork exit; clone flags map fork-like.
      * Soft incomplete: stub PCB, not full user AS/thread (shell/sshd later).
      */
-    kprintf("process: soft fork enter=%u ok=%u full=%u vfork=%u "
+    kprintf_inv("process: soft fork enter=%u ok=%u full=%u vfork=%u "
             "deferred=%u as_ok=%u as_fail=%u clone_ok=%u clone_fail=%u "
             "reg_fail=%u last_pid=%u "
             "clone_enter=%u clone_forklike=%u clone_vfork=%u "
@@ -661,7 +666,7 @@ process_soft_inventory(const char *szVia)
      * Grep: process: soft fork-wait product-min
      * PCB parent -> child pid + wait4/waitid reaper (cold personality later).
      */
-    kprintf("process: soft fork-wait product-min fork_enter=%u fork_ok=%u "
+    kprintf_inv("process: soft fork-wait product-min fork_enter=%u fork_ok=%u "
             "clone_enter=%u wait_enter=%u wait_reap=%u waitid_enter=%u "
             "smoke_ok=%u pass_once=%u last_pid=%u wave=%u "
             "(soft!=product; not full AS clone)\n",
@@ -671,13 +676,13 @@ process_soft_inventory(const char *szVia)
             g_u32SoftLastForkPid, GJ_PROCESS_SOFT_WAVE);
 
     /* Grep: process: soft jit */
-    kprintf("process: soft jit set_on=%u set_off=%u query_hit=%u "
+    kprintf_inv("process: soft jit set_on=%u set_off=%u query_hit=%u "
             "query_miss=%u wave=%u\n",
             g_u32SoftJitSetOn, g_u32SoftJitSetOff, g_u32SoftJitQueryHit,
             g_u32SoftJitQueryMiss, GJ_PROCESS_SOFT_WAVE);
 
     /* Grep: process: soft promise */
-    kprintf("process: soft promise ok_hit=%u ok_miss=%u req_ok=%u "
+    kprintf_inv("process: soft promise ok_hit=%u ok_miss=%u req_ok=%u "
             "req_deny=%u wave=%u\n",
             g_u32SoftPromiseOkHit, g_u32SoftPromiseOkMiss,
             g_u32SoftPromiseReqOk, g_u32SoftPromiseReqDeny,
@@ -688,14 +693,14 @@ process_soft_inventory(const char *szVia)
      * product seal / full posix wait.
      * Grep: process: soft path
      */
-    kprintf("process: soft path claim=pcb,root_meta,pager,confine,"
+    kprintf_inv("process: soft path claim=pcb,root_meta,pager,confine,"
             "wait4,death,fork G-PROC-5=1 Apple_s13_open=1 "
             "fixed_wait_table=%u fork_stubs=%u multi_server_seal=0 "
             " via=%s wave=%u (soft inventory; not product gate)\n",
             GJ_WAIT_SLOTS, GJ_FORK_STUBS, szViaSafe, GJ_PROCESS_SOFT_WAVE);
 
     /* Grep: process: soft surface - lean Wave 19 area catalog (H2 no storm) */
-    kprintf("process: soft surface inventory,stats,init,seal,confine,"
+    kprintf_inv("process: soft surface inventory,stats,init,seal,confine,"
             "pager,fault,wait,death,fork,jit,promise,path,surface,deepen,"
             "PASS,bootstrap_seal,death_tallies,headroom,H3_residual_lean,"
             "H3_dual_belt,H3_fork_stub,H3_cur_scrub,H3_cr3_pub,"
@@ -713,14 +718,14 @@ process_soft_inventory(const char *szVia)
             GJ_PROCESS_SOFT_AREAS, GJ_PROCESS_SOFT_WAVE);
 
     /* Grep: process: soft headroom - wait table free slots */
-    kprintf("process: soft headroom wait_free=%u wait_used=%u "
+    kprintf_inv("process: soft headroom wait_free=%u wait_used=%u "
             "wait_slots=%u fork_stubs=%u wave=%u\n",
             u32Free, u32Used, GJ_WAIT_SLOTS, GJ_FORK_STUBS,
             GJ_PROCESS_SOFT_WAVE);
 
 
     /* Grep: process: soft deepen */
-    kprintf("process: soft deepen wave=%u areas=%u via=%s init_ok=%u "
+    kprintf_inv("process: soft deepen wave=%u areas=%u via=%s init_ok=%u "
             "root_ok=%u confine=%u pager_set=%u fault=%u wait_reg=%u "
             "death=%u fork_ok=%u logs=%u "
             "(soft inventory only; not product gate)\n",
@@ -730,7 +735,7 @@ process_soft_inventory(const char *szVia)
             g_u32SoftDeathEnter, g_u32SoftForkOk, g_u32SoftLogN);
 
     /* Grep: process: soft PASS | PARTIAL */
-    kprintf("process: soft %s via=%s wave=%u logs=%u areas=%u\n",
+    kprintf_inv("process: soft %s via=%s wave=%u logs=%u areas=%u\n",
             szVerdict, szViaSafe, GJ_PROCESS_SOFT_WAVE, g_u32SoftLogN,
             GJ_PROCESS_SOFT_AREAS);
 }
@@ -783,6 +788,7 @@ gj_process_init(struct gj_process *pProc, struct gj_cnode *pCnode,
     pProc->u64BrkCur = 0;
     pProc->u32Pgid = 0;
     pProc->u32Sid = 0;
+    pProc->u32CttyRdev = 0;
     memset(pProc->aSigHandler, 0, sizeof(pProc->aSigHandler));
     pProc->u64SigPending = 0;
     pProc->u64SigBlocked = 0;
@@ -810,6 +816,33 @@ gj_process_init(struct gj_process *pProc, struct gj_cnode *pCnode,
     memset(&pProc->excPort, 0, sizeof(pProc->excPort));
     process_soft_inc(&g_u32SoftInitOk);
     process_soft_maybe_once();
+}
+
+void
+process_set_ctty(struct gj_process *pProc, u32 u32Rdev)
+{
+    if (pProc == NULL) {
+        return;
+    }
+    pProc->u32CttyRdev = u32Rdev;
+}
+
+void
+process_clear_ctty(struct gj_process *pProc)
+{
+    if (pProc == NULL) {
+        return;
+    }
+    pProc->u32CttyRdev = 0;
+}
+
+u32
+process_ctty_rdev(const struct gj_process *pProc)
+{
+    if (pProc == NULL) {
+        return 0;
+    }
+    return pProc->u32CttyRdev;
 }
 
 void
@@ -977,21 +1010,21 @@ process_seal_checklist_soft(const struct gj_process *pProc, const char *szVia)
     u32HadJit = pProc->u32Jit;
 
     /* Grep: process: bootstrap seal soft */
-    kprintf("process: bootstrap seal soft via=%s logs=%u lamp=%u "
+    kprintf_inv("process: bootstrap seal soft via=%s logs=%u lamp=%u "
             "(Apple s13 soft checklist)\n",
             szViaSafe, g_u32SealChecklistLogs, g_u32BootstrapSealSoftLamp);
 
     /* Grep: process: seal checklist ... */
-    kprintf("process: seal checklist root_meta=%u pager_empty=%u "
+    kprintf_inv("process: seal checklist root_meta=%u pager_empty=%u "
             "ambient=%u confined=%u promises=0x%x soft\n",
             fRootMeta, fPagerEmpty, fAmbient, u32Confined, u32Promises);
 
     /* Ambient authority drop lamps (soft confine PCB flags exposed). */
-    kprintf("process: seal checklist ambient_drop_lamp confined=%u "
+    kprintf_inv("process: seal checklist ambient_drop_lamp confined=%u "
             "promises=0x%x ambient=%u soft\n",
             u32Confined, u32Promises, fAmbient);
 
-    kprintf("process: seal checklist root_meta_installed=%u "
+    kprintf_inv("process: seal checklist root_meta_installed=%u "
             "pager_empty=%u promises=0x%x soft\n",
             fRootMeta, fPagerEmpty, u32Promises);
 
@@ -999,10 +1032,10 @@ process_seal_checklist_soft(const struct gj_process *pProc, const char *szVia)
      * Wave 13: CNode + root-meta-not-factory inventory (soft snapshot).
      * Grep: process: seal checklist cnode | process: seal checklist factory
      */
-    kprintf("process: seal checklist cnode live=%u slots=%u "
+    kprintf_inv("process: seal checklist cnode live=%u slots=%u "
             "root_meta_not_factory=%u soft\n",
             u32CnodeLive, u32CnodeSlots, fRootMetaNotFactory);
-    kprintf("process: seal checklist factory root_meta_not_factory=%u "
+    kprintf_inv("process: seal checklist factory root_meta_not_factory=%u "
             "jit_cache=%u soft\n",
             fRootMetaNotFactory, u32HadJit);
 
@@ -1011,13 +1044,13 @@ process_seal_checklist_soft(const struct gj_process *pProc, const char *szVia)
      * Grep: process: bootstrap seal soft lamps | process: seal checklist s13
      * Does NOT perform product retype/IRQ/untyped seal.
      */
-    kprintf("process: bootstrap seal soft lamps retype=%u irq_bind=%u "
+    kprintf_inv("process: bootstrap seal soft lamps retype=%u irq_bind=%u "
             "root_untyped=%u sticky_bootstrap=%u one_way=%u soft "
             "(Apple s13 open)\n",
             g_u32SealProductRetype, g_u32SealProductIrqBind,
             g_u32SealProductRootUntyped, g_u32SealProductStickyNs,
             g_u32BootstrapSealSoftLamp);
-    kprintf("process: seal checklist s13 retype_seal=%u irq_seal=%u "
+    kprintf_inv("process: seal checklist s13 retype_seal=%u irq_seal=%u "
             "untyped_seal=%u sticky=%u one_way=%u soft\n",
             g_u32SealProductRetype, g_u32SealProductIrqBind,
             g_u32SealProductRootUntyped, g_u32SealProductStickyNs,
@@ -1048,13 +1081,13 @@ process_seal_checklist_soft(const struct gj_process *pProc, const char *szVia)
 
 
 
-    kprintf("process: bootstrap seal soft deepen wave=%u via=%s "
+    kprintf_inv("process: bootstrap seal soft deepen wave=%u via=%s "
             "logs=%u emits=%llu rate_limited=%llu "
             "\n",
             GJ_SEAL_SOFT_WAVE, szViaSafe, g_u32SealChecklistLogs,
             (unsigned long long)g_u64SealEmits,
             (unsigned long long)g_u64SealRateLimited);
-    kprintf("process: bootstrap seal soft tallies via_root_meta=%llu "
+    kprintf_inv("process: bootstrap seal soft tallies via_root_meta=%llu "
             "via_confine=%llu via_death=%llu via_other=%llu "
             "lamp=%u soft\n",
             (unsigned long long)g_u64SealViaRootMeta,
@@ -1064,7 +1097,7 @@ process_seal_checklist_soft(const struct gj_process *pProc, const char *szVia)
             g_u32BootstrapSealSoftLamp);
 
     /* Honesty: not product multi-server seal; Apple s13 remains open. */
-    kprintf("process: bootstrap seal soft not product-complete "
+    kprintf_inv("process: bootstrap seal soft not product-complete "
             "(Apple s13 open)\n");
 }
 
@@ -1080,13 +1113,13 @@ process_bootstrap_seal_soft_try(struct gj_process *pProc, const char *szVia)
     }
     if (g_u32BootstrapSealSoftLamp == 0u) {
         g_u32BootstrapSealSoftLamp = 1u;
-        kprintf("process: bootstrap seal soft one-way lamp=1 "
+        kprintf_inv("process: bootstrap seal soft one-way lamp=1 "
                 "(soft only; not product-complete)\n");
         /*
          * Wave 13: one-way flip honesty - product s13 lamps stay 0.
          * Grep: process: bootstrap seal soft one-way | process: bootstrap seal soft lamps
          */
-        kprintf("process: bootstrap seal soft one-way product_retype=%u "
+        kprintf_inv("process: bootstrap seal soft one-way product_retype=%u "
                 "product_irq=%u product_untyped=%u product_sticky=%u "
                 "soft (still open)\n",
                 g_u32SealProductRetype, g_u32SealProductIrqBind,
@@ -1111,7 +1144,7 @@ gj_process_confine(struct gj_process *pProc, u32 u32Promises)
      * Grep: process: confine soft | process: seal checklist
      * Not product multi-server.
      */
-    kprintf("process: confine soft confined=%u promises=0x%x "
+    kprintf_inv("process: confine soft confined=%u promises=0x%x "
             "ambient_drop=1 (soft; not product multi-server)\n",
             pProc->u32Confined, pProc->u32Promises);
     /* Confine is the soft ambient-drop edge - re-emit seal checklist lamps. */
@@ -1323,7 +1356,7 @@ process_pager_mirror_install(struct gj_process *pProc, struct gj_obj_hdr *pEp,
                              &refMirror);
     if (st == GJ_OK) {
         process_soft_inc(&g_u32SoftPagerMirrorOk);
-        kprintf("process: pager mirror slot=%lu gen=%u soft\n",
+        kprintf_inv("process: pager mirror slot=%lu gen=%u soft\n",
                 (unsigned long)refMirror.u64Slot, refMirror.u32SlotGen);
     }
 }
@@ -1358,7 +1391,7 @@ gj_process_pager_refresh(struct gj_process *pProc)
     /* Soft ep-revoke hook: DEAD/REVOKING endpoint clears PCB pager. */
     if (pProc->pPagerEpObj == NULL ||
         pProc->pPagerEpObj->u32State != (u32)GJ_OBJ_LIVE) {
-        kprintf("process: pager refresh clear (ep dead) soft\n");
+        kprintf_inv("process: pager refresh clear (ep dead) soft\n");
         gj_process_clear_pager(pProc);
         process_soft_inc(&g_u32SoftPagerRefreshClear);
         return;
@@ -1442,7 +1475,7 @@ gj_process_set_pager_badge(struct gj_process *pProc, u64 u64EpSlot,
     process_pager_mirror_install(pProc, res.pObj, res.u16Rights);
     process_soft_inc(&g_u32SoftPagerSetOk);
     process_soft_maybe_once();
-    kprintf("process: set_pager slot=%lu gen=%u badge=%u ref=%u soft\n",
+    kprintf_inv("process: set_pager slot=%lu gen=%u badge=%u ref=%u soft\n",
             (unsigned long)u64EpSlot, u32EpGen, u32SnapBadge,
             res.pObj->u32Ref);
     return GJ_OK;
@@ -1585,6 +1618,10 @@ static u64                      g_u64WaitNowaitPeek;
 
 /* process_wait_pid_of defined later; used by soft parent identity helpers. */
 u32 process_wait_pid_of(struct gj_process *pProc);
+static int process_pcb_other_user_live(struct gj_process *pProc);
+static int process_pcb_user_live(struct gj_process *pProc);
+static i64 process_wait4_filter(u32 u32Ppid, struct gj_process *pParent,
+                                i64 i64Pid, i32 *pStatus, int nOptions);
 
 /*
  * Soft parent identity for PCBs that are not wait-registered children
@@ -1657,7 +1694,7 @@ process_soft_ensure_parent_pid(struct gj_process *pParent)
             g_aSoftParent[i].u8Used = 1;
             g_aSoftParent[i].u32Pid = pid;
             g_aSoftParent[i].pParent = pParent;
-            kprintf("process: soft fork-wait product-min parent_id pid=%u "
+            kprintf_inv("process: soft fork-wait product-min parent_id pid=%u "
                     "soft (not wait-table)\n",
                     pid);
             return pid;
@@ -1681,6 +1718,25 @@ process_wait_proc_of_pid(u32 u32Pid)
         }
     }
     return NULL;
+}
+
+struct gj_process *
+process_wait_slot_proc(u32 iSlot)
+{
+    struct gj_process *pProc;
+
+    if (iSlot >= GJ_WAIT_SLOTS) {
+        return NULL;
+    }
+    if (!g_aWait[iSlot].u8Used || g_aWait[iSlot].u8Reaped ||
+        g_aWait[iSlot].u8Zombie) {
+        return NULL;
+    }
+    pProc = g_aWait[iSlot].pProc;
+    if (pProc == NULL || pProc->u32Alive == 0u) {
+        return NULL;
+    }
+    return pProc;
 }
 
 /** Soft parent PCB for a soft/wait parent pid (NULL if none). */
@@ -1722,7 +1778,7 @@ process_soft_fw_pass_once(i64 i64Pid, int nStatus, const char *szVia)
     }
     g_fSoftFwPassOnce = 1;
     szViaSafe = (szVia != NULL && szVia[0] != '\0') ? szVia : "path";
-    kprintf("process: soft fork-wait product-min PASS via=%s pid=%ld "
+    kprintf_inv("process: soft fork-wait product-min PASS via=%s pid=%ld "
             "status=0x%x WIFEXITED=%d exit=%d soft!=product\n",
             szViaSafe, (long)i64Pid, (unsigned)nStatus,
             GJ_WIFEXITED(nStatus) ? 1 : 0, GJ_WEXITSTATUS(nStatus));
@@ -1776,9 +1832,33 @@ process_wait_register(struct gj_process *pChild, u32 u32Ppid)
         process_soft_inc(&g_u32SoftWaitRegNull);
         return 0;
     }
-    /* Already registered? */
+    /* Already registered? Zombie/reaped slot is stub reincarnation, not idem.
+     * Live USER PCB (sftp parent) is not a free stub — keep the pid. */
     for (i = 0; i < GJ_WAIT_SLOTS; i++) {
         if (g_aWait[i].u8Used && g_aWait[i].pProc == pChild) {
+            if (process_pcb_user_live(pChild) != 0 ||
+                pChild->u32Alive != 0u || pChild == g_pLastUserldProc ||
+                (g_pLastUserldProc != NULL &&
+                 pChild == g_pLastUserldProc->pParent)) {
+                /* Live USER PCB (sftp / sshd-session / LastUser) is not a
+                 * free stub — keep the pid. */
+                g_aWait[i].u8Zombie = 0;
+                g_aWait[i].u8Reaped = 0;
+                pChild->u32Alive = 1;
+                process_soft_inc(&g_u32SoftWaitRegIdem);
+                return g_aWait[i].u32Pid;
+            }
+            if (g_aWait[i].u8Zombie != 0 || g_aWait[i].u8Reaped != 0) {
+                g_aWait[i].u8Used = 0;
+                g_aWait[i].u8Zombie = 0;
+                g_aWait[i].u8Reaped = 0;
+                g_aWait[i].u32Exit = 0;
+                g_aWait[i].u32Pid = 0;
+                g_aWait[i].u32Ppid = 0;
+                g_aWait[i].pProc = NULL;
+                process_soft_inc(&g_u32SoftWaitForget);
+                break;
+            }
             process_soft_inc(&g_u32SoftWaitRegIdem);
             return g_aWait[i].u32Pid;
         }
@@ -1872,6 +1952,15 @@ process_wait_note_exit(struct gj_process *pChild, u32 u32Code)
     if (pChild == NULL) {
         return;
     }
+    /*
+     * Long-lived USER child (internal-sftp) is not a zombie. Self-exit
+     * has no other USER thr (death already drained siblings). Leftover
+     * kernel thr on a dead PCB (CR3 already 0) must not block SIGCHLD.
+     */
+    if (process_pcb_other_user_live(pChild) != 0 &&
+        pChild->u32Alive != 0u && pChild->u64Cr3 != 0) {
+        return;
+    }
     pChild->u32ExitCode = u32Code;
     pChild->u32Alive = 0;
     pParent = pChild->pParent;
@@ -1893,6 +1982,24 @@ process_wait_note_exit(struct gj_process *pChild, u32 u32Code)
         }
     }
     process_wait_pend_sigchld(pParent);
+    /*
+     * Parked session ppoll does not see the zombie.
+     * Wake it. A yielded ppoll is already runnable
+     * and is picked below. Dual DoD B OPEN.
+     */
+    if (pParent != NULL) {
+        u64 u64H = pParent->aSigHandler[GJ_SIGCHLD];
+
+        if (u64H >= GJ_USER_VA_BASE && u64H < GJ_USER_VA_END) {
+            static u8 s_u8SigWake;
+
+            (void)vfs_ram_poll_kick_after_auth();
+            if (s_u8SigWake == 0u) {
+                s_u8SigWake = 1u;
+                kprintf("process: sigchld wake\n");
+            }
+        }
+    }
 }
 
 void
@@ -1932,6 +2039,53 @@ process_is_wait_child(struct gj_process *pProc)
         }
     }
     return 0;
+}
+
+/*
+ * USER thr still running on pProc besides the current thr. Distinguishes
+ * a long-lived internal-sftp child from a self-exit / death-worker.
+ * StartThr/UserSysThr leftover ids are not evidence: those slots recycle.
+ * A dead `/bin/true` stub has count 0 and must be wait4-reapable.
+ */
+static int
+process_pcb_other_user_live(struct gj_process *pProc)
+{
+    struct gj_thread *pCur;
+    u32 u32N;
+
+    if (pProc == NULL) {
+        return 0;
+    }
+    pCur = thread_current();
+    u32N = thread_user_live_count(pProc);
+    if (pCur != NULL && pCur->pProc == pProc) {
+        return (u32N > 1u) ? 1 : 0;
+    }
+    return (u32N != 0u) ? 1 : 0;
+}
+
+/*
+ * Any live USER thread on pProc, including current. wait4 must not reap
+ * the caller (sftp parent) when waitpid(-1) hits its own slot.
+ */
+static int
+process_pcb_user_live(struct gj_process *pProc)
+{
+    struct gj_thread *pCur;
+
+    if (pProc == NULL) {
+        return 0;
+    }
+    if (process_pcb_other_user_live(pProc) != 0) {
+        return 1;
+    }
+    pCur = thread_current();
+    if (pCur != NULL && pCur->pProc == pProc &&
+        pCur->u32State != GJ_THR_UNUSED &&
+        pCur->u32State != GJ_THR_EXITED) {
+        return 1;
+    }
+    return (thread_user_live_count(pProc) != 0u) ? 1 : 0;
 }
 
 static int
@@ -1974,17 +2128,15 @@ process_name_is_product_udx(const char *sz)
 }
 
 /*
- * Product UDX catalog host (native wait-child). Name/tag, DRIVER start
- * thr, live USER + embed, or never_kill_embed (native wait + embed).
+ * Product UDX catalog host. Name/tag, or wait-child DRIVER start thr
+ * while a product embed is present. Catalog persona is LINUX (not
+ * NATIVE=0). Do not treat every LINUX wait-child as UDX (sshd).
  */
 static int
 process_is_product_udx_host(struct gj_process *pProc)
 {
     const char *szTag;
     u32 u32Thr;
-    int fWait;
-    int fNative;
-    int fEmbed;
 
     if (pProc == NULL) {
         return 0;
@@ -2005,19 +2157,11 @@ process_is_product_udx_host(struct gj_process *pProc)
             return 1;
         }
     }
-    fWait = process_is_wait_child(pProc);
-    fNative = (pProc->u32Personality == 0u) ? 1 : 0;
-    fEmbed = process_udx_embed_present();
-    if (fWait == 0 || fNative == 0) {
+    if (process_is_wait_child(pProc) == 0) {
         return 0;
     }
-    if (u32Thr != 0u && thread_get_qos(u32Thr) == GJ_QOS_DRIVER) {
-        return 1;
-    }
-    if (fEmbed != 0) {
-        return 1;
-    }
-    if (thread_user_live_count(pProc) != 0u) {
+    if (u32Thr != 0u && thread_get_qos(u32Thr) == GJ_QOS_DRIVER &&
+        process_udx_embed_present() != 0) {
         return 1;
     }
     return 0;
@@ -2026,7 +2170,9 @@ process_is_product_udx_host(struct gj_process *pProc)
 /*
  * Refuse external death of a product UDX host (rtl8168_udx park / hold4).
  * Self-exit (current thr bound to this PCB) still deaths. Fully torn
- * (alive=0, cr3=0, no USER thr) still deaths. Restores u32Alive=1.
+ * (alive=0, cr3=0, no USER thr) still deaths. Restores u32Alive=1 and
+ * keeps LINUX catalog personality (never NATIVE=0; doors 480-483
+ * always-native).
  */
 static int
 process_keep_live_refuse_kill(struct gj_process *pProc)
@@ -2050,13 +2196,17 @@ process_keep_live_refuse_kill(struct gj_process *pProc)
         return 0;
     }
     pProc->u32Alive = 1;
+    /* Catalog is LINUX. Do not force NATIVE=0 (96/98/99/103 stay LINUX). */
+    if (pProc->u32Personality == 0u) {
+        pProc->u32Personality = 1u;
+    }
     g_u64KeepLiveRefuse++;
     kprintf("process: keep_live refuse_kill pid=%u keep_live=1 "
             "never_kill_embed=1 kill=0 product_host_live=1 "
-            "user_live=%u cr3=0x%lx refuse_n=%llu "
+            "user_live=%u cr3=0x%lx persona=%u refuse_n=%llu "
             "product_hosts=UDX dual_dod=OPEN\n",
             process_wait_pid_of(pProc), u32UserLive,
-            (unsigned long)pProc->u64Cr3,
+            (unsigned long)pProc->u64Cr3, pProc->u32Personality,
             (unsigned long long)g_u64KeepLiveRefuse);
     return 1;
 }
@@ -2132,10 +2282,50 @@ process_wait_reparent(u32 u32OldPpid, u32 u32NewPpid)
         u32N++;
         g_u64WaitReparent++;
         process_soft_inc(&g_u32SoftWaitReparentN);
-        kprintf("process: wait reparent pid=%u ppid %u->%u soft\n",
+        kprintf_inv("process: wait reparent pid=%u ppid %u->%u soft\n",
                 g_aWait[i].u32Pid, u32OldPpid, u32NewPpid);
     }
     return u32N;
+}
+
+/*
+ * Match a wait slot to a parent filter. u32Ppid==0 and pParent==NULL is
+ * unfiltered (legacy process_wait4). Inherit may set pProc->pParent after
+ * wait_register used init/1; sshd-session waitpid(-1) must still see the
+ * internal-sftp child. Dual DoD B OPEN.
+ */
+static int
+process_wait_slot_for_parent(const struct process_wait_slot *pS, u32 u32Ppid,
+                             struct gj_process *pParent)
+{
+    struct gj_process *pPar;
+    u32 u32ParPid;
+
+    if (pS == NULL || !pS->u8Used || pS->u8Reaped) {
+        return 0;
+    }
+    if (pParent != NULL && pS->pProc != NULL &&
+        pS->pProc->pParent == pParent) {
+        return 1;
+    }
+    if (u32Ppid == 0u) {
+        return (pParent == NULL) ? 1 : 0;
+    }
+    if (pS->u32Ppid == u32Ppid) {
+        return 1;
+    }
+    pPar = (pS->pProc != NULL) ? pS->pProc->pParent : NULL;
+    if (pPar == NULL) {
+        return 0;
+    }
+    u32ParPid = process_wait_pid_of(pPar);
+    if (u32ParPid == u32Ppid) {
+        return 1;
+    }
+    if (process_soft_parent_pid_lookup(pPar) == u32Ppid) {
+        return 1;
+    }
+    return 0;
 }
 
 u32
@@ -2145,11 +2335,19 @@ process_wait_live_count(u32 u32Ppid)
     u32 u32N = 0;
 
     for (i = 0; i < GJ_WAIT_SLOTS; i++) {
-        if (!g_aWait[i].u8Used || g_aWait[i].u8Reaped || g_aWait[i].u8Zombie) {
+        if (!g_aWait[i].u8Used || g_aWait[i].u8Reaped) {
             continue;
         }
-        if (u32Ppid != 0 && g_aWait[i].u32Ppid != u32Ppid) {
+        if (process_wait_slot_for_parent(&g_aWait[i], u32Ppid, NULL) == 0) {
             continue;
+        }
+        if (g_aWait[i].u8Zombie) {
+            /* Live USER (internal-sftp) false-zombie still counts live. */
+            if (g_aWait[i].pProc == NULL ||
+                g_aWait[i].pProc->u32Alive == 0u ||
+                process_pcb_other_user_live(g_aWait[i].pProc) == 0) {
+                continue;
+            }
         }
         u32N++;
     }
@@ -2163,13 +2361,25 @@ process_wait_zombie_count(u32 u32Ppid)
     u32 u32N = 0;
 
     for (i = 0; i < GJ_WAIT_SLOTS; i++) {
-        if (!g_aWait[i].u8Used || g_aWait[i].u8Reaped || !g_aWait[i].u8Zombie) {
+        if (!g_aWait[i].u8Used || g_aWait[i].u8Reaped) {
             continue;
         }
-        if (u32Ppid != 0 && g_aWait[i].u32Ppid != u32Ppid) {
+        if (process_wait_slot_for_parent(&g_aWait[i], u32Ppid, NULL) == 0) {
             continue;
         }
-        u32N++;
+        /* Live internal-sftp is not wait-work (no EINTR-spin in server_loop2). */
+        if (g_aWait[i].pProc != NULL &&
+            g_aWait[i].pProc->u32Alive != 0u &&
+            process_pcb_other_user_live(g_aWait[i].pProc) != 0) {
+            continue;
+        }
+        if (g_aWait[i].u8Zombie) {
+            u32N++;
+            continue;
+        }
+        if (g_aWait[i].pProc != NULL && g_aWait[i].pProc->u32Alive == 0u) {
+            u32N++;
+        }
     }
     return u32N;
 }
@@ -2284,12 +2494,17 @@ process_death_thr_exit_siblings(struct gj_process *pProc)
         if (fHad != 0u) {
             g_u64DeathThrExitCurScrub++;
             /* Lean lamp only on real scrub (H2 no storm). */
-            kprintf("process: death thr_exit cur_scrub=1 soft "
+            kprintf_inv("process: death thr_exit cur_scrub=1 soft "
                     "(G-PROC-5 H3 thr_exit_before_as_destroy=1)\n");
         }
     }
     return cThrEx;
 }
+
+static int process_linux_pcb_userld(const struct gj_process *pProc);
+static int process_linux_pcb_lo(const struct gj_process *pProc);
+static struct gj_process *process_lastuser_live(struct gj_process *pSkip);
+static void process_lastuser_on_death(struct gj_process *pProc);
 
 /* Soft: scrub exec/auxv handoff so reaped PCBs leave no image facts. */
 static void
@@ -2316,9 +2531,6 @@ process_death_scrub_exec(struct gj_process *pProc)
     pProc->u64UserSysRsp = 0;
     pProc->u32UserSysThr = 0;
     pProc->pUserThr = NULL;
-    if (g_pLastUserldProc == pProc) {
-        g_pLastUserldProc = NULL;
-    }
     pProc->u64AnonNext = 0x0000000040000000ull;
     /*
      * Soft multi-server confine death cleanup: drop PCB confine flags so a
@@ -2337,7 +2549,7 @@ process_death_scrub_exec(struct gj_process *pProc)
     u32HadJit = pProc->u32Jit;
     pProc->u32Jit = 0;
     g_u64DeathJitScrub++;
-    kprintf("process: death jit_scrub had=%u now=0 soft (G-PROC-5)\n",
+    kprintf_inv("process: death jit_scrub had=%u now=0 soft (G-PROC-5)\n",
             u32HadJit);
     (void)u32HadConfine;
 }
@@ -2364,13 +2576,27 @@ process_death(struct gj_process *pProc, u32 u32ExitCode)
     u32 cThrEx = 0;
     u32 cThrExBar = 0;
     int fWaitChild;
+    int fUdxHost;
 
     if (pProc == NULL) {
         return;
     }
+    /* Capture before scrub_exec zeros szExecPath. */
+    fUdxHost = process_is_product_udx_host(pProc);
     if (process_keep_live_refuse_kill(pProc) != 0) {
         return;
     }
+    {
+        struct gj_thread *pCurDeath = thread_current();
+
+        /* External death of a still-alive USER PCB (sftp parent) is not `true`. */
+        if (pProc->u32Alive != 0 &&
+            (pCurDeath == NULL || pCurDeath->pProc != pProc) &&
+            process_pcb_user_live(pProc) != 0) {
+            return;
+        }
+    }
+    process_lastuser_on_death(pProc);
     process_soft_inc(&g_u32SoftDeathEnter);
     /*
      * Idempotent: second death re-notes zombie code. Soft belt (H3): still
@@ -2388,7 +2614,7 @@ process_death(struct gj_process *pProc, u32 u32ExitCode)
             g_u64DeathThrExitBarrier += (u64)cThrIdem;
         }
         /* Grep: process: death idempotent | process: death thr_exit */
-        kprintf("process: death idempotent re-note exit=%u thr_exit=%u soft "
+        kprintf_inv("process: death idempotent re-note exit=%u thr_exit=%u soft "
                 "(G-PROC-5 H3 thr_exit_before_as_destroy=1)\n",
                 u32ExitCode, cThrIdem);
         process_wait_note_exit(pProc, u32ExitCode);
@@ -2431,7 +2657,7 @@ process_death(struct gj_process *pProc, u32 u32ExitCode)
      * Grep: process: death thr_exit | process: death thr_exit early
      * Grep: thr_exit_before_as_destroy=1
      */
-    kprintf("process: death thr_exit n=%u early=1 "
+    kprintf_inv("process: death thr_exit n=%u early=1 "
             "thr_exit_before_as_destroy=1 soft "
             "(G-PROC-5 H3 udx_host_multi_thr=1 Soft!=product "
             "product_host_live keep_live keep_live_rock thr_live "
@@ -2443,7 +2669,7 @@ process_death(struct gj_process *pProc, u32 u32ExitCode)
     gj_process_clear_pager(pProc);
     g_u64DeathPagerClear++;
     /* Grep: process: death pager */
-    kprintf("process: death pager_clear had=%u soft (G-PROC-5)\n",
+    kprintf_inv("process: death pager_clear had=%u soft (G-PROC-5)\n",
             u32HadPager);
 
     /* Drop exception port (handler thr may already be gone) */
@@ -2461,7 +2687,7 @@ process_death(struct gj_process *pProc, u32 u32ExitCode)
     pProc->excPort.u64Cr2 = 0;
     g_u64DeathExcClear++;
     /* Grep: process: death exc_clear */
-    kprintf("process: death exc_clear had=%u soft (G-PROC-5)\n", u32HadExc);
+    kprintf_inv("process: death exc_clear had=%u soft (G-PROC-5)\n", u32HadExc);
 
     /*
      * Soft: force-clear fault serialization so death cannot leave AS locked.
@@ -2474,7 +2700,7 @@ process_death(struct gj_process *pProc, u32 u32ExitCode)
     pProc->fault.u32FaultInProgress = 0;
     pProc->fault.u32Waiters = 0;
     g_u64DeathFaultForce++;
-    kprintf("process: death fault_lock force was_busy=%u soft (G-PROC-5)\n",
+    kprintf_inv("process: death fault_lock force was_busy=%u soft (G-PROC-5)\n",
             u32FaultWasBusy);
 
     /* Drop region views (object owns pages; maps are views - G-MO) */
@@ -2486,7 +2712,7 @@ process_death(struct gj_process *pProc, u32 u32ExitCode)
     }
     g_u64DeathRegions += (u64)u32RegionsDropped;
     /* Grep: process: death regions */
-    kprintf("process: death regions dropped=%u soft (G-PROC-5)\n",
+    kprintf_inv("process: death regions dropped=%u soft (G-PROC-5)\n",
             u32RegionsDropped);
 
     /*
@@ -2513,18 +2739,18 @@ process_death(struct gj_process *pProc, u32 u32ExitCode)
         (void)gj_obj_revoke_begin(&pProc->hdr);
         (void)gj_revoke_cdt_walk_batch(&pProc->hdr, 16);
         (void)gj_revoke_process_deferred(16);
-        kprintf("process: death cnode_wipe slots=%u wait_child=1 soft "
+        kprintf_inv("process: death cnode_wipe slots=%u wait_child=1 soft "
                 "(G-PROC-5)\n",
                 u32Cleared);
-        kprintf("process: cnode_clear slots=%u PASS\n", u32Cleared);
+        kprintf_inv("process: cnode_clear slots=%u PASS\n", u32Cleared);
         process_death_scrub_exec(pProc);
-        kprintf("process: death confine_scrub confined=0 promises=0 "
+        kprintf_inv("process: death confine_scrub confined=0 promises=0 "
                 "was_confined=%u was_jit=%u soft\n",
                 u32WasConfined, u32WasJit);
     } else {
         g_u64DeathLongLived++;
         /* Long-lived PCB: leave CNode; still note skip for tallies. */
-        kprintf("process: death cnode_wipe slots=0 wait_child=0 skip soft "
+        kprintf_inv("process: death cnode_wipe slots=0 wait_child=0 skip soft "
                 "(G-PROC-5)\n");
     }
     /*
@@ -2539,7 +2765,7 @@ process_death(struct gj_process *pProc, u32 u32ExitCode)
     if (cThrExBar != 0u) {
         g_u64DeathThrExit += (u64)cThrExBar;
         g_u64DeathThrExitBarrier += (u64)cThrExBar;
-        kprintf("process: death thr_exit barrier n=%u soft "
+        kprintf_inv("process: death thr_exit barrier n=%u soft "
                 "(G-PROC-5 H3 thr_exit_before_as_destroy=1)\n",
                 cThrExBar);
     }
@@ -2548,7 +2774,7 @@ process_death(struct gj_process *pProc, u32 u32ExitCode)
     /* Grep: process: death H3 order | process: death thr_exit cur_scrub */
     /* Grep: product_host_live | keep_live | keep_live_rock | thr_live */
     /* Grep: never_as_destroy_while_thr_live | product_hosts=UDX */
-    kprintf("process: death H3 order thr_early=%u thr_bar=%u "
+    kprintf_inv("process: death H3 order thr_early=%u thr_bar=%u "
             "thr_cur_scrub=%llu thr_exit_before_as_destroy=1 "
             "never_as_destroy_while_thr_live=1 "
             "udx_host_teardown=1 soft (G-PROC-5 H3 Soft!=product "
@@ -2556,6 +2782,8 @@ process_death(struct gj_process *pProc, u32 u32ExitCode)
             "product_hosts=UDX dual_dod=OPEN denser=1)\n",
             cThrEx, cThrExBar,
             (unsigned long long)g_u64DeathThrExitCurScrub);
+
+    ddi_phase_a_on_death(pProc);
 
     /*
      * Destroy private AS only for wait-registered children (PE/spawn/fork).
@@ -2572,7 +2800,8 @@ process_death(struct gj_process *pProc, u32 u32ExitCode)
     u64SavedCr3 = cpu_read_cr3();
     u64Cr3 = pProc->u64Cr3;
     u64Ker = vmm_kernel_cr3();
-    if (fWaitChild && u64Cr3 != 0 && u64Ker != 0 &&
+    /* Never as_destroy a live UDX CR3 (keep skip=long_lived). */
+    if (fWaitChild && fUdxHost == 0 && u64Cr3 != 0 && u64Ker != 0 &&
         (u64Cr3 & ~0xfffull) != (u64Ker & ~0xfffull)) {
         /*
          * H3: publish dead-AS (cr3_0) BEFORE free maps. thr_exit dual belt
@@ -2581,7 +2810,7 @@ process_death(struct gj_process *pProc, u32 u32ExitCode)
          */
         pProc->u64Cr3 = 0;
         g_u64DeathH3Cr3Pub++;
-        kprintf("process: death cr3_pub=1 before_as_destroy soft "
+        kprintf_inv("process: death cr3_pub=1 before_as_destroy soft "
                 "(G-PROC-5 H3 cr3_pub_before_as_destroy=1 "
                 "thr_exit_before_as_destroy=1)\n");
         cpu_load_cr3(u64Ker);
@@ -2589,16 +2818,16 @@ process_death(struct gj_process *pProc, u32 u32ExitCode)
         if (vmm_as_destroy(u64Cr3) == GJ_OK) {
             u32AsOk = 1;
             g_u64DeathAsDestroyOk++;
-            kprintf("process: death as_destroy cr3=0x%lx ok=1 soft "
+            kprintf_inv("process: death as_destroy cr3=0x%lx ok=1 soft "
                     "(G-PROC-5 H3 thr_exit_before_as_destroy=1 "
                     "cr3_pub_before_as_destroy=1)\n",
                     (unsigned long)u64Cr3);
-            kprintf("process: as_destroy cr3=0x%lx PASS\n",
+            kprintf_inv("process: as_destroy cr3=0x%lx PASS\n",
                     (unsigned long)u64Cr3);
         } else {
             u32AsFail = 1;
             g_u64DeathAsDestroyFail++;
-            kprintf("process: death as_destroy cr3=0x%lx ok=0 soft "
+            kprintf_inv("process: death as_destroy cr3=0x%lx ok=0 soft "
                     "(G-PROC-5 H3 thr_exit_before_as_destroy=1 "
                     "cr3_pub_before_as_destroy=1)\n",
                     (unsigned long)u64Cr3);
@@ -2611,7 +2840,7 @@ process_death(struct gj_process *pProc, u32 u32ExitCode)
         /* Long-lived process: leave AS; switch off if we were on it */
         u32AsSkip = 1;
         g_u64DeathAsSkip++;
-        kprintf("process: death as_destroy cr3=0x%lx skip=long_lived soft "
+        kprintf_inv("process: death as_destroy cr3=0x%lx skip=long_lived soft "
                 "(G-PROC-5 H3)\n",
                 (unsigned long)u64Cr3);
         if ((u64SavedCr3 & ~0xfffull) == (u64Cr3 & ~0xfffull)) {
@@ -2622,7 +2851,7 @@ process_death(struct gj_process *pProc, u32 u32ExitCode)
     } else {
         u32AsSkip = 1;
         g_u64DeathAsSkip++;
-        kprintf("process: death as_destroy cr3=0x%lx skip=none soft "
+        kprintf_inv("process: death as_destroy cr3=0x%lx skip=none soft "
                 "(G-PROC-5 H3)\n",
                 (unsigned long)u64Cr3);
     }
@@ -2642,7 +2871,7 @@ process_death(struct gj_process *pProc, u32 u32ExitCode)
      * broad IRQ / root untyped. Soft seal_note + optional checklist.
      * Grep: process: death seal_note | process: bootstrap seal soft
      */
-    kprintf("process: death seal_note soft lamp=%u product_seal=0 "
+    kprintf_inv("process: death seal_note soft lamp=%u product_seal=0 "
             "retype=%u irq=%u untyped=%u sticky=%u "
             "(death cleanup != Apple s13 seal)\n",
             g_u32BootstrapSealSoftLamp, g_u32SealProductRetype,
@@ -2655,7 +2884,7 @@ process_death(struct gj_process *pProc, u32 u32ExitCode)
      * Aggregate G-PROC-5 death tallies (soft product observability).
      * Grep: process: death exit= | process: death tallies
      */
-    kprintf("process: death tallies total=%llu thr_exit=%llu thr_early=%llu "
+    kprintf_inv("process: death tallies total=%llu thr_exit=%llu thr_early=%llu "
             "thr_bar=%llu thr_bar_calls=%llu thr_cur_scrub=%llu h3_order=%llu "
             "cr3_pub=%llu pager_clear=%llu fault_force=%llu cnode_wipe=%llu "
             "cnode_slots=%llu as_ok=%llu as_fail=%llu as_skip=%llu "
@@ -2680,7 +2909,7 @@ process_death(struct gj_process *pProc, u32 u32ExitCode)
      * Deepen tallies (extra axes; wrap OK). Soft!=product.
      * Grep: process: death deepen | process: death tallies deepen
      */
-    kprintf("process: death deepen tallies wait_child=%llu "
+    kprintf_inv("process: death deepen tallies wait_child=%llu "
             "long_lived=%llu idempotent=%llu regions=%llu reparent=%llu "
             "exc_clear=%llu confine_scrub=%llu jit_scrub=%llu thr_exit=%llu "
             "thr_early=%llu thr_bar=%llu thr_bar_calls=%llu thr_cur_scrub=%llu "
@@ -2701,7 +2930,7 @@ process_death(struct gj_process *pProc, u32 u32ExitCode)
             (unsigned long long)g_u64DeathH3OrderPass,
             (unsigned long long)g_u64DeathH3ForkStub,
             (unsigned long long)g_u64DeathH3Cr3Pub);
-    kprintf("process: death exit=%u thr_exit=%u thr_bar=%u reparent=%u "
+    kprintf_inv("process: death exit=%u thr_exit=%u thr_bar=%u reparent=%u "
             "regions=%u cnode_slots=%u as_ok=%u as_fail=%u as_skip=%u "
             "wait_child=%d thr_exit_before_as_destroy=1 thr_cur_scrub=%llu "
             "cr3_pub=%llu soft (G-PROC-5 H3 Soft!=product)\n",
@@ -2760,7 +2989,7 @@ fork_stub_as_teardown(struct gj_process *pChild)
     g_u64DeathThrExitEarly += (u64)cThrEx;
     if (cThrEx != 0u) {
         /* Grep: process: death thr_exit | thr_exit_before_as_destroy=1 */
-        kprintf("process: death thr_exit n=%u early=1 soft (fork_stub H3 "
+        kprintf_inv("process: death thr_exit n=%u early=1 soft (fork_stub H3 "
                 "thr_exit_before_as_destroy=1)\n",
                 cThrEx);
     }
@@ -2782,13 +3011,13 @@ fork_stub_as_teardown(struct gj_process *pChild)
     if (cThrExBar != 0u) {
         g_u64DeathThrExit += (u64)cThrExBar;
         g_u64DeathThrExitBarrier += (u64)cThrExBar;
-        kprintf("process: death thr_exit barrier n=%u soft (fork_stub H3 "
+        kprintf_inv("process: death thr_exit barrier n=%u soft (fork_stub H3 "
                 "thr_exit_before_as_destroy=1)\n",
                 cThrExBar);
     }
     /* Grep: process: death H3 order */
     g_u64DeathH3OrderPass++;
-    kprintf("process: death H3 order thr_early=%u thr_bar=%u "
+    kprintf_inv("process: death H3 order thr_early=%u thr_bar=%u "
             "thr_exit_before_as_destroy=1 fork_stub=1 soft "
             "(G-PROC-5 H3 Soft!=product)\n",
             cThrEx, cThrExBar);
@@ -2798,7 +3027,7 @@ fork_stub_as_teardown(struct gj_process *pChild)
      */
     pChild->u64Cr3 = 0;
     g_u64DeathH3Cr3Pub++;
-    kprintf("process: death cr3_pub=1 before_as_destroy soft (fork_stub H3 "
+    kprintf_inv("process: death cr3_pub=1 before_as_destroy soft (fork_stub H3 "
             "cr3_pub_before_as_destroy=1 thr_exit_before_as_destroy=1)\n");
     u64Saved = cpu_read_cr3();
     cpu_load_cr3(u64Ker);
@@ -2973,6 +3202,83 @@ process_linux_pcb_lo(const struct gj_process *pProc)
     return 0;
 }
 
+/*
+ * Live LINUX USER PCB to keep as LastUser after a child (`true`) dies.
+ * Prefer the dying PCB's parent so sftp-session can TX WINDOW_ADJUST.
+ */
+static struct gj_process *
+process_lastuser_live(struct gj_process *pSkip)
+{
+    struct gj_process *pWalk;
+    u32 i;
+
+    pWalk = (pSkip != NULL) ? pSkip->pParent : NULL;
+    while (pWalk != NULL) {
+        if (pWalk != pSkip && pWalk->u32Alive != 0 &&
+            pWalk->u32Personality == 1u &&
+            process_is_product_udx_host(pWalk) == 0 &&
+            (process_linux_pcb_userld(pWalk) != 0 ||
+             process_linux_pcb_lo(pWalk) != 0) &&
+            process_pcb_user_live(pWalk) != 0) {
+            return pWalk;
+        }
+        pWalk = pWalk->pParent;
+    }
+    for (i = 0; i < GJ_WAIT_SLOTS; i++) {
+        struct gj_process *pProc;
+
+        if (!g_aWait[i].u8Used || g_aWait[i].u8Reaped ||
+            g_aWait[i].u8Zombie) {
+            continue;
+        }
+        pProc = g_aWait[i].pProc;
+        if (pProc == NULL || pProc == pSkip || pProc->u32Alive == 0 ||
+            pProc->u32Personality != 1u) {
+            continue;
+        }
+        if (process_is_product_udx_host(pProc) != 0) {
+            continue;
+        }
+        if (process_linux_pcb_userld(pProc) == 0 &&
+            process_linux_pcb_lo(pProc) == 0) {
+            continue;
+        }
+        if (process_pcb_user_live(pProc) != 0) {
+            return pProc;
+        }
+    }
+    return NULL;
+}
+
+static void
+process_lastuser_on_death(struct gj_process *pProc)
+{
+    struct gj_process *pKeep;
+
+    if (pProc == NULL) {
+        return;
+    }
+    pKeep = process_lastuser_live(pProc);
+    /*
+     * Child (`true`) death: restore a live LINUX parent (sshd-session).
+     * Do not NULL LastUser while that parent still lives. UDX is never
+     * LastUser.
+     */
+    if (g_pLastUserldProc != pProc) {
+        if (g_pLastUserldProc != NULL &&
+            g_pLastUserldProc->u32Alive != 0 &&
+            process_is_product_udx_host(g_pLastUserldProc) == 0 &&
+            process_pcb_user_live(g_pLastUserldProc) != 0) {
+            return;
+        }
+        if (pKeep != NULL) {
+            g_pLastUserldProc = pKeep;
+        }
+        return;
+    }
+    g_pLastUserldProc = pKeep;
+}
+
 static int
 process_linux_at_userld(const struct gj_process *pProc,
                         const struct gj_thread *pThr)
@@ -3024,11 +3330,99 @@ process_linux_src_from_current(struct gj_thread *pCur)
     return NULL;
 }
 
+/*
+ * TCB kstack top is &aKstack[SIZE] (16-byte aligned). True only on a
+ * real table slot, not leftover parent pointers.
+ */
+static int
+process_thr_kstack_self(const struct gj_thread *pThr)
+{
+    u64 u64Expect;
+
+    if (pThr == NULL) {
+        return 0;
+    }
+    u64Expect = ((u64)(gj_vaddr_t)&pThr->aKstack[GJ_THR_KSTACK_SIZE]) &
+                ~0xfull;
+    return (pThr->u64KstackTop == u64Expect) ? 1 : 0;
+}
+
+/*
+ * Child TCB after thread_create_user. Current / door client is the parent
+ * (different id), so id-match on those never binds. Idle is table[0] id=1;
+ * current is in-table, so walk-back stays in-bounds.
+ */
+static struct gj_thread *
+process_fork_thr_by_id(u32 u32Thr, struct gj_process *pChild)
+{
+    struct gj_thread *pOrigin;
+    struct gj_thread *pIdle;
+    struct gj_thread *pScan;
+    u32 iOff;
+    u32 iSlot;
+
+    if (u32Thr == 0) {
+        return NULL;
+    }
+    pOrigin = thread_current();
+    if (pOrigin == NULL || process_thr_kstack_self(pOrigin) == 0) {
+        pOrigin = process_linux_door_client();
+    }
+    if (pOrigin == NULL) {
+        return NULL;
+    }
+    if (pOrigin->u32Id == u32Thr &&
+        (pChild == NULL || pOrigin->pProc == pChild) &&
+        pOrigin->u32State != GJ_THR_UNUSED &&
+        pOrigin->u32State != GJ_THR_EXITED) {
+        return pOrigin;
+    }
+    pIdle = NULL;
+    for (iOff = 0; iOff < GJ_MAX_THREADS; iOff++) {
+        pScan = pOrigin - (ptrdiff_t)iOff;
+        if (process_thr_kstack_self(pScan) != 0) {
+            if (pScan->u32Id == 1u) {
+                pIdle = pScan;
+                break;
+            }
+            continue;
+        }
+        if (pScan->u32Id == 0u && pScan->u32State == GJ_THR_UNUSED &&
+            pScan->u64KstackTop == 0) {
+            continue;
+        }
+        break;
+    }
+    if (pIdle == NULL) {
+        return NULL;
+    }
+    for (iSlot = 0; iSlot < GJ_MAX_THREADS; iSlot++) {
+        pScan = pIdle + (ptrdiff_t)iSlot;
+        if (pScan->u32Id != u32Thr) {
+            continue;
+        }
+        if (pScan->u32State == GJ_THR_UNUSED ||
+            pScan->u32State == GJ_THR_EXITED) {
+            continue;
+        }
+        if (process_thr_kstack_self(pScan) == 0) {
+            continue;
+        }
+        if (pChild != NULL && pScan->pProc != pChild) {
+            continue;
+        }
+        return pScan;
+    }
+    return NULL;
+}
+
 static void
 process_fork_bind_child_user(struct gj_process *pChild, u32 u32Thr, u64 u64Rip,
                              u64 u64Rsp)
 {
+    struct gj_thread *pThr;
     struct gj_thread *pCur;
+    struct gj_thread *pCli;
 
     if (pChild == NULL || u32Thr == 0) {
         return;
@@ -3037,23 +3431,54 @@ process_fork_bind_child_user(struct gj_process *pChild, u32 u32Thr, u64 u64Rip,
     pChild->u32UserSysThr = u32Thr;
     pChild->u64UserSysRip = u64Rip;
     pChild->u64UserSysRsp = u64Rsp;
-    pCur = thread_current();
-    if (pCur != NULL && pCur->u32Id == u32Thr && pCur->pProc == pChild) {
-        pChild->pUserThr = pCur;
-    } else {
-        struct gj_thread *pCli = process_linux_door_client();
-
-        /* Doors client is the parent; only bind if ids already match. */
-        if (pCli != NULL && pCli->u32Id == u32Thr && pCli->pProc == pChild) {
-            pChild->pUserThr = pCli;
+    /* Child TCB, not the fork parent. exec_replace follows pUserThr. */
+    pThr = process_fork_thr_by_id(u32Thr, pChild);
+    if (pThr == NULL) {
+        pCur = thread_current();
+        if (pCur != NULL && pCur->u32Id == u32Thr && pCur->pProc == pChild) {
+            pThr = pCur;
+        } else {
+            pCli = process_linux_door_client();
+            if (pCli != NULL && pCli->u32Id == u32Thr &&
+                pCli->pProc == pChild) {
+                pThr = pCli;
+            }
         }
     }
+    if (pThr != NULL) {
+        pChild->pUserThr = pThr;
+    }
+}
+
+/*
+ * Copy parent names before the child is RUNNABLE and before fork returns
+ * so parent close(newsock) / close(config_s) is not last-ref. wait_register
+ * may have set pParent from ppid (init/1 on doors); force the cloned PCB.
+ * Do not gate on the child thr id: inherit must not wait for create_user.
+ * Extra LCN names on listener hop and stub->stub so child close_fds is not
+ * last-ref on ESTAB :22. vfs_ram copies the fd table including CLOEXEC flags.
+ */
+static void
+process_fork_inherit_fds(struct gj_process *pChild, struct gj_process *pSrc)
+{
+    if (pChild == NULL) {
+        return;
+    }
+    if (pSrc == NULL) {
+        pSrc = g_pForkFromParent;
+    }
+    if (pSrc != NULL) {
+        pChild->pParent = pSrc;
+    }
+    gj_linux_cold_fork_dup_names();
+    vfs_ram_fork_dup_fds(pChild);
+    gj_linux_hot_cred_fork(pSrc, pChild);
 }
 
 /* Child FS: calling USER first, else parent last-field TCB (doors kthread). */
 static void
 process_fork_child_fs(u32 u32Thr, const struct gj_process *pSrc,
-                      const struct gj_thread *pCur, struct gj_process *pChild)
+                      const struct gj_thread *pCur)
 {
     u64 u64Fs = 0;
 
@@ -3069,11 +3494,6 @@ process_fork_child_fs(u32 u32Thr, const struct gj_process *pSrc,
     if (u64Fs != 0) {
         thread_set_fs_base(u32Thr, u64Fs);
     }
-    /* Inherit LCN names: parent close(newsock) must not last-ref ESTAB. */
-    gj_linux_cold_fork_dup_names();
-    /* Inherit vfs fds: parent close(m_recvfd) must not last-ref the pipe. */
-    vfs_ram_fork_dup_fds(pChild);
-    gj_linux_hot_cred_fork(pSrc, pChild);
 }
 
 /*
@@ -3207,8 +3627,10 @@ process_linux_fork(u32 u32Ppid, int fExitNow)
     }
     if (pSrc == NULL && g_pLastUserldProc != NULL &&
         g_pLastUserldProc->u32Alive != 0 &&
+        process_is_product_udx_host(g_pLastUserldProc) == 0 &&
         (process_linux_pcb_userld(g_pLastUserldProc) != 0 ||
-         process_linux_pcb_lo(g_pLastUserldProc) != 0)) {
+         process_linux_pcb_lo(g_pLastUserldProc) != 0) &&
+        process_pcb_user_live(g_pLastUserldProc) != 0) {
         pSrc = g_pLastUserldProc;
     }
     if (pSrc == NULL) {
@@ -3331,9 +3753,41 @@ process_linux_fork(u32 u32Ppid, int fExitNow)
     if (fCurIsUser == 0 &&
         (pSrc == NULL || pSrc == g_pLinuxProc) &&
         g_pLastUserldProc != NULL && g_pLastUserldProc->u32Alive != 0 &&
+        process_is_product_udx_host(g_pLastUserldProc) == 0 &&
         (process_linux_pcb_userld(g_pLastUserldProc) != 0 ||
-         process_linux_pcb_lo(g_pLastUserldProc) != 0)) {
+         process_linux_pcb_lo(g_pLastUserldProc) != 0) &&
+        process_pcb_user_live(g_pLastUserldProc) != 0) {
         pSrc = g_pLastUserldProc;
+    }
+    /*
+     * LastUser must not be a long-lived child (internal-sftp) when the
+     * caller is that child's parent (sshd-session).
+     */
+    {
+        struct gj_process *pCaller = g_pForkFromParent;
+        struct gj_thread *pDoorCli;
+
+        if (pCaller == NULL && pCur != NULL &&
+            process_thr_is_user(pCur) != 0) {
+            pCaller = pCur->pProc;
+        }
+        if (pCaller == NULL) {
+            pDoorCli = process_linux_door_client();
+            if (pDoorCli != NULL) {
+                pCaller = pDoorCli->pProc;
+            }
+        }
+        if (pCaller != NULL && pCaller != pSrc && pCaller->u32Alive != 0 &&
+            (process_linux_pcb_userld(pCaller) != 0 ||
+             process_linux_pcb_lo(pCaller) != 0) &&
+            pSrc != NULL && pSrc->pParent == pCaller) {
+            pSrc = pCaller;
+        }
+    }
+    fCurIsUser = 0;
+    if (pCur != NULL && pCur->pProc == pSrc &&
+        process_thr_is_user(pCur) != 0) {
+        fCurIsUser = 1;
     }
     if (pSrc != NULL && u64Rip != 0 &&
         (fCurIsUser != 0 || process_linux_pcb_lo(pSrc) != 0 ||
@@ -3393,24 +3847,98 @@ process_linux_fork(u32 u32Ppid, int fExitNow)
           process_fork_resume_rsp_ok(u64Rsp) != 0))) {
         fLinuxUserld = 1;
     }
+    /* Every USER fork (listener hop and stub→stub) is a USER child. */
+    if (fLinuxUserld == 0 && pSrc != NULL && pSrc->u32Personality == 1u &&
+        fCurIsUser != 0) {
+        fLinuxUserld = 1;
+    }
     if (fLinuxUserld != 0 && pSrc != NULL &&
-        (pSrc != g_pLinuxProc || process_linux_pcb_lo(pSrc) != 0)) {
+        (pSrc != g_pLinuxProc || process_linux_pcb_lo(pSrc) != 0) &&
+        process_is_product_udx_host(pSrc) == 0) {
         g_pLastUserldProc = pSrc;
     }
     for (i = 0; i < GJ_FORK_STUBS; i++) {
-        if (!g_aForkUsed[i]) {
-            break;
+        struct gj_process *pStub;
+        struct gj_process *pHold;
+        u32 cWalk;
+        u32 iWait;
+        int fHeld;
+
+        if (g_aForkUsed[i]) {
+            continue;
         }
+        pStub = &g_aForkStub[i];
+        /* Do not memset a live USER PCB (sftp parent / LastUser). */
+        if (pStub == pSrc || pStub == g_pLastUserldProc) {
+            continue;
+        }
+        if (pSrc != NULL && pStub == pSrc->pParent) {
+            continue;
+        }
+        fHeld = 0;
+        pHold = g_pLastUserldProc;
+        cWalk = 0;
+        while (pHold != NULL && cWalk < 8u) {
+            if (pStub == pHold) {
+                fHeld = 1;
+                break;
+            }
+            pHold = pHold->pParent;
+            cWalk++;
+        }
+        if (fHeld != 0) {
+            continue;
+        }
+        if (pStub->u32Alive != 0u || process_pcb_user_live(pStub) != 0) {
+            continue;
+        }
+        /* Wait slot still names this PCB: do not memset a live/zombie stub. */
+        if (process_wait_pid_of(pStub) != 0u) {
+            continue;
+        }
+        /* sshd-session parent of unreaped children is not a free stub. */
+        for (iWait = 0; iWait < GJ_WAIT_SLOTS; iWait++) {
+            if (!g_aWait[iWait].u8Used || g_aWait[iWait].u8Reaped) {
+                continue;
+            }
+            if (g_aWait[iWait].pProc != NULL &&
+                g_aWait[iWait].pProc->pParent == pStub) {
+                fHeld = 1;
+                break;
+            }
+        }
+        if (fHeld != 0) {
+            continue;
+        }
+        break;
     }
     if (i >= GJ_FORK_STUBS) {
         process_soft_inc(&g_u32SoftForkFull);
-        kprintf("process: soft fork full stubs=%u EAGAIN\n", GJ_FORK_STUBS);
+        kprintf_inv("process: soft fork full stubs=%u EAGAIN\n", GJ_FORK_STUBS);
         return -11; /* EAGAIN */
     }
     memset(&g_aForkStub[i], 0, sizeof(g_aForkStub[i]));
     g_aForkUsed[i] = 1;
     g_aForkStub[i].u32Alive = 1;
     g_aForkStub[i].u32Personality = 1;
+    /* Linux session + cwd inherit (sid/pgid/ctty with szCwd). Dual DoD B OPEN. */
+    if (pSrc != NULL) {
+        size_t iCwd;
+
+        g_aForkStub[i].u32Pgid = pSrc->u32Pgid;
+        g_aForkStub[i].u32Sid = pSrc->u32Sid;
+        g_aForkStub[i].u32CttyRdev = pSrc->u32CttyRdev;
+        for (iCwd = 0; iCwd + 1 < sizeof(g_aForkStub[i].szCwd) &&
+                       pSrc->szCwd[iCwd] != '\0';
+             iCwd++) {
+            g_aForkStub[i].szCwd[iCwd] = pSrc->szCwd[iCwd];
+        }
+        g_aForkStub[i].szCwd[iCwd] = '\0';
+        if (g_aForkStub[i].szCwd[0] == '\0') {
+            g_aForkStub[i].szCwd[0] = '/';
+            g_aForkStub[i].szCwd[1] = '\0';
+        }
+    }
     /*
      * Private AS shell for child (G-AS) + clone parent private user pages.
      * Product: full COW; bring-up: copy non-identity user 4K pages from parent.
@@ -3420,16 +3948,12 @@ process_linux_fork(u32 u32Ppid, int fExitNow)
     cCloned = 0;
     if (process_as_ensure(&g_aForkStub[i]) == GJ_OK) {
         process_soft_inc(&g_u32SoftForkAsOk);
-        kprintf("process: linux_fork as cr3=0x%lx\n",
+        kprintf_inv("process: linux_fork as cr3=0x%lx\n",
                 (unsigned long)g_aForkStub[i].u64Cr3);
         if (pSrc != NULL) {
-            size_t iCwd;
-
             if (pSrc->u32Personality != 0u) {
                 g_aForkStub[i].u32Personality = pSrc->u32Personality;
             }
-            g_aForkStub[i].u32Pgid = pSrc->u32Pgid;
-            g_aForkStub[i].u32Sid = pSrc->u32Sid;
             g_aForkStub[i].u32Jit = pSrc->u32Jit;
             g_aForkStub[i].u32Confined = pSrc->u32Confined;
             g_aForkStub[i].u32Promises = pSrc->u32Promises;
@@ -3467,16 +3991,6 @@ process_linux_fork(u32 u32Ppid, int fExitNow)
                     g_aForkStub[i].u64StartEntry = pCur->u64SysUserRip;
                 }
             }
-            for (iCwd = 0; iCwd + 1 < sizeof(g_aForkStub[i].szCwd) &&
-                           pSrc->szCwd[iCwd] != '\0';
-                 iCwd++) {
-                g_aForkStub[i].szCwd[iCwd] = pSrc->szCwd[iCwd];
-            }
-            g_aForkStub[i].szCwd[iCwd] = '\0';
-            if (g_aForkStub[i].szCwd[0] == '\0') {
-                g_aForkStub[i].szCwd[0] = '/';
-                g_aForkStub[i].szCwd[1] = '\0';
-            }
         }
         /*
          * ~11MiB OpenSSH + brk/mmap + 0x6f stack: 16384 pages (64MiB).
@@ -3507,7 +4021,7 @@ process_linux_fork(u32 u32Ppid, int fExitNow)
                                             g_aForkStub[i].u64Cr3, u32CloneMax,
                                             &cCloned) == GJ_OK) {
                     process_soft_inc(&g_u32SoftForkCloneOk);
-                    kprintf("process: linux_fork clone pages=%u PASS\n",
+                    kprintf_inv("process: linux_fork clone pages=%u PASS\n",
                             cCloned);
                 } else {
                     process_soft_inc(&g_u32SoftForkCloneFail);
@@ -3541,7 +4055,7 @@ process_linux_fork(u32 u32Ppid, int fExitNow)
         g_aForkUsed[i] = 0;
         process_soft_inc(&g_u32SoftForkRegFail);
         process_soft_inc(&g_u32SoftForkFull);
-        kprintf("process: soft fork reg_fail ENOMEM soft\n");
+        kprintf_inv("process: soft fork reg_fail ENOMEM soft\n");
         return -12; /* ENOMEM */
     }
     g_u32SoftLastForkPid = pid;
@@ -3607,22 +4121,34 @@ process_linux_fork(u32 u32Ppid, int fExitNow)
                     pSrc->pUserThr = pCur;
                 }
             }
+            process_fork_inherit_fds(&g_aForkStub[i], pSrc);
             thr = thread_create_user(&g_aForkStub[i], u64Rip, u64Rsp);
             if (thr != 0) {
+                const char *szParTag;
+
                 process_fork_copy_user_gprs(&g_aForkStub[i], thr);
                 process_fork_bind_child_user(&g_aForkStub[i], thr, u64Rip,
                                              u64Rsp);
-                process_fork_child_fs(thr, pSrc, pCur, &g_aForkStub[i]);
+                process_fork_child_fs(thr, pSrc, pCur);
+                szParTag = (pCur != NULL) ?
+                    thread_soft_tag_get(pCur->u32Id) : NULL;
+                if (szParTag != NULL && szParTag[0] == 's' &&
+                    szParTag[1] == 's' && szParTag[2] == 'h' &&
+                    szParTag[3] == 'd' &&
+                    (szParTag[4] == '\0' || szParTag[4] == '-')) {
+                    thread_soft_tag_set(thr, "sshd");
+                }
                 process_soft_inc(&g_u32SoftForkDeferred);
                 process_soft_inc(&g_u32SoftForkOk);
                 process_soft_maybe_once();
-                kprintf("process: linux_fork user child pid=%u thr=%u "
+                kprintf_inv("process: linux_fork user child pid=%u thr=%u "
                         "rip=0x%lx rsp=0x%lx rax0=1\n",
                         pid, thr, (unsigned long)u64Rip,
                         (unsigned long)u64Rsp);
                 return (i64)pid;
             }
             /* LINUX user.ld must not fall through to the death worker. */
+            vfs_ram_exit_fds(&g_aForkStub[i]);
             process_fork_stub_release(i);
             process_soft_inc(&g_u32SoftForkFull);
             kprintf("process: linux_fork user child EAGAIN pid=%u "
@@ -3642,16 +4168,27 @@ process_linux_fork(u32 u32Ppid, int fExitNow)
             fUserChild = 1;
         }
         if (fUserChild != 0) {
+            process_fork_inherit_fds(&g_aForkStub[i], pSrc);
             thr = thread_create_user(&g_aForkStub[i], u64Rip, u64Rsp);
             if (thr != 0) {
+                const char *szParTag;
+
                 process_fork_copy_user_gprs(&g_aForkStub[i], thr);
                 process_fork_bind_child_user(&g_aForkStub[i], thr, u64Rip,
                                              u64Rsp);
-                process_fork_child_fs(thr, pSrc, pCur, &g_aForkStub[i]);
+                process_fork_child_fs(thr, pSrc, pCur);
+                szParTag = (pCur != NULL) ?
+                    thread_soft_tag_get(pCur->u32Id) : NULL;
+                if (szParTag != NULL && szParTag[0] == 's' &&
+                    szParTag[1] == 's' && szParTag[2] == 'h' &&
+                    szParTag[3] == 'd' &&
+                    (szParTag[4] == '\0' || szParTag[4] == '-')) {
+                    thread_soft_tag_set(thr, "sshd");
+                }
                 process_soft_inc(&g_u32SoftForkDeferred);
                 process_soft_inc(&g_u32SoftForkOk);
                 process_soft_maybe_once();
-                kprintf("process: linux_fork user child pid=%u thr=%u "
+                kprintf_inv("process: linux_fork user child pid=%u thr=%u "
                         "rip=0x%lx rsp=0x%lx rax0=1\n",
                         pid, thr, (unsigned long)u64Rip,
                         (unsigned long)u64Rsp);
@@ -3664,17 +4201,17 @@ process_linux_fork(u32 u32Ppid, int fExitNow)
             process_death(&g_aForkStub[i], 0);
             process_soft_inc(&g_u32SoftForkOk);
             process_soft_maybe_once();
-            kprintf("process: soft fork pid=%u (no thr, exit now) ok\n", pid);
-            kprintf("process: linux_fork pid=%u (no thr, exit now)\n", pid);
+            kprintf_inv("process: soft fork pid=%u (no thr, exit now) ok\n", pid);
+            kprintf_inv("process: linux_fork pid=%u (no thr, exit now)\n", pid);
             return (i64)pid;
         }
         process_soft_inc(&g_u32SoftForkDeferred);
     }
     process_soft_inc(&g_u32SoftForkOk);
     process_soft_maybe_once();
-    kprintf("process: soft fork pid=%u ppid=%u exit_now=%d thr=%u ok\n", pid,
+    kprintf_inv("process: soft fork pid=%u ppid=%u exit_now=%d thr=%u ok\n", pid,
             u32Parent, fExitNow, thr);
-    kprintf("process: linux_fork pid=%u exit_now=%d thr=%u\n", pid, fExitNow,
+    kprintf_inv("process: linux_fork pid=%u exit_now=%d thr=%u\n", pid, fExitNow,
             thr);
     return (i64)pid;
 }
@@ -3698,14 +4235,14 @@ process_linux_clone(u32 u32Ppid, u64 u64Flags)
      */
     if ((u64Share & GJ_CLONE_THREAD) != 0ull) {
         process_soft_inc(&g_u32SoftCloneThreadReject);
-        kprintf("process: soft fork clone CLONE_THREAD reject EINVAL soft\n");
+        kprintf_inv("process: soft fork clone CLONE_THREAD reject EINVAL soft\n");
         return -22; /* EINVAL */
     }
 
     /* Namespace isolation not product - soft EINVAL (shell never sets these). */
     if ((u64Share & GJ_CLONE_NS_MASK) != 0ull) {
         process_soft_inc(&g_u32SoftCloneNsReject);
-        kprintf("process: soft fork clone ns flags=0x%lx EINVAL soft\n",
+        kprintf_inv("process: soft fork clone ns flags=0x%lx EINVAL soft\n",
                 (unsigned long)u64Share);
         return -22; /* EINVAL */
     }
@@ -3789,11 +4326,11 @@ process_linux_clone(u32 u32Ppid, u64 u64Flags)
                 process_linux_pcb_lo(pSrc) != 0 ||
                 process_userld_text_ok(u64Rip) != 0 ||
                 process_linux_text_lo(u64Rip) != 0) {
-                kprintf("process: soft fork clone vfork-like user child soft\n");
+                kprintf_inv("process: soft fork clone vfork-like user child soft\n");
                 return process_linux_fork(u32Ppid, 0);
             }
         }
-        kprintf("process: soft fork clone vfork-like soft\n");
+        kprintf_inv("process: soft fork clone vfork-like soft\n");
         return process_linux_fork(u32Ppid, 1);
     }
 
@@ -3803,7 +4340,7 @@ process_linux_clone(u32 u32Ppid, u64 u64Flags)
      * Returns usable child pid for wait4/waitid WNOHANG.
      */
     process_soft_inc(&g_u32SoftCloneForkLike);
-    kprintf("process: soft fork clone fork-like flags=0x%lx soft\n",
+    kprintf_inv("process: soft fork clone fork-like flags=0x%lx soft\n",
             (unsigned long)u64Flags);
     return process_linux_fork(u32Ppid, 0);
 }
@@ -3815,13 +4352,29 @@ process_linux_live_user_child(u64 u64Rip, u64 u64Rsp)
     struct gj_process *pHit = NULL;
     struct gj_process *pExact = NULL;
     struct gj_process *pRsp = NULL;
+    struct gj_process *pBound = NULL;
+    struct gj_thread *pCur;
+    struct gj_thread *pCli;
     u32 cHit = 0;
     u32 cExact = 0;
     u32 cRsp = 0;
+    u32 cBound = 0;
+    u32 u32Bind = 0;
+
+    pCur = thread_current();
+    pCli = process_linux_door_client();
+    if (pCur != NULL && process_thr_is_user(pCur) != 0) {
+        u32Bind = pCur->u32Id;
+    } else if (pCli != NULL) {
+        u32Bind = pCli->u32Id;
+    }
 
     for (i = 0; i < GJ_WAIT_SLOTS; i++) {
         struct gj_process *pProc;
+        struct gj_thread *pUser;
         u64 u64ThrRip;
+        u32 u32St;
+        int fThrLive;
 
         if (!g_aWait[i].u8Used || g_aWait[i].u8Reaped ||
             g_aWait[i].u8Zombie) {
@@ -3829,22 +4382,57 @@ process_linux_live_user_child(u64 u64Rip, u64 u64Rsp)
         }
         pProc = g_aWait[i].pProc;
         if (pProc == NULL || pProc->u32Alive == 0u ||
-            pProc->u32Personality != 1u || pProc->u32StartThr == 0u) {
+            pProc->u32Personality != 1u) {
             continue;
         }
         if (process_linux_pcb_userld(pProc) == 0 &&
             process_linux_pcb_lo(pProc) == 0) {
             continue;
         }
+        pUser = pProc->pUserThr;
+        if (pUser != NULL &&
+            (pUser->pProc != pProc || pUser->u32State == GJ_THR_UNUSED ||
+             pUser->u32State == GJ_THR_EXITED)) {
+            pUser = NULL;
+        }
+        fThrLive = 0;
+        if (pProc->u32StartThr != 0u) {
+            u32St = thread_get_state(pProc->u32StartThr);
+            if (u32St != GJ_THR_UNUSED && u32St != GJ_THR_EXITED) {
+                fThrLive = 1;
+            }
+        }
+        if (pUser != NULL) {
+            fThrLive = 1;
+        }
+        if (pProc->u32UserSysThr != 0u) {
+            u32St = thread_get_state(pProc->u32UserSysThr);
+            if (u32St != GJ_THR_UNUSED && u32St != GJ_THR_EXITED) {
+                fThrLive = 1;
+            }
+        }
+        if (fThrLive == 0 && thread_user_live_count(pProc) != 0u) {
+            fThrLive = 1;
+        }
+        if (fThrLive == 0) {
+            continue;
+        }
         pHit = pProc;
         cHit++;
         u64ThrRip = 0;
-        if (pProc->pUserThr != NULL && pProc->pUserThr->pProc == pProc) {
-            if (pProc->pUserThr->u32SysUserValid != 0) {
-                u64ThrRip = pProc->pUserThr->u64SysUserRip;
+        if (pUser != NULL) {
+            if (pUser->u32SysUserValid != 0) {
+                u64ThrRip = pUser->u64SysUserRip;
             } else {
-                u64ThrRip = pProc->pUserThr->u64UserRip;
+                u64ThrRip = pUser->u64UserRip;
             }
+        }
+        if (u32Bind != 0u &&
+            (pProc->u32StartThr == u32Bind ||
+             pProc->u32UserSysThr == u32Bind ||
+             (pUser != NULL && pUser->u32Id == u32Bind))) {
+            pBound = pProc;
+            cBound++;
         }
         if (u64Rip != 0 && (pProc->u64UserSysRip == u64Rip ||
                             pProc->u64StartEntry == u64Rip ||
@@ -3859,6 +4447,9 @@ process_linux_live_user_child(u64 u64Rip, u64 u64Rsp)
             pRsp = pProc;
             cRsp++;
         }
+    }
+    if (cBound == 1u) {
+        return pBound;
     }
     if (cExact == 1u) {
         return pExact;
@@ -3908,7 +4499,7 @@ process_linux_exit_pid(u32 u32Pid, u32 u32Code)
             if (process_lifecycle_need_death(pProc) != 0) {
                 g_u64SoftExitPidDeath++;
                 /* Grep: process: soft exit_pid death */
-                kprintf("process: soft exit_pid death pid=%u code=%u "
+                kprintf_inv("process: soft exit_pid death pid=%u code=%u "
                         "thr_exit_before_as_destroy=1 udx_host_teardown=1 "
                         "need_death_broad=1 live_host_path=1 "
                         "product_host_live=1 keep_live=1 keep_live_rock=1 "
@@ -3969,6 +4560,13 @@ process_wait4(i64 i64Pid, i32 *pStatus, int nOptions)
 i64
 process_wait4_ppid(u32 u32Ppid, i64 i64Pid, i32 *pStatus, int nOptions)
 {
+    return process_wait4_filter(u32Ppid, NULL, i64Pid, pStatus, nOptions);
+}
+
+static i64
+process_wait4_filter(u32 u32Ppid, struct gj_process *pParent, i64 i64Pid,
+                     i32 *pStatus, int nOptions)
+{
     u32 attempt;
     int fNoHang = (nOptions & GJ_WAIT_WNOHANG) != 0;
     int fNoWait = (nOptions & GJ_WAIT_WNOWAIT) != 0;
@@ -3982,11 +4580,18 @@ process_wait4_ppid(u32 u32Ppid, i64 i64Pid, i32 *pStatus, int nOptions)
         fUserBlock = 1;
     }
     /*
-     * WNOHANG: one pass. USER blocking wait: stay until zombie (dash/wait).
+     * Linux wait4 pid is pid_t. Zero-extended 32-bit -1 (0xffffffff) must
+     * be any-child, not a look-up of pid 4294967295 (int80 already casts).
+     */
+    i64Pid = (i64)(i32)i64Pid;
+    /*
+     * WNOHANG: scan; if only live children, yield once and scan again so a
+     * USER LINUX child that exits during yield is reaped (sshd waitpid of
+     * `true`). Still 0 when no zombie. USER blocking: stay until zombie.
      * Kernel smoke keeps a 256-yield budget so boot cannot hang.
      */
     if (fNoHang) {
-        u32MaxAttempts = 1u;
+        u32MaxAttempts = 2u;
     } else if (fUserBlock) {
         u32MaxAttempts = 0xffffffffu;
     } else {
@@ -4017,7 +4622,7 @@ process_wait4_ppid(u32 u32Ppid, i64 i64Pid, i32 *pStatus, int nOptions)
             if (!pS->u8Used || pS->u8Reaped) {
                 continue;
             }
-            if (u32Ppid != 0 && pS->u32Ppid != u32Ppid) {
+            if (process_wait_slot_for_parent(pS, u32Ppid, pParent) == 0) {
                 continue;
             }
             /* Soft: exact pid, any (-1), or legacy any (0 -> treat as -1). */
@@ -4041,16 +4646,75 @@ process_wait4_ppid(u32 u32Ppid, i64 i64Pid, i32 *pStatus, int nOptions)
              * Grep: product_host_live=1 | keep_live=1 | keep_live_rock=1
              * Grep: thr_live=1 | product_hosts=UDX | dual_dod=OPEN
              */
+            if (pS->pProc != NULL) {
+                struct gj_thread *pWaitCur = thread_current();
+                struct gj_thread *pWaitCli;
+                int fSkipReap = 0;
+                int fTrueDone;
+
+                /*
+                 * USER caller (sshd-session), not the doors kthread. A
+                 * kthread pProc still naming this PCB must not block reap
+                 * of a completed `true`.
+                 */
+                if (process_thr_is_user(pWaitCur) == 0) {
+                    pWaitCli = process_linux_door_client();
+                    if (pWaitCli != NULL) {
+                        pWaitCur = pWaitCli;
+                    }
+                }
+                /*
+                 * Dead `/bin/true` stub: no remaining USER thr. Reap even
+                 * if the parent is LastUser. Do not reap the live USER
+                 * caller or a PCB that still has another live USER thr
+                 * (internal-sftp).
+                 */
+                fTrueDone = 0;
+                if ((pS->u8Zombie != 0 || pS->pProc->u32Alive == 0) &&
+                    process_pcb_other_user_live(pS->pProc) == 0) {
+                    fTrueDone = 1;
+                }
+                /* Death finished (maps gone): leftover kernel thr must not
+                 * block reap of internal-sftp after CLOSE. */
+                if ((pS->u8Zombie != 0 || pS->pProc->u32Alive == 0) &&
+                    pS->pProc->u64Cr3 == 0) {
+                    fTrueDone = 1;
+                }
+                if (pWaitCur != NULL && pWaitCur->pProc == pS->pProc &&
+                    process_thr_is_user(pWaitCur) != 0 &&
+                    pS->pProc->u32Alive != 0) {
+                    fSkipReap = 1;
+                }
+                if (fTrueDone == 0 &&
+                    process_pcb_other_user_live(pS->pProc) != 0) {
+                    fSkipReap = 1;
+                }
+                if (fSkipReap != 0) {
+                    /*
+                     * Un-zombie only if death has not started (CR3 still
+                     * private) — do not revive `true` exit in progress.
+                     */
+                    if (pS->u8Zombie != 0 && pS->pProc->u64Cr3 != 0 &&
+                        process_pcb_user_live(pS->pProc) != 0) {
+                        pS->u8Zombie = 0;
+                        pS->pProc->u32Alive = 1;
+                    }
+                    continue;
+                }
+            }
             if (!pS->u8Zombie && pS->pProc != NULL &&
                 pS->pProc->u32Alive == 0u) {
                 struct gj_process *pHeal = pS->pProc;
                 u32 u32HealCode = pHeal->u32ExitCode;
 
+                if (process_keep_live_refuse_kill(pHeal) != 0) {
+                    continue;
+                }
                 g_u64SoftWaitLiveHeal++;
                 if (process_lifecycle_need_death(pHeal) != 0) {
                     g_u64SoftWaitLiveDeath++;
                     /* Grep: process: soft wait live_death */
-                    kprintf("process: soft wait live_death pid=%u code=%u "
+                    kprintf_inv("process: soft wait live_death pid=%u code=%u "
                             "thr_exit_before_as_destroy=1 "
                             "udx_host_teardown=1 live_host_path=1 "
                             "product_host_live=1 keep_live=1 keep_live_rock=1 "
@@ -4061,7 +4725,7 @@ process_wait4_ppid(u32 u32Ppid, i64 i64Pid, i32 *pStatus, int nOptions)
                     process_death(pHeal, u32HealCode);
                 } else {
                     /* Grep: process: soft wait live_heal */
-                    kprintf("process: soft wait live_heal pid=%u code=%u "
+                    kprintf_inv("process: soft wait live_heal pid=%u code=%u "
                             "note_exit soft (live_host_path=1 "
                             "product_host_live=1 keep_live=1 keep_live_rock=1 "
                             "thr_live=1 product_hosts=UDX denser=1 "
@@ -4084,9 +4748,9 @@ process_wait4_ppid(u32 u32Ppid, i64 i64Pid, i32 *pStatus, int nOptions)
                 /* Soft WNOWAIT: report zombie without consuming the slot. */
                 g_u64WaitNowaitPeek++;
                 process_soft_inc(&g_u32SoftWaitNowait);
-                kprintf("process: soft wait nowait pid=%u status=0x%x soft\n",
+                kprintf_inv("process: soft wait nowait pid=%u status=0x%x soft\n",
                         pS->u32Pid, (unsigned)i32Status);
-                kprintf("process: wait4 nowait pid=%u status=0x%x soft\n",
+                kprintf_inv("process: wait4 nowait pid=%u status=0x%x soft\n",
                         pS->u32Pid, (unsigned)i32Status);
                 return i64Ret;
             }
@@ -4099,7 +4763,7 @@ process_wait4_ppid(u32 u32Ppid, i64 i64Pid, i32 *pStatus, int nOptions)
             } else {
                 process_soft_inc(&g_u32SoftWait4ReapAny);
             }
-            kprintf("process: soft wait reaped pid=%u status=0x%x "
+            kprintf_inv("process: soft wait reaped pid=%u status=0x%x "
                     "nohang=%d soft\n",
                     pS->u32Pid, (unsigned)i32Status, fNoHang);
             kprintf("process: wait4 reaped pid=%u status=0x%x\n", pS->u32Pid,
@@ -4112,7 +4776,10 @@ process_wait4_ppid(u32 u32Ppid, i64 i64Pid, i32 *pStatus, int nOptions)
                 pReapParent = (pS->pProc != NULL) ? pS->pProc->pParent : NULL;
                 for (j = 0; j < GJ_FORK_STUBS; j++) {
                     if (g_aForkUsed[j] && pS->pProc == &g_aForkStub[j]) {
-                        g_aForkUsed[j] = 0;
+                        if (pS->pProc->u32Alive == 0u &&
+                            process_pcb_other_user_live(pS->pProc) == 0) {
+                            g_aForkUsed[j] = 0;
+                        }
                         break;
                     }
                 }
@@ -4132,26 +4799,34 @@ process_wait4_ppid(u32 u32Ppid, i64 i64Pid, i32 *pStatus, int nOptions)
         /* No unreaped children at all -> ECHILD */
         if (!fHaveChild) {
             process_soft_inc(&g_u32SoftWait4Echild);
-            kprintf("process: soft wait echild pid=%ld ppid=%u soft\n",
+            kprintf_inv("process: soft wait echild pid=%ld ppid=%u soft\n",
                     (long)i64Pid, u32Ppid);
             return -10; /* ECHILD */
         }
-        /* Live children, none exited yet - WNOHANG poll returns 0 (usable). */
+        /* Live children, none exited yet. */
         if (fNoHang) {
-            process_soft_inc(&g_u32SoftWait4Nohang0);
             /*
-             * Dual DoD B / UDX host residual (Soft!=product): yield once so
-             * concurrent freestanding sshd eth accept + denser keep_live
-             * product host thr (rtl8168_udx / xhci_udx / ddi_host_gj;
-             * product_host_live keep_live_rock thr_live product_hosts=UDX)
-             * can run while a parent soft-polls wait4 WNOHANG. Pairs with
-             * spawn: soft wait poll. No kprintf on hot poll (H2 no storms).
-             * Grep: process: soft wait nohang_yield | dual_dod=OPEN
-             * Grep: product_host_live=1 | keep_live=1 | keep_live_rock=1
-             * Grep: thr_live=1 | product_hosts=UDX
+             * Yield once so the USER child (sshd exec `true`) and UDX host
+             * thr can run, then scan again. Returning 0 here dropped the
+             * zombie that note_exit marked during yield (SIGCHLD POLL Z=1,
+             * waitpid never saw status). Last miss still returns 0.
              */
-            g_u64SoftWaitNohangYield++;
-            thread_yield();
+            if (attempt + 1u < u32MaxAttempts) {
+                g_u64SoftWaitNohangYield++;
+                thread_yield();
+                continue;
+            }
+            /*
+             * Stale SIGCHLD with only live children (internal-sftp)
+             * must not EINTR-spin the parent off CHANNEL_SUCCESS TX.
+             */
+            if (pCurWait != NULL && pCurWait->pProc != NULL) {
+                process_wait_clear_sigchld(pCurWait->pProc,
+                    process_wait_pid_of(pCurWait->pProc));
+            } else {
+                process_wait_clear_sigchld(NULL, u32Ppid);
+            }
+            process_soft_inc(&g_u32SoftWait4Nohang0);
             return 0; /* WNOHANG */
         }
         /*
@@ -4174,7 +4849,7 @@ process_wait4_ppid(u32 u32Ppid, i64 i64Pid, i32 *pStatus, int nOptions)
      */
     (void)fLastHaveChild;
     process_soft_inc(&g_u32SoftWait4LiveTimeout);
-    kprintf("process: soft wait live_timeout pid=%ld ppid=%u attempts=%u "
+    kprintf_inv("process: soft wait live_timeout pid=%ld ppid=%u attempts=%u "
             "soft (not ECHILD; product incomplete)\n",
             (long)i64Pid, u32Ppid, u32MaxAttempts);
     return 0;
@@ -4218,7 +4893,7 @@ process_fork_soft(struct gj_process *pParent)
      */
     process_soft_inc(&g_u32SoftFwForkEnter);
     if (pParent == NULL) {
-        kprintf("process: soft fork-wait product-min fork EINVAL null parent\n");
+        kprintf_inv("process: soft fork-wait product-min fork EINVAL null parent\n");
         return -22; /* EINVAL */
     }
     u32Ppid = process_soft_ensure_parent_pid(pParent);
@@ -4233,10 +4908,10 @@ process_fork_soft(struct gj_process *pParent)
         process_soft_fw_link_child(pParent, i64Pid);
         process_soft_inc(&g_u32SoftFwForkOk);
         g_u32SoftLastForkPid = (u32)i64Pid;
-        kprintf("process: soft fork-wait product-min fork pid=%ld ppid=%u ok\n",
+        kprintf_inv("process: soft fork-wait product-min fork pid=%ld ppid=%u ok\n",
                 (long)i64Pid, u32Ppid);
     } else {
-        kprintf("process: soft fork-wait product-min fork fail r=%ld ppid=%u\n",
+        kprintf_inv("process: soft fork-wait product-min fork fail r=%ld ppid=%u\n",
                 (long)i64Pid, u32Ppid);
     }
     return i64Pid;
@@ -4250,7 +4925,7 @@ process_clone_soft(struct gj_process *pParent, u64 u64Flags)
 
     process_soft_inc(&g_u32SoftFwCloneEnter);
     if (pParent == NULL) {
-        kprintf("process: soft fork-wait product-min clone EINVAL null parent\n");
+        kprintf_inv("process: soft fork-wait product-min clone EINVAL null parent\n");
         return -22; /* EINVAL */
     }
     u32Ppid = process_soft_ensure_parent_pid(pParent);
@@ -4265,11 +4940,11 @@ process_clone_soft(struct gj_process *pParent, u64 u64Flags)
         process_soft_fw_link_child(pParent, i64Pid);
         process_soft_inc(&g_u32SoftFwForkOk);
         g_u32SoftLastForkPid = (u32)i64Pid;
-        kprintf("process: soft fork-wait product-min clone pid=%ld ppid=%u "
+        kprintf_inv("process: soft fork-wait product-min clone pid=%ld ppid=%u "
                 "flags=0x%lx ok\n",
                 (long)i64Pid, u32Ppid, (unsigned long)u64Flags);
     } else {
-        kprintf("process: soft fork-wait product-min clone fail r=%ld "
+        kprintf_inv("process: soft fork-wait product-min clone fail r=%ld "
                 "flags=0x%lx\n",
                 (long)i64Pid, (unsigned long)u64Flags);
     }
@@ -4293,20 +4968,14 @@ process_wait_soft(struct gj_process *pParent, i64 i64Pid, int *pStatus,
         return -22; /* EINVAL */
     }
     u32Ppid = process_soft_parent_pid_lookup(pParent);
-    if (u32Ppid == 0u) {
-        /* Never forked as this parent - no soft identity -> ECHILD. */
-        process_soft_inc(&g_u32SoftWait4Echild);
-        kprintf("process: soft fork-wait product-min wait echild no parent_id\n");
-        return -10; /* ECHILD */
-    }
-    i64Ret = process_wait4_ppid(u32Ppid, i64Pid, &i32St, nOptions);
+    i64Ret = process_wait4_filter(u32Ppid, pParent, i64Pid, &i32St, nOptions);
     if (pStatus != NULL) {
         *pStatus = (int)i32St;
     }
     if (i64Ret > 0) {
         process_soft_inc(&g_u32SoftFwWaitReap);
         process_soft_fw_pass_once(i64Ret, (int)i32St, "wait_soft");
-        kprintf("process: soft fork-wait product-min wait reaped pid=%ld "
+        kprintf_inv("process: soft fork-wait product-min wait reaped pid=%ld "
                 "status=0x%x WIFEXITED=%d\n",
                 (long)i64Ret, (unsigned)i32St, GJ_WIFEXITED(i32St) ? 1 : 0);
     }
@@ -4330,7 +4999,7 @@ process_waitid_soft(struct gj_process *pParent, u32 u32IdType, i64 i64Id,
         return -22; /* EINVAL */
     }
     if (u32IdType == GJ_P_PGID) {
-        kprintf("process: soft fork-wait product-min waitid P_PGID EINVAL\n");
+        kprintf_inv("process: soft fork-wait product-min waitid P_PGID EINVAL\n");
         return -22; /* EINVAL - process group not product */
     }
     if (u32IdType == GJ_P_PID) {
@@ -4354,7 +5023,7 @@ process_waitid_soft(struct gj_process *pParent, u32 u32IdType, i64 i64Id,
             *pSiCode = GJ_CLD_EXITED;
         }
         process_soft_fw_pass_once(i64Ret, nSt, "waitid_soft");
-        kprintf("process: soft fork-wait product-min waitid reaped pid=%ld "
+        kprintf_inv("process: soft fork-wait product-min waitid reaped pid=%ld "
                 "si_code=%d status=0x%x\n",
                 (long)i64Ret, GJ_CLD_EXITED, (unsigned)nSt);
     } else if (pSiCode != NULL) {
@@ -4385,7 +5054,7 @@ process_fork_wait_soft_smoke(struct gj_process *pParent)
         process_soft_fw_link_child(pParent, i64Pid);
     }
     if (i64Pid <= 0) {
-        kprintf("process: soft fork-wait product-min smoke fork fail r=%ld\n",
+        kprintf_inv("process: soft fork-wait product-min smoke fork fail r=%ld\n",
                 (long)i64Pid);
         return i64Pid;
     }
@@ -4393,12 +5062,12 @@ process_fork_wait_soft_smoke(struct gj_process *pParent)
     if (i64Wr == i64Pid && GJ_WIFEXITED(nStatus)) {
         process_soft_inc(&g_u32SoftFwSmokeOk);
         process_soft_fw_pass_once(i64Wr, nStatus, "smoke");
-        kprintf("process: soft fork-wait product-min smoke ok pid=%ld "
+        kprintf_inv("process: soft fork-wait product-min smoke ok pid=%ld "
                 "status=0x%x exit=%d\n",
                 (long)i64Wr, (unsigned)nStatus, GJ_WEXITSTATUS(nStatus));
         return i64Wr;
     }
-    kprintf("process: soft fork-wait product-min smoke PARTIAL pid=%ld "
+    kprintf_inv("process: soft fork-wait product-min smoke PARTIAL pid=%ld "
             "wr=%ld status=0x%x\n",
             (long)i64Pid, (long)i64Wr, (unsigned)nStatus);
     return (i64Wr < 0) ? i64Wr : -1;

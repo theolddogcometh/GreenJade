@@ -72,6 +72,10 @@
 
 typedef i64 (*gj_linux_hot_fn_t)(struct gj_linux_regs *pRegs);
 
+i64 gj_linux_hot_getrlimit(struct gj_linux_regs *pRegs);
+i64 gj_linux_hot_setrlimit(struct gj_linux_regs *pRegs);
+i64 gj_linux_hot_prlimit64(struct gj_linux_regs *pRegs);
+
 static gj_linux_hot_fn_t g_apfnHot[GJ_LINUX_NR_TABLE];
 static u8 g_aPath[GJ_LINUX_NR_TABLE]; /* enum gj_linux_path */
 
@@ -352,26 +356,26 @@ soft_dispatch_deepen_log(void)
      * Wave 12 nr class deepen (additive; legacy 3 lines stay above).
      * Grep: linux: nr class soft fill
      */
-    kprintf("linux: nr class soft fill pct_hot=%u pct_cold=%u pct_none=%u "
+    kprintf_inv("linux: nr class soft fill pct_hot=%u pct_cold=%u pct_none=%u "
             "pct_class=%u sum=%u table=%u sum_ok=%u\n",
             u32PctHot, u32PctCold, u32PctNone, u32PctClass, u32Sum, u32Table,
             u32SumOk);
 
     /* Grep: linux: nr class soft register */
-    kprintf("linux: nr class soft register set_hot=%u set_cold=%u rej_h=%u "
+    kprintf_inv("linux: nr class soft register set_hot=%u set_cold=%u rej_h=%u "
             "rej_c=%u max_h=%u max_c=%u max=%u\n",
             g_class.u32SetHotOk, g_class.u32SetColdOk, g_class.u32SetHotReject,
             g_class.u32SetColdReject, g_class.u32MaxHotNr, g_class.u32MaxColdNr,
             g_class.u32MaxClassNr);
 
     /* Grep: linux: nr class soft integrity */
-    kprintf("linux: nr class soft integrity armed=%u null_slots=%u "
+    kprintf_inv("linux: nr class soft integrity armed=%u null_slots=%u "
             "path_bad=%u armed_ok=%u live=%u\n",
             g_class.u32HotArmed, g_class.u32HotNullSlots, g_class.u32PathBad,
             u32ArmedOk, u32Live);
 
     /* Grep: linux: nr class soft route */
-    kprintf("linux: nr class soft route hits_h=%llu hits_c=%llu enosys=%llu "
+    kprintf_inv("linux: nr class soft route hits_h=%llu hits_c=%llu enosys=%llu "
             "defer=%llu hot_null=%llu oor=%llu none_path=%llu entries=%llu\n",
             (unsigned long long)g_class.u64HotHits,
             (unsigned long long)g_class.u64ColdHits,
@@ -383,7 +387,7 @@ soft_dispatch_deepen_log(void)
             (unsigned long long)g_class.u64Entries);
 
     /* Grep: linux: nr class soft cold_route */
-    kprintf("linux: nr class soft cold_route ipc=%llu leg=%llu bare=%llu "
+    kprintf_inv("linux: nr class soft cold_route ipc=%llu leg=%llu bare=%llu "
             "attached=%u legacy_bound=%u last_nr=%llu last_ret=%llu\n",
             (unsigned long long)g_class.u64ColdIpc,
             (unsigned long long)g_class.u64ColdLegacy,
@@ -392,14 +396,14 @@ soft_dispatch_deepen_log(void)
             (unsigned long long)g_class.u64LastRet);
 
     /* Grep: linux: nr class soft path */
-    kprintf("linux: nr class soft path claim=hot+cold+none hybrid=OptionC "
+    kprintf_inv("linux: nr class soft path claim=hot+cold+none hybrid=OptionC "
             "(soft inventory)\n");
 
     /*
      * Wave 14/15 complementary nr class surfaces (never reshape primary lines).
      * Grep: linux: nr class soft rates
      */
-    kprintf("linux: nr class soft rates bp_hot=%llu bp_cold=%llu "
+    kprintf_inv("linux: nr class soft rates bp_hot=%llu bp_cold=%llu "
             "bp_enosys=%llu hit_sum=%llu bp_ret_neg=%llu ret_sum=%u "
             "wave=%u\n",
             (unsigned long long)u64BpHot, (unsigned long long)u64BpCold,
@@ -407,20 +411,20 @@ soft_dispatch_deepen_log(void)
             (unsigned long long)u64BpRetNeg, u32RetSum,
             (unsigned)LINUX_DISPATCH_SOFT_WAVE);
 
-    kprintf("linux: nr class soft ret neg=%u zero=%u pos=%u note=%u "
+    kprintf_inv("linux: nr class soft ret neg=%u zero=%u pos=%u note=%u "
             "last_ret=%llu wave=%u\n",
             g_u32SoftRetNeg, g_u32SoftRetZero, g_u32SoftRetPos, g_u32SoftRetNote,
             (unsigned long long)g_class.u64LastRet,
             (unsigned)LINUX_DISPATCH_SOFT_WAVE);
 
     /* Grep: linux: nr class soft honesty */
-    kprintf("linux: nr class soft honesty hybrid=OptionC open=1 "
+    kprintf_inv("linux: nr class soft honesty hybrid=OptionC open=1 "
             "product_linux_abi=open soft_only=1 live=%u wave=%u "
             "(soft inventory; never closes hybrid)\n",
             u32Live, (unsigned)LINUX_DISPATCH_SOFT_WAVE);
 
     /* Grep: linux: nr class soft edge (Wave 20 deepen) */
-    kprintf("linux: nr class soft edge entries=%llu null_guard=%u "
+    kprintf_inv("linux: nr class soft edge entries=%llu null_guard=%u "
             "path_hot=%u path_cold=%u path_none=%u path_oor=%u "
             "wow64=%u wave=%u\n",
             (unsigned long long)g_class.u64Entries, g_u32SoftPathNullGuard,
@@ -429,7 +433,7 @@ soft_dispatch_deepen_log(void)
             (unsigned)LINUX_DISPATCH_SOFT_WAVE);
 
     /* Grep: linux: nr class soft share (Wave 20 deepen) */
-    kprintf("linux: nr class soft share pct_hot=%u pct_cold=%u "
+    kprintf_inv("linux: nr class soft share pct_hot=%u pct_cold=%u "
             "pct_none=%u pct_class=%u bp_hot=%llu bp_cold=%llu "
             "armed_ok=%u wave=%u\n",
             u32PctHot, u32PctCold, u32PctNone, u32PctClass,
@@ -437,7 +441,7 @@ soft_dispatch_deepen_log(void)
             u32ArmedOk, (unsigned)LINUX_DISPATCH_SOFT_WAVE);
 
     /* Grep: linux: nr class soft surfaces (Wave 20 deepen) */
-    kprintf("linux: nr class soft surfaces count=%u wave=%u "
+    kprintf_inv("linux: nr class soft surfaces count=%u wave=%u "
             "names=inventory,path,rates,ret,honesty,edge,share,catalog,"
             "surfaces,note,return,retmap,deepen,residual_lean,"
             "residual_cold_hot,residual_personality,residual_dual_dod,PASS\n",
@@ -445,11 +449,11 @@ soft_dispatch_deepen_log(void)
             (unsigned)LINUX_DISPATCH_SOFT_WAVE);
 
     /* Grep: linux: nr class soft note (Wave 20 deepen) */
-    kprintf("linux: nr class soft note milestone=wave98 exclusive=1 wave=%u\n",
+    kprintf_inv("linux: nr class soft note milestone=wave98 exclusive=1 wave=%u\n",
             (unsigned)LINUX_DISPATCH_SOFT_WAVE);
 
     /* Grep: linux: nr class soft catalog (Wave 20 deepen) */
-    kprintf("linux: nr class soft catalog wave=%u areas=%u "
+    kprintf_inv("linux: nr class soft catalog wave=%u areas=%u "
             "surfaces=fill,register,integrity,route,cold_route,path,"
             "rates,ret,honesty,edge,share,catalog,deepen,"
             "residual_lean,residual_cold_hot,residual_personality,"
@@ -459,7 +463,7 @@ soft_dispatch_deepen_log(void)
 
 
     /* Grep: linux: nr class soft deepen */
-    kprintf("linux: nr class soft deepen wave=%u areas=%u live=%u "
+    kprintf_inv("linux: nr class soft deepen wave=%u areas=%u live=%u "
             "table=%u class=%u log_n=%u\n",
             (unsigned)LINUX_DISPATCH_SOFT_WAVE, LINUX_DISPATCH_SOFT_AREAS,
             u32Live, u32Table, u32Class, g_u32SoftLogN);
@@ -468,14 +472,14 @@ soft_dispatch_deepen_log(void)
      * Twin prefix: linux: dispatch soft ... (agent-friendly alias).
      * Grep: linux: dispatch soft inventory
      */
-    kprintf("linux: dispatch soft inventory live=%u table=%u hot=%u cold=%u "
+    kprintf_inv("linux: dispatch soft inventory live=%u table=%u hot=%u cold=%u "
             "none=%u class=%u path_bad=%u log_n=%u wave=%u\n",
             u32Live, u32Table, u32Hot, u32Cold, u32None, u32Class,
             g_class.u32PathBad, g_u32SoftLogN,
             (unsigned)LINUX_DISPATCH_SOFT_WAVE);
 
     /* Grep: linux: dispatch soft init */
-    kprintf("linux: dispatch soft init enter=%u ok=%u stats_get=%u "
+    kprintf_inv("linux: dispatch soft init enter=%u ok=%u stats_get=%u "
             "stats_get_null=%u stats_get_idle=%u stats_get_live=%u "
             "stats_reset=%u disp_stats_get=%u disp_stats_null=%u\n",
             g_u32SoftInitEnter, g_u32SoftInitOk, g_u32SoftStatsGet,
@@ -484,23 +488,23 @@ soft_dispatch_deepen_log(void)
             g_u32SoftDispatchStatsGetNull);
 
     /* Grep: linux: dispatch soft classify */
-    kprintf("linux: dispatch soft classify enter=%u hot=%u cold=%u none=%u "
+    kprintf_inv("linux: dispatch soft classify enter=%u hot=%u cold=%u none=%u "
             "oor=%u\n",
             g_u32SoftClassify, g_u32SoftClassifyHot, g_u32SoftClassifyCold,
             g_u32SoftClassifyNone, g_u32SoftClassifyOor);
 
     /* Grep: linux: dispatch soft cold_bind */
-    kprintf("linux: dispatch soft cold_bind bind=%u unbind=%u pfn=%u "
+    kprintf_inv("linux: dispatch soft cold_bind bind=%u unbind=%u pfn=%u "
             "attached=%u\n",
             g_u32SoftSetColdBind, g_u32SoftSetColdUnbind, u32LegacyBound,
             u32Attached);
 
     /* Grep: linux: dispatch soft wow64 */
-    kprintf("linux: dispatch soft wow64 enter=%u map=%u enabled=%u\n",
+    kprintf_inv("linux: dispatch soft wow64 enter=%u map=%u enabled=%u\n",
             g_u32SoftWow64Enter, g_u32SoftWow64Map, u32Wow64On);
 
     /* Grep: linux: dispatch soft runtime */
-    kprintf("linux: dispatch soft runtime entries=%llu null_guard=%u "
+    kprintf_inv("linux: dispatch soft runtime entries=%llu null_guard=%u "
             "path_hot=%u path_cold=%u path_none=%u path_oor=%u "
             "hot_direct=%u hot_defer=%u hot_null=%u "
             "cold_ipc=%u cold_leg=%u cold_bare=%u\n",
@@ -511,7 +515,7 @@ soft_dispatch_deepen_log(void)
             g_u32SoftPathColdBare);
 
     /* Grep: linux: dispatch soft hits */
-    kprintf("linux: dispatch soft hits hot=%llu cold=%llu enosys=%llu "
+    kprintf_inv("linux: dispatch soft hits hot=%llu cold=%llu enosys=%llu "
             "coarse_h=%llu coarse_c=%llu coarse_e=%llu\n",
             (unsigned long long)g_class.u64HotHits,
             (unsigned long long)g_class.u64ColdHits,
@@ -521,7 +525,7 @@ soft_dispatch_deepen_log(void)
             (unsigned long long)g_stats.u64Enosys);
 
     /* Grep: linux: dispatch soft path */
-    kprintf("linux: dispatch soft path claim=classify+hot+cold_ipc+legacy "
+    kprintf_inv("linux: dispatch soft path claim=classify+hot+cold_ipc+legacy "
             "hybrid=OptionC wave=%u (soft inventory)\n",
             (unsigned)LINUX_DISPATCH_SOFT_WAVE);
 
@@ -529,20 +533,20 @@ soft_dispatch_deepen_log(void)
      * Wave 14/15 complementary dispatch twin surfaces.
      * Grep: linux: dispatch soft rates
      */
-    kprintf("linux: dispatch soft rates bp_hot=%llu bp_cold=%llu "
+    kprintf_inv("linux: dispatch soft rates bp_hot=%llu bp_cold=%llu "
             "bp_enosys=%llu hit_sum=%llu bp_ret_neg=%llu wave=%u\n",
             (unsigned long long)u64BpHot, (unsigned long long)u64BpCold,
             (unsigned long long)u64BpEnosys, (unsigned long long)u64HitSum,
             (unsigned long long)u64BpRetNeg,
             (unsigned)LINUX_DISPATCH_SOFT_WAVE);
 
-    kprintf("linux: dispatch soft ret neg=%u zero=%u pos=%u note=%u "
+    kprintf_inv("linux: dispatch soft ret neg=%u zero=%u pos=%u note=%u "
             "wave=%u\n",
             g_u32SoftRetNeg, g_u32SoftRetZero, g_u32SoftRetPos,
             g_u32SoftRetNote, (unsigned)LINUX_DISPATCH_SOFT_WAVE);
 
     /* Grep: linux: dispatch soft last */
-    kprintf("linux: dispatch soft last nr=%llu ret=%llu entries=%llu "
+    kprintf_inv("linux: dispatch soft last nr=%llu ret=%llu entries=%llu "
             "once=%u wave=%u\n",
             (unsigned long long)g_class.u64LastNr,
             (unsigned long long)g_class.u64LastRet,
@@ -551,13 +555,13 @@ soft_dispatch_deepen_log(void)
             (unsigned)LINUX_DISPATCH_SOFT_WAVE);
 
     /* Grep: linux: dispatch soft honesty */
-    kprintf("linux: dispatch soft honesty hybrid=OptionC open=1 "
+    kprintf_inv("linux: dispatch soft honesty hybrid=OptionC open=1 "
             "product_linux_abi=open soft_only=1 wave=%u "
             "(soft inventory; never closes hybrid)\n",
             (unsigned)LINUX_DISPATCH_SOFT_WAVE);
 
     /* Grep: linux: dispatch soft edge (Wave 20 deepen) */
-    kprintf("linux: dispatch soft edge entries=%llu null_guard=%u "
+    kprintf_inv("linux: dispatch soft edge entries=%llu null_guard=%u "
             "path_hot=%u path_cold=%u path_none=%u path_oor=%u "
             "hot_direct=%u hot_defer=%u cold_ipc=%u wave=%u\n",
             (unsigned long long)g_class.u64Entries, g_u32SoftPathNullGuard,
@@ -566,7 +570,7 @@ soft_dispatch_deepen_log(void)
             g_u32SoftPathColdIpc, (unsigned)LINUX_DISPATCH_SOFT_WAVE);
 
     /* Grep: linux: dispatch soft share (Wave 20 deepen) */
-    kprintf("linux: dispatch soft share bp_hot=%llu bp_cold=%llu "
+    kprintf_inv("linux: dispatch soft share bp_hot=%llu bp_cold=%llu "
             "bp_enosys=%llu bp_ret_neg=%llu pct_class=%u armed_ok=%u "
             "wave=%u\n",
             (unsigned long long)u64BpHot, (unsigned long long)u64BpCold,
@@ -574,7 +578,7 @@ soft_dispatch_deepen_log(void)
             u32PctClass, u32ArmedOk, (unsigned)LINUX_DISPATCH_SOFT_WAVE);
 
     /* Grep: linux: dispatch soft surfaces (Wave 20 deepen) */
-    kprintf("linux: dispatch soft surfaces count=%u wave=%u "
+    kprintf_inv("linux: dispatch soft surfaces count=%u wave=%u "
             "names=inventory,path,rates,ret,last,honesty,edge,share,"
             "catalog,surfaces,note,return,retmap,deepen,residual_lean,"
             "residual_cold_hot,residual_personality,residual_dual_dod,PASS\n",
@@ -582,11 +586,11 @@ soft_dispatch_deepen_log(void)
             (unsigned)LINUX_DISPATCH_SOFT_WAVE);
 
     /* Grep: linux: dispatch soft note (Wave 20 deepen) */
-    kprintf("linux: dispatch soft note milestone=wave98 exclusive=1 wave=%u\n",
+    kprintf_inv("linux: dispatch soft note milestone=wave98 exclusive=1 wave=%u\n",
             (unsigned)LINUX_DISPATCH_SOFT_WAVE);
 
     /* Grep: linux: dispatch soft catalog (Wave 20 deepen) */
-    kprintf("linux: dispatch soft catalog wave=%u areas=%u "
+    kprintf_inv("linux: dispatch soft catalog wave=%u areas=%u "
             "surfaces=inventory,init,classify,cold_bind,wow64,runtime,"
             "hits,path,rates,ret,last,honesty,edge,share,catalog,"
             "deepen,residual_lean,residual_cold_hot,"
@@ -594,17 +598,17 @@ soft_dispatch_deepen_log(void)
             (unsigned)LINUX_DISPATCH_SOFT_WAVE, LINUX_DISPATCH_SOFT_AREAS);
 
     /* Grep: linux: dispatch soft deepen */
-    kprintf("linux: dispatch soft deepen wave=%u areas=%u live=%u "
+    kprintf_inv("linux: dispatch soft deepen wave=%u areas=%u live=%u "
             "table=%u hot=%u cold=%u none=%u log_n=%u\n",
             (unsigned)LINUX_DISPATCH_SOFT_WAVE, LINUX_DISPATCH_SOFT_AREAS,
             u32Live, u32Table, u32Hot, u32Cold, u32None, g_u32SoftLogN);
 
     /* Grep: linux: dispatch soft PASS / linux: dispatch soft inventory PASS */
-    kprintf("linux: dispatch soft inventory PASS wave=%u live=%u "
+    kprintf_inv("linux: dispatch soft inventory PASS wave=%u live=%u "
             "class=%u log_n=%u\n",
             (unsigned)LINUX_DISPATCH_SOFT_WAVE, u32Live, u32Class,
             g_u32SoftLogN);
-    kprintf("linux: dispatch soft PASS wave=%u log_n=%u\n",
+    kprintf_inv("linux: dispatch soft PASS wave=%u log_n=%u\n",
             (unsigned)LINUX_DISPATCH_SOFT_WAVE, g_u32SoftLogN);
 }
 
@@ -916,7 +920,7 @@ soft_residual_lean_once(void)
      * C2: ok/checks + hybrid/class/integrity/g_ac1 rollups.
      * Dual DoD A/B stay OPEN; agent residual != close.
      */
-    kprintf("linux: dispatch soft residual lean "
+    kprintf_inv("linux: dispatch soft residual lean "
             "hybrid=OptionC path=classify+hot+cold_ipc+legacy+enosys "
             "ok=%u/%u checks=%u "
             "hot=%u cold=%u none=%u class=%u class_ok=%u "
@@ -954,7 +958,7 @@ soft_residual_lean_once(void)
             (unsigned long long)g_class.u64ColdHits,
             (unsigned long long)g_class.u64Enosys, u32DualDodAOpen,
             u32DualDodBOpen, u32AgentNeClose);
-    kprintf("linux: soft residual lean "
+    kprintf_inv("linux: soft residual lean "
             "dispatch=OptionC ok=%u/%u "
             "hot=%u cold=%u class=%u class_ok=%u live=%u "
             "split_ok=%u sum_ok=%u hybrid_ok=%u integrity_ok=%u "
@@ -978,7 +982,7 @@ soft_residual_lean_once(void)
      * freestanding_thrash=0. Soft!=product; never closes hybrid product
      * path or Dual DoD A/B. C2: class_ok + integrity_ok on split line.
      */
-    kprintf("linux: dispatch soft residual cold_hot split "
+    kprintf_inv("linux: dispatch soft residual cold_hot split "
             "hybrid=OptionC claim=HOT_kernel+COLD_personality+NONE_enosys "
             "hot_slots=%u cold_slots=%u none_slots=%u class=%u table=%u "
             "slot_sum=%u sum_ok=%u class_ok=%u "
@@ -1034,7 +1038,7 @@ soft_residual_lean_once(void)
      * C2: per-NR mod_*_cold + g_ac1_ok live probe. freestanding_thrash=0.
      * Dual DoD A/B OPEN; agent residual != close.
      */
-    kprintf("linux: dispatch soft residual personality "
+    kprintf_inv("linux: dispatch soft residual personality "
             "product=libprotonrt_shaped hybrid=OptionC "
             "docs=PROTON_PERSONALITY "
             "prefer=cold_ipc fallback=legacy bare=ENOSYS "
@@ -1078,7 +1082,7 @@ soft_residual_lean_once(void)
      * Product hosts = userspace UDX/DDI over hot/cold ABI; freestanding SKIP.
      * Never closes Dual DoD A/B from this unit.
      */
-    kprintf("linux: dispatch soft residual dual_dod "
+    kprintf_inv("linux: dispatch soft residual dual_dod "
             "A=xhci_udx status=OPEN B=rtl8168_udx status=OPEN "
             "ddi_host=ddi_host_gj status=OPEN "
             "dual_dod_a=OPEN dual_dod_b=OPEN dual_dod_close=0 "
@@ -1121,7 +1125,7 @@ soft_inventory_maybe_once(void)
         soft_residual_lean_once();
     } else {
         soft_inc(&g_u32SoftLogN);
-        kprintf("linux: dispatch soft idle (dispatch not init)\n");
+        kprintf_inv("linux: dispatch soft idle (dispatch not init)\n");
     }
 }
 
@@ -1180,8 +1184,6 @@ gj_linux_dispatch_init(void)
     g_class.u64LastRet = 0;
 
     /* ---- Hot paths (kernel) ------------------------------------------- */
-    set_hot(LINUX_NR_write, gj_linux_hot_write);
-    set_hot(LINUX_NR_writev, gj_linux_hot_writev);
     set_hot(LINUX_NR_readv, gj_linux_hot_readv);
     set_hot(LINUX_NR_preadv, gj_linux_hot_preadv);
     set_hot(LINUX_NR_pwritev, gj_linux_hot_pwritev);
@@ -1265,6 +1267,10 @@ gj_linux_dispatch_init(void)
     set_hot(LINUX_NR_sysinfo, gj_linux_hot_sysinfo);
     set_hot(LINUX_NR_times, gj_linux_hot_times);
     set_hot(LINUX_NR_getrusage, gj_linux_hot_getrusage);
+    /* 16-byte two-u64 rlimit; HOT no-park (not COLD door). */
+    set_hot(LINUX_NR_getrlimit, gj_linux_hot_getrlimit);
+    set_hot(LINUX_NR_setrlimit, gj_linux_hot_setrlimit);
+    set_hot(LINUX_NR_prlimit64, gj_linux_hot_prlimit64);
     set_hot(LINUX_NR_getpriority, gj_linux_hot_getpriority);
     set_hot(LINUX_NR_setpriority, gj_linux_hot_setpriority);
     set_hot(LINUX_NR_uname, gj_linux_hot_uname);
@@ -1295,6 +1301,9 @@ gj_linux_dispatch_init(void)
 
     /* ---- Cold paths (doors / libprotonrt personality) ------------------ */
     set_cold(LINUX_NR_read);
+    /* write/writev: sshd packet I/O after dup2(newsock,0/1). Not hot serial. */
+    set_cold(LINUX_NR_write);
+    set_cold(LINUX_NR_writev);
     set_cold(LINUX_NR_open);
     set_cold(LINUX_NR_close);
     set_cold(LINUX_NR_openat);
@@ -1425,9 +1434,6 @@ gj_linux_dispatch_init(void)
     set_cold(LINUX_NR_timerfd_settime);
     set_cold(LINUX_NR_timerfd_gettime);
     set_cold(LINUX_NR_signalfd4);
-    set_cold(LINUX_NR_prlimit64);
-    set_cold(LINUX_NR_getrlimit);
-    set_cold(LINUX_NR_setrlimit);
     set_cold(LINUX_NR_unshare);
     set_cold(LINUX_NR_setns);
     set_cold(LINUX_NR_chroot);
@@ -1486,8 +1492,11 @@ gj_linux_dispatch_init(void)
     set_cold(LINUX_NR_fremovexattr);
     set_cold(LINUX_NR_utime);
     set_cold(LINUX_NR_utimensat);
+    set_cold(LINUX_NR_futimesat);
     set_cold(LINUX_NR_mkdir);
     set_cold(LINUX_NR_mkdirat);
+    set_cold(LINUX_NR_mknod);
+    set_cold(LINUX_NR_mknodat);
     set_cold(LINUX_NR_rmdir);
     set_cold(LINUX_NR_link);
     set_cold(LINUX_NR_unlink);
@@ -1496,11 +1505,15 @@ gj_linux_dispatch_init(void)
     set_cold(LINUX_NR_flock);
     set_cold(LINUX_NR_fchmod);
     set_cold(LINUX_NR_fchown);
+    set_cold(LINUX_NR_chown);
+    set_cold(LINUX_NR_lchown);
+    set_cold(LINUX_NR_fchownat);
     set_cold(LINUX_NR_access);
     set_cold(LINUX_NR_faccessat);
     set_cold(LINUX_NR_readlink);
     set_cold(LINUX_NR_chmod);
     set_cold(LINUX_NR_rename);
+    set_cold(LINUX_NR_truncate);
     set_cold(LINUX_NR_ftruncate);
     set_cold(LINUX_NR_dup);
     set_cold(LINUX_NR_dup2);
@@ -1554,8 +1567,9 @@ gj_linux_classify(u64 u64Nr)
 }
 
 /*
- * Overnight sshd syscall lamp. Cap 256. Soft!=product. Dual DoD B OPEN.
- * Entry prints ret_later; sshd_sys_note prints i64Ret on the same counter.
+ * Overnight sshd syscall lamp. Cap 2048. Soft!=product. Dual DoD B OPEN.
+ * 512 hid the key-allowed path after geteuid. Entry prints ret_later;
+ * sshd_sys_note prints i64Ret on the same counter.
  */
 static u32 g_u32SshdSysCap;
 static u32 g_u32SshdSysRet;
@@ -1569,7 +1583,7 @@ sshd_sys_note(struct gj_linux_regs *pRegs)
     if (pRegs == NULL) {
         return;
     }
-    if (g_u32SshdSysRet >= g_u32SshdSysCap || g_u32SshdSysRet >= 256u) {
+    if (g_u32SshdSysRet >= g_u32SshdSysCap || g_u32SshdSysRet >= 2048u) {
         return;
     }
     pThr = thread_current();
@@ -1581,7 +1595,8 @@ sshd_sys_note(struct gj_linux_regs *pRegs)
         return;
     }
     if (szTag[0] != 's' || szTag[1] != 's' || szTag[2] != 'h' ||
-        szTag[3] != 'd' || szTag[4] != '\0') {
+        szTag[3] != 'd' ||
+        (szTag[4] != '\0' && szTag[4] != '-')) {
         return;
     }
     kprintf("sshd: sys nr=%lu a0=%lx ret=%ld\n",
@@ -1607,11 +1622,12 @@ gj_linux_syscall_dispatch(struct gj_linux_regs *pRegs)
         return;
     }
     pThr = thread_current();
-    if (pThr != NULL && g_u32SshdSysCap < 256u) {
+    if (pThr != NULL && g_u32SshdSysCap < 2048u) {
         szTag = thread_soft_tag_get(pThr->u32Id);
         if (szTag != NULL &&
             szTag[0] == 's' && szTag[1] == 's' && szTag[2] == 'h' &&
-            szTag[3] == 'd' && szTag[4] == '\0') {
+            szTag[3] == 'd' &&
+            (szTag[4] == '\0' || szTag[4] == '-')) {
             kprintf("sshd: sys nr=%lu a0=%lx ret_later\n",
                     (unsigned long)pRegs->u64Nr,
                     (unsigned long)pRegs->u64Arg0);
@@ -1622,22 +1638,36 @@ gj_linux_syscall_dispatch(struct gj_linux_regs *pRegs)
     g_class.u64LastNr = pRegs->u64Nr;
     pRegs->i64Ret = -LINUX_ENOSYS;
 
-    /* WoW64: map i386 NR -> x86_64 NR; zero-extend lower 32 of args */
+    /*
+     * WoW64 remap is i386-only. 64-bit USER (sshd / sshd-session) must
+     * keep x86_64 NRs: write=1 must not become exit=60.
+     * No-thread / non-USER smoke keeps the old global remap.
+     */
     if (wow64_enabled()) {
-        u32 u32Nr64;
+        int fUser32 = 1;
 
-        soft_inc(&g_u32SoftWow64Enter);
-        if (wow64_translate_nr((u32)pRegs->u64Nr, &u32Nr64) == 0) {
-            pRegs->u64Nr = u32Nr64;
-            g_class.u64LastNr = pRegs->u64Nr;
-            soft_inc(&g_u32SoftWow64Map);
+        if (pThr != NULL &&
+            (pThr->u32Flags &
+             (GJ_THR_F_USER_ENTRY | GJ_THR_F_USER32_ENTRY)) != 0) {
+            fUser32 =
+                ((pThr->u32Flags & GJ_THR_F_USER32_ENTRY) != 0) ? 1 : 0;
         }
-        pRegs->u64Arg0 &= 0xffffffffull;
-        pRegs->u64Arg1 &= 0xffffffffull;
-        pRegs->u64Arg2 &= 0xffffffffull;
-        pRegs->u64Arg3 &= 0xffffffffull;
-        pRegs->u64Arg4 &= 0xffffffffull;
-        pRegs->u64Arg5 &= 0xffffffffull;
+        if (fUser32 != 0) {
+            u32 u32Nr64;
+
+            soft_inc(&g_u32SoftWow64Enter);
+            if (wow64_translate_nr((u32)pRegs->u64Nr, &u32Nr64) == 0) {
+                pRegs->u64Nr = u32Nr64;
+                g_class.u64LastNr = pRegs->u64Nr;
+                soft_inc(&g_u32SoftWow64Map);
+            }
+            pRegs->u64Arg0 &= 0xffffffffull;
+            pRegs->u64Arg1 &= 0xffffffffull;
+            pRegs->u64Arg2 &= 0xffffffffull;
+            pRegs->u64Arg3 &= 0xffffffffull;
+            pRegs->u64Arg4 &= 0xffffffffull;
+            pRegs->u64Arg5 &= 0xffffffffull;
+        }
     }
 
     if (pRegs->u64Nr >= GJ_LINUX_NR_TABLE) {
@@ -1836,12 +1866,12 @@ gj_linux_nr_class_soft_log(void)
      */
     if (!g_fNrClassLive) {
         soft_inc(&g_u32SoftLogN);
-        kprintf("linux: nr class soft NONE hot=0 cold=0 none=0 class=0 "
+        kprintf_inv("linux: nr class soft NONE hot=0 cold=0 none=0 class=0 "
                 "max=0 table=%u set_hot=0 set_cold=0 rej_h=0 rej_c=0\n",
                 (unsigned)GJ_LINUX_NR_TABLE);
-        kprintf("linux: nr class soft idle (dispatch not init)\n");
+        kprintf_inv("linux: nr class soft idle (dispatch not init)\n");
         /* Twin idle (Wave 12). Grep: linux: dispatch soft idle */
-        kprintf("linux: dispatch soft idle (dispatch not init) log_n=%u\n",
+        kprintf_inv("linux: dispatch soft idle (dispatch not init) log_n=%u\n",
                 g_u32SoftLogN);
         return;
     }
@@ -1874,13 +1904,13 @@ gj_linux_nr_class_soft_log(void)
      *   linux: nr class soft PASS|PARTIAL|NONE hot=... cold=... ...
      * Stable format - scripts/gj-quick-keys.sh / gj-product-summary.sh.
      */
-    kprintf("linux: nr class soft %s hot=%u cold=%u none=%u class=%u "
+    kprintf_inv("linux: nr class soft %s hot=%u cold=%u none=%u class=%u "
             "max=%u table=%u set_hot=%u set_cold=%u rej_h=%u rej_c=%u\n",
             szVerdict, g_class.u32HotSlots, g_class.u32ColdSlots,
             g_class.u32NoneSlots, g_class.u32Classified, g_class.u32MaxClassNr,
             g_class.u32TableSize, g_class.u32SetHotOk, g_class.u32SetColdOk,
             g_class.u32SetHotReject, g_class.u32SetColdReject);
-    kprintf("linux: nr class soft hits_h=%llu hits_c=%llu enosys=%llu "
+    kprintf_inv("linux: nr class soft hits_h=%llu hits_c=%llu enosys=%llu "
             "defer=%llu hot_null=%llu oor=%llu none_path=%llu "
             "max_h=%u max_c=%u\n",
             (unsigned long long)g_class.u64HotHits,
@@ -1891,7 +1921,7 @@ gj_linux_nr_class_soft_log(void)
             (unsigned long long)g_class.u64Oor,
             (unsigned long long)g_class.u64NonePath, g_class.u32MaxHotNr,
             g_class.u32MaxColdNr);
-    kprintf("linux: nr class soft armed=%u null_slots=%u path_bad=%u "
+    kprintf_inv("linux: nr class soft armed=%u null_slots=%u path_bad=%u "
             "live=%u entries=%llu null=%llu cold_ipc=%llu cold_leg=%llu "
             "cold_bare=%llu last_nr=%llu last_ret=%llu\n",
             g_class.u32HotArmed, g_class.u32HotNullSlots, g_class.u32PathBad,

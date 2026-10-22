@@ -398,6 +398,7 @@
 #define RTL_BMCR_ISOLATE       0x0400u /* public Isolate */
 #define RTL_BMCR_RESTART_AN    0x0200u /* public Restart_AN */
 #define RTL_BMCR_DUPLEX        0x0100u /* public Duplex */
+#define RTL_BMCR_SPEED100      0x0040u /* IEEE cl.22 speed LSB, 100 when bit 13 is 0 */
 
 /* Public BMSR bits (Table 24 spirit). */
 #define RTL_BMSR_LINK          0x0004u /* public Link Status (latched) */

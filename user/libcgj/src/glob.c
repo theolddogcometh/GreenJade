@@ -3,7 +3,7 @@
  * Copyright (c) 2026 Project GreenJade contributors
  *
  * Soft glob: multi-segment * / ? / [], MARK, PERIOD, TILDE, ONLYDIR,
- * errfunc. No brace expand. Clean-room pure C.
+ * BRACE, errfunc. Depth/readdir caps so a walk cannot hang. Clean-room C.
  */
 #include <dirent.h>
 #include <errno.h>
@@ -16,6 +16,9 @@
 #include <unistd.h>
 
 #define GJ_GLOB_PATH_MAX 512
+#define GJ_GLOB_DEPTH_MAX 32
+#define GJ_GLOB_READDIR_MAX 16384
+#define GJ_GLOB_MATCH_MAX 16384
 
 static int
 path_join(char *szOut, size_t cb, const char *szDir, const char *szName)
@@ -103,28 +106,33 @@ glob_lstat_path(glob_t *pG, const char *szPath, struct stat *pSt, int nFlags)
 }
 
 static int
-glob_exists(glob_t *pG, const char *szPath, int nFlags)
+glob_exists(glob_t *pG, const char *szPath, int nFlags, struct stat *pSt)
 {
-    struct stat st;
-
-    return glob_lstat_path(pG, szPath, &st, nFlags) == 0;
+    return glob_lstat_path(pG, szPath, pSt, nFlags) == 0;
 }
 
 static int
-glob_append(glob_t *pG, const char *szPath, int nFlags, int fMatch)
+glob_append(glob_t *pG, const char *szPath, int nFlags, int fMatch,
+            const struct stat *pStHave)
 {
     char **ppNew;
     char *sz;
     size_t n = pG->gl_pathc;
     size_t nOff = (pG->gl_flags & GLOB_DOOFFS) ? pG->gl_offs : 0;
-    size_t nSlots = nOff + n + 2;
+    size_t nSlots;
     char aMark[GJ_GLOB_PATH_MAX + 2];
     const char *szAdd = szPath;
     struct stat st;
+    const struct stat *pSt;
+    int fDir;
 
     if (szPath == NULL) {
         return GLOB_NOSPACE;
     }
+    if (n >= GJ_GLOB_MATCH_MAX || nOff > ((size_t)-1) - n - 2) {
+        return GLOB_NOSPACE;
+    }
+    nSlots = nOff + n + 2;
 
     if ((nFlags & GLOB_ONLYDIR) != 0) {
         if (glob_stat_path(pG, szPath, &st, nFlags) != 0 ||
@@ -133,9 +141,24 @@ glob_append(glob_t *pG, const char *szPath, int nFlags, int fMatch)
         }
     }
 
+    /* MARK: reuse leaf lstat; STAT only if symlink-to-dir. */
     if ((nFlags & GLOB_MARK) != 0) {
-        if (glob_stat_path(pG, szPath, &st, nFlags) == 0 &&
-            S_ISDIR(st.st_mode)) {
+        fDir = 0;
+        pSt = pStHave;
+        if (pSt == NULL) {
+            if (glob_lstat_path(pG, szPath, &st, nFlags) == 0) {
+                pSt = &st;
+            }
+        }
+        if (pSt != NULL) {
+            fDir = S_ISDIR(pSt->st_mode);
+            if (!fDir && S_ISLNK(pSt->st_mode) &&
+                glob_stat_path(pG, szPath, &st, nFlags) == 0 &&
+                S_ISDIR(st.st_mode)) {
+                fDir = 1;
+            }
+        }
+        if (fDir) {
             size_t nL = strlen(szPath);
 
             if (nL > 0 && szPath[nL - 1] != '/' && nL + 2 < sizeof(aMark)) {
@@ -234,7 +257,8 @@ make_child(char *szOut, size_t cb, const char *szBase, const char *szName)
  */
 static int
 glob_seg(const char *szBase, const char *szRest, int nFlags,
-         int (*pfnErr)(const char *, int), glob_t *pGlob, int *pfAny)
+         int (*pfnErr)(const char *, int), glob_t *pGlob, int *pfAny,
+         int nDepth)
 {
     char aDir[GJ_GLOB_PATH_MAX];
     char aPat[256];
@@ -243,13 +267,18 @@ glob_seg(const char *szBase, const char *szRest, int nFlags,
     const char *szOpen;
     void *pDir;
     struct dirent *pEnt;
+    struct stat st;
     int nFnFlags = 0;
     int nRc;
     size_t nSeg;
+    size_t nRead;
     int fLast;
 
     if (szRest == NULL) {
         return 0;
+    }
+    if (nDepth >= GJ_GLOB_DEPTH_MAX) {
+        return GLOB_NOSPACE;
     }
 
     /* Collapse leading '/' into absolute base. */
@@ -258,13 +287,13 @@ glob_seg(const char *szBase, const char *szRest, int nFlags,
         while (szRest[0] == '/') {
             szRest++;
         }
-        return glob_seg("/", szRest, nFlags, pfnErr, pGlob, pfAny);
+        return glob_seg("/", szRest, nFlags, pfnErr, pGlob, pfAny, nDepth);
     }
 
     if (szRest[0] == '\0') {
         if (szBase != NULL && szBase[0] != '\0' &&
-            glob_exists(pGlob, szBase, nFlags)) {
-            nRc = glob_append(pGlob, szBase, nFlags, 1);
+            glob_exists(pGlob, szBase, nFlags, &st)) {
+            nRc = glob_append(pGlob, szBase, nFlags, 1, &st);
             if (nRc == 0) {
                 *pfAny = 1;
             }
@@ -292,8 +321,8 @@ glob_seg(const char *szBase, const char *szRest, int nFlags,
             return GLOB_NOSPACE;
         }
         if (fLast) {
-            if (glob_exists(pGlob, aNext, nFlags)) {
-                nRc = glob_append(pGlob, aNext, nFlags, 1);
+            if (glob_exists(pGlob, aNext, nFlags, &st)) {
+                nRc = glob_append(pGlob, aNext, nFlags, 1, &st);
                 if (nRc == 0) {
                     *pfAny = 1;
                 }
@@ -301,7 +330,8 @@ glob_seg(const char *szBase, const char *szRest, int nFlags,
             }
             return 0;
         }
-        return glob_seg(aNext, pSlash + 1, nFlags, pfnErr, pGlob, pfAny);
+        return glob_seg(aNext, pSlash + 1, nFlags, pfnErr, pGlob, pfAny,
+                        nDepth + 1);
     }
 
     /* Meta segment: scan directory. */
@@ -331,9 +361,18 @@ glob_seg(const char *szBase, const char *szRest, int nFlags,
         return call_err(pfnErr, szOpen, errno, nFlags);
     }
 
+    nRead = 0;
     while ((pEnt = glob_readdir(pGlob, pDir, nFlags)) != NULL) {
         const char *szName = pEnt->d_name;
 
+        nRead++;
+        if (nRead > GJ_GLOB_READDIR_MAX) {
+            glob_closedir(pGlob, pDir, nFlags);
+            return GLOB_NOSPACE;
+        }
+        if (szName[0] == '\0') {
+            continue;
+        }
         if (szName[0] == '.' &&
             (szName[1] == '\0' ||
              (szName[1] == '.' && szName[2] == '\0'))) {
@@ -348,14 +387,15 @@ glob_seg(const char *szBase, const char *szRest, int nFlags,
             continue;
         }
         if (fLast) {
-            nRc = glob_append(pGlob, aNext, nFlags, 1);
+            nRc = glob_append(pGlob, aNext, nFlags, 1, NULL);
             if (nRc != 0) {
                 glob_closedir(pGlob, pDir, nFlags);
                 return nRc;
             }
             *pfAny = 1;
         } else {
-            nRc = glob_seg(aNext, pSlash + 1, nFlags, pfnErr, pGlob, pfAny);
+            nRc = glob_seg(aNext, pSlash + 1, nFlags, pfnErr, pGlob, pfAny,
+                           nDepth + 1);
             if (nRc != 0) {
                 glob_closedir(pGlob, pDir, nFlags);
                 return nRc;
@@ -426,12 +466,13 @@ expand_tilde(const char *szPattern, char *szOut, size_t cb)
     return 0;
 }
 
-int glob(const char *szPattern, int nFlags,
-         int (*pfnErr)(const char *, int), glob_t *pGlob);
+static int glob_do(const char *szPattern, int nFlags,
+                   int (*pfnErr)(const char *, int), glob_t *pGlob,
+                   int nDepth);
 
 static int
 glob_brace(const char *szPattern, int nFlags,
-           int (*pfnErr)(const char *, int), glob_t *pGlob)
+           int (*pfnErr)(const char *, int), glob_t *pGlob, int nDepth)
 {
     const char *p;
     const char *pOpen = NULL;
@@ -445,6 +486,9 @@ glob_brace(const char *szPattern, int nFlags,
     size_t nSuf;
     size_t nPath0;
 
+    if (nDepth >= GJ_GLOB_DEPTH_MAX) {
+        return GLOB_NOSPACE;
+    }
     for (p = szPattern; *p != '\0'; p++) {
         if (fEsc) {
             fEsc = 0;
@@ -460,6 +504,9 @@ glob_brace(const char *szPattern, int nFlags,
                 nNest = 1;
             } else {
                 nNest++;
+                if (nNest > GJ_GLOB_DEPTH_MAX) {
+                    return GLOB_NOSPACE;
+                }
             }
         } else if (*p == '}' && pOpen != NULL) {
             nNest--;
@@ -494,7 +541,8 @@ glob_brace(const char *szPattern, int nFlags,
                 memcpy(aBuf, szPattern, nPre);
                 memcpy(aBuf + nPre, pAlt, nAlt);
                 memcpy(aBuf + nPre + nAlt, pClose + 1, nSuf + 1);
-                nRc = glob(aBuf, nFlags | GLOB_APPEND, pfnErr, pGlob);
+                nRc = glob_do(aBuf, nFlags | GLOB_APPEND, pfnErr, pGlob,
+                              nDepth + 1);
                 if (nRc != 0 && nRc != GLOB_NOMATCH) {
                     return nRc;
                 }
@@ -513,7 +561,8 @@ glob_brace(const char *szPattern, int nFlags,
             memcpy(aBuf, szPattern, nPre);
             memcpy(aBuf + nPre, pAlt, nAlt);
             memcpy(aBuf + nPre + nAlt, pClose + 1, nSuf + 1);
-            nRc = glob(aBuf, nFlags | GLOB_APPEND, pfnErr, pGlob);
+            nRc = glob_do(aBuf, nFlags | GLOB_APPEND, pfnErr, pGlob,
+                          nDepth + 1);
             if (nRc != 0 && nRc != GLOB_NOMATCH) {
                 return nRc;
             }
@@ -522,24 +571,36 @@ glob_brace(const char *szPattern, int nFlags,
     }
     if (pGlob->gl_pathc == nPath0) {
         if ((nFlags & GLOB_NOCHECK) != 0) {
-            return glob_append(pGlob, szPattern, nFlags, 0);
+            return glob_append(pGlob, szPattern, nFlags, 0, NULL);
         }
         return GLOB_NOMATCH;
     }
     return 0;
 }
 
-int
-glob(const char *szPattern, int nFlags,
-     int (*pfnErr)(const char *, int), glob_t *pGlob)
+static int
+glob_do(const char *szPattern, int nFlags,
+        int (*pfnErr)(const char *, int), glob_t *pGlob, int nDepth)
 {
     char aPat[GJ_GLOB_PATH_MAX];
     const char *szUse;
     int nRc;
     int fAny = 0;
+    size_t nPat;
+    struct stat st;
 
     if (szPattern == NULL || pGlob == NULL) {
-        return GLOB_NOSYS;
+        return GLOB_NOSPACE;
+    }
+    if (nDepth >= GJ_GLOB_DEPTH_MAX) {
+        return GLOB_NOSPACE;
+    }
+    nPat = 0;
+    while (szPattern[nPat] != '\0') {
+        nPat++;
+        if (nPat > (size_t)GJ_GLOB_PATH_MAX * 4u) {
+            return GLOB_NOSPACE;
+        }
     }
 
     if ((nFlags & GLOB_APPEND) == 0) {
@@ -550,6 +611,13 @@ glob(const char *szPattern, int nFlags,
         if ((nFlags & GLOB_DOOFFS) == 0) {
             pGlob->gl_offs = 0;
         }
+    } else if (pGlob->gl_pathv == NULL) {
+        pGlob->gl_pathc = 0;
+        pGlob->gl_matchc = 0;
+        pGlob->gl_statv = NULL;
+    }
+    if ((nFlags & GLOB_DOOFFS) != 0 && pGlob->gl_offs > GJ_GLOB_MATCH_MAX) {
+        return GLOB_NOSPACE;
     }
     pGlob->gl_flags = nFlags;
 
@@ -562,7 +630,7 @@ glob(const char *szPattern, int nFlags,
         }
     }
     if ((nFlags & GLOB_BRACE) != 0) {
-        nRc = glob_brace(szUse, nFlags, pfnErr, pGlob);
+        nRc = glob_brace(szUse, nFlags, pfnErr, pGlob, nDepth);
         if (nRc != -1) {
             return nRc;
         }
@@ -575,22 +643,22 @@ glob(const char *szPattern, int nFlags,
     }
 
     if (!has_meta(szUse)) {
-        if (glob_exists(pGlob, szUse, nFlags)) {
-            return glob_append(pGlob, szUse, nFlags, 1);
+        if (glob_exists(pGlob, szUse, nFlags, &st)) {
+            return glob_append(pGlob, szUse, nFlags, 1, &st);
         }
         if ((nFlags & GLOB_NOCHECK) != 0) {
-            return glob_append(pGlob, szPattern, nFlags, 0);
+            return glob_append(pGlob, szPattern, nFlags, 0, NULL);
         }
         return GLOB_NOMATCH;
     }
 
-    nRc = glob_seg("", szUse, nFlags, pfnErr, pGlob, &fAny);
+    nRc = glob_seg("", szUse, nFlags, pfnErr, pGlob, &fAny, nDepth);
     if (nRc != 0) {
         return nRc;
     }
     if (!fAny) {
         if ((nFlags & GLOB_NOCHECK) != 0) {
-            return glob_append(pGlob, szPattern, nFlags, 0);
+            return glob_append(pGlob, szPattern, nFlags, 0, NULL);
         }
         return GLOB_NOMATCH;
     }
@@ -615,6 +683,13 @@ glob(const char *szPattern, int nFlags,
     return 0;
 }
 
+int
+glob(const char *szPattern, int nFlags,
+     int (*pfnErr)(const char *, int), glob_t *pGlob)
+{
+    return glob_do(szPattern, nFlags, pfnErr, pGlob, 0);
+}
+
 void
 globfree(glob_t *pGlob)
 {
@@ -625,11 +700,15 @@ globfree(glob_t *pGlob)
         return;
     }
     nOff = (pGlob->gl_flags & GLOB_DOOFFS) ? pGlob->gl_offs : 0;
-    for (i = 0; i < pGlob->gl_pathc; i++) {
+    if (nOff > GJ_GLOB_MATCH_MAX) {
+        nOff = 0;
+    }
+    for (i = 0; i < pGlob->gl_pathc && i < GJ_GLOB_MATCH_MAX; i++) {
         free(pGlob->gl_pathv[nOff + i]);
         pGlob->gl_pathv[nOff + i] = NULL;
     }
     free(pGlob->gl_pathv);
     pGlob->gl_pathv = NULL;
     pGlob->gl_pathc = 0;
+    pGlob->gl_matchc = 0;
 }

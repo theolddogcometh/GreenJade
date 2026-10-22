@@ -19,7 +19,9 @@
  *     protonrt-server blob). OpenSSH needs a LINUX-personality process
  *     whose cold NRs this door would serve; that attach is not this cut
  *     (do not flip sshd_gj NATIVE net in kernel/main.c from here)
- *   - Soft once markers via native GJ_SYS_DEBUG_LOG (gj_debug_log)
+ *   - NATIVE private band (gj/syscalls.h): YIELD=484 EXIT=485 DEBUG_LOG=486
+ *   - Soft once markers via gj_debug_log; teardown GJ_SYS_EXIT then gj_yield
+ *   - No user hlt (ring-3 #GP). Dual DoD A/B OPEN. No stamp.
  *
  * Soft markers (prefix-stable -- do not rename once smoke greps depend):
  *   personality: soft userspace scaffold PASS
@@ -77,6 +79,11 @@
  */
 #include <gj/syscalls.h>
 
+/* NATIVE private band — must match current gj/syscalls.h (not Linux 0/1/2). */
+_Static_assert(GJ_SYS_YIELD == 484, "GJ_SYS_YIELD");
+_Static_assert(GJ_SYS_EXIT == 485, "GJ_SYS_EXIT");
+_Static_assert(GJ_SYS_DEBUG_LOG == 486, "GJ_SYS_DEBUG_LOG");
+
 /*
  * gj_linux_regs wire size is 64 bytes (8 x u64; i64Ret at offset 56).
  * Keep a 128-byte frame for alignment/headroom (matches protonrt-server).
@@ -120,7 +127,7 @@ msg(const char *sz)
     while (sz[n] != '\0') {
         n++;
     }
-    /* Native kprint path (GJ_SYS_DEBUG_LOG) -- NATIVE personality server. */
+    /* Native kprint (GJ_SYS_DEBUG_LOG=486) -- NATIVE personality server. */
     (void)gj_debug_log(sz, (long)n);
 }
 
@@ -560,5 +567,12 @@ _start(void)
     int n;
 
     n = main();
-    gj_exit(n);
+    /*
+     * NATIVE GJ_SYS_EXIT=485 (same NR as gj_exit). Do not call gj_exit():
+     * that inline parks on user hlt (#GP). If EXIT returns, gj_yield=484.
+     */
+    (void)gj_syscall1(GJ_SYS_EXIT, (long)n);
+    for (;;) {
+        gj_yield();
+    }
 }

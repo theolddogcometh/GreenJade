@@ -67,6 +67,8 @@
 
 /* Local page size - no config.h / GJ_IMAGE_VERSION in this residual unit. */
 #define VIRTIO_PCI_PAGE_SIZE 4096u
+/* Identity VA=PA covers PA < 4GiB. HIGH is not identity-mapped. */
+#define VIRTIO_PCI_LOW_MAX   0x100000000ull
 
 #define PCI_CFG_ADDR 0xCF8u
 #define PCI_CFG_DATA 0xCFCu
@@ -525,7 +527,7 @@ soft_inventory_log(void)
      * + q_resync/last_poll/poll_hit + dual_dod=OPEN (Soft residual honesty).
      * greppable: virtio-pci: soft inventory / residual lean / PASS|NODEV|PARTIAL
      */
-    kprintf("virtio-pci: soft inventory found=%u modern=%u net=%u blk=%u "
+    kprintf_inv("virtio-pci: soft inventory found=%u modern=%u net=%u blk=%u "
             "gpu=%u scsi=%u setup_ok=%u q_ok=%u nego_ok=%u driver_ok=%u "
             "kick=%u notify=%u isr=%u numq_sum=%u "
             "setup_net=%u setup_blk=%u setup_gpu=%u "
@@ -541,7 +543,7 @@ soft_inventory_log(void)
             g_u32SoftKickNet, g_u32SoftKickBlk, g_u32SoftKickGpu,
             g_u32SoftDriverOkNet, g_u32SoftDriverOkBlk, g_u32SoftDriverOkGpu,
             g_u32SoftLogN);
-    kprintf("virtio: soft inventory found=%u modern=%u net=%u blk=%u "
+    kprintf_inv("virtio: soft inventory found=%u modern=%u net=%u blk=%u "
             "gpu=%u scsi=%u setup_ok=%u q_ok=%u nego_ok=%u driver_ok=%u "
             "kick=%u notify=%u isr=%u numq_sum=%u "
             "setup_net=%u setup_blk=%u setup_gpu=%u "
@@ -557,7 +559,7 @@ soft_inventory_log(void)
             g_u32SoftKickNet, g_u32SoftKickBlk, g_u32SoftKickGpu,
             g_u32SoftDriverOkNet, g_u32SoftDriverOkBlk, g_u32SoftDriverOkGpu,
             g_u32SoftLogN);
-    kprintf("virtio-pci: soft residual lean t0_product=1 lab_net=rtl "
+    kprintf_inv("virtio-pci: soft residual lean t0_product=1 lab_net=rtl "
             "path=pci_modern+vq common=1 notify=%u isr=%u devcfg=%u "
             "packed=0 msix=0 game_io=0 product_net=virtio "
             "t0_net=%u t0_blk=%u t0_gpu=%u "
@@ -587,7 +589,7 @@ soft_inventory_log(void)
             g_u32SoftQResync, g_u32SoftLastQIdx, g_u32SoftLastAddN,
             g_u32SoftLastStatus, g_u32SoftLastPollLen, g_u32SoftPollHit,
             u32LeanOk, u32LeanChecks, szVerdict);
-    kprintf("virtio: soft residual lean t0_product=1 lab_net=rtl "
+    kprintf_inv("virtio: soft residual lean t0_product=1 lab_net=rtl "
             "path=pci_modern+vq common=1 notify=%u isr=%u devcfg=%u "
             "packed=0 msix=0 game_io=0 product_net=virtio "
             "t0_net=%u t0_blk=%u t0_gpu=%u "
@@ -617,7 +619,7 @@ soft_inventory_log(void)
             g_u32SoftQResync, g_u32SoftLastQIdx, g_u32SoftLastAddN,
             g_u32SoftLastStatus, g_u32SoftLastPollLen, g_u32SoftPollHit,
             u32LeanOk, u32LeanChecks, szVerdict);
-    kprintf("virtio-pci: soft %s found=%u modern=%u setup_ok=%u q_ok=%u "
+    kprintf_inv("virtio-pci: soft %s found=%u modern=%u setup_ok=%u q_ok=%u "
             "kick=%u t0_net=%u t0_blk=%u t0_gpu=%u "
             "kick_net=%u kick_blk=%u kick_gpu=%u "
             "lean_ok=%u/%u log_n=%u dual=MIT_OR_Apache-2.0 dual_dod=OPEN "
@@ -627,7 +629,7 @@ soft_inventory_log(void)
             g_u32SoftKindNet, g_u32SoftKindBlk, g_u32SoftKindGpu,
             g_u32SoftKickNet, g_u32SoftKickBlk, g_u32SoftKickGpu,
             u32LeanOk, u32LeanChecks, g_u32SoftLogN);
-    kprintf("virtio: soft %s found=%u modern=%u setup_ok=%u q_ok=%u "
+    kprintf_inv("virtio: soft %s found=%u modern=%u setup_ok=%u q_ok=%u "
             "kick=%u t0_net=%u t0_blk=%u t0_gpu=%u "
             "kick_net=%u kick_blk=%u kick_gpu=%u "
             "lean_ok=%u/%u log_n=%u dual=MIT_OR_Apache-2.0 dual_dod=OPEN "
@@ -992,54 +994,29 @@ q_ring_free(struct gj_virtq *pQ)
     }
 }
 
-static void
-alloc_zero_page_unskip(gj_paddr_t paSkip)
-{
-    while (paSkip != 0) {
-        gj_paddr_t paNext;
-
-        paNext = *(gj_paddr_t *)hhdm_to_virt(paSkip);
-        pmm_free(paSkip);
-        paSkip = paNext;
-    }
-}
-
 /*
- * Virtq DMA must sit in the IOMMU identity window [0,1GiB).
- * pmm_alloc_low is LIFO from the top of QEMU 2GiB RAM (still <4GiB), so the
- * first pops are ~0x7ffd0000. Hold those in a page-chain until a GPA below
- * 1GiB appears; an 8-slot skip list returns NOMEM while low pages remain.
+ * Virtq rings: prefer pmm_alloc_low (PA < 4GiB, identity first).
+ * pmm_alloc fallback may return HIGH; refuse it. Identity is VA=PA only
+ * below 4GiB; do not walk HIGH as VA=PA (memset #PF). Dual DoD OPEN.
  */
 static gj_paddr_t
 alloc_zero_page(void)
 {
-    gj_paddr_t paSkip = 0;
     gj_paddr_t pa;
-    u32 cSkip = 0;
 
-    for (;;) {
-        pa = pmm_alloc_low();
-        if (pa == 0) {
-            pa = pmm_alloc();
-        }
-        if (pa == 0) {
-            break;
-        }
-        if (pa < 0x40000000ull) {
-            memset((void *)hhdm_to_virt(pa), 0, VIRTIO_PCI_PAGE_SIZE);
-            alloc_zero_page_unskip(paSkip);
-            return pa;
-        }
-        if (cSkip >= 524288u) {
-            pmm_free(pa);
-            break;
-        }
-        *(gj_paddr_t *)hhdm_to_virt(pa) = paSkip;
-        paSkip = pa;
-        cSkip++;
+    pa = pmm_alloc_low();
+    if (pa == 0) {
+        pa = pmm_alloc();
     }
-    alloc_zero_page_unskip(paSkip);
-    return 0;
+    if (pa == 0) {
+        return 0;
+    }
+    if (pa >= (gj_paddr_t)VIRTIO_PCI_LOW_MAX) {
+        pmm_free(pa);
+        return 0;
+    }
+    memset((void *)hhdm_to_virt(pa), 0, VIRTIO_PCI_PAGE_SIZE);
+    return pa;
 }
 
 void

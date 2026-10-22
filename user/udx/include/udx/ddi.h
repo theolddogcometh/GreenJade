@@ -32,7 +32,7 @@
  *     UDX_DDI_CAP_MINT=0 UDX_DDI_WINDOW_MINT=0 dual_dod_open=1.
  *
  * Freestanding path (no UDX_HOST_LIBC / GJ_FREESTANDING):
- *   udx_host_bind_scan() / udx_host_bind_by_id() -> GJ_SYS_DDI (103)
+ *   udx_host_bind_scan() / udx_host_bind_by_id() -> GJ_SYS_DDI (483)
  *   residual chain (product hosts rtl8168_udx / xhci_udx):
  *     SCAN → GET → OPEN → CFG_READ → MAP_BAR* (preferred) → MAP_REMAP
  *     → DMA_NOTE → IRQ_BIND → window_register → install_granted → probe
@@ -88,12 +88,12 @@
 #include <udx/types.h>
 
 /*
- * Native GJ_SYS_DDI — matches D2 / next free after GJ_SYS_SCSI (102).
+ * Native GJ_SYS_DDI — live door NR 483 (kernel/libgj). Linux 103 is klogctl.
  * Kernel may soft-stub until product dispatch is wired; UDX soft-handles
  * unknown / -ENOSYS as SKIP. Soft syscall success != Dual DoD A/B close.
  */
 #ifndef GJ_SYS_DDI
-#define GJ_SYS_DDI 103
+#define GJ_SYS_DDI 483
 #endif
 
 /* UDX local alias (freestanding helpers; same number). */

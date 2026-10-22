@@ -1353,6 +1353,34 @@ s_sn_puts(char *szBuf, size_t cbCap, size_t *pOut, size_t *pNeed,
 }
 
 /*
+ * %pM: one pointer to six MAC bytes, printed lowercase
+ * xx:xx:xx:xx:xx:xx (17 chars). NULL prints "(null)".
+ */
+static void
+s_sn_put_mac(char *szBuf, size_t cbCap, size_t *pOut, size_t *pNeed,
+             const void *pMac)
+{
+    static const char aHex[] = "0123456789abcdef";
+    const unsigned char *pBytes;
+    size_t iByte;
+
+    if (pMac == NULL) {
+        s_sn_puts(szBuf, cbCap, pOut, pNeed, "(null)");
+        return;
+    }
+    pBytes = (const unsigned char *)pMac;
+    for (iByte = 0; iByte < 6u; iByte++) {
+        unsigned char uByte = pBytes[iByte];
+
+        if (iByte != 0u) {
+            s_sn_putc(szBuf, cbCap, pOut, pNeed, ':');
+        }
+        s_sn_putc(szBuf, cbCap, pOut, pNeed, aHex[uByte >> 4]);
+        s_sn_putc(szBuf, cbCap, pOut, pNeed, aHex[uByte & 0x0fu]);
+    }
+}
+
+/*
  * Soft xtoa for 64-bit freestanding UDX printk (%llx / %016llx spirit).
  * Same digit path as gj_xtoa but unsigned long long.
  */
@@ -1537,11 +1565,16 @@ gj_vsnprintf(char *szBuf, size_t cbBuf, const char *szFmt, va_list ap)
         } else if (szFmt[i] == 'p') {
             void *p = va_arg(ap, void *);
 
-            s_sn_puts(szBuf, cbBuf, &iOut, &iNeed, "0x");
-            nNum = s_xtoa_ull((unsigned long long)(uintptr_t)p, aNum,
-                              sizeof(aNum), 1, sizeof(void *) * 2u);
-            (void)nNum;
-            s_sn_puts(szBuf, cbBuf, &iOut, &iNeed, aNum);
+            if (szFmt[i + 1u] == 'M') {
+                s_sn_put_mac(szBuf, cbBuf, &iOut, &iNeed, p);
+                i++; /* past 'M' so the for-loop does not emit it */
+            } else {
+                s_sn_puts(szBuf, cbBuf, &iOut, &iNeed, "0x");
+                nNum = s_xtoa_ull((unsigned long long)(uintptr_t)p, aNum,
+                                  sizeof(aNum), 1, sizeof(void *) * 2u);
+                (void)nNum;
+                s_sn_puts(szBuf, cbBuf, &iOut, &iNeed, aNum);
+            }
         } else {
             /* Unknown conversion: emit literally. */
             s_sn_putc(szBuf, cbBuf, &iOut, &iNeed, '%');

@@ -77,16 +77,17 @@
  * Cold net/ipc NR residual (userspace driver host reach - Soft!=product):
  *   socket/bind/listen/accept/connect/send_star/recv_star/shutdown/sockopt/name
  *     -> gj_linux_cold_* (linux_cold_net bridge)
- *   close / close_range -> gj_linux_cold_close then vfs_ram
+ *   close / close_range -> vfs_ram first if USER tab owns fd, else gj_linux_cold_close
  *   poll/ppoll -> vfs pipe/socketpair mask, else cold_net then vfs_ram
  *   select/pselect6 -> cold_net/vfs poll_mask residual lean (fd bitsets)
  *   epoll_wait family -> vfs_ram_epoll_wait + soft-spin residual lean
- *   read/write: vfs pipe/socketpair before cold_net recv/send (monitor fd 3)
+ *   read/write/writev: vfs pipe/socketpair before cold_net recv/send (monitor fd 3)
  *   ioctl FIONREAD/FIONBIO on ram+lo+tcp -> soft readiness / nonblock accept
  *   ioctl TTY (TCGETS family / winsz) on fd 0/1/2 or vfs_ram PTY/pipe
  *     -> soft fill; TCP -ENOTTY (not silent 0)
  *   ioctl TIOCSCTTY/TIOCNOTTY USER*_ENTRY + stdio|ram -> 0; else -EPERM/-ENOTTY
- *   ioctl TIOCGPTN/TIOCSPTLCK USER bind -> vfs_ram_ioctl (Unix98 PTY mux)
+ *   ioctl TIOCGPTN/TIOCSPTLCK/TIOCGSID/TIOCGDEV/TIOCGPTPEER/
+ *     TCFLSH/TCSBRK/TIOCPKT/TIOCM* USER bind -> vfs_ram_ioctl
  *   sendmsg/recvmsg vfs ipc: first iov + one SCM_RIGHTS fd (USER bind)
  *   ppoll arg3 wait sigmask: -EINTR if SIGCHLD pending and unblocked
  *   fcntl F_GETFL/F_SETFL on ram+lo+tcp -> soft O_NONBLOCK table residual
@@ -110,6 +111,7 @@
 #include <gj/linux_abi.h>
 #include <gj/linux_dispatch.h>
 #include <gj/memobj.h>
+#include <gj/net_door.h>
 #include <gj/net_eth.h>
 #include <gj/net_lo.h>
 #include <gj/net_tcp.h>
@@ -141,6 +143,7 @@ static char g_szCwd[96] = "/";
 #define GJ_LINUX_O_WRONLY  0x1u
 #define GJ_LINUX_O_RDWR    0x2u
 #define GJ_LINUX_O_CREAT   0x40u
+#define GJ_LINUX_O_TRUNC   0x200u /* LINUX_O_TRUNC */
 #define PRT_SCM_RIGHTS     1 /* Linux SCM_RIGHTS */
 
 /*
@@ -174,6 +177,9 @@ static u8  g_u8ConfineSoftOnce;
 static u8  g_u8DeathSoftOnce;
 static struct gj_expose_soft_ent g_aExposeSoft[GJ_EXPOSE_SOFT_MAX];
 
+/* klogctl SYSLOG_ACTION_READ consume cursor (0 .. klog_len()). */
+static u32 g_u32KlogctlOff;
+
 /* Wave 15 soft inventory stamp (file-local; never product gate). */
 #define GJ_PROTONRT_SOFT_WAVE 117u
 /*
@@ -188,6 +194,7 @@ static struct gj_expose_soft_ent g_aExposeSoft[GJ_EXPOSE_SOFT_MAX];
 /* select/pselect residual lean: cap covers ram + net_lo + net_tcp soft fds. */
 #define PRT_SELECT_SOFT_NFDS_MAX 128u
 #define PRT_SELECT_SOFT_FDSET_BYTES ((PRT_SELECT_SOFT_NFDS_MAX + 7u) / 8u)
+#define PRT_WRITEV_IOV_MAX 1024
 
 /*
  * Soft NR group buckets for cold personality enter tallies (Wave 15).
@@ -234,7 +241,7 @@ static u64 g_u64PrtLeanSocket;                /* socket bind listen accept conne
 static u64 g_u64PrtLeanXfer;                  /* send_star recv_star shutdown sockopt name */
 static u64 g_u64PrtLeanPoll;                  /* poll ppoll cold_net first */
 static u64 g_u64PrtLeanSelect;                /* select pselect residual lean */
-static u64 g_u64PrtLeanClose;                 /* close close_range cold_net first */
+static u64 g_u64PrtLeanClose;                 /* close close_range vfs first */
 static u64 g_u64PrtLeanRwNet;                 /* read write on net fds */
 static u64 g_u64PrtLeanSockpair;              /* socketpair AF_UNIX residual */
 static u64 g_u64PrtLeanPipe;                  /* pipe pipe2 residual */
@@ -262,7 +269,9 @@ static u8  g_fPrtSoftKillWaitOnce;            /* kill wait-child once-lamp */
  * Soft fd open-flags residual (C2 Dual DoD residual deepen; Soft!=product).
  * F_SETFL / FIONBIO O_NONBLOCK soft honesty for ram+lo+tcp UDX host probes.
  * F_GETFL returns last soft flags (net default O_RDWR). Never product
- * O_NONBLOCK table. close clears entry. storm=0. Dual DoD A/B OPEN.
+ * O_NONBLOCK table. F_SETFD/F_GETFD FD_CLOEXEC for net_lo/net_tcp/LCN
+ * lives in u8Cloexec (not F_GETFL; vfs_ram_fd_fl is ram-only). close
+ * clears entry. storm=0. Dual DoD A/B OPEN.
  */
 #define PRT_SOFT_FDFL_MAX 32u
 
@@ -270,11 +279,13 @@ struct prt_soft_fdfl_ent {
     i64 i64Fd;
     u32 u32Flags;
     u8  u8Used;
-    u8  u8Pad[3];
+    u8  u8Cloexec;
+    u8  u8Pad[2];
 };
 
 static struct prt_soft_fdfl_ent g_aPrtSoftFdFl[PRT_SOFT_FDFL_MAX];
 static u32 g_u32PrtSigchldEnterLog;
+static u8 g_u8PrtReadEagainCap; /* socket/nonblock-pipe read EAGAIN: 1 = already yielded */
 
 static void protonrt_soft_inc(u64 *pCtr);
 static void protonrt_soft_note_enter(u64 u64Nr);
@@ -283,15 +294,24 @@ static void protonrt_soft_inventory_maybe_once(void);
 static void protonrt_soft_residual_lean_once(void);
 static struct gj_process *protonrt_soft_parent(void);
 static void protonrt_soft_fork_wait_wire_pass_once(void);
+static int protonrt_fd_cold_net(i64 i64Fd);
 static u32 protonrt_soft_fd_ready_mask(i64 i64Fd, u32 u32Want);
 static u32 protonrt_soft_fdfl_get(i64 i64Fd, u32 u32Default);
 static void protonrt_soft_fdfl_set(i64 i64Fd, u32 u32Flags);
 static void protonrt_soft_fdfl_clear(i64 i64Fd);
+static u8 protonrt_soft_fd_cloexec_get(i64 i64Fd);
+static void protonrt_soft_fd_cloexec_set(i64 i64Fd, u8 u8Cloexec);
 static struct gj_process *protonrt_calling_user_proc(void);
+static int protonrt_linux_pcb_userld(const struct gj_process *pProc);
 static int protonrt_sigchld_enter_handler(struct gj_process *pProc);
 static struct gj_process *protonrt_bind_calling_user(void);
 static void protonrt_unbind_calling_user(struct gj_process *pSave);
 static int protonrt_vfs_ipc_fd(i64 i64Fd);
+static int protonrt_vfs_fd_ok(i64 i64Fd);
+static i64 protonrt_tcp_estab_fd(void);
+static i64 protonrt_write_newsock(struct gj_linux_regs *pRegs);
+static i64 protonrt_writev_walk(struct gj_linux_regs *pRegs, int fNet,
+                                u8 *pBuf, size_t cbMax);
 static i64 protonrt_vfs_read(struct gj_linux_regs *pRegs, u8 *pBuf,
                              size_t cbMax);
 static i64 protonrt_vfs_write(struct gj_linux_regs *pRegs, u8 *pBuf,
@@ -360,6 +380,7 @@ protonrt_soft_fdfl_set(i64 i64Fd, u32 u32Flags)
         g_aPrtSoftFdFl[u32Free].u8Used = 1;
         g_aPrtSoftFdFl[u32Free].i64Fd = i64Fd;
         g_aPrtSoftFdFl[u32Free].u32Flags = u32Flags;
+        g_aPrtSoftFdFl[u32Free].u8Cloexec = 0;
     }
 }
 
@@ -378,42 +399,183 @@ protonrt_soft_fdfl_clear(i64 i64Fd)
             g_aPrtSoftFdFl[i].u8Used = 0;
             g_aPrtSoftFdFl[i].i64Fd = -1;
             g_aPrtSoftFdFl[i].u32Flags = 0;
+            g_aPrtSoftFdFl[i].u8Cloexec = 0;
             return;
         }
     }
 }
 
 /**
+ * Soft FD_CLOEXEC get for net/LCN fds (F_GETFD). Ram uses vfs_ram_fd_fl.
+ * Soft!=product. Dual DoD B OPEN.
+ */
+static u8
+protonrt_soft_fd_cloexec_get(i64 i64Fd)
+{
+    u32 i;
+
+    if (i64Fd < 0) {
+        return 0;
+    }
+    for (i = 0; i < PRT_SOFT_FDFL_MAX; i++) {
+        if (g_aPrtSoftFdFl[i].u8Used != 0 &&
+            g_aPrtSoftFdFl[i].i64Fd == i64Fd) {
+            return g_aPrtSoftFdFl[i].u8Cloexec;
+        }
+    }
+    return 0;
+}
+
+/**
+ * Soft FD_CLOEXEC set for net/LCN fds (F_SETFD). New slot defaults
+ * F_GETFL to O_RDWR so CLOEXEC persist does not zero status flags.
+ * Soft!=product. Dual DoD B OPEN.
+ */
+static void
+protonrt_soft_fd_cloexec_set(i64 i64Fd, u8 u8Cloexec)
+{
+    u32 i;
+    u32 u32Free;
+
+    if (i64Fd < 0) {
+        return;
+    }
+    u32Free = PRT_SOFT_FDFL_MAX;
+    for (i = 0; i < PRT_SOFT_FDFL_MAX; i++) {
+        if (g_aPrtSoftFdFl[i].u8Used != 0 &&
+            g_aPrtSoftFdFl[i].i64Fd == i64Fd) {
+            g_aPrtSoftFdFl[i].u8Cloexec = u8Cloexec;
+            return;
+        }
+        if (g_aPrtSoftFdFl[i].u8Used == 0 && u32Free == PRT_SOFT_FDFL_MAX) {
+            u32Free = i;
+        }
+    }
+    if (u32Free < PRT_SOFT_FDFL_MAX) {
+        g_aPrtSoftFdFl[u32Free].u8Used = 1;
+        g_aPrtSoftFdFl[u32Free].i64Fd = i64Fd;
+        g_aPrtSoftFdFl[u32Free].u32Flags = (u32)LINUX_O_RDWR;
+        g_aPrtSoftFdFl[u32Free].u8Cloexec = u8Cloexec;
+    }
+}
+
+/**
+ * 1 iff leftover ESTAB / LCN should own this fd for poll.
+ * USER-tab parkable pipes and session pin[1] (fd 5-20) never.
+ * Caller is USER-bound. Dual DoD B OPEN.
+ */
+static int
+protonrt_fd_cold_net(i64 i64Fd)
+{
+    if (i64Fd < 0) {
+        return 0;
+    }
+    /*
+     * A dup2 of the accepted socket lands in the vfs
+     * fd range (sshd connection fd 61). vfs_ok must
+     * not hide it: the session ppoll would park and
+     * the exit status would wait for the client FIN.
+     * Dual DoD B OPEN.
+     */
+    if (net_tcp_fd_ok(i64Fd) != 0 ||
+        gj_linux_cold_fd_ok(i64Fd) != 0) {
+        return 1;
+    }
+    if (i64Fd >= 5 && i64Fd <= 20) {
+        return 0;
+    }
+    if (vfs_ram_fd_poll_parkable(i64Fd) != 0) {
+        return 0;
+    }
+    if (vfs_ram_fd_ok(i64Fd) != 0) {
+        return 0;
+    }
+    return 0;
+}
+
+/**
  * Residual lean readiness for one fd (Soft!=product).
- * VFS pipe/socketpair before leftover LCN aliases (sshd-auth monitor fd).
- * Else cold_net poll_mask (SO_ERROR / half-close), then vfs_ram.
- * Never always-ready. G-AC-1 userspace host reach - not .ko product AC.
+ * USER-tab parkable pipe (pin[1] fd 5-20) POLLOUT is vfs g_aPipes, never
+ * leftover ESTAB / LCN alias. Else vfs then cold_net. Never always-ready
+ * except overlay ERR|HUP on a still-parkable pin[1]. Dual DoD B OPEN.
  */
 static u32
 protonrt_soft_fd_ready_mask(i64 i64Fd, u32 u32Want)
 {
     struct gj_process *pSave;
     u32 u32Got;
+    int fParkable;
 
     if (i64Fd < 0) {
         return 0;
     }
     pSave = protonrt_bind_calling_user();
-    if (vfs_ram_fd_poll_parkable(i64Fd) != 0) {
+    fParkable = vfs_ram_fd_poll_parkable(i64Fd);
+    if (fParkable != 0) {
+        u32Got = vfs_ram_poll_mask(i64Fd, u32Want);
+        /*
+         * Nested fd_select_tab in vfs_ram_poll_mask can miss the pipe
+         * and surface unknown-fd ERR|HUP (leftover ESTAB overlay).
+         * pin[1] POLLOUT is vfs, never that ERR. Dual DoD B OPEN.
+         */
+        if (vfs_ram_fd_poll_parkable(i64Fd) != 0 &&
+            (u32Got & (u32)LINUX_POLLERR) != 0 &&
+            (u32Got & (u32)(LINUX_POLLIN | LINUX_POLLOUT)) == 0) {
+            u32Got = vfs_ram_poll_mask(i64Fd, u32Want);
+            if ((u32Got & (u32)LINUX_POLLERR) != 0 &&
+                (u32Got & (u32)(LINUX_POLLIN | LINUX_POLLOUT)) == 0) {
+                u32Got = 0;
+                /*
+                 * Parkable pipe (incl. sftp stdout fd 1), not only
+                 * pin[1] 5-20. Overlay miss zeroed POLLOUT so
+                 * send_handle never drained. Dual DoD B OPEN.
+                 */
+                if ((u32Want & (u32)LINUX_POLLOUT) != 0) {
+                    u32Got = (u32)LINUX_POLLOUT;
+                }
+            }
+        }
+        protonrt_unbind_calling_user(pSave);
+        return u32Got;
+    }
+    /*
+     * TCP alias in the vfs number range. Report the
+     * socket, not the vfs slot. Dual DoD B OPEN.
+     */
+    if (net_tcp_fd_ok(i64Fd) != 0 ||
+        gj_linux_cold_fd_ok(i64Fd) != 0) {
+        protonrt_unbind_calling_user(pSave);
+        return gj_linux_cold_poll_mask(i64Fd, u32Want);
+    }
+    if (vfs_ram_fd_ok(i64Fd) != 0) {
         u32Got = vfs_ram_poll_mask(i64Fd, u32Want);
         protonrt_unbind_calling_user(pSave);
         return u32Got;
     }
     protonrt_unbind_calling_user(pSave);
-    u32Got = gj_linux_cold_poll_mask(i64Fd, u32Want);
     /*
-     * LCN aliases (sshd dup2 of accept fd 96 onto 6) are cold_net,
-     * not vfs. Empty ESTAB must stay 0 so ppoll parks. vfs unknown-fd
-     * ERR|HUP would wake OpenSSH packet_read into read()==0.
+     * Session pin[1] range: not leftover LCN/ESTAB. Unknown is 0, not
+     * ERR|HUP (that armed wfd write into newsock). Dual DoD B OPEN.
      */
+    /*
+     * Same range: pipes already returned above. A TCP alias must
+     * report POLLIN when the accept slot has bytes. Dual DoD B OPEN.
+     */
+    if (i64Fd >= 5 && i64Fd <= 20) {
+        if (net_tcp_fd_ok(i64Fd) != 0 ||
+            gj_linux_cold_fd_ok(i64Fd) != 0) {
+            return gj_linux_cold_poll_mask(i64Fd, u32Want);
+        }
+        return 0;
+    }
+    u32Got = gj_linux_cold_poll_mask(i64Fd, u32Want);
     if (u32Got == 0 && gj_linux_cold_fd_ok(i64Fd) == 0) {
         pSave = protonrt_bind_calling_user();
-        u32Got = vfs_ram_poll_mask(i64Fd, u32Want);
+        if (vfs_ram_fd_ok(i64Fd) != 0) {
+            u32Got = vfs_ram_poll_mask(i64Fd, u32Want);
+        } else {
+            u32Got = 0;
+        }
         protonrt_unbind_calling_user(pSave);
     }
     return u32Got;
@@ -421,8 +583,9 @@ protonrt_soft_fd_ready_mask(i64 i64Fd, u32 u32Want)
 
 /**
  * Calling USER thread: USER*_ENTRY still set, or first sysretq already
- * cleared it (trampoline) while pfnEntry is NULL and a user RIP remains,
- * or mid-syscall SysUserValid. Kernel death workers keep pfnEntry.
+ * cleared it (trampoline) while pfnEntry is NULL, or mid-syscall
+ * SysUserValid. Kernel death workers keep pfnEntry. RIP may be 0 after
+ * a true-stub exec; live wait-registered LINUX + pfnEntry NULL is USER.
  */
 static int
 protonrt_thr_is_user(const struct gj_thread *pThr)
@@ -439,6 +602,11 @@ protonrt_thr_is_user(const struct gj_thread *pThr)
         return 1;
     }
     if (pThr->pfnEntry == NULL && pThr->u64UserRip != 0) {
+        return 1;
+    }
+    if (pThr->pfnEntry == NULL && pThr->pProc->u32Alive != 0 &&
+        (process_wait_pid_of(pThr->pProc) != 0 ||
+         protonrt_linux_pcb_userld(pThr->pProc) != 0)) {
         return 1;
     }
     return 0;
@@ -469,7 +637,8 @@ protonrt_door_client_user(void)
 /**
  * Calling USER PCB. Kernel-side / unbound -> NULL.
  * execve/fork/wait bind here so a fork child is not g_pLinuxProc.
- * Doors kthread: door pClient (OpenSSH session / dash), not the kthread PCB.
+ * USER thr: this pProc (sshd-session parent). Never door pClient
+ * (sftp child; pin[1] unused there). Doors kthread: pClient.
  */
 static struct gj_process *
 protonrt_calling_user_proc(void)
@@ -477,6 +646,9 @@ protonrt_calling_user_proc(void)
     struct gj_thread *pCur = thread_current();
     struct gj_thread *pCli;
 
+    if (pCur == NULL) {
+        return NULL;
+    }
     if (protonrt_thr_is_user(pCur) != 0) {
         return pCur->pProc;
     }
@@ -609,47 +781,201 @@ protonrt_sigchld_enter_handler(struct gj_process *pProc)
 }
 
 /*
- * Blocking poll/ppoll: another USER thread is RUNNABLE (fork child
- * waiting to enter), or this PCB has a live wait-registered child.
+ * Two yields so rtl8168_udx l2_poll can ETH_INJECT. Each yield waits
+ * until the NIC has run, then this thread is picked again. A bare
+ * yield never returns once the TX door is empty, so ppoll never
+ * sees POLLOUT for the rest of the key-exchange reply.
+ * Do not gate on net_door_udx_ready. Dual DoD B OPEN.
+ */
+static void
+protonrt_ppoll_yield_rtl(void)
+{
+    thread_note_pipe_woke_self();
+    thread_yield();
+    thread_note_pipe_woke_self();
+    thread_yield();
+}
+
+/*
+ * 1 = call protonrt_ppoll_yield_rtl. Local POLLIN drain wins.
+ * Leftover ESTAB POLLOUT is not drain. Dual DoD B OPEN.
  */
 static int
-protonrt_peer_user_runnable(void)
+protonrt_ppoll_need_rtl(int fLocalPollin, int fColdNet, int fReady,
+                        int fPollinListedEmpty)
 {
-    struct gj_thread *pCur = thread_current();
-    struct gj_process *pProc;
-    u32 u32Pid;
-    u32 u32CurId;
-    u32 u32UserFl = GJ_THR_F_USER_ENTRY | GJ_THR_F_USER32_ENTRY;
-    u32 u32Hi;
-    u32 iId;
-
-    pProc = protonrt_calling_user_proc();
-    u32Pid = process_wait_pid_of(pProc);
-    if (u32Pid != 0 && process_wait_live_count(u32Pid) != 0) {
+    if (fLocalPollin != 0) {
+        return 0;
+    }
+    if (net_door_udx_tx_pending() != 0u) {
         return 1;
     }
-    u32CurId = (pCur != NULL) ? pCur->u32Id : 0u;
-    u32Hi = u32CurId + (u32)GJ_MAX_THREADS;
-    if (u32Hi < 256u) {
-        u32Hi = 256u;
+    if (fColdNet == 0) {
+        return (fReady == 0); /* pipe-only empty: caller parks then yields */
     }
-    for (iId = 1u; iId <= u32Hi; iId++) {
-        if (iId == u32CurId) {
+    /*
+     * Empty POLLIN still needs a NIC turn when nothing
+     * else is ready. POLLOUT already set is the channel
+     * confirm. Yielding here left that write unsent
+     * on 0.1.423. Dual DoD B OPEN.
+     */
+    if (fPollinListedEmpty != 0 && fReady == 0) {
+        return 1;
+    }
+    /* POLLOUT-only write_wait (no POLLIN in set): return so sshd can
+     * send SERVICE_ACCEPT; after_sock_send kicks pull if pending. */
+    return (fReady == 0);
+}
+
+/*
+ * Do not yield while the banner is still queued. On one vCPU that
+ * parks the sshd write, pick_next stays on the NIC thread, and
+ * write() never returns. The NIC drains ETH_TX_PULL on its own turn.
+ * Dual DoD B OPEN.
+ */
+static i64
+protonrt_after_sock_send(i64 i64N)
+{
+    static u8 s_u8SendBack;
+
+    if (s_u8SendBack == 0u && i64N > 0) {
+        s_u8SendBack = 1u;
+        kprintf("protonrt: send22 back n=%lld pend=%u\n",
+            (long long)i64N, net_door_udx_tx_pending());
+    }
+    return i64N;
+}
+
+/*
+ * Socket / nonblock-pipe read EAGAIN on USER: at most one yield per
+ * streak. Blocking vfs pipe: caller must not enter (park restore).
+ * Dual DoD B OPEN.
+ */
+static i64
+protonrt_after_user_eagain(i64 i64N)
+{
+    if (i64N != -(i64)LINUX_EAGAIN ||
+        protonrt_calling_user_proc() == NULL) {
+        g_u8PrtReadEagainCap = 0;
+        return i64N;
+    }
+    if (g_u8PrtReadEagainCap != 0u) {
+        return i64N;
+    }
+    g_u8PrtReadEagainCap = 1u;
+    thread_yield();
+    return i64N;
+}
+
+/*
+ * 1 iff every fd>=0 is a USER-tab parkable vfs pipe. Leftover ESTAB
+ * / LCN on pin[1] does not disqualify. Bind USER before vfs peeks.
+ * Dual DoD B OPEN.
+ */
+static int
+protonrt_ppoll_pipe_only(u64 u64Fds, u32 u32Nfds)
+{
+    struct gj_process *pSave;
+    u32 i;
+    int fPipeOnly;
+    int fAny;
+
+    if (u64Fds == 0 || u32Nfds == 0) {
+        return 0;
+    }
+    pSave = protonrt_bind_calling_user();
+    fPipeOnly = 1;
+    fAny = 0;
+    for (i = 0; i < u32Nfds; i++) {
+        i32 i32Fd = 0;
+        u64 u64Base = u64Fds + (u64)i * 8u;
+
+        if (user_range_ok(u64Base, 8)) {
+            if (copy_from_user(&i32Fd, u64Base, 4) != GJ_OK) {
+                fPipeOnly = 0;
+                break;
+            }
+        } else {
+            i32 *pFd = (i32 *)(gj_vaddr_t)u64Base;
+
+            i32Fd = pFd[0];
+        }
+        if (i32Fd < 0) {
             continue;
         }
-        if (thread_get_state(iId) != GJ_THR_RUNNABLE) {
+        fAny = 1;
+        /*
+         * Leftover ESTAB / LCN alias on a parkable pipe is not net.
+         * pin[1] cannot be LCN-ok. Dual DoD B OPEN.
+         */
+        if (vfs_ram_fd_poll_parkable((i64)i32Fd) == 0) {
+            fPipeOnly = 0;
+            break;
+        }
+    }
+    protonrt_unbind_calling_user(pSave);
+    if (fAny == 0) {
+        return 0;
+    }
+    return fPipeOnly;
+}
+
+/*
+ * 1 iff at least one USER-tab parkable vfs pipe and one cold-net fd.
+ * Leftover ESTAB / LCN on pin[1] is not net. Bind USER before vfs
+ * peeks. Dual DoD B OPEN.
+ */
+static int
+protonrt_ppoll_mixed(u64 u64Fds, u32 u32Nfds)
+{
+    struct gj_process *pSave;
+    u32 i;
+    int fParkPipe;
+    int fColdNet;
+
+    if (u64Fds == 0 || u32Nfds == 0) {
+        return 0;
+    }
+    pSave = protonrt_bind_calling_user();
+    fParkPipe = 0;
+    fColdNet = 0;
+    for (i = 0; i < u32Nfds; i++) {
+        i32 i32Fd = 0;
+        u64 u64Base = u64Fds + (u64)i * 8u;
+
+        if (user_range_ok(u64Base, 8)) {
+            if (copy_from_user(&i32Fd, u64Base, 4) != GJ_OK) {
+                continue;
+            }
+        } else {
+            i32 *pFd = (i32 *)(gj_vaddr_t)u64Base;
+
+            i32Fd = pFd[0];
+        }
+        if (i32Fd < 0) {
             continue;
         }
-        if ((thread_flags_get(iId) & u32UserFl) != 0) {
-            return 1;
+        if (vfs_ram_fd_poll_parkable((i64)i32Fd) != 0) {
+            fParkPipe = 1;
+        } else if (protonrt_fd_cold_net((i64)i32Fd) != 0) {
+            fColdNet = 1;
         }
+        if (fParkPipe != 0 && fColdNet != 0) {
+            break;
+        }
+    }
+    protonrt_unbind_calling_user(pSave);
+    if (fParkPipe != 0 && fColdNet != 0) {
+        return 1;
     }
     return 0;
 }
 
 /*
  * Bind current pProc to the calling USER PCB so vfs_ram fd_select_tab
- * walks the session/sshd-auth tab (not kthread tab0).
+ * walks the session tab (not kthread tab0 / LastUser sftp).
+ * USER thr keeps pProc. Nested bind keeps an already-bound user.ld
+ * PCB so door pClient cannot steal pin[1] onto the child. Dual DoD B OPEN.
  */
 static struct gj_process *
 protonrt_bind_calling_user(void)
@@ -662,6 +988,14 @@ protonrt_bind_calling_user(void)
         return NULL;
     }
     pSave = pCur->pProc;
+    if (protonrt_thr_is_user(pCur) != 0) {
+        return pSave;
+    }
+    if (pSave != NULL && pSave != g_pLinuxProc &&
+        pSave->u32Alive != 0 &&
+        protonrt_linux_pcb_userld(pSave) != 0) {
+        return pSave;
+    }
     pUser = protonrt_calling_user_proc();
     if (pUser != NULL) {
         pCur->pProc = pUser;
@@ -692,71 +1026,322 @@ protonrt_vfs_ipc_fd(i64 i64Fd)
     return fIpc;
 }
 
+/** Non-zero if fd is live on the calling USER vfs tab (not kthread tab0). */
+static int
+protonrt_vfs_fd_ok(i64 i64Fd)
+{
+    struct gj_process *pSave;
+    int fOk;
+
+    pSave = protonrt_bind_calling_user();
+    fOk = vfs_ram_fd_ok(i64Fd);
+    protonrt_unbind_calling_user(pSave);
+    return fOk;
+}
+
+/*
+ * 1: skip LISTEN :22, net_lo listener, or vacated ESTAB only.
+ * closefrom(3,~0) cannot destroy fd 96 or last-ref FIN a vacated
+ * accept name. Live extra-hold identity still closes via
+ * gj_linux_cold_close. Dual DoD B OPEN.
+ */
+static int
+protonrt_close_range_skip_listen(i64 i64Fd)
+{
+    int nAcc;
+    u32 u32Len;
+
+    if (net_tcp_is_listen(i64Fd) != 0) {
+        return 1;
+    }
+    if (gj_linux_cold_vacated_estab(i64Fd) != 0) {
+        return 1;
+    }
+    if (net_lo_fd_ok(i64Fd) == 0) {
+        return 0;
+    }
+    nAcc = 0;
+    u32Len = 4u;
+    if (net_lo_getsockopt(i64Fd, (int)LINUX_SOL_SOCKET, 30 /* SO_ACCEPTCONN */,
+                          &nAcc, &u32Len) != 0) {
+        return 0;
+    }
+    return (nAcc != 0) ? 1 : 0;
+}
+
+/*
+ * Accepted ESTAB in net_tcp 96..111 (not listen / AcceptQ).
+ * sshd-session dup(STDIN) / write(sock_in) after exec must still name
+ * the newsock if stdio lost the LCN alias.
+ */
+static i64
+protonrt_tcp_estab_fd(void)
+{
+    i64 i64Fd;
+    u8 aAddr[16];
+    u32 u32Len;
+
+    for (i64Fd = 96; i64Fd <= 111; i64Fd++) {
+        if (net_tcp_fd_ok(i64Fd) == 0) {
+            continue;
+        }
+        u32Len = 16u;
+        memset(aAddr, 0, sizeof(aAddr));
+        if (net_tcp_getpeername(i64Fd, aAddr, &u32Len) >= 0) {
+            return i64Fd;
+        }
+    }
+    return -1;
+}
+
+/*
+ * write() of a non-LCN / non-vfs fd (sshd-session sock_in after dup(0)
+ * fell to cold_linux). Send on stdin/out LCN alias or the accepted ESTAB.
+ * -EBADF if no newsock; caller may fall through.
+ */
+static i64
+protonrt_write_newsock(struct gj_linux_regs *pRegs)
+{
+    i64 i64Net;
+    struct gj_linux_regs sub;
+
+    if (pRegs == NULL) {
+        return -(i64)LINUX_EBADF;
+    }
+    i64Net = -1;
+    if (gj_linux_cold_fd_ok(0) != 0) {
+        i64Net = 0;
+    } else if (gj_linux_cold_fd_ok(1) != 0) {
+        i64Net = 1;
+    } else {
+        i64Net = protonrt_tcp_estab_fd();
+    }
+    if (i64Net < 0) {
+        return -(i64)LINUX_EBADF;
+    }
+    protonrt_soft_inc(&g_u64PrtLeanRwNet);
+    memset(&sub, 0, sizeof(sub));
+    sub.u64Nr = LINUX_NR_sendto;
+    sub.u64Arg0 = (u64)i64Net;
+    sub.u64Arg1 = pRegs->u64Arg1;
+    sub.u64Arg2 = pRegs->u64Arg2;
+    sub.u64Arg3 = 0;
+    return protonrt_after_sock_send(gj_linux_cold_send(&sub));
+}
+
 static i64
 protonrt_vfs_read(struct gj_linux_regs *pRegs, u8 *pBuf, size_t cbMax)
 {
     struct gj_process *pSave;
-    size_t cb;
-    i64 i64R;
-    gj_status_t st;
+    size_t cbWant;
+    size_t cbOff;
+    i64 i64Total;
+    i64 i64Fd;
+    i64 i64Fl;
 
     if (pRegs == NULL || pBuf == NULL) {
         return -LINUX_EFAULT;
     }
-    cb = (size_t)pRegs->u64Arg2;
-    if (cb > cbMax) {
-        cb = cbMax;
-    }
-    if (cb > 0 && pRegs->u64Arg1 == 0) {
+    cbWant = (size_t)pRegs->u64Arg2;
+    if (cbWant > 0 && pRegs->u64Arg1 == 0) {
         return -LINUX_EFAULT;
     }
-    pSave = protonrt_bind_calling_user();
-    i64R = vfs_ram_read((i64)pRegs->u64Arg0, pBuf, cb);
-    protonrt_unbind_calling_user(pSave);
-    if (i64R <= 0) {
-        return i64R;
-    }
-    if (user_range_ok(pRegs->u64Arg1, (u64)i64R)) {
-        st = copy_to_user(pRegs->u64Arg1, pBuf, (size_t)i64R);
-        if (st != GJ_OK) {
-            return -LINUX_EFAULT;
+    i64Fd = (i64)pRegs->u64Arg0;
+    i64Total = 0;
+    cbOff = 0;
+    i64Fl = 0;
+    /*
+     * sftp-server get: read() of a ram chunk >bounce must not stop at
+     * 256. Pipes/pty stay one-shot. Dual DoD B OPEN.
+     */
+    while (cbOff < cbWant) {
+        size_t cb;
+        i64 i64R;
+        gj_status_t st;
+        int fPark;
+
+        cb = cbWant - cbOff;
+        if (cb > cbMax) {
+            cb = cbMax;
         }
-    } else {
-        memcpy((void *)(gj_vaddr_t)pRegs->u64Arg1, pBuf, (size_t)i64R);
+        pSave = protonrt_bind_calling_user();
+        i64R = vfs_ram_read(i64Fd, pBuf, cb);
+        i64Fl = vfs_ram_fd_fl_get(i64Fd);
+        fPark = vfs_ram_fd_poll_parkable(i64Fd);
+        protonrt_unbind_calling_user(pSave);
+        if (i64R <= 0) {
+            if (i64Total > 0) {
+                return i64Total;
+            }
+            /*
+             * First shot only: blocking pipe parks in vfs; nonblock
+             * pipe yields once. Dual DoD B OPEN.
+             */
+            if (i64R == -(i64)LINUX_EAGAIN &&
+                i64Fl >= 0 &&
+                ((u8)i64Fl & (u8)VFS_FD_FL_NONBLOCK) != 0u) {
+                return protonrt_after_user_eagain(i64R);
+            }
+            return i64R;
+        }
+        if (user_range_ok(pRegs->u64Arg1 + (u64)cbOff, (u64)i64R)) {
+            st = copy_to_user(pRegs->u64Arg1 + (u64)cbOff, pBuf,
+                              (size_t)i64R);
+            if (st != GJ_OK) {
+                return (i64Total > 0) ? i64Total : -(i64)LINUX_EFAULT;
+            }
+        } else {
+            memcpy((void *)(gj_vaddr_t)(pRegs->u64Arg1 + (u64)cbOff),
+                   pBuf, (size_t)i64R);
+        }
+        i64Total += i64R;
+        cbOff += (size_t)i64R;
+        if ((size_t)i64R < cb) {
+            break;
+        }
+        if (fPark != 0) {
+            break;
+        }
     }
-    return i64R;
+    return i64Total;
 }
 
 static i64
 protonrt_vfs_write(struct gj_linux_regs *pRegs, u8 *pBuf, size_t cbMax)
 {
     struct gj_process *pSave;
-    size_t cb;
-    i64 i64R;
-    gj_status_t st;
+    size_t cbWant;
+    size_t cbOff;
+    i64 i64Total;
+    i64 i64Fd;
+    int fPark;
 
     if (pRegs == NULL || pBuf == NULL) {
         return -LINUX_EFAULT;
     }
-    cb = (size_t)pRegs->u64Arg2;
-    if (cb > cbMax) {
-        cb = cbMax;
-    }
-    if (cb > 0 && pRegs->u64Arg1 == 0) {
+    cbWant = (size_t)pRegs->u64Arg2;
+    if (cbWant > 0 && pRegs->u64Arg1 == 0) {
         return -LINUX_EFAULT;
     }
-    if (user_range_ok(pRegs->u64Arg1, cb)) {
-        st = copy_from_user(pBuf, pRegs->u64Arg1, cb);
-        if (st != GJ_OK) {
-            return -LINUX_EFAULT;
+    i64Fd = (i64)pRegs->u64Arg0;
+    i64Total = 0;
+    cbOff = 0;
+    fPark = 0;
+    /*
+     * sftp-server put requires write()==len. Bounce is small; loop ram
+     * files. Pipes/pty stay one-shot (short/EAGAIN). Dual DoD B OPEN.
+     */
+    while (cbOff < cbWant) {
+        size_t cb;
+        i64 i64R;
+        gj_status_t st;
+
+        cb = cbWant - cbOff;
+        if (cb > cbMax) {
+            cb = cbMax;
         }
-    } else {
-        memcpy(pBuf, (const void *)(gj_vaddr_t)pRegs->u64Arg1, cb);
+        if (user_range_ok(pRegs->u64Arg1 + (u64)cbOff, cb)) {
+            st = copy_from_user(pBuf, pRegs->u64Arg1 + (u64)cbOff, cb);
+            if (st != GJ_OK) {
+                return (i64Total > 0) ? i64Total : -(i64)LINUX_EFAULT;
+            }
+        } else {
+            memcpy(pBuf,
+                   (const void *)(gj_vaddr_t)(pRegs->u64Arg1 + (u64)cbOff),
+                   cb);
+        }
+        pSave = protonrt_bind_calling_user();
+        i64R = vfs_ram_write(i64Fd, pBuf, cb);
+        fPark = vfs_ram_fd_poll_parkable(i64Fd);
+        protonrt_unbind_calling_user(pSave);
+        if (i64R < 0) {
+            if (i64Total <= 0) {
+                return i64R;
+            }
+            break;
+        }
+        if (i64R == 0) {
+            break;
+        }
+        i64Total += i64R;
+        cbOff += (size_t)i64R;
+        if ((size_t)i64R < cb) {
+            break;
+        }
+        if (fPark != 0) {
+            break;
+        }
     }
-    pSave = protonrt_bind_calling_user();
-    i64R = vfs_ram_write((i64)pRegs->u64Arg0, pBuf, cb);
-    protonrt_unbind_calling_user(pSave);
-    return i64R;
+    return i64Total;
+}
+
+/*
+ * writev: one iovec at a time (x86_64 {base,len} 16B). fNet walks
+ * LCN/net_tcp through gj_linux_cold_send; else vfs. Dual DoD B OPEN.
+ */
+static i64
+protonrt_writev_walk(struct gj_linux_regs *pRegs, int fNet, u8 *pBuf,
+                     size_t cbMax)
+{
+    i32 i32Cnt;
+    u64 u64Iov;
+    u32 iIov;
+    i64 i64Total;
+
+    if (pRegs == NULL) {
+        return -(i64)LINUX_EINVAL;
+    }
+    if (fNet == 0 && pBuf == NULL) {
+        return -(i64)LINUX_EFAULT;
+    }
+    u64Iov = pRegs->u64Arg1;
+    i32Cnt = (i32)pRegs->u64Arg2;
+    if (i32Cnt < 0 || i32Cnt > PRT_WRITEV_IOV_MAX) {
+        return -(i64)LINUX_EINVAL;
+    }
+    if (i32Cnt == 0) {
+        return 0;
+    }
+    if (u64Iov == 0) {
+        return -(i64)LINUX_EFAULT;
+    }
+    i64Total = 0;
+    for (iIov = 0; iIov < (u32)i32Cnt; iIov++) {
+        u64 aIov[2];
+        u64 u64Ent = u64Iov + (u64)iIov * 16u;
+        struct gj_linux_regs sub;
+        i64 i64N;
+
+        if (user_range_ok(u64Ent, 16)) {
+            if (copy_from_user(aIov, u64Ent, 16) != GJ_OK) {
+                return i64Total > 0 ? i64Total : -(i64)LINUX_EFAULT;
+            }
+        } else {
+            memcpy(aIov, (const void *)(gj_vaddr_t)u64Ent, 16);
+        }
+        if (aIov[1] == 0) {
+            continue;
+        }
+        memset(&sub, 0, sizeof(sub));
+        sub.u64Arg0 = pRegs->u64Arg0;
+        sub.u64Arg1 = aIov[0];
+        sub.u64Arg2 = aIov[1];
+        if (fNet != 0) {
+            sub.u64Nr = LINUX_NR_sendto;
+            sub.u64Arg3 = 0;
+            i64N = gj_linux_cold_send(&sub);
+        } else {
+            i64N = protonrt_vfs_write(&sub, pBuf, cbMax);
+        }
+        if (i64N < 0) {
+            return i64Total > 0 ? i64Total : i64N;
+        }
+        i64Total += i64N;
+        if ((u64)i64N < aIov[1]) {
+            break;
+        }
+    }
+    return i64Total;
 }
 
 static i64
@@ -892,23 +1477,34 @@ protonrt_vfs_scm_recv(i64 i64Sock, u64 u64Msg)
     u64 u64CtlLen = 0;
     u64 u64CmsgLen;
     u64 u64OutLen;
+    u64 u64Zero = 0;
     i64 i64Fd;
     i32 i32Level;
     i32 i32Type;
     i32 i32Fd;
     struct gj_process *pSave;
     u8 aCmsg[24];
+    int fHaveCtl;
 
+    fHaveCtl = 0;
+    if (protonrt_msg_control(u64Msg, &u64Ctl, &u64CtlLen) == 0) {
+        fHaveCtl = 1;
+    }
     pSave = protonrt_bind_calling_user();
     i64Fd = vfs_ram_scm_recv_fd(i64Sock);
     protonrt_unbind_calling_user(pSave);
-    if (i64Fd < 0) {
-        return;
-    }
-    if (protonrt_msg_control(u64Msg, &u64Ctl, &u64CtlLen) != 0) {
-        return;
-    }
-    if (u64Ctl == 0 || u64CtlLen < 20u) {
+    /*
+     * Empty SCM queue: msg_controllen=0 (not leftover SPACE). Fd present:
+     * write SOL_SOCKET/SCM_RIGHTS (CMSG_LEN(int)=20). Dual DoD B OPEN.
+     */
+    if (i64Fd < 0 || fHaveCtl == 0 || u64Ctl == 0 || u64CtlLen < 20u) {
+        if (u64Msg != 0) {
+            if (user_range_ok(u64Msg + 40, 8)) {
+                (void)copy_to_user(u64Msg + 40, &u64Zero, 8);
+            } else {
+                *(u64 *)(gj_vaddr_t)(u64Msg + 40) = 0;
+            }
+        }
         return;
     }
     i32Fd = (i32)i64Fd;
@@ -923,6 +1519,11 @@ protonrt_vfs_scm_recv(i64 i64Sock, u64 u64Msg)
     u64OutLen = (u64CtlLen >= 24u) ? 24u : 20u;
     if (user_range_ok(u64Ctl, u64OutLen)) {
         if (copy_to_user(u64Ctl, aCmsg, (size_t)u64OutLen) != GJ_OK) {
+            if (user_range_ok(u64Msg + 40, 8)) {
+                (void)copy_to_user(u64Msg + 40, &u64Zero, 8);
+            } else {
+                *(u64 *)(gj_vaddr_t)(u64Msg + 40) = 0;
+            }
             return;
         }
     } else {
@@ -952,6 +1553,10 @@ protonrt_snap_user_syscall(void)
     u64 u64Rip = 0;
     u64 u64Rsp = 0;
 
+    if (g_pLastLinuxUserProc != NULL &&
+        g_pLastLinuxUserProc->u32Alive == 0) {
+        g_pLastLinuxUserProc = NULL;
+    }
     pCpu = cpu_current();
     if (pCpu != NULL) {
         u64Rip = pCpu->u64UserRip;
@@ -1053,12 +1658,21 @@ protonrt_snap_user_syscall(void)
     }
     if (g_pLastLinuxUserProc == NULL ||
         g_pLastLinuxUserProc->u32Alive == 0) {
+        g_pLastLinuxUserProc = NULL;
         return;
     }
     if (!(u64Rip >= 0x1000000ull && u64Rip < 0x5000000ull)) {
         return;
     }
+    /*
+     * Two live USER children: GS is the execve insn, not last's fork
+     * RIP. Do not stamp last (parent unique-match would steal exec).
+     */
     pProc = g_pLastLinuxUserProc;
+    if (pProc->u64UserSysRip != 0 && pProc->u64UserSysRip != u64Rip &&
+        pProc->u64StartEntry != u64Rip && pProc->u64ExecEntry != u64Rip) {
+        return;
+    }
     pProc->u64UserSysRip = u64Rip;
     if (u64Rsp >= 0x1000000ull && u64Rsp < 0x80000000ull) {
         pProc->u64UserSysRsp = u64Rsp;
@@ -1179,13 +1793,17 @@ protonrt_linux_exec_proc(void)
     u64 u64Rsp = 0;
 
     pExec = protonrt_calling_user_proc();
+    if (pExec != NULL && pExec->u32Alive == 0) {
+        pExec = NULL;
+    }
     if (pExec != NULL) {
         return pExec;
     }
     /*
      * Doors/queue kthread: never the kthread PCB (LINUX-default). Unique
      * wait-registered USER child (OpenSSH session) vs parent poll.
-     * thread_exec_replace only on that PCB.
+     * thread_exec_replace only on that PCB. Dead last (157/159 after
+     * true) is not a replace target. Dual DoD B OPEN.
      */
     pCpu = cpu_current();
     if (pCpu != NULL) {
@@ -1193,11 +1811,12 @@ protonrt_linux_exec_proc(void)
         u64Rsp = pCpu->u64UserRsp;
     }
     pExec = process_linux_live_user_child(u64Rip, u64Rsp);
-    if (pExec != NULL) {
+    if (pExec != NULL && pExec->u32Alive != 0) {
         return pExec;
     }
     /* Last snap only when GS RIP/RSP name that wait-registered child. */
     if (g_pLastLinuxUserProc != NULL &&
+        g_pLastLinuxUserProc->u32Alive != 0 &&
         process_wait_pid_of(g_pLastLinuxUserProc) != 0 &&
         protonrt_linux_pcb_userld(g_pLastLinuxUserProc) != 0) {
         if (u64Rip != 0 &&
@@ -1232,17 +1851,21 @@ protonrt_exec_replace_user(struct gj_process *pExec, u64 u64Entry,
     if (pExec == NULL) {
         return 0;
     }
+    if (pExec->u32Alive == 0) {
+        return 0;
+    }
     pCpu = cpu_current();
     pThr = thread_current();
     fUser = (pThr != NULL && pThr->pProc == pExec &&
-             protonrt_thr_is_user(pThr) != 0);
+             (protonrt_thr_is_user(pThr) != 0 || pThr->pfnEntry == NULL));
     if (fUser != 0) {
         pExec->pUserThr = pThr;
     }
     pUser = pExec->pUserThr;
     if (pUser != NULL &&
         (pUser->u32State == GJ_THR_UNUSED ||
-         pUser->u32State == GJ_THR_EXITED || pUser->pProc != pExec)) {
+         pUser->u32State == GJ_THR_EXITED || pUser->pProc != pExec ||
+         (pUser->pProc != NULL && pUser->pProc->u32Alive == 0))) {
         pUser = NULL;
         pExec->pUserThr = NULL;
     }
@@ -1268,33 +1891,40 @@ protonrt_exec_replace_user(struct gj_process *pExec, u64 u64Entry,
     if (pUser != NULL) {
         pUser->u32Flags |= GJ_THR_F_USER_ENTRY;
         pUser->pfnEntry = NULL;
-        if (u64Entry != 0 && elf_stack_rsp_live_ok(u64Stack) != 0) {
+        if (u64Entry != 0) {
+            /* sysretq uses GS RIP; live_ok page-align must not skip it. */
             pUser->u64UserRip = u64Entry;
-            pUser->u64UserRsp = u64Stack;
             pUser->u64SysUserRip = u64Entry;
-            pUser->u64SysUserRsp = u64Stack;
             pUser->u32SysUserValid = 1;
+            if (u64Stack != 0) {
+                pUser->u64UserRsp = u64Stack;
+                pUser->u64SysUserRsp = u64Stack;
+            }
         }
     }
     /* thread_exec_replace only. Never thread_create_user (0.1.140 #PF I=1). */
     cRepl = thread_exec_replace(pExec, u64Entry, u64Stack);
-    if (fUser != 0 && u64Entry != 0 &&
-        elf_stack_rsp_live_ok(u64Stack) != 0) {
+    if (fUser != 0 && u64Entry != 0) {
         if (pCpu != NULL) {
             pCpu->u64UserRip = u64Entry;
-            pCpu->u64UserRsp = u64Stack;
+            if (u64Stack != 0) {
+                pCpu->u64UserRsp = u64Stack;
+            }
         }
         pThr->u64UserRip = u64Entry;
-        pThr->u64UserRsp = u64Stack;
         pThr->u64SysUserRip = u64Entry;
-        pThr->u64SysUserRsp = u64Stack;
         pThr->u32SysUserValid = 1;
+        if (u64Stack != 0) {
+            pThr->u64UserRsp = u64Stack;
+            pThr->u64SysUserRsp = u64Stack;
+        }
         if (cRepl == 0) {
             cRepl = 1;
         }
     }
     if (cRepl == 0 && pUser != NULL && u64Entry != 0 &&
-        elf_stack_rsp_live_ok(u64Stack) != 0) {
+        pUser->pProc == pExec && pUser->u32State != GJ_THR_UNUSED &&
+        pUser->u32State != GJ_THR_EXITED) {
         /* Doors kthread: USER TCB retargeted; sysretq lands on new image. */
         cRepl = 1;
     }
@@ -1315,12 +1945,24 @@ protonrt_exec_replace_user(struct gj_process *pExec, u64 u64Entry,
 
 /**
  * Per-PCB cwd for USER; kernel smoke keeps the global "/".
+ * Prefer pCur->pProc then calling USER; getcwd/chdir/stat copy this
+ * buffer and must not park or bind. Dual DoD B OPEN.
  */
 static char *
 protonrt_cwd_buf(void)
 {
-    struct gj_process *pUser = protonrt_calling_user_proc();
+    struct gj_thread *pCur = thread_current();
+    struct gj_process *pUser = NULL;
 
+    if (pCur != NULL && pCur->pProc != NULL &&
+        pCur->pProc != g_pLinuxProc &&
+        pCur->pProc->u32Alive != 0 &&
+        protonrt_linux_pcb_userld(pCur->pProc) != 0) {
+        pUser = pCur->pProc;
+    }
+    if (pUser == NULL) {
+        pUser = protonrt_calling_user_proc();
+    }
     if (pUser != NULL) {
         if (pUser->szCwd[0] == '\0') {
             pUser->szCwd[0] = '/';
@@ -1351,7 +1993,7 @@ protonrt_soft_fork_wait_wire_pass_once(void)
         return;
     }
     g_fPrtSoftForkWaitWireOnce = 1;
-    kprintf("protonrt: soft fork-wait wire PASS\n");
+    kprintf_inv("protonrt: soft fork-wait wire PASS\n");
 }
 
 /**
@@ -1364,6 +2006,9 @@ protonrt_soft_grp_of(u64 u64Nr)
     switch (u64Nr) {
     case LINUX_NR_read:
     case LINUX_NR_write:
+    case LINUX_NR_writev:
+    case LINUX_NR_pread64:
+    case LINUX_NR_pwrite64:
     case LINUX_NR_open:
     case LINUX_NR_close:
     case LINUX_NR_stat:
@@ -1573,7 +2218,7 @@ protonrt_soft_inventory_log(void)
     }
 
     /* Grep: protonrt: soft inventory */
-    kprintf("protonrt: soft inventory wave=%u areas=%u enter=%llu null=%llu "
+    kprintf_inv("protonrt: soft inventory wave=%u areas=%u enter=%llu null=%llu "
             "attach=%llu logs=%llu proc=%u confined=%u alive=%u "
             "expose_ents=%u "
             "(cold personality soft)\n",
@@ -1586,7 +2231,7 @@ protonrt_soft_inventory_log(void)
             u32HasProc, u32Confined, u32Alive, g_u32ExposeSoftCount);
 
     /* Grep: protonrt: soft enter */
-    kprintf("protonrt: soft enter total=%llu fs=%llu net=%llu proc=%llu "
+    kprintf_inv("protonrt: soft enter total=%llu fs=%llu net=%llu proc=%llu "
             "time=%llu mem=%llu other=%llu wave=%u\n",
             (unsigned long long)g_u64PrtSoftEnter,
             (unsigned long long)g_u64PrtSoftGrp[PRT_SOFT_GRP_FS],
@@ -1598,7 +2243,7 @@ protonrt_soft_inventory_log(void)
             (unsigned)GJ_PROTONRT_SOFT_WAVE);
 
     /* Grep: protonrt: soft fs */
-    kprintf("protonrt: soft fs enter=%llu surface=openat,read,write,stat,"
+    kprintf_inv("protonrt: soft fs enter=%llu surface=openat,read,write,stat,"
             "path,dir,fd,io_uring_min,pipe,epoll,eventfd,memfd,ioctl,"
             "sendfile,fcntl,copy_file_range "
             "wave=%u "
@@ -1607,7 +2252,7 @@ protonrt_soft_inventory_log(void)
             (unsigned)GJ_PROTONRT_SOFT_WAVE);
 
     /* Grep: protonrt: soft net */
-    kprintf("protonrt: soft net enter=%llu surface=socket,connect,"
+    kprintf_inv("protonrt: soft net enter=%llu surface=socket,connect,"
             "send_star,recv_star,bind,listen,accept,close,poll,select,"
             "socketpair,ioctl,fcntl,sendfile_net,copy_file_net cold_net=1 "
             "wave=%u "
@@ -1617,31 +2262,31 @@ protonrt_soft_inventory_log(void)
             (unsigned)GJ_PROTONRT_SOFT_WAVE);
 
     /* Grep: protonrt: soft proc */
-    kprintf("protonrt: soft proc enter=%llu surface=kill,wait,pidfd,exec,"
+    kprintf_inv("protonrt: soft proc enter=%llu surface=kill,wait,pidfd,exec,"
             "clone wave=%u\n",
             (unsigned long long)g_u64PrtSoftGrp[PRT_SOFT_GRP_PROC],
             (unsigned)GJ_PROTONRT_SOFT_WAVE);
 
     /* Grep: protonrt: soft time */
-    kprintf("protonrt: soft time enter=%llu surface=clock,timer,nanosleep "
+    kprintf_inv("protonrt: soft time enter=%llu surface=clock,timer,nanosleep "
             "wave=%u\n",
             (unsigned long long)g_u64PrtSoftGrp[PRT_SOFT_GRP_TIME],
             (unsigned)GJ_PROTONRT_SOFT_WAVE);
 
     /* Grep: protonrt: soft mem */
-    kprintf("protonrt: soft mem enter=%llu surface=mmap,mprotect,brk,madvise "
+    kprintf_inv("protonrt: soft mem enter=%llu surface=mmap,mprotect,brk,madvise "
             "wave=%u\n",
             (unsigned long long)g_u64PrtSoftGrp[PRT_SOFT_GRP_MEM],
             (unsigned)GJ_PROTONRT_SOFT_WAVE);
 
     /* Grep: protonrt: soft other */
-    kprintf("protonrt: soft other enter=%llu fallback=protonrt_cold_linux "
+    kprintf_inv("protonrt: soft other enter=%llu fallback=protonrt_cold_linux "
             "wave=%u\n",
             (unsigned long long)g_u64PrtSoftGrp[PRT_SOFT_GRP_OTHER],
             (unsigned)GJ_PROTONRT_SOFT_WAVE);
 
     /* Grep: protonrt: soft confine */
-    kprintf("protonrt: soft confine promise_deny=%u expose_deny=%u "
+    kprintf_inv("protonrt: soft confine promise_deny=%u expose_deny=%u "
             "death_cleanup=%u expose_ents=%u expose_allow=%llu "
             "expose_update=%llu expose_full=%llu path_deny=%llu "
             "death_note=%llu promises=0x%x confined=%u wave=%u\n",
@@ -1655,7 +2300,7 @@ protonrt_soft_inventory_log(void)
             u32Promises, u32Confined, (unsigned)GJ_PROTONRT_SOFT_WAVE);
 
     /* Grep: protonrt: soft attach */
-    kprintf("protonrt: soft attach calls=%llu once_probe=%u death_once=%u "
+    kprintf_inv("protonrt: soft attach calls=%llu once_probe=%u death_once=%u "
             "wave=%u\n",
             (unsigned long long)g_u64PrtSoftAttach,
             g_u8ConfineSoftOnce ? 1u : 0u,
@@ -1663,7 +2308,7 @@ protonrt_soft_inventory_log(void)
             (unsigned)GJ_PROTONRT_SOFT_WAVE);
 
     /* Grep: protonrt: soft path */
-    kprintf("protonrt: soft path service=protonrt_service "
+    kprintf_inv("protonrt: soft path service=protonrt_service "
             "backend=vfs_ram+protonrt_cold_linux "
             "confine=soft_expose+promise multi_server=OPEN "
             "io_uring=min_rings_soft wave=%u "
@@ -1687,7 +2332,7 @@ protonrt_soft_inventory_log(void)
             u64BpNet = 0;
             u64BpNull = 0;
         }
-        kprintf("protonrt: soft rates bp_fs=%llu bp_net=%llu bp_null=%llu "
+        kprintf_inv("protonrt: soft rates bp_fs=%llu bp_net=%llu bp_null=%llu "
                 "enter=%llu attach=%llu wave=%u\n",
                 (unsigned long long)u64BpFs,
                 (unsigned long long)u64BpNet,
@@ -1698,7 +2343,7 @@ protonrt_soft_inventory_log(void)
     }
 
     /* Grep: protonrt: soft honesty (Wave 20 deepen + Dual DoD residual) */
-    kprintf("protonrt: soft honesty hybrid=OptionC open=1 "
+    kprintf_inv("protonrt: soft honesty hybrid=OptionC open=1 "
             "product_linux_abi=open soft_only=1 multi_server=OPEN "
             "dual_dod_a=OPEN dual_dod_b=OPEN freestanding_skip=1 "
             "product_path=UDX_DDI+hot_cold_ABI g_ac_1=1 "
@@ -1706,18 +2351,18 @@ protonrt_soft_inventory_log(void)
             (unsigned)GJ_PROTONRT_SOFT_WAVE);
 
     /* Grep: protonrt: soft surfaces (Wave 20 deepen + Dual DoD residual) */
-    kprintf("protonrt: soft surfaces count=%u wave=%u "
+    kprintf_inv("protonrt: soft surfaces count=%u wave=%u "
             "names=inventory,path,rates,honesty,catalog,surfaces,note,"
             "deepen,ioctl,sendfile,fcntl,copy_file,dual_dod,PASS\n",
             (unsigned)GJ_PROTONRT_SOFT_AREAS,
             (unsigned)GJ_PROTONRT_SOFT_WAVE);
 
     /* Grep: protonrt: soft note (Wave 20 deepen) */
-    kprintf("protonrt: soft note milestone=wave98 exclusive=1 wave=%u\n",
+    kprintf_inv("protonrt: soft note milestone=wave98 exclusive=1 wave=%u\n",
             (unsigned)GJ_PROTONRT_SOFT_WAVE);
 
     /* Grep: protonrt: soft catalog (Wave 20 deepen + Dual DoD residual) */
-    kprintf("protonrt: soft catalog wave=%u areas=%u "
+    kprintf_inv("protonrt: soft catalog wave=%u areas=%u "
             "surfaces=inventory,enter,fs,net,proc,time,mem,other,"
             "confine,attach,path,rates,honesty,catalog,return,retmap,deepen,"
             "ioctl,sendfile,fcntl,copy_file,dual_dod,PASS\n",
@@ -1727,7 +2372,7 @@ protonrt_soft_inventory_log(void)
 
 
     /* Grep: protonrt: soft deepen wave (Wave 24 stamp) */
-    kprintf("protonrt: soft deepen wave=%u areas=%u logs=%llu enter=%llu "
+    kprintf_inv("protonrt: soft deepen wave=%u areas=%u logs=%llu enter=%llu "
             "fs=%llu net=%llu proc=%llu confine_deny=%u "
             "(Wave 35 exclusive; cold link soft)\n",
             (unsigned)GJ_PROTONRT_SOFT_WAVE,
@@ -1740,13 +2385,13 @@ protonrt_soft_inventory_log(void)
             g_u32ConfinePromiseDeny + g_u32ConfineExposeDeny);
 
     /* Grep: protonrt: soft inventory PASS / soft PASS */
-    kprintf("protonrt: soft inventory PASS wave=%u logs=%llu enter=%llu "
+    kprintf_inv("protonrt: soft inventory PASS wave=%u logs=%llu enter=%llu "
             "attach=%llu\n",
             (unsigned)GJ_PROTONRT_SOFT_WAVE,
             (unsigned long long)g_u64PrtSoftLogN,
             (unsigned long long)g_u64PrtSoftEnter,
             (unsigned long long)g_u64PrtSoftAttach);
-    kprintf("protonrt: soft PASS wave=%u logs=%llu\n",
+    kprintf_inv("protonrt: soft PASS wave=%u logs=%llu\n",
             (unsigned)GJ_PROTONRT_SOFT_WAVE,
             (unsigned long long)g_u64PrtSoftLogN);
 
@@ -1754,7 +2399,7 @@ protonrt_soft_inventory_log(void)
      * Twin prefix: cold_link: soft ... (agent-friendly alias).
      */
     /* Grep: cold_link: soft inventory */
-    kprintf("cold_link: soft inventory wave=%u areas=%u enter=%llu null=%llu "
+    kprintf_inv("cold_link: soft inventory wave=%u areas=%u enter=%llu null=%llu "
             "attach=%llu logs=%llu proc=%u confined=%u alive=%u "
             "expose_ents=%u "
             "(cold personality soft)\n",
@@ -1767,7 +2412,7 @@ protonrt_soft_inventory_log(void)
             u32HasProc, u32Confined, u32Alive, g_u32ExposeSoftCount);
 
     /* Grep: cold_link: soft enter */
-    kprintf("cold_link: soft enter total=%llu fs=%llu net=%llu proc=%llu "
+    kprintf_inv("cold_link: soft enter total=%llu fs=%llu net=%llu proc=%llu "
             "time=%llu mem=%llu other=%llu wave=%u\n",
             (unsigned long long)g_u64PrtSoftEnter,
             (unsigned long long)g_u64PrtSoftGrp[PRT_SOFT_GRP_FS],
@@ -1779,7 +2424,7 @@ protonrt_soft_inventory_log(void)
             (unsigned)GJ_PROTONRT_SOFT_WAVE);
 
     /* Grep: cold_link: soft confine */
-    kprintf("cold_link: soft confine promise_deny=%u expose_deny=%u "
+    kprintf_inv("cold_link: soft confine promise_deny=%u expose_deny=%u "
             "death_cleanup=%u expose_ents=%u path_deny=%llu wave=%u\n",
             g_u32ConfinePromiseDeny, g_u32ConfineExposeDeny,
             g_u32ConfineDeathCleanup, g_u32ExposeSoftCount,
@@ -1787,7 +2432,7 @@ protonrt_soft_inventory_log(void)
             (unsigned)GJ_PROTONRT_SOFT_WAVE);
 
     /* Grep: cold_link: soft path */
-    kprintf("cold_link: soft path service=protonrt_service "
+    kprintf_inv("cold_link: soft path service=protonrt_service "
             "backend=vfs_ram+protonrt_cold_linux multi_server=OPEN "
             " wave=%u (soft inventory)\n",
             (unsigned)GJ_PROTONRT_SOFT_WAVE);
@@ -1806,7 +2451,7 @@ protonrt_soft_inventory_log(void)
             u64BpFs = 0;
             u64BpOther = 0;
         }
-        kprintf("cold_link: soft rates bp_fs=%llu bp_other=%llu "
+        kprintf_inv("cold_link: soft rates bp_fs=%llu bp_other=%llu "
                 "enter=%llu attach=%llu wave=%u\n",
                 (unsigned long long)u64BpFs,
                 (unsigned long long)u64BpOther,
@@ -1816,7 +2461,7 @@ protonrt_soft_inventory_log(void)
     }
 
     /* Grep: cold_link: soft honesty (Wave 20 deepen + Dual DoD residual) */
-    kprintf("cold_link: soft honesty hybrid=OptionC open=1 "
+    kprintf_inv("cold_link: soft honesty hybrid=OptionC open=1 "
             "product_linux_abi=open soft_only=1 multi_server=OPEN "
             "dual_dod_a=OPEN dual_dod_b=OPEN freestanding_skip=1 "
             "product_path=UDX_DDI+hot_cold_ABI g_ac_1=1 "
@@ -1824,7 +2469,7 @@ protonrt_soft_inventory_log(void)
             (unsigned)GJ_PROTONRT_SOFT_WAVE);
 
     /* Grep: cold_link: soft catalog (Wave 20 deepen + Dual DoD residual) */
-    kprintf("cold_link: soft catalog wave=%u areas=%u "
+    kprintf_inv("cold_link: soft catalog wave=%u areas=%u "
             "surfaces=inventory,enter,confine,path,rates,honesty,"
             "catalog,return,retmap,deepen,ioctl,sendfile,fcntl,copy_file,"
             "dual_dod,PASS\n",
@@ -1833,7 +2478,7 @@ protonrt_soft_inventory_log(void)
 
 
     /* Grep: cold_link: soft deepen wave (Wave 24 stamp) */
-    kprintf("cold_link: soft deepen wave=%u areas=%u logs=%llu enter=%llu "
+    kprintf_inv("cold_link: soft deepen wave=%u areas=%u logs=%llu enter=%llu "
             "(Wave 35 exclusive; cold link soft)\n",
             (unsigned)GJ_PROTONRT_SOFT_WAVE,
             (unsigned)GJ_PROTONRT_SOFT_AREAS,
@@ -1841,11 +2486,11 @@ protonrt_soft_inventory_log(void)
             (unsigned long long)g_u64PrtSoftEnter);
 
     /* Grep: cold_link: soft inventory PASS / soft PASS */
-    kprintf("cold_link: soft inventory PASS wave=%u logs=%llu enter=%llu\n",
+    kprintf_inv("cold_link: soft inventory PASS wave=%u logs=%llu enter=%llu\n",
             (unsigned)GJ_PROTONRT_SOFT_WAVE,
             (unsigned long long)g_u64PrtSoftLogN,
             (unsigned long long)g_u64PrtSoftEnter);
-    kprintf("cold_link: soft PASS wave=%u logs=%llu\n",
+    kprintf_inv("cold_link: soft PASS wave=%u logs=%llu\n",
             (unsigned)GJ_PROTONRT_SOFT_WAVE,
             (unsigned long long)g_u64PrtSoftLogN);
 }
@@ -1895,7 +2540,7 @@ protonrt_soft_residual_lean_once(void)
     u32ColdIpcAttached = cold_ipc_personality_attached() ? 1u : 0u;
 
     /* Grep: protonrt: soft residual lean */
-    kprintf("protonrt: soft residual lean "
+    kprintf_inv("protonrt: soft residual lean "
             "enter=%llu fs=%llu net=%llu proc=%llu time=%llu mem=%llu "
             "other=%llu attach=%llu null=%llu "
             "promise_deny=%u expose_deny=%u death=%u expose_ents=%u "
@@ -1963,7 +2608,7 @@ protonrt_soft_residual_lean_once(void)
             (unsigned long long)g_u64PrtSoftResidualLean);
 
     /* Grep: cold_link: soft residual lean (twin prefix; one line) */
-    kprintf("cold_link: soft residual lean "
+    kprintf_inv("cold_link: soft residual lean "
             "service=protonrt_service "
             "backend=vfs_ram+linux_cold_net+protonrt_cold_linux "
             "cold_ipc=1 cold_net=1 "
@@ -2013,7 +2658,7 @@ protonrt_soft_residual_lean_once(void)
     /* Grep: protonrt: soft neighborhood residual lean (once companion) */
     if (g_fPrtSoftNeighborhoodOnce == 0) {
         g_fPrtSoftNeighborhoodOnce = 1;
-        kprintf("protonrt: soft neighborhood residual lean "
+        kprintf_inv("protonrt: soft neighborhood residual lean "
                 "sockpair=%llu pipe=%llu epoll=%llu eventfd=%llu memfd=%llu "
                 "socket=%llu xfer=%llu poll=%llu select=%llu "
                 "close=%llu rw_net=%llu ioctl=%llu sendfile=%llu "
@@ -2047,7 +2692,7 @@ protonrt_soft_residual_lean_once(void)
      */
     if (g_fPrtSoftDualDodOnce == 0) {
         g_fPrtSoftDualDodOnce = 1;
-        kprintf("protonrt: soft dual_dod OPEN "
+        kprintf_inv("protonrt: soft dual_dod OPEN "
                 "dual_dod_a=OPEN dual_dod_b=OPEN "
                 "product_path=UDX_DDI+hot_cold_ABI freestanding_skip=1 "
                 "g_ac_1=1 Soft!=product dual=MIT_OR_Apache-2.0 "
@@ -2201,7 +2846,8 @@ confine_soft_expose(const char *szPath, u32 u32Rights)
  * Soft path open policy after promise gates.
  * Confined + non-empty expose table => path must match (soft unveil spirit).
  * Empty table => promise-only (preserves confine soft PASS / RPATH smokes).
- * Grep: confine: expose soft path
+ * Never park or spin: deny is immediate -EACCES (sftp FX_PERMISSION_DENIED).
+ * Hang/block would be fail-closed -EPERM. Grep: confine: expose soft path
  */
 static i64
 confine_soft_path_policy(const char *szPath, u32 u32Need)
@@ -2217,8 +2863,6 @@ confine_soft_path_policy(const char *szPath, u32 u32Need)
     }
     g_u32ConfineExposeDeny++;
     protonrt_soft_inc(&g_u64PrtSoftPathDeny);
-    kprintf("confine: expose soft path deny path=%s need=0x%x\n",
-            szPath != NULL ? szPath : "", u32Need);
     return -LINUX_EACCES;
 }
 
@@ -2348,7 +2992,10 @@ promise_gate_open_flags(u32 u32Flags, int fCreatForce)
     return confine_soft_promise_require(GJ_PROMISE_WPATH);
 }
 
-/* Soft path promise helpers (ambient / NULL proc => 0). */
+/*
+ * Soft path promise helpers (ambient / NULL proc => 0).
+ * Never park, yield, or vfs: deny is immediate. Hang would be -EPERM.
+ */
 static i64
 promise_gate_rpath(void)
 {
@@ -2419,7 +3066,7 @@ protonrt_path_join_cwd(char *szOut, size_t cbOut)
 }
 
 static void
-copy_path_from_arg(char *szOut, size_t cbOut, u64 u64Path)
+copy_path_from_arg_raw(char *szOut, size_t cbOut, u64 u64Path)
 {
     size_t i;
 
@@ -2431,7 +3078,7 @@ copy_path_from_arg(char *szOut, size_t cbOut, u64 u64Path)
         return;
     }
     if (user_range_ok(u64Path, 1)) {
-        /* User path: copy up to cbOut-1 */
+        /* User path: copy up to cbOut-1. No cwd join (caller). */
         for (i = 0; i + 1 < cbOut; i++) {
             char ch;
             if (copy_from_user(&ch, u64Path + i, 1) != GJ_OK) {
@@ -2440,12 +3087,10 @@ copy_path_from_arg(char *szOut, size_t cbOut, u64 u64Path)
             }
             szOut[i] = ch;
             if (ch == '\0') {
-                protonrt_path_join_cwd(szOut, cbOut);
                 return;
             }
         }
         szOut[cbOut - 1] = '\0';
-        protonrt_path_join_cwd(szOut, cbOut);
         return;
     }
     /* Kernel smoke path pointer */
@@ -2457,7 +3102,78 @@ copy_path_from_arg(char *szOut, size_t cbOut, u64 u64Path)
         }
         szOut[i] = '\0';
     }
+}
+
+static void
+copy_path_from_arg(char *szOut, size_t cbOut, u64 u64Path)
+{
+    copy_path_from_arg_raw(szOut, cbOut, u64Path);
     protonrt_path_join_cwd(szOut, cbOut);
+}
+
+/*
+ * *at relative: join dirfd path + "/" + rel when dirfd is a live vfs fd
+ * and not AT_FDCWD. Absolute / empty / AT_FDCWD keep cwd join. USER tab
+ * bind for fd_path like other vfs ops. No park. Dual DoD B OPEN.
+ */
+static void
+protonrt_path_join_dirfd(char *szOut, size_t cbOut, i64 i64Dirfd)
+{
+    char aRel[96];
+    char aDir[96];
+    struct gj_process *pSave;
+    size_t iD;
+    size_t iR;
+    i64 i64St;
+
+    if (szOut == NULL || cbOut == 0 || szOut[0] == '\0' || szOut[0] == '/') {
+        return;
+    }
+    if (i64Dirfd == (i64)LINUX_AT_FDCWD) {
+        protonrt_path_join_cwd(szOut, cbOut);
+        return;
+    }
+    for (iR = 0; iR + 1 < sizeof(aRel) && szOut[iR] != '\0'; iR++) {
+        aRel[iR] = szOut[iR];
+    }
+    aRel[iR] = '\0';
+    pSave = protonrt_bind_calling_user();
+    if (vfs_ram_fd_ok(i64Dirfd) == 0) {
+        protonrt_unbind_calling_user(pSave);
+        protonrt_path_join_cwd(szOut, cbOut);
+        return;
+    }
+    i64St = vfs_ram_fd_path(i64Dirfd, aDir, sizeof(aDir));
+    protonrt_unbind_calling_user(pSave);
+    if (i64St != 0 || aDir[0] == '\0') {
+        protonrt_path_join_cwd(szOut, cbOut);
+        return;
+    }
+    iD = 0;
+    while (aDir[iD] != '\0' && iD + 1 < cbOut) {
+        szOut[iD] = aDir[iD];
+        iD++;
+    }
+    if (iD == 0 || szOut[iD - 1] != '/') {
+        if (iD + 1 < cbOut) {
+            szOut[iD] = '/';
+            iD++;
+        }
+    }
+    iR = 0;
+    while (aRel[iR] != '\0' && iD + 1 < cbOut) {
+        szOut[iD] = aRel[iR];
+        iD++;
+        iR++;
+    }
+    szOut[iD] = '\0';
+}
+
+static void
+copy_path_at_from_arg(char *szOut, size_t cbOut, u64 u64Path, i64 i64Dirfd)
+{
+    copy_path_from_arg_raw(szOut, cbOut, u64Path);
+    protonrt_path_join_dirfd(szOut, cbOut, i64Dirfd);
 }
 
 /*
@@ -2472,6 +3188,8 @@ extern const u8 gj_openssh_sshd_auth_elf_blob[];
 extern const u8 gj_openssh_sshd_auth_elf_blob_end[];
 extern const u8 gj_openssh_sshd_elf_blob[];
 extern const u8 gj_openssh_sshd_elf_blob_end[];
+extern const u8 gj_ls_elf_blob[];
+extern const u8 gj_ls_elf_blob_end[];
 
 struct gj_exec_embed_ent {
     const char *szPath;
@@ -2538,6 +3256,22 @@ protonrt_exec_embed_path_hit(const char *szPath, const char *szEnt)
                : 0;
 }
 
+/* Handoff rewrote OpenSSH sh -c true/false onto the published vfs stub. */
+static int
+protonrt_exec_exit_stub_path(const char *szPath)
+{
+    const char *szBase;
+
+    if (szPath == NULL || szPath[0] == '\0') {
+        return 0;
+    }
+    szBase = protonrt_path_base(szPath);
+    if (strcmp(szBase, "true") == 0 || strcmp(szBase, "false") == 0) {
+        return 1;
+    }
+    return 0;
+}
+
 static const struct gj_exec_embed_ent g_aExecEmbed[] = {
     { "/usr/libexec/sshd-session", gj_openssh_sshd_session_elf_blob,
       gj_openssh_sshd_session_elf_blob_end },
@@ -2549,6 +3283,8 @@ static const struct gj_exec_embed_ent g_aExecEmbed[] = {
     { "/usr/bin/dash", gj_shell_elf_blob, gj_shell_elf_blob_end },
     { "/usr/sbin/sshd", gj_openssh_sshd_elf_blob, gj_openssh_sshd_elf_blob_end },
     { "/usr/bin/sshd", gj_openssh_sshd_elf_blob, gj_openssh_sshd_elf_blob_end },
+    { "/bin/ls", gj_ls_elf_blob, gj_ls_elf_blob_end },
+    { "/usr/bin/ls", gj_ls_elf_blob, gj_ls_elf_blob_end },
 };
 
 /*
@@ -2567,6 +3303,10 @@ protonrt_exec_embed(struct gj_linux_regs *pRegs, const char *szPath,
     u64 u64EnvpPre;
     size_t iPath;
     u32 cRepl;
+    u8 aStub[256];
+    const u8 *pLoad;
+    u64 cbLoad;
+    int fStub;
 
     if (pRegs == NULL || szPath == NULL || pImg == NULL || cbImg < 4ull) {
         return 1;
@@ -2580,7 +3320,7 @@ protonrt_exec_embed(struct gj_linux_regs *pRegs, const char *szPath,
     }
     pExec = protonrt_linux_exec_proc();
     if (pExec == NULL) {
-        kprintf("linux: execve %s embed cb=%lu "
+        kprintf_inv("linux: execve %s embed cb=%lu "
                 "load=SKIP isolate Soft!=product\n",
                 szPath, (unsigned long)cbImg);
         return -LINUX_EAGAIN;
@@ -2597,36 +3337,89 @@ protonrt_exec_embed(struct gj_linux_regs *pRegs, const char *szPath,
         u64EnvpPre = pRegs->u64Arg2;
     }
     if (elf_publish_handoff_argv(pExec, szPath, &elf, NULL, u64ArgvPre,
-                                 u64EnvpPre) != GJ_OK ||
-        elf_stack_rsp_live_ok(pExec->u64ExecStack) == 0) {
-        kprintf("linux: execve %s embed cb=%lu "
+                                 u64EnvpPre) != GJ_OK) {
+        kprintf_inv("linux: execve %s embed cb=%lu "
                 "load=SKIP stack isolate Soft!=product\n",
                 szPath, (unsigned long)cbImg);
         return -LINUX_EAGAIN;
     }
-    if ((elf.u32Flags & GJ_ELF_INFO_HAS_INTERP) != 0 ||
-        protonrt_linux_user_text_ok(elf.u64Entry) == 0) {
-        kprintf("linux: execve %s embed cb=%lu "
-                "load=SKIP isolate Soft!=product\n",
+    pLoad = pImg;
+    cbLoad = cbImg;
+    fStub = protonrt_exec_exit_stub_path(pExec->szExecPath);
+    if (fStub == 0 && elf_stack_rsp_live_ok(pExec->u64ExecStack) == 0) {
+        kprintf_inv("linux: execve %s embed cb=%lu "
+                "load=SKIP stack isolate Soft!=product\n",
                 szPath, (unsigned long)cbImg);
         return -LINUX_EAGAIN;
     }
-    if (elf_load_image(pExec, pImg, cbImg, &elf) != GJ_OK) {
+    if (fStub != 0) {
+        i64 i64StubFd;
+        i64 nStub;
+        u64 u64Saved;
+        u64 u64Ker;
+        int fProbe;
+
+        /*
+         * sh -c true/false: handoff already planted vfs stub @ STUB_VA.
+         * Do not isolate-SKIP user_text_ok. Interactive /bin/sh stays SKIP.
+         * vfs blob lives in kernel BSS; read under kernel CR3.
+         */
+        u64Saved = cpu_read_cr3();
+        u64Ker = vmm_kernel_cr3();
+        if (u64Ker != 0) {
+            cpu_load_cr3(u64Ker);
+        }
+        i64StubFd = vfs_ram_open(pExec->szExecPath, 0);
+        nStub = -1;
+        if (i64StubFd >= 0) {
+            nStub = vfs_ram_read(i64StubFd, aStub, sizeof(aStub));
+            (void)vfs_ram_close(i64StubFd);
+        }
+        if (u64Ker != 0) {
+            cpu_load_cr3(u64Saved);
+        }
+        fProbe = 0;
+        if (nStub >= 4 && aStub[0] == 0x7fu && aStub[1] == (u8)'E' &&
+            aStub[2] == (u8)'L' && aStub[3] == (u8)'F' &&
+            elf_probe_image(aStub, (u64)nStub, &elf) == GJ_OK) {
+            pLoad = aStub;
+            cbLoad = (u64)nStub;
+            fProbe = 1;
+        }
+        if (fProbe != 0) {
+            (void)elf_load_image(pExec, pLoad, cbLoad, &elf);
+        }
+    } else if ((elf.u32Flags & GJ_ELF_INFO_HAS_INTERP) != 0 ||
+               protonrt_linux_user_text_ok(elf.u64Entry) == 0) {
+        kprintf_inv("linux: execve %s embed cb=%lu "
+                "load=SKIP isolate Soft!=product\n",
+                szPath, (unsigned long)cbImg);
+        return -LINUX_EAGAIN;
+    } else if (elf_load_image(pExec, pLoad, cbLoad, &elf) != GJ_OK) {
         return -8;
+    } else if (szPath != NULL &&
+               (szPath[0] == '/' && szPath[1] == 'b' && szPath[2] == 'i' &&
+                szPath[3] == 'n' && szPath[4] == '/' && szPath[5] == 's' &&
+                szPath[6] == 'h' && szPath[7] == '\0')) {
+        kprintf("linux: exec /bin/sh entry=0x%llx\n",
+                (unsigned long long)elf.u64Entry);
     }
     pExec->u64ExecEntry = elf.u64Entry;
     pExec->u64LoadBias = elf.u64Bias;
     pExec->u32ExecFlags = elf.u32Flags;
-    for (iPath = 0;
-         iPath + 1 < sizeof(pExec->szExecPath) && szPath[iPath] != '\0';
-         iPath++) {
-        pExec->szExecPath[iPath] = szPath[iPath];
+    if (fStub == 0) {
+        for (iPath = 0;
+             iPath + 1 < sizeof(pExec->szExecPath) && szPath[iPath] != '\0';
+             iPath++) {
+            pExec->szExecPath[iPath] = szPath[iPath];
+        }
+        pExec->szExecPath[iPath] = '\0';
     }
-    pExec->szExecPath[iPath] = '\0';
     u64Entry = elf.u64Entry;
     u64Stack = pExec->u64ExecStack;
-    if (elf_stack_rsp_live_ok(u64Stack) == 0) {
-        kprintf("linux: execve %s embed cb=%lu "
+    if (u64Entry == 0 || (fStub == 0 &&
+                          elf_stack_rsp_live_ok(u64Stack) == 0)) {
+        kprintf_inv("linux: execve %s embed cb=%lu "
                 "rip=0x%lx sp=0x%lx replace=0 "
                 "live_thr=SKIP isolate Soft!=product\n",
                 szPath, (unsigned long)cbImg, (unsigned long)u64Entry,
@@ -2636,12 +3429,12 @@ protonrt_exec_embed(struct gj_linux_regs *pRegs, const char *szPath,
     pExec->u64StartEntry = u64Entry;
     pExec->u64InterpEntry = 0;
     cRepl = protonrt_exec_replace_user(pExec, u64Entry, u64Stack);
-    kprintf("linux: execve %s embed cb=%lu "
+    kprintf_inv("linux: execve %s embed cb=%lu "
             "rip=0x%lx sp=0x%lx replace=%u\n",
             szPath, (unsigned long)cbImg, (unsigned long)u64Entry,
             (unsigned long)u64Stack, cRepl);
     if (cRepl == 0) {
-        kprintf("linux: execve %s embed replace isolate Soft!=product\n",
+        kprintf_inv("linux: execve %s embed replace isolate Soft!=product\n",
                 szPath);
         return -LINUX_EAGAIN;
     }
@@ -2680,6 +3473,23 @@ protonrt_exec_embed_try(struct gj_linux_regs *pRegs, const char *szPath)
     return 1;
 }
 
+/*
+ * Linux open flags including O_TRUNC (0x200). O_WRONLY is 1 so do not
+ * pass the raw word to vfs_ram_open's historic fCreate 0/1. Dual DoD B OPEN.
+ */
+static i64
+protonrt_vfs_open_trunc(const char *szPath, int fCreate, u32 u32Flags)
+{
+    int nFlags;
+
+    (void)fCreate;
+    nFlags = (int)u32Flags;
+    if (fCreate != 0) {
+        nFlags |= (int)GJ_LINUX_O_CREAT;
+    }
+    return vfs_ram_open_flags(szPath, nFlags);
+}
+
 static i64
 protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
 {
@@ -2713,25 +3523,29 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
     case LINUX_NR_openat: {
         i64 i64Gate;
         u32 u32Need;
+        u32 u32Flags;
 
-        copy_path_from_arg(szPath, sizeof(szPath), pRegs->u64Arg1);
+        copy_path_at_from_arg(szPath, sizeof(szPath), pRegs->u64Arg1,
+                              (i64)pRegs->u64Arg0);
         if (szPath[0] == '\0') {
             return -LINUX_EFAULT;
         }
-        /* a2 flags: bit 6 = O_CREAT (0x40) on Linux x86_64 */
-        i64Gate = promise_gate_open_flags((u32)pRegs->u64Arg2, 0);
+        /* a2 flags including O_DIRECTORY (0x10000). No park. */
+        u32Flags = (u32)pRegs->u64Arg2;
+        i64Gate = promise_gate_open_flags(u32Flags, 0);
         if (i64Gate != 0) {
             return i64Gate;
         }
         u32Need = GJ_EXPOSE_SOFT_R;
-        if ((pRegs->u64Arg2 & GJ_LINUX_O_ACCMODE) != GJ_LINUX_O_RDONLY) {
+        if ((u32Flags & GJ_LINUX_O_ACCMODE) != GJ_LINUX_O_RDONLY) {
             u32Need |= GJ_EXPOSE_SOFT_W;
         }
         i64Gate = confine_soft_path_policy(szPath, u32Need);
         if (i64Gate != 0) {
             return i64Gate;
         }
-        return vfs_ram_open(szPath, (pRegs->u64Arg2 & GJ_LINUX_O_CREAT) ? 1 : 0);
+        return protonrt_vfs_open_trunc(szPath,
+            (u32Flags & GJ_LINUX_O_CREAT) ? 1 : 0, u32Flags);
     }
 
     case LINUX_NR_open:
@@ -2742,7 +3556,8 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
                          ? 1
                          : 0;
         u32 u32Flags = (pRegs->u64Nr == LINUX_NR_creat)
-                           ? (GJ_LINUX_O_WRONLY | GJ_LINUX_O_CREAT)
+                           ? (GJ_LINUX_O_WRONLY | GJ_LINUX_O_CREAT |
+                              GJ_LINUX_O_TRUNC)
                            : (u32)pRegs->u64Arg1;
         u32 u32Need;
 
@@ -2762,7 +3577,7 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
         if (i64Gate != 0) {
             return i64Gate;
         }
-        return vfs_ram_open(szPath, fCreat);
+        return protonrt_vfs_open_trunc(szPath, fCreat, u32Flags);
     }
 
     case LINUX_NR_read:
@@ -2783,7 +3598,7 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
             sub.u64Arg1 = pRegs->u64Arg1;
             sub.u64Arg2 = pRegs->u64Arg2;
             sub.u64Arg3 = 0; /* flags */
-            return gj_linux_cold_recv(&sub);
+            return protonrt_after_user_eagain(gj_linux_cold_recv(&sub));
         }
         if (vfs_ram_fd_ok((i64)pRegs->u64Arg0)) {
             return protonrt_vfs_read(pRegs, aBuf, sizeof(aBuf));
@@ -2841,8 +3656,70 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
         break; /* fall through to stub */
 
     case LINUX_NR_write:
+        /*
+         * sshd fatal/error text goes to fd 2. The first two
+         * lines are the boot banner. Later lines are the
+         * session exit 255. Dual DoD B OPEN.
+         */
+        if (pRegs->u64Arg0 == 2ull && pRegs->u64Arg1 != 0 &&
+            pRegs->u64Arg2 != 0) {
+            static u8 s_u8SshdErr2;
+            struct gj_thread *pErrThr = thread_current();
+            const char *szErrTag;
+
+            szErrTag = (pErrThr != NULL) ?
+                thread_soft_tag_get(pErrThr->u32Id) : NULL;
+            if (s_u8SshdErr2 < 6u && szErrTag != NULL &&
+                szErrTag[0] == 's' && szErrTag[1] == 's' &&
+                szErrTag[2] == 'h' && szErrTag[3] == 'd' &&
+                (szErrTag[4] == '\0' || szErrTag[4] == '-')) {
+                char aErr[81];
+                u64 cbErr = pRegs->u64Arg2;
+                u64 iErr;
+
+                if (cbErr > 80u) {
+                    cbErr = 80u;
+                }
+                memset(aErr, 0, sizeof(aErr));
+                if (user_range_ok(pRegs->u64Arg1, cbErr)) {
+                    if (copy_from_user(aErr, pRegs->u64Arg1, (size_t)cbErr) !=
+                        GJ_OK) {
+                        cbErr = 0;
+                    }
+                } else {
+                    memcpy(aErr, (const void *)(gj_vaddr_t)pRegs->u64Arg1,
+                           (size_t)cbErr);
+                }
+                for (iErr = 0; iErr < cbErr; iErr++) {
+                    if (aErr[iErr] == '\n' || aErr[iErr] == '\r') {
+                        aErr[iErr] = ' ';
+                    }
+                }
+                if (cbErr != 0) {
+                    kprintf("sshd: err2 %s\n", aErr);
+                    s_u8SshdErr2++;
+                }
+            }
+        }
         if (protonrt_vfs_ipc_fd((i64)pRegs->u64Arg0)) {
             return protonrt_vfs_write(pRegs, aBuf, sizeof(aBuf));
+        }
+        /*
+         * pin[1] (fd 5-20) cannot be leftover ESTAB / newsock. LCN
+         * before USER-tab vfs_fd_ok still holds for 0/1/2 and 96+.
+         * Dual DoD B OPEN.
+         */
+        if (pRegs->u64Arg0 >= 5ull && pRegs->u64Arg0 <= 20ull &&
+            protonrt_vfs_fd_ok((i64)pRegs->u64Arg0) != 0 &&
+            gj_linux_cold_fd_ok((i64)pRegs->u64Arg0) == 0 &&
+            net_tcp_fd_ok((i64)pRegs->u64Arg0) == 0) {
+            return protonrt_vfs_write(pRegs, aBuf, sizeof(aBuf));
+        }
+        if (pRegs->u64Arg0 >= 5ull && pRegs->u64Arg0 <= 20ull &&
+            protonrt_vfs_fd_ok((i64)pRegs->u64Arg0) == 0 &&
+            gj_linux_cold_fd_ok((i64)pRegs->u64Arg0) == 0 &&
+            net_tcp_fd_ok((i64)pRegs->u64Arg0) == 0) {
+            return -(i64)LINUX_EBADF;
         }
         if (gj_linux_cold_fd_ok((i64)pRegs->u64Arg0)) {
             struct gj_linux_regs sub;
@@ -2854,12 +3731,76 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
             sub.u64Arg1 = pRegs->u64Arg1;
             sub.u64Arg2 = pRegs->u64Arg2;
             sub.u64Arg3 = 0; /* flags */
-            return gj_linux_cold_send(&sub);
+            return protonrt_after_sock_send(gj_linux_cold_send(&sub));
         }
-        if (vfs_ram_fd_ok((i64)pRegs->u64Arg0)) {
+        if (protonrt_vfs_fd_ok((i64)pRegs->u64Arg0)) {
             return protonrt_vfs_write(pRegs, aBuf, sizeof(aBuf));
         }
+        if (pRegs->u64Arg0 > 2ull) {
+            i64 i64Send;
+
+            i64Send = protonrt_write_newsock(pRegs);
+            if (i64Send != -(i64)LINUX_EBADF) {
+                return i64Send;
+            }
+        }
         break;
+
+    case LINUX_NR_writev: {
+        i64 i64Fd = (i64)pRegs->u64Arg0;
+        i64 i64Net;
+        i64 i64Send;
+        struct gj_linux_regs sub;
+
+        if (protonrt_vfs_ipc_fd(i64Fd)) {
+            return protonrt_writev_walk(pRegs, 0, aBuf, sizeof(aBuf));
+        }
+        if (i64Fd >= 5 && i64Fd <= 20 &&
+            protonrt_vfs_fd_ok(i64Fd) != 0 &&
+            gj_linux_cold_fd_ok(i64Fd) == 0 &&
+            net_tcp_fd_ok(i64Fd) == 0) {
+            return protonrt_writev_walk(pRegs, 0, aBuf, sizeof(aBuf));
+        }
+        if (i64Fd >= 5 && i64Fd <= 20 &&
+            protonrt_vfs_fd_ok(i64Fd) == 0 &&
+            gj_linux_cold_fd_ok(i64Fd) == 0 &&
+            net_tcp_fd_ok(i64Fd) == 0) {
+            return -(i64)LINUX_EBADF;
+        }
+        if (gj_linux_cold_fd_ok(i64Fd) != 0 || net_tcp_fd_ok(i64Fd) != 0) {
+            protonrt_soft_inc(&g_u64PrtLeanRwNet);
+            return protonrt_after_sock_send(
+                protonrt_writev_walk(pRegs, 1, aBuf, sizeof(aBuf)));
+        }
+        if (protonrt_vfs_fd_ok(i64Fd)) {
+            return protonrt_writev_walk(pRegs, 0, aBuf, sizeof(aBuf));
+        }
+        if (i64Fd <= 2) {
+            break;
+        }
+        i64Send = protonrt_writev_walk(pRegs, 0, aBuf, sizeof(aBuf));
+        if (i64Send != -(i64)LINUX_EBADF) {
+            return i64Send;
+        }
+        i64Net = -1;
+        if (gj_linux_cold_fd_ok(0) != 0) {
+            i64Net = 0;
+        } else if (gj_linux_cold_fd_ok(1) != 0) {
+            i64Net = 1;
+        } else {
+            i64Net = protonrt_tcp_estab_fd();
+        }
+        if (i64Net < 0) {
+            break;
+        }
+        protonrt_soft_inc(&g_u64PrtLeanRwNet);
+        memset(&sub, 0, sizeof(sub));
+        sub.u64Arg0 = (u64)i64Net;
+        sub.u64Arg1 = pRegs->u64Arg1;
+        sub.u64Arg2 = pRegs->u64Arg2;
+        i64Send = protonrt_writev_walk(&sub, 1, aBuf, sizeof(aBuf));
+        return protonrt_after_sock_send(i64Send);
+    }
 
     case LINUX_NR_lseek:
         if (vfs_ram_fd_ok((i64)pRegs->u64Arg0)) {
@@ -2867,6 +3808,67 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
                                  (int)pRegs->u64Arg2);
         }
         break;
+
+    case LINUX_NR_pread64: {
+        struct gj_process *pSave;
+        size_t cb = (size_t)pRegs->u64Arg2;
+        i64 i64N;
+
+        if (cb > sizeof(aBuf)) {
+            cb = sizeof(aBuf);
+        }
+        if (cb > 0 && pRegs->u64Arg1 == 0) {
+            return -LINUX_EFAULT;
+        }
+        pSave = protonrt_bind_calling_user();
+        if (vfs_ram_fd_ok((i64)pRegs->u64Arg0) == 0) {
+            protonrt_unbind_calling_user(pSave);
+            return -LINUX_EBADF;
+        }
+        i64N = vfs_ram_pread((i64)pRegs->u64Arg0, aBuf, cb, pRegs->u64Arg3);
+        protonrt_unbind_calling_user(pSave);
+        if (i64N <= 0) {
+            return i64N;
+        }
+        if (user_range_ok(pRegs->u64Arg1, (u64)i64N)) {
+            if (copy_to_user(pRegs->u64Arg1, aBuf, (size_t)i64N) != GJ_OK) {
+                return -LINUX_EFAULT;
+            }
+        } else {
+            memcpy((void *)(gj_vaddr_t)pRegs->u64Arg1, aBuf, (size_t)i64N);
+        }
+        return i64N;
+    }
+
+    case LINUX_NR_pwrite64: {
+        struct gj_process *pSave;
+        size_t cb = (size_t)pRegs->u64Arg2;
+        i64 i64N;
+
+        if (cb > sizeof(aBuf)) {
+            cb = sizeof(aBuf);
+        }
+        if (cb > 0 && pRegs->u64Arg1 == 0) {
+            return -LINUX_EFAULT;
+        }
+        if (cb > 0) {
+            if (user_range_ok(pRegs->u64Arg1, (u64)cb)) {
+                if (copy_from_user(aBuf, pRegs->u64Arg1, cb) != GJ_OK) {
+                    return -LINUX_EFAULT;
+                }
+            } else {
+                memcpy(aBuf, (const void *)(gj_vaddr_t)pRegs->u64Arg1, cb);
+            }
+        }
+        pSave = protonrt_bind_calling_user();
+        if (vfs_ram_fd_ok((i64)pRegs->u64Arg0) == 0) {
+            protonrt_unbind_calling_user(pSave);
+            return -LINUX_EBADF;
+        }
+        i64N = vfs_ram_pwrite((i64)pRegs->u64Arg0, aBuf, cb, pRegs->u64Arg3);
+        protonrt_unbind_calling_user(pSave);
+        return i64N;
+    }
 
     case LINUX_NR_eventfd2:
         /* Proton neighborhood residual: eventfd readiness IPC. Soft!=product. */
@@ -3018,10 +4020,20 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
          * Residual lean: gj_linux_cold_poll_mask first (SO_ERROR/POLLERR
          * honesty for cold STREAM), then vfs_ram_poll_mask (ram + net route).
          * No always-ready shortcuts. Soft!=product blocking:
-         *   timeout==0  -> single readiness pass
-         *   timeout>0   -> soft-spin with thread_yield + timer_jiffies budget
+         *   timeout==0  -> one pass; yield if empty so rtl l2_poll runs
+         *   timeout>0   -> soft-spin with yield + timer_jiffies budget
          *   timeout<0 / ppoll NULL -> yield until a fd is ready
-         *   blocking + USER peer RUNNABLE -> yield before ready return
+         *   ready == 0  -> yield (boot listen; 211 wait-child yield
+         *     after ret=1 does not run here). Do not HLT: laptop RX is
+         *     thr-poll, not IRQ.
+         *   ready != 0 -> return 271 ret=1 (do not continue; that starved
+         *     accept). After fork, yield so sshd-session can write SSH-2.0.
+         *   AcceptQ ESTAB :22 -> POLLIN on listen fds (any timeout)
+         *   ready!=0: protonrt_ppoll_need_rtl (local POLLIN drain skips;
+         *     leftover ESTAB POLLOUT is not drain; listed-empty POLLIN
+         *     needs ETH_INJECT). Dual DoD B OPEN.
+         *   empty nfds yields once (do not return 0 without rtl)
+         *   no -EINTR if ready!=0 or ESTAB :22
          * Mixed set: vfs pipe/eventfd/signalfd park does not wake on
          * net_tcp AcceptQ. If any fd is net_tcp / cold net, yield so
          * the next pass runs gj_linux_cold_poll_mask (net_eth_poll).
@@ -3038,11 +4050,15 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
         u32 u32Pass;
         int fPark;
         int fColdNet;
+        int fPipePollin;
+        int fTcpPollin;
+        int fPollinListedEmpty;
         struct gj_process *pProc;
         struct gj_process *pSave;
 
         protonrt_soft_inc(&g_u64PrtLeanPoll);
         if (nfds == 0) {
+            protonrt_ppoll_yield_rtl();
             return 0;
         }
         if (nfds > 128u) {
@@ -3133,11 +4149,67 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
             ready = 0;
             fPark = 0;
             fColdNet = 0;
+            fPipePollin = 0;
+            fTcpPollin = 0;
+            fPollinListedEmpty = 0;
             /*
              * One RX pump per pass before any revents store. Per-fd
              * poll_mask can drain SYN after the listen fd already stored 0.
              */
             net_eth_poll();
+            /*
+             * UDX RX is thr-poll. Yield so rtl8168_udx l2_poll can
+             * ETH_INJECT before this pass stores revents=0. Do not wait
+             * for net_door_udx_ready: at boot ready may be 0 and rtl has
+             * not armed yet. timeout==0 / timeout>0 still yield here.
+             * Pipe-only poll(-1) must not: yield-before-walk lets the
+             * parent write+kick while sftp is not BLOCKED. Mixed
+             * TCP+pipe poll(-1) must not: yield-before-store lands in
+             * leftover ESTAB overlay so FXP_LSTAT POLLIN never latches.
+             * Listen-only still yields (AcceptQ). Dual DoD B OPEN.
+             */
+            if (i64TimeoutMs != 0) {
+                int fPipeOnly = 0;
+                int fMixed = 0;
+
+                if (i64TimeoutMs < 0) {
+                    fPipeOnly = protonrt_ppoll_pipe_only(pRegs->u64Arg0,
+                                                         nfds);
+                    fMixed = protonrt_ppoll_mixed(pRegs->u64Arg0, nfds);
+                }
+                if (fPipeOnly == 0 && fMixed == 0) {
+                    /*
+                     * Unread :22 is already in the socket. A yield
+                     * here gives the NIC the only vCPU and this
+                     * ppoll never returns. Walk the fds now.
+                     */
+                    if (net_tcp_estab22_rx_pending() != 0) {
+                        static u8 s_u8PpollRx22;
+
+                        if (s_u8PpollRx22 == 0u) {
+                            s_u8PpollRx22 = 1u;
+                            kprintf("protonrt: ppoll rx22\n");
+                        }
+                    } else if (net_tcp_ssh_post_auth() != 0) {
+                        /*
+                         * The channel confirm is queued.
+                         * A yield here lets the listen
+                         * ppoll keep the vCPU until the
+                         * client gives up. Walk now.
+                         * Dual DoD B OPEN.
+                         */
+                        static u8 s_u8PpollPost;
+
+                        if (s_u8PpollPost == 0u) {
+                            s_u8PpollPost = 1u;
+                            kprintf("protonrt: ppoll post\n");
+                        }
+                    } else {
+                        protonrt_ppoll_yield_rtl();
+                        net_eth_poll();
+                    }
+                }
+            }
             pSave = protonrt_bind_calling_user();
             for (i = 0; i < nfds; i++) {
                 /* pollfd: int fd; short events; short revents - 8B x86_64 */
@@ -3165,7 +4237,7 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
                 }
                 /* POLLIN=1 POLLOUT=4 - same numbers as EPOLLIN/OUT */
                 want = (u32)events;
-                if (want == 0) {
+                if (want == 0 && protonrt_fd_cold_net((i64)fd) == 0) {
                     want = (u32)(LINUX_POLLIN | LINUX_POLLOUT);
                 }
                 if (fd < 0) {
@@ -3173,15 +4245,16 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
                 } else {
                     if (vfs_ram_fd_poll_parkable((i64)fd) != 0) {
                         fPark = 1;
-                    } else if (net_tcp_fd_ok((i64)fd) != 0 ||
-                               gj_linux_cold_fd_ok((i64)fd) != 0) {
+                    }
+                    if (protonrt_fd_cold_net((i64)fd) != 0) {
                         fColdNet = 1;
                     }
                     /* Pipe/socketpair vfs mask, else cold_net then vfs_ram. */
                     got = protonrt_soft_fd_ready_mask((i64)fd, want);
                     if (got == 0 && fd >= 0 && fd <= 2 &&
-                        gj_linux_cold_fd_ok((i64)fd) == 0) {
-                        /* Stdio: serial. POLLOUT always; POLLIN if COM1. */
+                        gj_linux_cold_fd_ok((i64)fd) == 0 &&
+                        vfs_ram_fd_poll_parkable((i64)fd) == 0) {
+                        /* Stdio char only; parkable pipe on 0/1/2 stays 0. */
                         if ((want & (u32)LINUX_POLLOUT) != 0) {
                             got |= (u32)LINUX_POLLOUT;
                         }
@@ -3190,11 +4263,21 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
                             got |= (u32)LINUX_POLLIN;
                         }
                     }
+                    /*
+                     * Parkable pipe / session pin[1] (fd 5-20): got==0
+                     * is empty, not POLLERR. Do not newsock-remap.
+                     * Dual DoD B OPEN.
+                     */
+                    if (got == 0 &&
+                        vfs_ram_fd_poll_parkable((i64)fd) != 0) {
+                        revents = 0;
+                        goto prt_poll_store;
+                    }
                     if (got == 0 && !vfs_ram_fd_ok((i64)fd) &&
                         !net_lo_fd_ok((i64)fd) &&
                         !net_tcp_fd_ok((i64)fd) &&
                         gj_linux_cold_fd_ok((i64)fd) == 0 &&
-                        (fd < 0 || fd > 2)) {
+                        fd > 2 && (fd < 5 || fd > 20)) {
                         revents = (u16)LINUX_POLLERR;
                         goto prt_poll_store;
                     }
@@ -3218,14 +4301,100 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
                 if (revents != 0) {
                     ready++;
                 }
+                /*
+                 * Latch listed events only. Overlay POLLOUT on a
+                 * POLLIN-only parkable fd is not pin[1] drain.
+                 * Dual DoD B OPEN.
+                 */
+                if (fd >= 0 &&
+                    vfs_ram_fd_poll_parkable((i64)fd) != 0) {
+                    if (((u32)events & (u32)LINUX_POLLIN) != 0 &&
+                        ((u32)revents & (u32)LINUX_POLLIN) != 0 &&
+                        vfs_ram_bytes_readable((i64)fd) > 0) {
+                        /*
+                         * Progress POLLIN is pout[0] with pipe data.
+                         * Idle POLLIN on perr[0] / empty pipe must
+                         * not suppress ESTAB POLLOUT rtl (CLOSE
+                         * status after NAME/EOF). Dual DoD B OPEN.
+                         */
+                        fPipePollin = 1;
+                    }
+                } else if (fd >= 0 &&
+                           protonrt_fd_cold_net((i64)fd) != 0) {
+                    if (((u32)events & (u32)LINUX_POLLIN) != 0) {
+                        if (((u32)revents & (u32)LINUX_POLLIN) != 0) {
+                            fTcpPollin = 1;
+                        } else {
+                            fPollinListedEmpty = 1;
+                        }
+                    }
+                }
             }
             protonrt_unbind_calling_user(pSave);
 
             /*
-             * SIGCHLD before ready. Trigger on wait-table zombies as well
-             * as u64SigPending (QEMU91: pending was not visible on the
-             * ppoll PCB so enter never ran). Timeout 0 still delivers.
-             * Only -EINTR after RIP actually switched. Dual DoD B OPEN.
+             * AcceptQ ESTAB :22 after the walk (poll_mask may ESTAB a
+             * later fd). Force POLLIN on listen fds that asked POLLIN
+             * (not session/stdio aliases). Then break, no yield.
+             * Dual DoD B OPEN.
+             */
+            if (ready == 0 && net_tcp_acceptq_estab22() != 0) {
+                pSave = protonrt_bind_calling_user();
+                ready = 0;
+                for (i = 0; i < nfds; i++) {
+                    i32 i32Fd = 0;
+                    u16 u16Events = 0;
+                    u16 u16Revents = 0;
+                    u64 u64Base = pRegs->u64Arg0 + (u64)i * 8u;
+
+                    if (user_range_ok(u64Base, 8)) {
+                        if (copy_from_user(&i32Fd, u64Base, 4) !=
+                            GJ_OK) {
+                            protonrt_unbind_calling_user(pSave);
+                            return -LINUX_EFAULT;
+                        }
+                        if (copy_from_user(&u16Events, u64Base + 4,
+                                          2) != GJ_OK) {
+                            protonrt_unbind_calling_user(pSave);
+                            return -LINUX_EFAULT;
+                        }
+                    } else {
+                        i32 *pFd = (i32 *)(gj_vaddr_t)u64Base;
+
+                        i32Fd = pFd[0];
+                        u16Events =
+                            ((u16 *)(gj_vaddr_t)u64Base)[2];
+                    }
+                    if (i32Fd >= 0 &&
+                        net_tcp_is_listen((i64)i32Fd) != 0 &&
+                        ((u32)u16Events &
+                         (u32)LINUX_POLLIN) != 0) {
+                        u16Revents = (u16)LINUX_POLLIN;
+                        fTcpPollin = 1;
+                    }
+                    if (u16Revents != 0) {
+                        if (user_range_ok(u64Base, 8)) {
+                            if (copy_to_user(u64Base + 6,
+                                             &u16Revents, 2) !=
+                                GJ_OK) {
+                                protonrt_unbind_calling_user(
+                                    pSave);
+                                return -LINUX_EFAULT;
+                            }
+                        } else {
+                            ((u16 *)(gj_vaddr_t)u64Base)[3] =
+                                u16Revents;
+                        }
+                        ready++;
+                    }
+                }
+                protonrt_unbind_calling_user(pSave);
+            }
+
+            /*
+             * SIGCHLD after the walk. EINTR when ready: waitpid must
+             * run; POLLIN alone never reaps (exec true leaves READY=1).
+             * MASK=0 is unblocked. Dual DoD B OPEN.
              */
             pProc = protonrt_calling_user_proc();
             if (pProc != NULL) {
@@ -3261,57 +4430,59 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
                 }
             }
             if (ready != 0) {
-                if (i64TimeoutMs != 0 &&
-                    protonrt_peer_user_runnable() != 0) {
-                    thread_yield();
+                int fLocalPollin;
+
+                /*
+                 * Return ready (271 ret=1). Local POLLIN drain skips rtl.
+                 * Leftover ESTAB POLLOUT is not drain. Dual DoD B OPEN.
+                 */
+                fLocalPollin = (fPipePollin != 0 || fTcpPollin != 0) ? 1 : 0;
+                if (protonrt_ppoll_need_rtl(fLocalPollin, fColdNet, 1,
+                                            fPollinListedEmpty) != 0) {
+                    protonrt_ppoll_yield_rtl();
                 }
                 break;
             }
             if (i64TimeoutMs == 0) {
+                /*
+                 * Empty poll(0). Yield so a userspace spin still lets
+                 * rtl8168_udx l2_poll run (boot INJ). Dual DoD B OPEN.
+                 */
+                protonrt_ppoll_yield_rtl();
                 break;
             }
             if (i64TimeoutMs < 0) {
                 /*
-                 * vfs_ram_poll_park waits on pipe/eventfd/signalfd only.
-                 * OpenSSH ppoll(NULL) mixes listen TCP with lo/pipe;
-                 * AcceptQ would never wake that wait. Yield instead so
-                 * gj_linux_cold_poll_mask can run net_eth_poll.
-                 * Even pass: re-walk without yield. QEMU42/43 stored
-                 * revents=0 on fd 97 then eth_estab on a later pump;
-                 * yield often never resumed sshd so poll_mask never
-                 * saw AcceptQ. Dual DoD B OPEN.
+                 * Pipe-only poll(-1): park then rtl yield. Yield-before-park
+                 * lost the FXP_INIT kick (pin[1] write while sftp had no
+                 * waiter). Park with no rtl leaves UDX :22 ACKs unrun so
+                 * unique-small CLOSE STATUS never TX. Mixed TCP+pipe still
+                 * yields (AcceptQ). Dual DoD B OPEN.
                  */
-                if (protonrt_peer_user_runnable() != 0) {
-                    thread_yield();
-                    continue;
-                }
                 if (fPark != 0 && fColdNet == 0) {
+                    /*
+                     * Park returns because a pipe write woke us.
+                     * A yield here gives the NIC the only vCPU and
+                     * this poll never sees the bytes. The OpenSSH
+                     * monitor is this path. Dual DoD B OPEN.
+                     */
                     vfs_ram_poll_park();
-                } else {
-                    /*
-                     * Yield. schedule() marks RUNNING->RUNNABLE before
-                     * pick, so sshd is re-selected. QEMU52/53 no-yield
-                     * 99% after SYN 58B never HLT; virtio SYN-ACK used.idx
-                     * never completed. Pump is still the next poll_mask
-                     * -> net_eth_poll. Dual DoD B OPEN.
-                     */
-                    thread_yield();
-                    /*
-                     * Yield self-picks sshd (RUNNABLE-before-pick) so
-                     * idle never HLT. QEMU57 still 99% after SYN batch
-                     * n=3; virtio SYN-ACK used.idx needs a VM-exit.
-                     * Dual DoD B OPEN.
-                     */
-                    if (timer_ready()) {
-                        __asm__ volatile ("sti; hlt" ::: "memory");
-                    }
+                    (void)u32Pass;
                     continue;
                 }
+                /*
+                 * Empty walk. Yield so rtl can pull.
+                 * A confirm return in this function
+                 * lost the monitor read after the
+                 * signature. Dual DoD B OPEN.
+                 */
+                protonrt_ppoll_yield_rtl();
                 (void)u32Pass;
                 continue;
             }
-            /* Soft-spin: yield so peer thr / net / pipe writers can run. */
-            thread_yield();
+            /* Soft-spin: always yield so rtl / peer / pipe writers can
+             * run. Skip is only on ready!=0. Dual DoD B OPEN. */
+            protonrt_ppoll_yield_rtl();
             if (u32SpinLeft > 0) {
                 u32SpinLeft--;
             }
@@ -3328,13 +4499,69 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
         if (i64TimeoutMs > 0 && g_fPrtSoftPollBlockOnce == 0) {
             g_fPrtSoftPollBlockOnce = 1;
             /* Grep: protonrt: soft poll block PASS */
-            kprintf("protonrt: soft poll block PASS timeout_ms=%ld "
+            kprintf_inv("protonrt: soft poll block PASS timeout_ms=%ld "
                     "ready=%u soft_not_product_block=1\n",
                     (long)i64TimeoutMs, ready);
         }
         return (i64)ready;
     }
     case LINUX_NR_ioctl: {
+        i64 i64Fd = (i64)pRegs->u64Arg0;
+        u32 cmd = (u32)pRegs->u64Arg1;
+        /*
+         * FreeBSD sockio.h, sizeof(ifreq)==32:
+         *   SIOCGIFMTU _IOWR('i', 126, struct ifreq) = 0xc020697e
+         *   SIOCSIFMTU _IOW ('i', 127, struct ifreq) = 0x8020697f
+         * ifconfig re0 mtu N. One NIC. Dual DoD B OPEN.
+         */
+#define GJ_SIOCGIFMTU 0xc020697eu
+#define GJ_SIOCSIFMTU 0x8020697fu
+        if (cmd == GJ_SIOCGIFMTU || cmd == GJ_SIOCSIFMTU) {
+            struct {
+                char aName[16];
+                int nMtu;
+                unsigned char aPad[12];
+            } stIf;
+            int nRc;
+
+            if (pRegs->u64Arg2 == 0ull) {
+                return -LINUX_EFAULT;
+            }
+            if (net_lo_fd_ok(i64Fd) == 0 && net_tcp_fd_ok(i64Fd) == 0) {
+                return -LINUX_ENOTTY;
+            }
+            memset(&stIf, 0, sizeof(stIf));
+            if (user_range_ok(pRegs->u64Arg2, sizeof(stIf))) {
+                if (copy_from_user(&stIf, pRegs->u64Arg2,
+                        sizeof(stIf)) != GJ_OK) {
+                    return -LINUX_EFAULT;
+                }
+            } else {
+                memcpy(&stIf, (const void *)(gj_vaddr_t)pRegs->u64Arg2,
+                    sizeof(stIf));
+            }
+            if (stIf.aName[0] != 'r' || stIf.aName[1] != 'e' ||
+                stIf.aName[2] != '0' || stIf.aName[3] != '\0') {
+                return -LINUX_ENXIO;
+            }
+            if (cmd == GJ_SIOCSIFMTU) {
+                nRc = net_if_mtu_set(stIf.nMtu);
+                if (nRc != 0) {
+                    return -LINUX_EINVAL;
+                }
+            }
+            stIf.nMtu = net_if_mtu_get();
+            if (user_range_ok(pRegs->u64Arg2, sizeof(stIf))) {
+                if (copy_to_user(pRegs->u64Arg2, &stIf,
+                        sizeof(stIf)) != GJ_OK) {
+                    return -LINUX_EFAULT;
+                }
+            } else {
+                memcpy((void *)(gj_vaddr_t)pRegs->u64Arg2, &stIf,
+                    sizeof(stIf));
+            }
+            return 0;
+        }
         /*
          * C2 Dual DoD residual: ioctl for UDX host / Linux-shaped apps.
          * Accept vfs_ram + net_lo + net_tcp (STREAM sockets used FIONREAD/
@@ -3343,30 +4570,48 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
          * tty-class for TCGETS/TCSETS family/TIOCGWINSZ/TIOCSWINSZ
          * (OpenSSH ioctl(pty_fd>=3, TIOCSWINSZ); same soft 24x80 /
          * TCGETS fill). TCP -ENOTTY for TTY cmds, not silent 0. Unknown
-         * fds -EBADF (not -EBADF on stdin). TIOCGPTN/TIOCSPTLCK bind USER
-         * then vfs_ram_ioctl (kernel arg buffer); do not fold into TIOCSCTTY.
+         * fds -EBADF (not -EBADF on stdin). TIOCGPTN/TIOCSPTLCK/TIOCGSID/
+         * TIOCGDEV/TIOCGPTPEER/TCFLSH/TCSBRK/TIOCPKT/TIOCM* bind USER then
+         * vfs_ram_ioctl (kernel arg buffer); do not fold into TIOCSCTTY.
+         * Those cmds return vfs errno (not a 0-stub on -ENOTTY).
          * TIOCSCTTY/TIOCNOTTY: USER*_ENTRY
          * + stdio|ram only (OpenSSH PTY slave); net -ENOTTY. Does not
          * spawn dash. Unknown non-TTY cmds keep ram|net residual.
          * Soft!=product. G-AC-1. Dual DoD A/B OPEN.
          * greppable: protonrt: soft ioctl residual lean
          */
-        i64 i64Fd = (i64)pRegs->u64Arg0;
-        u32 cmd = (u32)pRegs->u64Arg1;
         int fRam;
         int fNet;
         int fStdio;
         int fTtyCmd;
 
         if (cmd == (u32)LINUX_TIOCGPTN || cmd == (u32)LINUX_TIOCSPTLCK ||
-            cmd == (u32)LINUX_TIOCGPTLCK) {
+            cmd == (u32)LINUX_TIOCGPTLCK || cmd == (u32)LINUX_TIOCGSID ||
+            cmd == (u32)LINUX_TIOCGDEV ||
+            cmd == (u32)LINUX_TIOCGPTPEER || cmd == (u32)LINUX_TCFLSH ||
+            cmd == (u32)LINUX_TCSBRK || cmd == (u32)LINUX_TCSBRKP ||
+            cmd == (u32)LINUX_TIOCPKT ||
+            cmd == (u32)LINUX_TIOCMGET || cmd == (u32)LINUX_TIOCMSET ||
+            cmd == (u32)LINUX_TIOCMBIS || cmd == (u32)LINUX_TIOCMBIC) {
             u32 u32Word = 0;
             void *pKarg = NULL;
             i64 i64R;
             struct gj_process *pSave;
 
-            if (pRegs->u64Arg2 != 0) {
-                if (cmd == (u32)LINUX_TIOCSPTLCK) {
+            if (cmd == (u32)LINUX_TCFLSH || cmd == (u32)LINUX_TCSBRK ||
+                cmd == (u32)LINUX_TCSBRKP) {
+                /* vfs: TCFLSH which / TCSBRK arg by value, not a pointer. */
+                pKarg = (void *)(gj_vaddr_t)pRegs->u64Arg2;
+            } else if (cmd == (u32)LINUX_TIOCGPTPEER) {
+                /* Linux _IO: open flags by value; vfs also accepts int *. */
+                u32Word = (u32)pRegs->u64Arg2;
+                pKarg = &u32Word;
+            } else if (pRegs->u64Arg2 != 0) {
+                if (cmd == (u32)LINUX_TIOCSPTLCK ||
+                    cmd == (u32)LINUX_TIOCPKT ||
+                    cmd == (u32)LINUX_TIOCMSET ||
+                    cmd == (u32)LINUX_TIOCMBIS ||
+                    cmd == (u32)LINUX_TIOCMBIC) {
                     if (user_range_ok(pRegs->u64Arg2, 4)) {
                         if (copy_from_user(&u32Word, pRegs->u64Arg2, 4) !=
                             GJ_OK) {
@@ -3382,9 +4627,15 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
             pSave = protonrt_bind_calling_user();
             i64R = vfs_ram_ioctl(i64Fd, cmd, pKarg);
             protonrt_unbind_calling_user(pSave);
+            if (i64R == -(i64)LINUX_ENXIO) {
+                return i64R; /* /dev/tty: never convert ENXIO to 0 */
+            }
             if (i64R == 0 && pKarg != NULL &&
                 (cmd == (u32)LINUX_TIOCGPTN ||
-                 cmd == (u32)LINUX_TIOCGPTLCK)) {
+                 cmd == (u32)LINUX_TIOCGPTLCK ||
+                 cmd == (u32)LINUX_TIOCGSID ||
+                 cmd == (u32)LINUX_TIOCGDEV ||
+                 cmd == (u32)LINUX_TIOCMGET)) {
                 if (user_range_ok(pRegs->u64Arg2, 4)) {
                     if (copy_to_user(pRegs->u64Arg2, &u32Word, 4) !=
                         GJ_OK) {
@@ -3397,14 +4648,15 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
             return i64R;
         }
 
-        fRam = vfs_ram_fd_ok(i64Fd) ? 1 : 0;
+        fRam = protonrt_vfs_fd_ok(i64Fd) ? 1 : 0;
         fNet = (net_lo_fd_ok(i64Fd) || net_tcp_fd_ok(i64Fd)) ? 1 : 0;
         fStdio = (i64Fd >= 0 && i64Fd <= 2) ? 1 : 0;
         fTtyCmd = 0;
         if (cmd == (u32)LINUX_TIOCGWINSZ || cmd == (u32)LINUX_TIOCSWINSZ ||
             cmd == (u32)LINUX_TCGETS || cmd == (u32)LINUX_TCSETS ||
             cmd == (u32)LINUX_TCSETSW || cmd == (u32)LINUX_TCSETSF ||
-            cmd == (u32)LINUX_TIOCGPGRP || cmd == (u32)LINUX_TIOCSPGRP) {
+            cmd == (u32)LINUX_TIOCGPGRP || cmd == (u32)LINUX_TIOCSPGRP ||
+            cmd == (u32)LINUX_TIOCSIG) {
             fTtyCmd = 1;
         }
         if (fTtyCmd != 0) {
@@ -3438,6 +4690,7 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
             pUser = pThr->pProc;
             if (cmd == (u32)LINUX_TIOCSCTTY) {
                 u32 u32Pid = process_wait_pid_of(pUser);
+                u32 u32Dev = 0;
                 struct gj_process *pSave;
                 i64 i64Pty;
 
@@ -3451,17 +4704,106 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
                 if (fRam != 0) {
                     pSave = protonrt_bind_calling_user();
                     i64Pty = vfs_ram_ioctl(i64Fd, cmd, NULL);
-                    protonrt_unbind_calling_user(pSave);
                     if (i64Pty < 0) {
+                        protonrt_unbind_calling_user(pSave);
+                        return i64Pty; /* ENXIO stays ENXIO; not 0 */
+                    }
+                    (void)vfs_ram_ioctl(i64Fd, (u32)LINUX_TIOCGDEV, &u32Dev);
+                    protonrt_unbind_calling_user(pSave);
+                }
+                process_set_ctty(pUser, u32Dev);
+            } else {
+                struct gj_process *pSave;
+                i64 i64Pty;
+
+                if (fRam != 0) {
+                    pSave = protonrt_bind_calling_user();
+                    i64Pty = vfs_ram_ioctl(i64Fd, cmd, NULL);
+                    protonrt_unbind_calling_user(pSave);
+                    if (i64Pty < 0 && i64Pty != -(i64)LINUX_ENOTTY) {
                         return i64Pty;
                     }
                 }
+                process_clear_ctty(pUser);
             }
             return 0;
         } else if (fRam == 0 && fNet == 0) {
             return -LINUX_EBADF;
         }
         protonrt_soft_inc(&g_u64PrtLeanIoctl);
+
+        /*
+         * Persist TCSETS/TIOCSWINSZ (and GET) on vfs PTY via vfs_ram_ioctl.
+         * USER bind then kernel arg. TCP already -ENOTTY above. Non-PTY
+         * ram falls through to the stdio-shaped fill. Dual DoD B OPEN.
+         */
+        if (fRam != 0 &&
+            (cmd == (u32)LINUX_TIOCGWINSZ || cmd == (u32)LINUX_TIOCSWINSZ ||
+             cmd == (u32)LINUX_TCGETS || cmd == (u32)LINUX_TCSETS ||
+             cmd == (u32)LINUX_TCSETSW || cmd == (u32)LINUX_TCSETSF ||
+             cmd == (u32)LINUX_TIOCSIG ||
+             cmd == (u32)LINUX_TIOCGPGRP || cmd == (u32)LINUX_TIOCSPGRP)) {
+            u8 aKarg[60];
+            void *pKarg = NULL;
+            size_t cbK;
+            struct gj_process *pSave;
+            i64 i64R;
+            int fSet;
+
+            fSet = (cmd == (u32)LINUX_TIOCSWINSZ ||
+                    cmd == (u32)LINUX_TCSETS ||
+                    cmd == (u32)LINUX_TCSETSW ||
+                    cmd == (u32)LINUX_TCSETSF ||
+                    cmd == (u32)LINUX_TIOCSIG ||
+                    cmd == (u32)LINUX_TIOCSPGRP) ? 1 : 0;
+            if (cmd == (u32)LINUX_TIOCSIG ||
+                cmd == (u32)LINUX_TIOCGPGRP ||
+                cmd == (u32)LINUX_TIOCSPGRP) {
+                cbK = 4;
+            } else if (cmd == (u32)LINUX_TIOCGWINSZ ||
+                       cmd == (u32)LINUX_TIOCSWINSZ) {
+                cbK = 8;
+            } else {
+                cbK = 60;
+            }
+            memset(aKarg, 0, sizeof(aKarg));
+            if (pRegs->u64Arg2 != 0) {
+                if (fSet != 0) {
+                    if (user_range_ok(pRegs->u64Arg2, cbK)) {
+                        if (copy_from_user(aKarg, pRegs->u64Arg2, cbK) !=
+                            GJ_OK) {
+                            return -LINUX_EFAULT;
+                        }
+                    } else {
+                        memcpy(aKarg,
+                               (const void *)(gj_vaddr_t)pRegs->u64Arg2,
+                               cbK);
+                    }
+                }
+                pKarg = aKarg;
+            } else if (fSet != 0) {
+                return -LINUX_EFAULT;
+            }
+            pSave = protonrt_bind_calling_user();
+            i64R = vfs_ram_ioctl(i64Fd, cmd, pKarg);
+            protonrt_unbind_calling_user(pSave);
+            if (i64R == 0 && fSet == 0 && pKarg != NULL &&
+                pRegs->u64Arg2 != 0) {
+                if (user_range_ok(pRegs->u64Arg2, cbK)) {
+                    if (copy_to_user(pRegs->u64Arg2, aKarg, cbK) != GJ_OK) {
+                        return -LINUX_EFAULT;
+                    }
+                } else {
+                    memcpy((void *)(gj_vaddr_t)pRegs->u64Arg2, aKarg, cbK);
+                }
+            }
+            if (i64R == -(i64)LINUX_ENXIO) {
+                return i64R; /* /dev/tty: never convert ENXIO to 0 */
+            }
+            if (i64R != -(i64)LINUX_ENOTTY) {
+                return i64R;
+            }
+        }
 
         if (cmd == (u32)LINUX_TIOCGWINSZ) {
             u16 aWs[4] = { 24, 80, 0, 0 };
@@ -3552,13 +4894,16 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
             /*
              * FIONBIO: soft accept nonblock flag set/clear for UDX hosts
              * and glibc socket probes. Stores soft fd flags table so
-             * F_GETFL residual reports O_NONBLOCK honestly. Product
-             * O_NONBLOCK path OPEN. Soft!=product. storm=0.
+             * F_GETFL residual reports O_NONBLOCK honestly. USER-tab
+             * pipes also get VFS_FD_FL_NONBLOCK. Product O_NONBLOCK
+             * path OPEN. Soft!=product. storm=0.
              */
             if (pRegs->u64Arg2 != 0) {
                 i32 i32Nb = 0;
                 u32 u32Def;
                 u32 u32Cur;
+                struct gj_process *pSaveNb;
+                i64 i64V;
 
                 if (user_range_ok(pRegs->u64Arg2, 4)) {
                     (void)copy_from_user(&i32Nb, pRegs->u64Arg2, 4);
@@ -3573,6 +4918,21 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
                     u32Cur &= ~(u32)LINUX_O_NONBLOCK;
                 }
                 protonrt_soft_fdfl_set(i64Fd, u32Cur);
+                if (fRam != 0) {
+                    pSaveNb = protonrt_bind_calling_user();
+                    i64V = vfs_ram_fd_fl_get(i64Fd);
+                    if (i64V >= 0) {
+                        u8 u8V = (u8)i64V;
+
+                        if (i32Nb != 0) {
+                            u8V |= (u8)VFS_FD_FL_NONBLOCK;
+                        } else {
+                            u8V &= (u8)~VFS_FD_FL_NONBLOCK;
+                        }
+                        (void)vfs_ram_fd_fl_set(i64Fd, u8V);
+                    }
+                    protonrt_unbind_calling_user(pSaveNb);
+                }
             }
             goto ioctl_residual_once;
         }
@@ -3642,7 +5002,7 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
         if (g_fPrtSoftIoctlOnce == 0) {
             g_fPrtSoftIoctlOnce = 1;
             /* Grep: protonrt: soft ioctl residual lean */
-            kprintf("protonrt: soft ioctl residual lean "
+            kprintf_inv("protonrt: soft ioctl residual lean "
                     "cmd=0x%x ram=%u net=%u lean=%llu "
                     "Soft!=product g_ac_1=1 dual_dod_a=OPEN dual_dod_b=OPEN "
                     "product_path=UDX_DDI+hot_cold_ABI not_bar3=1\n",
@@ -3787,7 +5147,7 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
         if (g_fPrtSoftEpollOnce == 0) {
             g_fPrtSoftEpollOnce = 1;
             /* Grep: protonrt: soft epoll residual lean */
-            kprintf("protonrt: soft epoll residual lean "
+            kprintf_inv("protonrt: soft epoll residual lean "
                     "ready=%ld timeout_ms=%ld Soft!=product g_ac_1=1 "
                     "abi_adj=proton_p0 not_bar3=1 "
                     "(Linux-shaped apps / Proton neighborhood; not product)\n",
@@ -3801,6 +5161,10 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
         size_t cb = (size_t)pRegs->u64Arg2;
         i64 n;
 
+        /*
+         * List the open dir (seeded /home/jay). USER tab via pCur->pProc
+         * (241); no lasting bind (242/245 READDIR). Dual DoD B OPEN.
+         */
         if (!vfs_ram_fd_ok((i64)pRegs->u64Arg0)) {
             return -LINUX_EBADF;
         }
@@ -3907,6 +5271,9 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
          * Accept vfs_ram + net_lo + net_tcp (prior lo-only rejected tcp with
          * -EBADF, same class as historical ioctl lo-only hole). Soft!=product.
          * F_GETFL/F_SETFL soft O_NONBLOCK table residual (parity FIONBIO).
+         * F_GETFD/F_SETFD persist FD_CLOEXEC for ram (vfs_ram_fd_fl) and
+         * net_lo/net_tcp/LCN (soft table). F_SETFD must not succeed without
+         * a store: OpenSSH listen_on_addrs treats ret=0 as CLOEXEC set.
          * Unused fd 0 F_GETFL/F_GETFD -> -EBADF so OpenSSH sanitise_stdfd
          * open("/dev/null") lands on stdin (read(0) must not park on COM1).
          * Unused fd 1/2 F_GETFL/F_GETFD -> success (O_RDWR) so sanitise
@@ -3921,7 +5288,15 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
         int fNet;
         int fStdioSerial;
         int fGetFlFd;
+        i64 i64Out;
+        struct gj_process *pSave;
 
+        /*
+         * Calling USER tab (not LastUser=sftp child). Parent
+         * set_nonblock(pin[1]) must vfs_ram_fd_fl_set NONBLOCK.
+         * Dual DoD B OPEN.
+         */
+        pSave = protonrt_bind_calling_user();
         fRam = vfs_ram_fd_ok(i64Fd) ? 1 : 0;
         fNet = (net_lo_fd_ok(i64Fd) || net_tcp_fd_ok(i64Fd) ||
                 gj_linux_cold_fd_ok(i64Fd)) ? 1 : 0;
@@ -3934,16 +5309,20 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
                        : 0;
         if (fGetFlFd != 0 && fStdioSerial != 0) {
             if (i64Fd == 0) {
-                return -LINUX_EBADF;
+                i64Out = -LINUX_EBADF;
+                goto prt_fcntl_done;
             }
             protonrt_soft_inc(&g_u64PrtLeanFcntl);
             if (u32Cmd == (u32)LINUX_F_GETFD || u32Cmd == 1u) {
-                return 0;
+                i64Out = 0;
+                goto prt_fcntl_done;
             }
-            return (i64)LINUX_O_RDWR;
+            i64Out = (i64)LINUX_O_RDWR;
+            goto prt_fcntl_done;
         }
         if (fRam == 0 && fNet == 0) {
-            return -LINUX_EBADF;
+            i64Out = -LINUX_EBADF;
+            goto prt_fcntl_done;
         }
         protonrt_soft_inc(&g_u64PrtLeanFcntl);
 
@@ -3951,7 +5330,8 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
             i64 i64New;
 
             if (fRam == 0) {
-                return -LINUX_EBADF;
+                i64Out = -LINUX_EBADF;
+                goto prt_fcntl_done;
             }
             i64New = vfs_ram_dup_from(i64Fd, (i64)pRegs->u64Arg2);
             if (i64New >= 0 && u32Cmd == 1030u) {
@@ -3962,7 +5342,8 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
                                             (u8)i64V | (u8)VFS_FD_FL_CLOEXEC);
                 }
             }
-            return i64New;
+            i64Out = i64New;
+            goto prt_fcntl_done;
         }
         if (u32Cmd == 1 /* F_GETFD */) {
             i64 i64Ret = 0;
@@ -3971,21 +5352,27 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
                 i64 i64V = vfs_ram_fd_fl_get(i64Fd);
 
                 if (i64V < 0) {
-                    return i64V;
+                    i64Out = i64V;
+                    goto prt_fcntl_done;
                 }
                 if (((u8)i64V & (u8)VFS_FD_FL_CLOEXEC) != 0) {
+                    i64Ret = (i64)LINUX_FD_CLOEXEC;
+                }
+            } else if (fNet != 0) {
+                if (protonrt_soft_fd_cloexec_get(i64Fd) != 0) {
                     i64Ret = (i64)LINUX_FD_CLOEXEC;
                 }
             }
             if (g_fPrtSoftFcntlCloexecOnce == 0) {
                 g_fPrtSoftFcntlCloexecOnce = 1;
-                kprintf("protonrt: soft fcntl cloexec residual lean "
+                kprintf_inv("protonrt: soft fcntl cloexec residual lean "
                         "cmd=F_GETFD fd=%ld cloexec=%ld ram=%u "
                         "Soft!=product g_ac_1=1 dual_dod_a=OPEN "
                         "dual_dod_b=OPEN not_bar3=1\n",
                         (long)i64Fd, (long)i64Ret, (unsigned)fRam);
             }
-            return i64Ret;
+            i64Out = i64Ret;
+            goto prt_fcntl_done;
         }
         if (u32Cmd == 2 /* F_SETFD */) {
             if (fRam != 0) {
@@ -3993,7 +5380,8 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
                 u8 u8V;
 
                 if (i64V < 0) {
-                    return i64V;
+                    i64Out = i64V;
+                    goto prt_fcntl_done;
                 }
                 u8V = (u8)i64V;
                 if ((pRegs->u64Arg2 & (u64)LINUX_FD_CLOEXEC) != 0) {
@@ -4002,19 +5390,28 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
                     u8V &= (u8)~VFS_FD_FL_CLOEXEC;
                 }
                 if (vfs_ram_fd_fl_set(i64Fd, u8V) != 0) {
-                    return -LINUX_EBADF;
+                    i64Out = -LINUX_EBADF;
+                    goto prt_fcntl_done;
                 }
+            } else if (fNet != 0) {
+                u8 u8Cloexec = 0;
+
+                if ((pRegs->u64Arg2 & (u64)LINUX_FD_CLOEXEC) != 0) {
+                    u8Cloexec = 1;
+                }
+                protonrt_soft_fd_cloexec_set(i64Fd, u8Cloexec);
             }
             if (g_fPrtSoftFcntlCloexecOnce == 0) {
                 g_fPrtSoftFcntlCloexecOnce = 1;
-                kprintf("protonrt: soft fcntl cloexec residual lean "
+                kprintf_inv("protonrt: soft fcntl cloexec residual lean "
                         "cmd=F_SETFD fd=%ld arg=0x%lx ram=%u "
                         "Soft!=product g_ac_1=1 dual_dod_a=OPEN "
                         "dual_dod_b=OPEN not_bar3=1\n",
                         (long)i64Fd, (unsigned long)pRegs->u64Arg2,
                         (unsigned)fRam);
             }
-            return 0;
+            i64Out = 0;
+            goto prt_fcntl_done;
         }
         if (u32Cmd == (u32)LINUX_F_GETFL || u32Cmd == 3u /* F_GETFL */) {
             /*
@@ -4027,29 +5424,39 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
             if (fRam != 0) {
                 i64 i64V = vfs_ram_fd_fl_get(i64Fd);
 
-                if (i64V >= 0 &&
-                    ((u8)i64V & (u8)VFS_FD_FL_NONBLOCK) != 0) {
-                    u32Fl |= (u32)LINUX_O_NONBLOCK;
+                if (i64V >= 0) {
+                    u8 u8V = (u8)i64V;
+
+                    u32Fl &= ~(u32)LINUX_O_ACCMODE;
+                    if ((u8V & (u8)VFS_FD_FL_RDWR) != 0) {
+                        u32Fl |= (u32)LINUX_O_RDWR;
+                    } else if ((u8V & (u8)VFS_FD_FL_WRONLY) != 0) {
+                        u32Fl |= (u32)LINUX_O_WRONLY;
+                    }
+                    if ((u8V & (u8)VFS_FD_FL_NONBLOCK) != 0) {
+                        u32Fl |= (u32)LINUX_O_NONBLOCK;
+                    }
                 }
             }
 
             if (g_fPrtSoftFcntlOnce == 0) {
                 g_fPrtSoftFcntlOnce = 1;
                 /* Grep: protonrt: soft fcntl residual lean */
-                kprintf("protonrt: soft fcntl residual lean "
+                kprintf_inv("protonrt: soft fcntl residual lean "
                         "cmd=F_GETFL fl=0x%x ram=%u net=%u lean=%llu "
                         "Soft!=product g_ac_1=1 dual_dod_a=OPEN dual_dod_b=OPEN "
                         "product_path=UDX_DDI+hot_cold_ABI not_bar3=1\n",
                         u32Fl, (unsigned)fRam, (unsigned)fNet,
                         (unsigned long long)g_u64PrtLeanFcntl);
             }
-            return (i64)u32Fl;
+            i64Out = (i64)u32Fl;
+            goto prt_fcntl_done;
         }
         if (u32Cmd == (u32)LINUX_F_SETFL || u32Cmd == 4u /* F_SETFL */) {
             /*
              * Soft accept O_NONBLOCK (and ACCMODE bits) for UDX/glibc socket
              * probes. Stores soft table only - never product O_NONBLOCK path.
-             * Soft!=product. storm=0.
+             * USER-tab pipes get VFS_FD_FL_NONBLOCK. Soft!=product. storm=0.
              */
             u32 u32New = (u32)pRegs->u64Arg2;
             u32 u32Def = (fNet != 0) ? (u32)LINUX_O_RDWR : 0u;
@@ -4084,14 +5491,15 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
             if (g_fPrtSoftFcntlOnce == 0) {
                 g_fPrtSoftFcntlOnce = 1;
                 /* Grep: protonrt: soft fcntl residual lean */
-                kprintf("protonrt: soft fcntl residual lean "
+                kprintf_inv("protonrt: soft fcntl residual lean "
                         "cmd=F_SETFL fl=0x%x ram=%u net=%u lean=%llu "
                         "Soft!=product g_ac_1=1 dual_dod_a=OPEN dual_dod_b=OPEN "
                         "product_path=UDX_DDI+hot_cold_ABI not_bar3=1\n",
                         u32Keep, (unsigned)fRam, (unsigned)fNet,
                         (unsigned long long)g_u64PrtLeanFcntl);
             }
-            return 0;
+            i64Out = 0;
+            goto prt_fcntl_done;
         }
         if (u32Cmd == 6 /* F_SETLK */ || u32Cmd == 7 /* F_SETLKW */ ||
             u32Cmd == 5 /* F_GETLK */) {
@@ -4099,15 +5507,18 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
             i64 st;
 
             if (fRam == 0) {
-                return -LINUX_EBADF;
+                i64Out = -LINUX_EBADF;
+                goto prt_fcntl_done;
             }
             if (pRegs->u64Arg2 == 0) {
-                return -LINUX_EFAULT;
+                i64Out = -LINUX_EFAULT;
+                goto prt_fcntl_done;
             }
             memset(&fl, 0, sizeof(fl));
             if (user_range_ok(pRegs->u64Arg2, sizeof(fl))) {
                 if (copy_from_user(&fl, pRegs->u64Arg2, sizeof(fl)) != GJ_OK) {
-                    return -LINUX_EFAULT;
+                    i64Out = -LINUX_EFAULT;
+                    goto prt_fcntl_done;
                 }
             } else {
                 memcpy(&fl, (const void *)(gj_vaddr_t)pRegs->u64Arg2, sizeof(fl));
@@ -4125,21 +5536,26 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
                                sizeof(fl));
                     }
                 }
-                return st;
+                i64Out = st;
+                goto prt_fcntl_done;
             }
-            return file_lock_set(i64Fd, &fl, u32Cmd == 7 /* SETLKW */);
+            i64Out = file_lock_set(i64Fd, &fl, u32Cmd == 7 /* SETLKW */);
+            goto prt_fcntl_done;
         }
         if (g_fPrtSoftFcntlOnce == 0) {
             g_fPrtSoftFcntlOnce = 1;
             /* Grep: protonrt: soft fcntl residual lean */
-            kprintf("protonrt: soft fcntl residual lean "
+            kprintf_inv("protonrt: soft fcntl residual lean "
                     "cmd=0x%x ram=%u net=%u lean=%llu "
                     "Soft!=product g_ac_1=1 dual_dod_a=OPEN dual_dod_b=OPEN "
                     "product_path=UDX_DDI+hot_cold_ABI not_bar3=1\n",
                     u32Cmd, (unsigned)fRam, (unsigned)fNet,
                     (unsigned long long)g_u64PrtLeanFcntl);
         }
-        return 0;
+        i64Out = 0;
+    prt_fcntl_done:
+        protonrt_unbind_calling_user(pSave);
+        return i64Out;
     }
 
     case LINUX_NR_socket: {
@@ -4155,7 +5571,7 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
         if (g_fPrtSoftColdNetOnce == 0) {
             g_fPrtSoftColdNetOnce = 1;
             /* Grep: protonrt: soft cold_net bridge PASS (Soft!=product). */
-            kprintf("protonrt: soft cold_net bridge PASS\n");
+            kprintf_inv("protonrt: soft cold_net bridge PASS\n");
         }
         return gj_linux_cold_socket(pRegs);
     }
@@ -4171,7 +5587,7 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
             return i64Gate;
         }
         protonrt_soft_inc(&g_u64PrtLeanXfer);
-        return gj_linux_cold_sendto(pRegs);
+        return protonrt_after_sock_send(gj_linux_cold_sendto(pRegs));
     }
 
     case LINUX_NR_sendmsg: {
@@ -4205,7 +5621,7 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
             return i64Gate;
         }
         protonrt_soft_inc(&g_u64PrtLeanXfer);
-        return gj_linux_cold_sendmsg(pRegs);
+        return protonrt_after_sock_send(gj_linux_cold_sendmsg(pRegs));
     }
 
     case LINUX_NR_recvfrom: {
@@ -4219,7 +5635,7 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
             return i64Gate;
         }
         protonrt_soft_inc(&g_u64PrtLeanXfer);
-        return gj_linux_cold_recvfrom(pRegs);
+        return protonrt_after_user_eagain(gj_linux_cold_recvfrom(pRegs));
     }
 
     case LINUX_NR_recvmsg: {
@@ -4524,7 +5940,7 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
             if (g_fPrtSoftSendfileOnce == 0) {
                 g_fPrtSoftSendfileOnce = 1;
                 /* Grep: protonrt: soft sendfile residual lean */
-                kprintf("protonrt: soft sendfile residual lean "
+                kprintf_inv("protonrt: soft sendfile residual lean "
                         "path=ram_ram n=%lld Soft!=product g_ac_1=1 "
                         "dual_dod_a=OPEN dual_dod_b=OPEN not_bar3=1\n",
                         (long long)n);
@@ -4574,7 +5990,7 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
                 sub.u64Arg1 = (u64)(gj_vaddr_t)aBuf;
                 sub.u64Arg2 = (u64)i64R;
                 sub.u64Arg3 = 0;
-                i64W = gj_linux_cold_send(&sub);
+                i64W = protonrt_after_sock_send(gj_linux_cold_send(&sub));
                 if (i64W < 0) {
                     return done ? (i64)done : i64W;
                 }
@@ -4601,7 +6017,7 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
             if (g_fPrtSoftSendfileOnce == 0) {
                 g_fPrtSoftSendfileOnce = 1;
                 /* Grep: protonrt: soft sendfile residual lean */
-                kprintf("protonrt: soft sendfile residual lean "
+                kprintf_inv("protonrt: soft sendfile residual lean "
                         "path=ram_net n=%llu Soft!=product g_ac_1=1 "
                         "dual_dod_a=OPEN dual_dod_b=OPEN "
                         "product_path=UDX_DDI+hot_cold_ABI not_bar3=1\n",
@@ -4704,7 +6120,7 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
             if (g_fPrtSoftCopyFrOnce == 0) {
                 g_fPrtSoftCopyFrOnce = 1;
                 /* Grep: protonrt: soft copy_file residual lean */
-                kprintf("protonrt: soft copy_file residual lean "
+                kprintf_inv("protonrt: soft copy_file residual lean "
                         "path=ram_ram n=%lld Soft!=product g_ac_1=1 "
                         "dual_dod_a=OPEN dual_dod_b=OPEN not_bar3=1\n",
                         (long long)n);
@@ -4754,7 +6170,7 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
                 sub.u64Arg1 = (u64)(gj_vaddr_t)aBuf;
                 sub.u64Arg2 = (u64)i64R;
                 sub.u64Arg3 = 0;
-                i64W = gj_linux_cold_send(&sub);
+                i64W = protonrt_after_sock_send(gj_linux_cold_send(&sub));
                 if (i64W < 0) {
                     return done ? (i64)done : i64W;
                 }
@@ -4794,7 +6210,7 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
             if (g_fPrtSoftCopyFrOnce == 0) {
                 g_fPrtSoftCopyFrOnce = 1;
                 /* Grep: protonrt: soft copy_file residual lean */
-                kprintf("protonrt: soft copy_file residual lean "
+                kprintf_inv("protonrt: soft copy_file residual lean "
                         "path=ram_net n=%llu Soft!=product g_ac_1=1 "
                         "dual_dod_a=OPEN dual_dod_b=OPEN "
                         "product_path=UDX_DDI+hot_cold_ABI not_bar3=1\n",
@@ -4839,8 +6255,10 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
         if (i64Gate != 0) {
             return i64Gate;
         }
-        copy_path_from_arg(szPath, sizeof(szPath), u64Old);
-        copy_path_from_arg(szNew, sizeof(szNew), u64New);
+        copy_path_at_from_arg(szPath, sizeof(szPath), u64Old,
+                              (i64)pRegs->u64Arg0);
+        copy_path_at_from_arg(szNew, sizeof(szNew), u64New,
+                              (i64)pRegs->u64Arg2);
         if (szPath[0] == '\0' || szNew[0] == '\0') {
             return -LINUX_EFAULT;
         }
@@ -4856,8 +6274,10 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
         if (i64Gate != 0) {
             return i64Gate;
         }
-        copy_path_from_arg(szPath, sizeof(szPath), pRegs->u64Arg1);
-        copy_path_from_arg(szNew, sizeof(szNew), pRegs->u64Arg3);
+        copy_path_at_from_arg(szPath, sizeof(szPath), pRegs->u64Arg1,
+                              (i64)pRegs->u64Arg0);
+        copy_path_at_from_arg(szNew, sizeof(szNew), pRegs->u64Arg3,
+                              (i64)pRegs->u64Arg2);
         if (szPath[0] == '\0' || szNew[0] == '\0') {
             return -LINUX_EFAULT;
         }
@@ -4874,7 +6294,8 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
             return i64Gate;
         }
         copy_path_from_arg(szPath, sizeof(szPath), pRegs->u64Arg0);
-        copy_path_from_arg(szNew, sizeof(szNew), pRegs->u64Arg2);
+        copy_path_at_from_arg(szNew, sizeof(szNew), pRegs->u64Arg2,
+                              (i64)pRegs->u64Arg1);
         if (szPath[0] == '\0' || szNew[0] == '\0') {
             return -LINUX_EFAULT;
         }
@@ -5045,21 +6466,26 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
     case LINUX_NR_close: {
         i64 i64St;
         i64 i64Fd = (i64)pRegs->u64Arg0;
+        struct gj_process *pSave;
 
         /*
-         * Residual lean: cold_net close first (tcp soft clear + lo).
-         * Then vfs_ram. Soft fd flags table cleared on either path.
-         * Soft!=product. G-AC-1: UDX host fd lifecycle.
+         * vfs_ram first if the calling USER tab owns the fd; else
+         * unbind then gj_linux_cold_close. Do not LCN-close a vfs
+         * dir (leftover ESTAB alias). Soft fd flags cleared on
+         * either path. Soft!=product. G-AC-1.
          * greppable: protonrt: soft residual lean close
          */
         protonrt_soft_inc(&g_u64PrtLeanClose);
-        i64St = gj_linux_cold_close(pRegs);
-        if (i64St != -(i64)LINUX_EBADF) {
+        pSave = protonrt_bind_calling_user();
+        if (vfs_ram_fd_ok(i64Fd)) {
+            i64St = vfs_ram_close(i64Fd);
+            protonrt_unbind_calling_user(pSave);
             protonrt_soft_fdfl_clear(i64Fd);
             return i64St;
         }
-        if (vfs_ram_fd_ok(i64Fd)) {
-            i64St = vfs_ram_close(i64Fd);
+        protonrt_unbind_calling_user(pSave);
+        i64St = gj_linux_cold_close(pRegs);
+        if (i64St != -(i64)LINUX_EBADF) {
             protonrt_soft_fdfl_clear(i64Fd);
             return i64St;
         }
@@ -5070,7 +6496,7 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
         u64 u64Buf = pRegs->u64Arg0;
         u64 u64Size = pRegs->u64Arg1;
         size_t n = 0;
-        char *szCwd = protonrt_cwd_buf();
+        char *szCwd;
         char aRoot[2];
 
         if (u64Buf == 0 || u64Size < 2) {
@@ -5078,9 +6504,10 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
         }
         /*
          * Linux getcwd(2) returns the byte count including NUL.
-         * Empty / non-absolute cwd: dash treats buf[0]!='/' as failure
-         * with errno left 0 ("getcwd() failed: Success"). Dual DoD B OPEN.
+         * Fail closed: copy cwd or "/". No USER bind (0.1.242 bind
+         * lost 241 sftp Connected). No park. Dual DoD B OPEN.
          */
+        szCwd = protonrt_cwd_buf();
         aRoot[0] = '/';
         aRoot[1] = '\0';
         if (szCwd == NULL || szCwd[0] != '/') {
@@ -5107,13 +6534,40 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
     case LINUX_NR_dup2:
     case LINUX_NR_dup3: {
         i64 i64St;
+        i64 i64Old;
+        i64 i64Estab;
         struct gj_process *pSave;
+        struct gj_linux_regs sub;
 
         /* Cold net first so dup2(accepted, 0/1/2) is not vfs EBADF.
-         * QEMU96 vfs-first skipped LCN aliases and lost the banner. */
+         * QEMU96 vfs-first skipped LCN aliases and lost the banner.
+         * dup2(pipe, 0/1/2): pin[0] is vfs; leftover LCN extra-hold on
+         * that number must not skip vfs_ram_dup2 (internal-sftp stdio). */
+        i64Old = (i64)pRegs->u64Arg0;
         i64St = gj_linux_cold_dup2(pRegs);
-        if (i64St != -(i64)LINUX_EBADF) {
+        if (i64St != -(i64)LINUX_EBADF &&
+            protonrt_vfs_ipc_fd(i64Old) == 0) {
             return i64St;
+        }
+        /*
+         * sshd-session sock_in = dup(STDIN). If stdio lost the LCN
+         * alias, name the accepted ESTAB so write hits the newsock.
+         * Not dup2/dup3 (do_exec_no_pty pin/pout/perr onto 0/1/2).
+         */
+        if (i64St == -(i64)LINUX_EBADF &&
+            pRegs->u64Nr == (u64)LINUX_NR_dup &&
+            i64Old >= 0 && i64Old <= 2 &&
+            gj_linux_cold_fd_ok(i64Old) == 0 &&
+            protonrt_vfs_ipc_fd(i64Old) == 0) {
+            i64Estab = protonrt_tcp_estab_fd();
+            if (i64Estab >= 0) {
+                sub = *pRegs;
+                sub.u64Arg0 = (u64)i64Estab;
+                i64St = gj_linux_cold_dup2(&sub);
+                if (i64St != -(i64)LINUX_EBADF) {
+                    return i64St;
+                }
+            }
         }
         pSave = protonrt_bind_calling_user();
         if (pRegs->u64Nr == LINUX_NR_dup) {
@@ -5135,7 +6589,8 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
         if (i64Gate != 0) {
             return i64Gate;
         }
-        copy_path_from_arg(szPath, sizeof(szPath), pRegs->u64Arg1);
+        copy_path_at_from_arg(szPath, sizeof(szPath), pRegs->u64Arg1,
+                              (i64)pRegs->u64Arg0);
         if (szPath[0] == '\0') {
             return -LINUX_EFAULT;
         }
@@ -5161,25 +6616,29 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
 
     case LINUX_NR_fchmodat:
     case LINUX_NR_fchmodat2: {
-        i64 i64Fd;
-        i64 st;
         i64 i64Gate;
+        u32 u32Mode;
 
         i64Gate = promise_gate_wpath();
         if (i64Gate != 0) {
             return i64Gate;
         }
-        copy_path_from_arg(szPath, sizeof(szPath), pRegs->u64Arg1);
+        u32Mode = (u32)pRegs->u64Arg2;
+        copy_path_at_from_arg(szPath, sizeof(szPath), pRegs->u64Arg1,
+                              (i64)pRegs->u64Arg0);
         if (szPath[0] == '\0') {
+            if (((u32)pRegs->u64Arg3 & (u32)LINUX_AT_EMPTY_PATH) != 0u) {
+                struct gj_process *pSave;
+                i64 i64St;
+
+                pSave = protonrt_bind_calling_user();
+                i64St = vfs_ram_fchmod((i64)pRegs->u64Arg0, u32Mode);
+                protonrt_unbind_calling_user(pSave);
+                return i64St;
+            }
             return -LINUX_EFAULT;
         }
-        i64Fd = vfs_ram_open(szPath, 0);
-        if (i64Fd < 0) {
-            return i64Fd;
-        }
-        st = vfs_ram_fchmod(i64Fd, (u32)pRegs->u64Arg2);
-        (void)vfs_ram_close(i64Fd);
-        return st;
+        return vfs_ram_chmod(szPath, u32Mode);
     }
 
     case LINUX_NR_landlock_create_ruleset:
@@ -5328,7 +6787,7 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
             }
             if (g_fPrtSoftWait4RusageOnce == 0) {
                 g_fPrtSoftWait4RusageOnce = 1;
-                kprintf("protonrt: soft wait4 rusage residual lean "
+                kprintf_inv("protonrt: soft wait4 rusage residual lean "
                         "pid=%ld cb=144 zero=1 Soft!=product g_ac_1=1 "
                         "dual_dod_a=OPEN dual_dod_b=OPEN "
                         "product_path=UDX_DDI+hot_cold_ABI not_bar3=1\n",
@@ -5380,12 +6839,17 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
         if (r <= 0) {
             return r;
         }
-        (void)nSiCode;
         if (pRegs->u64Arg2 != 0) {
             linux_siginfo_sigchld_exited(aInfo, (u32)sizeof(aInfo), (u32)r,
                                          (u32)((st >> 8) & 0xff));
+            if (nSiCode != 0) {
+                aInfo[8] = (u8)nSiCode;
+            }
             if (user_range_ok(pRegs->u64Arg2, sizeof(aInfo))) {
-                (void)copy_to_user(pRegs->u64Arg2, aInfo, sizeof(aInfo));
+                if (copy_to_user(pRegs->u64Arg2, aInfo, sizeof(aInfo)) !=
+                    GJ_OK) {
+                    return -LINUX_EFAULT;
+                }
             } else {
                 memcpy((void *)(gj_vaddr_t)pRegs->u64Arg2, aInfo,
                        sizeof(aInfo));
@@ -5445,7 +6909,7 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
             i64St = process_linux_exit_pid((u32)i64Pid, u32Sig);
             if (g_fPrtSoftKillWaitOnce == 0) {
                 g_fPrtSoftKillWaitOnce = 1;
-                kprintf("protonrt: soft kill wait-child residual lean "
+                kprintf_inv("protonrt: soft kill wait-child residual lean "
                         "pid=%ld sig=%u st=%ld Soft!=product g_ac_1=1 "
                         "dual_dod_a=OPEN dual_dod_b=OPEN "
                         "sig_delivery=OPEN not_bar3=1\n",
@@ -5459,7 +6923,7 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
         /* Other signals: accepted, not delivered. Product sig delivery OPEN. */
         if (g_fPrtSoftKillWaitOnce == 0) {
             g_fPrtSoftKillWaitOnce = 1;
-            kprintf("protonrt: soft kill wait-child residual lean "
+            kprintf_inv("protonrt: soft kill wait-child residual lean "
                     "pid=%ld sig=%u accept_no_deliver=1 Soft!=product "
                     "g_ac_1=1 dual_dod_a=OPEN dual_dod_b=OPEN "
                     "sig_delivery=OPEN not_bar3=1\n",
@@ -5495,7 +6959,12 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
         if (i64Gate != 0) {
             return i64Gate;
         }
-        copy_path_from_arg(szPath, sizeof(szPath), u64Path);
+        if (pRegs->u64Nr == LINUX_NR_faccessat) {
+            copy_path_at_from_arg(szPath, sizeof(szPath), u64Path,
+                                  (i64)pRegs->u64Arg0);
+        } else {
+            copy_path_from_arg(szPath, sizeof(szPath), u64Path);
+        }
         if (szPath[0] == '\0') {
             return -LINUX_EFAULT;
         }
@@ -5538,12 +7007,18 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
                                                            : pRegs->u64Arg1;
         i64 st;
         i64 i64Gate;
+        int fLstat;
 
         i64Gate = promise_gate_rpath();
         if (i64Gate != 0) {
             return i64Gate;
         }
-        copy_path_from_arg(szPath, sizeof(szPath), u64Path);
+        if (pRegs->u64Nr == LINUX_NR_newfstatat) {
+            copy_path_at_from_arg(szPath, sizeof(szPath), u64Path,
+                                  (i64)pRegs->u64Arg0);
+        } else {
+            copy_path_from_arg(szPath, sizeof(szPath), u64Path);
+        }
         if (szPath[0] == '\0') {
             return -LINUX_EFAULT;
         }
@@ -5552,7 +7027,23 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
             return i64Gate;
         }
         memset(aStat, 0, sizeof(aStat));
-        st = vfs_ram_stat(szPath, aStat, sizeof(aStat));
+        /*
+         * lstat and newfstatat(AT_SYMLINK_NOFOLLOW): vfs_ram_lstat.
+         * Fail closed: vfs result or -ENOENT. No park. Dual DoD B OPEN.
+         */
+        fLstat = 0;
+        if (pRegs->u64Nr == (u64)LINUX_NR_lstat) {
+            fLstat = 1;
+        } else if (pRegs->u64Nr == (u64)LINUX_NR_newfstatat &&
+                   ((u32)pRegs->u64Arg3 &
+                    (u32)LINUX_AT_SYMLINK_NOFOLLOW) != 0u) {
+            fLstat = 1;
+        }
+        if (fLstat != 0) {
+            st = vfs_ram_lstat(szPath, aStat, sizeof(aStat));
+        } else {
+            st = vfs_ram_stat(szPath, aStat, sizeof(aStat));
+        }
         if (st != 0) {
             return st;
         }
@@ -5624,8 +7115,103 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
     case LINUX_NR_setdomainname:
         return 0;
 
-    case LINUX_NR_syslog:
-        return 0;
+    case LINUX_NR_syslog: {
+        int nType;
+        int nLen;
+        u64 u64Buf;
+        u32 u32Want;
+        u32 u32Off;
+        u32 u32Got;
+        u32 u32Len;
+        u32 cb;
+        u8 aChunk[256];
+        struct gj_process *pSave;
+        gj_status_t st;
+
+        nType = (int)pRegs->u64Arg0;
+        u64Buf = pRegs->u64Arg1;
+        nLen = (int)pRegs->u64Arg2;
+        u32Len = klog_len();
+        if (g_u32KlogctlOff > u32Len) {
+            g_u32KlogctlOff = u32Len;
+        }
+        if (nType == LINUX_SYSLOG_ACTION_CLOSE ||
+            nType == LINUX_SYSLOG_ACTION_OPEN ||
+            nType == LINUX_SYSLOG_ACTION_CONSOLE_OFF ||
+            nType == LINUX_SYSLOG_ACTION_CONSOLE_ON ||
+            nType == LINUX_SYSLOG_ACTION_CONSOLE_LEVEL) {
+            return 0;
+        }
+        if (nType == LINUX_SYSLOG_ACTION_SIZE_UNREAD) {
+            return (u32Len > g_u32KlogctlOff) ? (i64)(u32Len - g_u32KlogctlOff) : 0;
+        }
+        if (nType == LINUX_SYSLOG_ACTION_SIZE_BUFFER) {
+            return (i64)klog_cap();
+        }
+        if (nType == LINUX_SYSLOG_ACTION_CLEAR) {
+            klog_clear();
+            g_u32KlogctlOff = 0;
+            return 0;
+        }
+        if (nType != LINUX_SYSLOG_ACTION_READ &&
+            nType != LINUX_SYSLOG_ACTION_READ_ALL &&
+            nType != LINUX_SYSLOG_ACTION_READ_CLEAR) {
+            return -LINUX_EINVAL;
+        }
+        if (nLen < 0) {
+            return -LINUX_EINVAL;
+        }
+        if (nLen == 0) {
+            return 0;
+        }
+        if (u64Buf == 0) {
+            return -LINUX_EFAULT;
+        }
+        if (nType == LINUX_SYSLOG_ACTION_READ) {
+            u32Off = g_u32KlogctlOff;
+            u32Want = u32Len - u32Off;
+        } else {
+            u32Off = 0;
+            u32Want = u32Len;
+        }
+        if (u32Want > (u32)nLen) {
+            u32Want = (u32)nLen;
+        }
+        if (u32Want == 0u) {
+            return 0;
+        }
+        pSave = protonrt_bind_calling_user();
+        u32Got = 0;
+        while (u32Got < u32Want) {
+            cb = u32Want - u32Got;
+            if (cb > (u32)sizeof(aChunk)) {
+                cb = (u32)sizeof(aChunk);
+            }
+            cb = klog_copy(u32Off + u32Got, aChunk, cb);
+            if (cb == 0u) {
+                break;
+            }
+            if (!user_range_ok(u64Buf + (u64)u32Got, (u64)cb)) {
+                protonrt_unbind_calling_user(pSave);
+                return -LINUX_EFAULT;
+            }
+            st = copy_to_user(u64Buf + (u64)u32Got, aChunk, (size_t)cb);
+            if (st != GJ_OK) {
+                protonrt_unbind_calling_user(pSave);
+                return -LINUX_EFAULT;
+            }
+            u32Got += cb;
+        }
+        protonrt_unbind_calling_user(pSave);
+        if (nType == LINUX_SYSLOG_ACTION_READ) {
+            g_u32KlogctlOff += u32Got;
+        }
+        if (nType == LINUX_SYSLOG_ACTION_READ_CLEAR) {
+            klog_clear();
+            g_u32KlogctlOff = 0;
+        }
+        return (i64)u32Got;
+    }
 
     case LINUX_NR_ustat:
     case LINUX_NR_sysfs:
@@ -5762,7 +7348,7 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
         }
         if (g_fPrtSoftRlimitOnce == 0) {
             g_fPrtSoftRlimitOnce = 1;
-            kprintf("protonrt: soft rlimit residual lean "
+            kprintf_inv("protonrt: soft rlimit residual lean "
                     "res=%d cur=%llu max=%llu Soft!=product g_ac_1=1 "
                     "dual_dod_a=OPEN dual_dod_b=OPEN not_bar3=1\n",
                     (int)i32Res,
@@ -5775,6 +7361,7 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
     case LINUX_NR_chdir: {
         size_t n;
         i64 i64Gate;
+        char *szCwd;
 
         i64Gate = promise_gate_rpath();
         if (i64Gate != 0) {
@@ -5784,28 +7371,23 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
         if (szPath[0] == '\0') {
             return -LINUX_EFAULT;
         }
-        /* Only allow known dirs for bring-up */
-        if (szPath[0] == '/' &&
-            (szPath[1] == '\0' ||
-             (szPath[1] == 't' && szPath[2] == 'm' && szPath[3] == 'p' &&
-              (szPath[4] == '\0' || szPath[4] == '/')))) {
-            /* ok */
-        } else if (vfs_ram_access(szPath, 0) != 0) {
+        /*
+         * Any dir vfs_ram_access allows (seeded /home/jay). Fail closed
+         * -ENOENT. No USER bind, no park. Dual DoD B OPEN.
+         */
+        if (vfs_ram_access(szPath, 0) != 0) {
             return -LINUX_ENOENT;
         }
-        {
-            char *szCwd = protonrt_cwd_buf();
-
-            n = 0;
-            while (szPath[n] != '\0' && n + 1 < 96) {
-                szCwd[n] = szPath[n];
-                n++;
-            }
-            szCwd[n] = '\0';
-            if (n == 0) {
-                szCwd[0] = '/';
-                szCwd[1] = '\0';
-            }
+        szCwd = protonrt_cwd_buf();
+        n = 0;
+        while (szPath[n] != '\0' && n + 1 < 96) {
+            szCwd[n] = szPath[n];
+            n++;
+        }
+        szCwd[n] = '\0';
+        if (n == 0) {
+            szCwd[0] = '/';
+            szCwd[1] = '\0';
         }
         return 0;
     }
@@ -5813,8 +7395,21 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
     case LINUX_NR_fchdir: {
         size_t n;
         char *szCwd;
+        struct gj_process *pSave;
+        i64 i64St;
 
-        if (vfs_ram_fd_path((i64)pRegs->u64Arg0, szPath, sizeof(szPath)) != 0) {
+        /*
+         * Calling USER tab (not LastUser=sftp child). Door kthread
+         * without bind is -EBADF. Dual DoD B OPEN.
+         */
+        pSave = protonrt_bind_calling_user();
+        if (vfs_ram_fd_ok((i64)pRegs->u64Arg0) == 0) {
+            protonrt_unbind_calling_user(pSave);
+            return -LINUX_EBADF;
+        }
+        i64St = vfs_ram_fd_path((i64)pRegs->u64Arg0, szPath, sizeof(szPath));
+        protonrt_unbind_calling_user(pSave);
+        if (i64St != 0) {
             return -LINUX_EBADF;
         }
         szCwd = protonrt_cwd_buf();
@@ -5848,12 +7443,81 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
         u64 u64Path = (pRegs->u64Nr == LINUX_NR_utimensat) ? pRegs->u64Arg1
                                                            : pRegs->u64Arg0;
         i64 i64Gate;
+        int fFd;
 
         i64Gate = promise_gate_wpath();
         if (i64Gate != 0) {
             return i64Gate;
         }
-        copy_path_from_arg(szPath, sizeof(szPath), u64Path);
+        fFd = 0;
+        szPath[0] = '\0';
+        if (pRegs->u64Nr == LINUX_NR_utimensat && u64Path == 0) {
+            /* futimes/futimens: utimensat(fd, NULL, times, 0). */
+            fFd = 1;
+        } else {
+            if (pRegs->u64Nr == LINUX_NR_utimensat) {
+                copy_path_at_from_arg(szPath, sizeof(szPath), u64Path,
+                                      (i64)pRegs->u64Arg0);
+            } else {
+                copy_path_from_arg(szPath, sizeof(szPath), u64Path);
+            }
+            if (pRegs->u64Nr == LINUX_NR_utimensat &&
+                szPath[0] == '\0' &&
+                ((u32)pRegs->u64Arg3 & (u32)LINUX_AT_EMPTY_PATH) != 0u) {
+                fFd = 1;
+            }
+        }
+        if (fFd != 0) {
+            struct gj_process *pSave;
+            i64 i64St;
+
+            pSave = protonrt_bind_calling_user();
+            if (vfs_ram_fd_ok((i64)pRegs->u64Arg0) == 0) {
+                protonrt_unbind_calling_user(pSave);
+                return -LINUX_EBADF;
+            }
+            i64St = vfs_ram_fd_path((i64)pRegs->u64Arg0, szPath,
+                                    sizeof(szPath));
+            if (i64St != 0) {
+                protonrt_unbind_calling_user(pSave);
+                return i64St;
+            }
+            i64St = vfs_ram_utimens(szPath);
+            protonrt_unbind_calling_user(pSave);
+            return i64St;
+        }
+        if (szPath[0] == '\0') {
+            return -LINUX_EFAULT;
+        }
+        return vfs_ram_utimens(szPath);
+    }
+
+    case LINUX_NR_futimesat: {
+        /*
+         * futimesat(dirfd, path, timeval[2]): ram touch only (times ignored,
+         * same as utimensat). NULL path operates on dirfd. Dual DoD B OPEN.
+         */
+        if (pRegs->u64Arg1 == 0) {
+            struct gj_process *pSave;
+            i64 i64St;
+
+            pSave = protonrt_bind_calling_user();
+            if (vfs_ram_fd_ok((i64)pRegs->u64Arg0) == 0) {
+                protonrt_unbind_calling_user(pSave);
+                return -LINUX_EBADF;
+            }
+            i64St = vfs_ram_fd_path((i64)pRegs->u64Arg0, szPath,
+                                    sizeof(szPath));
+            if (i64St != 0) {
+                protonrt_unbind_calling_user(pSave);
+                return i64St;
+            }
+            i64St = vfs_ram_utimens(szPath);
+            protonrt_unbind_calling_user(pSave);
+            return i64St;
+        }
+        copy_path_at_from_arg(szPath, sizeof(szPath), pRegs->u64Arg1,
+                              (i64)pRegs->u64Arg0);
         if (szPath[0] == '\0') {
             return -LINUX_EFAULT;
         }
@@ -5891,6 +7555,8 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
         int fHaveW;
         int fHaveE;
         int fPark;
+        int fColdNet;
+        int fLocalPollin;
 
         protonrt_soft_inc(&g_u64PrtLeanSelect);
         if (pRegs->u64Arg0 > 1024ull) {
@@ -5898,6 +7564,7 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
         }
         u32Nfds = (u32)pRegs->u64Arg0;
         if (u32Nfds == 0u) {
+            protonrt_ppoll_yield_rtl();
             return 0;
         }
         if (u32Nfds > PRT_SELECT_SOFT_NFDS_MAX) {
@@ -6005,6 +7672,8 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
         for (u32Pass = 0;; u32Pass++) {
             u32Ready = 0;
             fPark = 0;
+            fColdNet = 0;
+            fLocalPollin = 0;
             memset(aOutR, 0, sizeof(aOutR));
             memset(aOutW, 0, sizeof(aOutW));
             memset(aOutE, 0, sizeof(aOutE));
@@ -6017,6 +7686,8 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
                 int fInR = 0;
                 int fInW = 0;
                 int fInE = 0;
+                int fParkable;
+                int fNet;
 
                 if (fHaveR && (aInR[u32Byte] & u8Bit) != 0) {
                     fInR = 1;
@@ -6033,10 +7704,25 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
                 if (u32Want == 0) {
                     continue;
                 }
-                if (vfs_ram_fd_poll_parkable((i64)u32Fd) != 0) {
+                fParkable = vfs_ram_fd_poll_parkable((i64)u32Fd);
+                fNet = protonrt_fd_cold_net((i64)u32Fd);
+                if (fParkable != 0) {
                     fPark = 1;
                 }
+                if (fNet != 0) {
+                    fColdNet = 1;
+                }
                 u32Got = protonrt_soft_fd_ready_mask((i64)u32Fd, u32Want);
+                if (fParkable != 0) {
+                    if (fInR != 0 &&
+                        (u32Got & (u32)LINUX_POLLIN) != 0 &&
+                        vfs_ram_bytes_readable((i64)u32Fd) > 0) {
+                        fLocalPollin = 1;
+                    }
+                } else if (fNet != 0 && fInR != 0 &&
+                           (u32Got & (u32)LINUX_POLLIN) != 0) {
+                    fLocalPollin = 1;
+                }
                 if (fInR && (u32Got & (u32)LINUX_POLLIN) != 0) {
                     aOutR[u32Byte] |= u8Bit;
                     u32Ready++;
@@ -6054,21 +7740,27 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
             }
 
             if (u32Ready != 0) {
+                if (protonrt_ppoll_need_rtl(fLocalPollin, fColdNet, 1,
+                                            0) != 0) {
+                    protonrt_ppoll_yield_rtl();
+                }
                 break;
             }
             if (i64TimeoutMs == 0) {
+                protonrt_ppoll_yield_rtl();
                 break;
             }
             if (i64TimeoutMs < 0) {
+                /* Same hole class as poll(-1): park without yield. */
                 if (fPark != 0) {
                     vfs_ram_poll_park();
                 } else {
-                    thread_yield();
+                    protonrt_ppoll_yield_rtl();
                 }
                 (void)u32Pass;
                 continue;
             }
-            thread_yield();
+            protonrt_ppoll_yield_rtl();
             if (u32SpinLeft > 0) {
                 u32SpinLeft--;
             }
@@ -6112,7 +7804,7 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
         if (g_fPrtSoftSelectOnce == 0) {
             g_fPrtSoftSelectOnce = 1;
             /* Grep: protonrt: soft select residual lean */
-            kprintf("protonrt: soft select residual lean "
+            kprintf_inv("protonrt: soft select residual lean "
                     "nfds=%u ready=%u timeout_ms=%ld Soft!=product "
                     "g_ac_1=1 abi_adj=proton_p0 not_bar3=1\n",
                     u32Nfds, u32Ready, (long)i64TimeoutMs);
@@ -6130,9 +7822,18 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
         if (i64Gate != 0) {
             return i64Gate;
         }
-        copy_path_from_arg(szPath, sizeof(szPath), u64Path);
+        if (pRegs->u64Nr == LINUX_NR_unlinkat) {
+            copy_path_at_from_arg(szPath, sizeof(szPath), u64Path,
+                                  (i64)pRegs->u64Arg0);
+        } else {
+            copy_path_from_arg(szPath, sizeof(szPath), u64Path);
+        }
         if (szPath[0] == '\0') {
             return -LINUX_EFAULT;
+        }
+        if (pRegs->u64Nr == LINUX_NR_unlinkat &&
+            ((u32)pRegs->u64Arg2 & (u32)LINUX_AT_REMOVEDIR) != 0u) {
+            return vfs_ram_rmdir(szPath);
         }
         return vfs_ram_unlink(szPath);
     }
@@ -6167,16 +7868,92 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
         return vfs_ram_rmdir(szPath);
     }
 
-    case LINUX_NR_fchmod:
-        return vfs_ram_fchmod((i64)pRegs->u64Arg0, (u32)pRegs->u64Arg1);
+    case LINUX_NR_fchmod: {
+        struct gj_process *pSave;
+        i64 i64St;
 
-    case LINUX_NR_fchown:
-        /* uid/gid ignored for bring-up */
-        if (!vfs_ram_fd_ok((i64)pRegs->u64Arg0) &&
-            !net_lo_fd_ok((i64)pRegs->u64Arg0)) {
+        pSave = protonrt_bind_calling_user();
+        if (vfs_ram_fd_ok((i64)pRegs->u64Arg0) == 0) {
+            protonrt_unbind_calling_user(pSave);
             return -LINUX_EBADF;
         }
-        return 0;
+        i64St = vfs_ram_fchmod((i64)pRegs->u64Arg0, (u32)pRegs->u64Arg1);
+        protonrt_unbind_calling_user(pSave);
+        return i64St;
+    }
+
+    case LINUX_NR_fchown: {
+        struct gj_process *pSave;
+        i64 i64St;
+
+        pSave = protonrt_bind_calling_user();
+        if (vfs_ram_fd_ok((i64)pRegs->u64Arg0) == 0) {
+            protonrt_unbind_calling_user(pSave);
+            return -LINUX_EBADF;
+        }
+        i64St = vfs_ram_fchown((i64)pRegs->u64Arg0, (u32)pRegs->u64Arg1,
+                               (u32)pRegs->u64Arg2);
+        protonrt_unbind_calling_user(pSave);
+        return i64St;
+    }
+
+    case LINUX_NR_chown:
+    case LINUX_NR_lchown:
+    case LINUX_NR_fchownat: {
+        struct gj_process *pSave;
+        u64 u64Path;
+        i64 i64Gate;
+
+        i64Gate = promise_gate_wpath();
+        if (i64Gate != 0) {
+            return i64Gate;
+        }
+        pSave = protonrt_bind_calling_user();
+        if (pRegs->u64Nr == LINUX_NR_fchownat) {
+            u64Path = pRegs->u64Arg1;
+            copy_path_at_from_arg(szPath, sizeof(szPath), u64Path,
+                                  (i64)pRegs->u64Arg0);
+            if (szPath[0] == '\0') {
+                if (((u32)pRegs->u64Arg4 & (u32)LINUX_AT_EMPTY_PATH) != 0u) {
+                    i64 i64St;
+
+                    if (vfs_ram_fd_ok((i64)pRegs->u64Arg0) == 0) {
+                        protonrt_unbind_calling_user(pSave);
+                        return -LINUX_EBADF;
+                    }
+                    i64St = vfs_ram_fchown((i64)pRegs->u64Arg0,
+                                           (u32)pRegs->u64Arg2,
+                                           (u32)pRegs->u64Arg3);
+                    protonrt_unbind_calling_user(pSave);
+                    return i64St;
+                }
+                protonrt_unbind_calling_user(pSave);
+                return -LINUX_EFAULT;
+            }
+        } else {
+            copy_path_from_arg(szPath, sizeof(szPath), pRegs->u64Arg0);
+            if (szPath[0] == '\0') {
+                protonrt_unbind_calling_user(pSave);
+                return -LINUX_EFAULT;
+            }
+        }
+        {
+            u32 u32Uid;
+            u32 u32Gid;
+            i64 i64St;
+
+            if (pRegs->u64Nr == LINUX_NR_fchownat) {
+                u32Uid = (u32)pRegs->u64Arg2;
+                u32Gid = (u32)pRegs->u64Arg3;
+            } else {
+                u32Uid = (u32)pRegs->u64Arg1;
+                u32Gid = (u32)pRegs->u64Arg2;
+            }
+            i64St = vfs_ram_chown(szPath, u32Uid, u32Gid);
+            protonrt_unbind_calling_user(pSave);
+            return i64St;
+        }
+    }
 
     case LINUX_NR_flock: {
         /* flock(fd, op): LOCK_SH=1 LOCK_EX=2 LOCK_UN=8 LOCK_NB=4 */
@@ -6210,10 +7987,7 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
         if (szPath[0] == '\0') {
             return -LINUX_EFAULT;
         }
-        if (vfs_ram_access(szPath, 0) != 0) {
-            return -LINUX_ENOENT;
-        }
-        return 0; /* mode ignored */
+        return vfs_ram_chmod(szPath, (u32)pRegs->u64Arg1);
     }
 
     case LINUX_NR_rename: {
@@ -6232,6 +8006,13 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
         return vfs_ram_rename(szPath, szNew);
     }
 
+    case LINUX_NR_truncate:
+        copy_path_from_arg(szPath, sizeof(szPath), pRegs->u64Arg0);
+        if (szPath[0] == '\0') {
+            return -LINUX_EFAULT;
+        }
+        return vfs_ram_truncate(szPath, (i64)pRegs->u64Arg1);
+
     case LINUX_NR_ftruncate:
         return vfs_ram_ftruncate((i64)pRegs->u64Arg0, (i64)pRegs->u64Arg1);
 
@@ -6247,7 +8028,12 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
         if (i64Gate != 0) {
             return i64Gate;
         }
-        copy_path_from_arg(szPath, sizeof(szPath), u64Path);
+        if (pRegs->u64Nr == LINUX_NR_mkdirat) {
+            copy_path_at_from_arg(szPath, sizeof(szPath), u64Path,
+                                  (i64)pRegs->u64Arg0);
+        } else {
+            copy_path_from_arg(szPath, sizeof(szPath), u64Path);
+        }
         if (szPath[0] == '\0') {
             return -LINUX_EFAULT;
         }
@@ -6258,6 +8044,40 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
         (void)vfs_ram_mark_dir(i64Fd);
         (void)vfs_ram_close(i64Fd);
         return 0;
+    }
+
+    case LINUX_NR_mknod:
+    case LINUX_NR_mknodat: {
+        u32 u32Mode;
+        i64 i64Gate;
+
+        i64Gate = promise_gate_cpath();
+        if (i64Gate != 0) {
+            return i64Gate;
+        }
+        if (pRegs->u64Nr == LINUX_NR_mknodat) {
+            u32Mode = (u32)pRegs->u64Arg2;
+            copy_path_at_from_arg(szPath, sizeof(szPath), pRegs->u64Arg1,
+                                  (i64)pRegs->u64Arg0);
+        } else {
+            u32Mode = (u32)pRegs->u64Arg1;
+            copy_path_from_arg(szPath, sizeof(szPath), pRegs->u64Arg0);
+        }
+        if (szPath[0] == '\0') {
+            return -LINUX_EFAULT;
+        }
+        {
+            struct gj_process *pSave;
+            i64 i64St;
+            u32 u32Dev;
+
+            u32Dev = (pRegs->u64Nr == LINUX_NR_mknodat) ?
+                (u32)pRegs->u64Arg3 : (u32)pRegs->u64Arg2;
+            pSave = protonrt_bind_calling_user();
+            i64St = vfs_ram_mknod(szPath, u32Mode, u32Dev);
+            protonrt_unbind_calling_user(pSave);
+            return i64St;
+        }
     }
 
     case LINUX_NR_statfs:
@@ -6298,15 +8118,15 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
             return -LINUX_EFAULT;
         }
         memset(aSf, 0, sizeof(aSf));
-        memcpy(aSf + 0, &ftype, 8);
-        memcpy(aSf + 8, &bsize, 8);
-        memcpy(aSf + 16, &blocks, 8);
-        memcpy(aSf + 24, &bfree, 8);
-        memcpy(aSf + 32, &bavail, 8);
-        memcpy(aSf + 40, &files, 8);
-        memcpy(aSf + 48, &ffree, 8);
-        memcpy(aSf + 56, &namelen, 8); /* f_fsid pad then namelen varies;
-                                         * put namelen at 56 for smoke */
+        memcpy(aSf + LINUX_STATFS_OFF_TYPE, &ftype, 8);
+        memcpy(aSf + LINUX_STATFS_OFF_BSIZE, &bsize, 8);
+        memcpy(aSf + LINUX_STATFS_OFF_BLOCKS, &blocks, 8);
+        memcpy(aSf + LINUX_STATFS_OFF_BFREE, &bfree, 8);
+        memcpy(aSf + LINUX_STATFS_OFF_BAVAIL, &bavail, 8);
+        memcpy(aSf + LINUX_STATFS_OFF_FILES, &files, 8);
+        memcpy(aSf + LINUX_STATFS_OFF_FFREE, &ffree, 8);
+        memcpy(aSf + LINUX_STATFS_OFF_NAMELEN, &namelen, 8);
+        memcpy(aSf + LINUX_STATFS_OFF_FRSIZE, &bsize, 8);
         if (user_range_ok(u64Buf, 120)) {
             if (copy_to_user(u64Buf, aSf, 120) != GJ_OK) {
                 return -LINUX_EFAULT;
@@ -6324,7 +8144,8 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
         u64 u64Mode = 0;
         i64 i64Gate;
 
-        copy_path_from_arg(szPath, sizeof(szPath), pRegs->u64Arg1);
+        copy_path_at_from_arg(szPath, sizeof(szPath), pRegs->u64Arg1,
+                              (i64)pRegs->u64Arg0);
         if (szPath[0] == '\0') {
             return -LINUX_EFAULT;
         }
@@ -6342,7 +8163,8 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
         if (i64Gate != 0) {
             return i64Gate;
         }
-        return vfs_ram_open(szPath, (u64Flags & GJ_LINUX_O_CREAT) ? 1 : 0);
+        return protonrt_vfs_open_trunc(szPath,
+            (u64Flags & GJ_LINUX_O_CREAT) ? 1 : 0, (u32)u64Flags);
     }
 
     case LINUX_NR_faccessat2: {
@@ -6353,7 +8175,8 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
         if (i64Gate != 0) {
             return i64Gate;
         }
-        copy_path_from_arg(szPath, sizeof(szPath), pRegs->u64Arg1);
+        copy_path_at_from_arg(szPath, sizeof(szPath), pRegs->u64Arg1,
+                              (i64)pRegs->u64Arg0);
         if (szPath[0] == '\0') {
             return -LINUX_EFAULT;
         }
@@ -6387,7 +8210,8 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
         }
         memset(aStat, 0, sizeof(aStat));
         memset(aSx, 0, sizeof(aSx));
-        copy_path_from_arg(szPath, sizeof(szPath), u64Path);
+        copy_path_at_from_arg(szPath, sizeof(szPath), u64Path,
+                              (i64)pRegs->u64Arg0);
         if (szPath[0] == '\0') {
             /* Empty path / NULL: fstat on dirfd (AT_EMPTY_PATH-shaped) */
             st = vfs_ram_fstat((i64)pRegs->u64Arg0, aStat, sizeof(aStat));
@@ -6550,7 +8374,7 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
                     if ((u64Flags & LINUX_CLONE_SETTLS) != 0) {
                         thread_set_fs_base(thr, u64Tls);
                     }
-                    kprintf("linux: clone thread thr=%u entry=0x%lx\n", thr,
+                    kprintf_inv("linux: clone thread thr=%u entry=0x%lx\n", thr,
                             (unsigned long)u64Entry);
                     return (i64)thr;
                 }
@@ -6587,8 +8411,9 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
                 return i64Gate;
             }
         }
-        i64 i64Fd;
+        i64 i64Fd = -1;
         i64 n;
+        int fExecFd = 0;
         static u8 aImg[16384];
         static u8 aInterp[65536];
         struct gj_elf_info elf;
@@ -6610,8 +8435,29 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
             }
             pExec = g_pLinuxProc;
         }
-        copy_path_from_arg(szPath, sizeof(szPath), u64Path);
-        if (szPath[0] == '\0') {
+        if (pRegs->u64Nr == LINUX_NR_execveat) {
+            copy_path_at_from_arg(szPath, sizeof(szPath), u64Path,
+                                  (i64)pRegs->u64Arg0);
+            if (szPath[0] == '\0' &&
+                ((u32)pRegs->u64Arg4 & (u32)LINUX_AT_EMPTY_PATH) != 0u) {
+                struct gj_process *pSave;
+                i64 i64Dirfd = (i64)pRegs->u64Arg0;
+
+                /* fexecve: exec dirfd. Path is best-effort for embed/wall. */
+                pSave = protonrt_bind_calling_user();
+                if (vfs_ram_fd_ok(i64Dirfd) == 0) {
+                    protonrt_unbind_calling_user(pSave);
+                    return -LINUX_EBADF;
+                }
+                (void)vfs_ram_fd_path(i64Dirfd, szPath, sizeof(szPath));
+                protonrt_unbind_calling_user(pSave);
+                fExecFd = 1;
+                i64Fd = i64Dirfd;
+            }
+        } else {
+            copy_path_from_arg(szPath, sizeof(szPath), u64Path);
+        }
+        if (szPath[0] == '\0' && fExecFd == 0) {
             return -LINUX_EFAULT;
         }
         /*
@@ -6620,19 +8466,21 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
          * cannot hold DUT ELFs. Before vfs. thread_exec_replace only.
          * Later-wall: sshd-session / sshd-auth never vfs 1-byte stubs.
          */
-        {
+        if (szPath[0] != '\0') {
             i64 i64Emb = protonrt_exec_embed_try(pRegs, szPath);
 
             if (i64Emb != 1) {
                 return i64Emb;
             }
         }
-        i64Fd = vfs_ram_open(szPath, 0);
-        if (i64Fd < 0) {
-            if (vfs_ram_access(szPath, 0) != 0) {
-                return -LINUX_ENOENT;
+        if (fExecFd == 0) {
+            i64Fd = vfs_ram_open(szPath, 0);
+            if (i64Fd < 0) {
+                if (vfs_ram_access(szPath, 0) != 0) {
+                    return -LINUX_ENOENT;
+                }
+                return 0; /* path OK, empty open edge */
             }
-            return 0; /* path OK, empty open edge */
         }
         /*
          * aImg/aInterp sit in high kernel BSS (can pass PE 0x400000 once embeds
@@ -6641,8 +8489,16 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
          */
         (void)vmm_ensure_identity_rw((gj_vaddr_t)aImg, sizeof(aImg));
         (void)vmm_ensure_identity_rw((gj_vaddr_t)aInterp, sizeof(aInterp));
-        n = vfs_ram_read(i64Fd, aImg, sizeof(aImg));
-        (void)vfs_ram_close(i64Fd);
+        if (fExecFd != 0) {
+            struct gj_process *pSave;
+
+            pSave = protonrt_bind_calling_user();
+            n = vfs_ram_read(i64Fd, aImg, sizeof(aImg));
+            protonrt_unbind_calling_user(pSave);
+        } else {
+            n = vfs_ram_read(i64Fd, aImg, sizeof(aImg));
+            (void)vfs_ram_close(i64Fd);
+        }
         if (n >= 4 && aImg[0] == 0x7fu && aImg[1] == (u8)'E' &&
             aImg[2] == (u8)'L' && aImg[3] == (u8)'F' && pExec != NULL) {
             int fInterpLoaded = 0;
@@ -6658,7 +8514,7 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
                 u32 cRes = elf_resolve_needed_vfs(&elf);
 
                 if (cRes > 0) {
-                    kprintf("linux: execve DT_NEEDED resolve PASS n=%u\n", cRes);
+                    kprintf_inv("linux: execve DT_NEEDED resolve PASS n=%u\n", cRes);
                 }
             }
             memset(&elfInterp, 0, sizeof(elfInterp));
@@ -6669,7 +8525,7 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
                 const u8 *pEmbed;
                 int fUseEmbed = 0;
 
-                kprintf("linux: execve INTERP=%s\n", elf.szInterp);
+                kprintf_inv("linux: execve INTERP=%s\n", elf.szInterp);
                 i64I = vfs_ram_open(elf.szInterp, 0);
                 nI = -1;
                 if (i64I >= 0) {
@@ -6694,7 +8550,7 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
                     }
                     memcpy(aInterp, pEmbed, (size_t)cbEmbed);
                     nI = (i64)cbEmbed;
-                    kprintf("linux: execve INTERP embed cb=%lu PASS\n",
+                    kprintf_inv("linux: execve INTERP embed cb=%lu PASS\n",
                             (unsigned long)cbEmbed);
                 }
                 if (nI >= 4 && aInterp[0] == 0x7fu &&
@@ -6702,13 +8558,13 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
                         GJ_OK) {
                     pExec->u64InterpEntry = elfInterp.u64Entry;
                     fInterpLoaded = 1;
-                    kprintf("linux: execve INTERP loaded entry=0x%lx%s\n",
+                    kprintf_inv("linux: execve INTERP loaded entry=0x%lx%s\n",
                             (unsigned long)elfInterp.u64Entry,
                             fUseEmbed ? " (ld-gj)" : "");
                 } else if (i64I < 0 && !fUseEmbed) {
-                    kprintf("linux: execve INTERP missing on vfs (ok bring-up)\n");
+                    kprintf_inv("linux: execve INTERP missing on vfs (ok bring-up)\n");
                 } else {
-                    kprintf("linux: execve INTERP present (load deferred)\n");
+                    kprintf_inv("linux: execve INTERP present (load deferred)\n");
                 }
             }
             /*
@@ -6720,7 +8576,7 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
 
                 pExec->cNeededLoaded = cSo;
                 if (cSo > 0) {
-                    kprintf("linux: execve SO map PASS n=%u\n", cSo);
+                    kprintf_inv("linux: execve SO map PASS n=%u\n", cSo);
                 }
             }
             if (elf_load_image(pExec, aImg, (u64)n, &elf) == GJ_OK) {
@@ -6753,7 +8609,7 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
                             pExec, szPath, &elf,
                             fInterpLoaded ? &elfInterp : NULL, u64Argv,
                             u64Envp) == GJ_OK) {
-                        kprintf("linux: execve handoff PASS\n");
+                        kprintf_inv("linux: execve handoff PASS\n");
                         if (elf_ld_handoff_verify(pExec) == GJ_OK) {
                             /* ld-gj: handoff PASS already printed */
                         }
@@ -6816,8 +8672,8 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
                         }
                     }
                     if (fUser != 0) {
-                        if (elf_stack_rsp_live_ok(u64Stack) == 0) {
-                            kprintf("linux: execve replace isolate "
+                        if (u64Entry == 0) {
+                            kprintf_inv("linux: execve replace isolate "
                                     "rip=0x%lx sp=0x%lx Soft!=product\n",
                                     (unsigned long)u64Entry,
                                     (unsigned long)u64Stack);
@@ -6826,13 +8682,13 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
                         cRepl = protonrt_exec_replace_user(pExec, u64Entry,
                                                            u64Stack);
                         if (cRepl == 0) {
-                            kprintf("linux: execve replace isolate "
+                            kprintf_inv("linux: execve replace isolate "
                                     "rip=0x%lx sp=0x%lx Soft!=product\n",
                                     (unsigned long)u64Entry,
                                     (unsigned long)u64Stack);
                             return -LINUX_EAGAIN;
                         }
-                        kprintf("linux: execve replace rip=0x%lx sp=0x%lx\n",
+                        kprintf_inv("linux: execve replace rip=0x%lx sp=0x%lx\n",
                                 (unsigned long)u64Entry,
                                 (unsigned long)u64Stack);
                     } else {
@@ -6841,41 +8697,44 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
                             pExec, &elf,
                             fInterpLoaded ? &elfInterp : NULL, u64Stack);
                         if (elf_stack_rsp_live_ok(u64Stack) == 0) {
-                            kprintf("linux: execve replace isolate "
+                            kprintf_inv("linux: execve replace isolate "
                                     "rip=0x%lx sp=0x%lx Soft!=product\n",
                                     (unsigned long)u64Entry,
                                     (unsigned long)u64Stack);
                         } else {
-                            kprintf("linux: execve replace rip=0x%lx "
+                            kprintf_inv("linux: execve replace rip=0x%lx "
                                     "sp=0x%lx\n",
                                     (unsigned long)u64Entry,
                                     (unsigned long)u64Stack);
                         }
                     }
                 }
-                kprintf("linux: execve ELF entry=0x%lx start=0x%lx auxv=%u\n",
+                kprintf_inv("linux: execve ELF entry=0x%lx start=0x%lx auxv=%u\n",
                         (unsigned long)elf.u64Entry,
                         (unsigned long)pExec->u64StartEntry,
                         pExec->cAuxv);
                 if (elf.u32Flags & GJ_ELF_INFO_HAS_INTERP) {
-                    kprintf("linux: execve INTERP PASS\n");
+                    kprintf_inv("linux: execve INTERP PASS\n");
                 }
                 if (elf.u32Flags & GJ_ELF_INFO_RELOC_OK) {
-                    kprintf("linux: execve RELA PASS\n");
+                    kprintf_inv("linux: execve RELA PASS\n");
                 }
                 if (elf.u32Flags & GJ_ELF_INFO_SYM_OK) {
-                    kprintf("linux: execve SYM PASS\n");
+                    kprintf_inv("linux: execve SYM PASS\n");
                 }
                 if (pExec->cAuxv > 0) {
-                    kprintf("linux: execve auxv PASS\n");
+                    kprintf_inv("linux: execve auxv PASS\n");
                 }
                 return 0;
             }
             return -8; /* ENOEXEC */
         }
         /* Non-ELF: soft success if path was openable. Later-wall: never
-         * a 1-byte vfs stub as successful execve. */
+         * a 1-byte vfs stub as successful execve. fexecve: fd must be ELF. */
         if (protonrt_exec_later_wall_path(szPath) != 0) {
+            return -8;
+        }
+        if (fExecFd != 0) {
             return -8;
         }
         return 0;
@@ -6911,14 +8770,16 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
     case LINUX_NR_close_range: {
         /*
          * close_range(first, last, flags): close inclusive fd range.
-         * FDs are global: skip live net_tcp / net_lo so closefrom
-         * close_range(3,~0) cannot destroy listen :22 (fd 96).
-         * Still close vfs_ram in range. last cap 127.
+         * Skip LISTEN :22 / net_lo listen / vacated ESTAB so
+         * closefrom(3,~0) cannot destroy fd 96 or last-ref FIN a
+         * vacated accept. vfs_ram first if USER tab owns the fd,
+         * else gj_linux_cold_close (no bind around LCN). last cap 127.
          * Soft!=product. G-AC-1 userspace host reach.
          */
         u32 u32First = (u32)pRegs->u64Arg0;
         u32 u32Last = (u32)pRegs->u64Arg1;
         u32 i;
+        struct gj_process *pSave;
 
         protonrt_soft_inc(&g_u64PrtLeanClose);
         if (u32First > u32Last) {
@@ -6929,21 +8790,21 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
         }
         for (i = u32First; i <= u32Last; i++) {
             struct gj_linux_regs sub;
-            i64 i64St;
 
-            if (net_tcp_fd_ok((i64)i) || net_lo_fd_ok((i64)i)) {
+            if (protonrt_close_range_skip_listen((i64)i) != 0) {
                 continue;
             }
+            pSave = protonrt_bind_calling_user();
+            if (vfs_ram_fd_ok((i64)i)) {
+                (void)vfs_ram_close((i64)i);
+                protonrt_unbind_calling_user(pSave);
+                continue;
+            }
+            protonrt_unbind_calling_user(pSave);
             memset(&sub, 0, sizeof(sub));
             sub.u64Nr = LINUX_NR_close;
             sub.u64Arg0 = (u64)i;
-            i64St = gj_linux_cold_close(&sub);
-            if (i64St != -(i64)LINUX_EBADF) {
-                continue;
-            }
-            if (vfs_ram_fd_ok((i64)i)) {
-                (void)vfs_ram_close((i64)i);
-            }
+            (void)gj_linux_cold_close(&sub);
         }
         return 0;
     }
@@ -6986,7 +8847,7 @@ gj_protonrt_attach_cold(void)
     cold_ipc_set_doors_mode(1);
     cold_ipc_set_personality_attached(1);
     protonrt_soft_inc(&g_u64PrtSoftAttach);
-    kprintf("protonrt: soft cold_ipc attach service=protonrt_service "
+    kprintf_inv("protonrt: soft cold_ipc attach service=protonrt_service "
             "userspace_drivers=reach g_ac_1=1 Soft!=product\n");
     /*
      * Soft multi-server confine deepen probe (expose / ledger / death).

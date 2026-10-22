@@ -24,6 +24,7 @@
  * Grep: cpu: soft residual lean deepen / Soft!=product / soft_ne_product
  * Grep: G-AC-1 / storm=0 / stamp_free=1 / dual_dod
  */
+#include <gj/arch.h>
 #include <gj/cpu.h>
 #include <gj/gdt.h>
 #include <gj/klog.h>
@@ -31,6 +32,10 @@
 #include <gj/string.h>
 #include <gj/thread.h>
 #include <gj/vmm.h>
+
+#if !defined(GJ_ARCH_X86_64)
+#error "kernel/cpu/cpu.c is x86_64 percpu (GS_BASE). aarch64: arch/aarch64/cpu_info.c"
+#endif
 
 #define MSR_FS_BASE        0xC0000100u
 #define MSR_GS_BASE        0xC0000101u
@@ -260,32 +265,50 @@ cpu_soft_kgs_zero(void)
 }
 
 /**
- * Soft: true if va matches a published online percpu (static or dyn).
- * Used by GS sanity probe - walks pool, not hot path.
+ * Published online percpu at u64Gs, or NULL. Pointer-equality only —
+ * never dereference an unknown VA (user GS after swapgs is 0 or TLS).
  */
-static int
-cpu_soft_va_is_published(u64 u64Va)
+static struct gj_cpu *
+cpu_published_at(u64 u64Gs)
 {
+    u64 u64Base;
+    u64 u64Off;
     u32 i;
     struct gj_cpu *pCpu;
 
-    if (u64Va == 0) {
-        return 0;
+    if (u64Gs == 0) {
+        return NULL;
     }
-    for (i = 0; i < GJ_CPU_STATIC_MAX; i++) {
-        if (g_aCpus[i].u32Online != 0 &&
-            (u64)(gj_vaddr_t)&g_aCpus[i] == u64Va) {
-            return 1;
+    u64Base = (u64)(gj_vaddr_t)&g_aCpus[0];
+    if (u64Gs >= u64Base) {
+        u64Off = u64Gs - u64Base;
+        if (u64Off < (u64)sizeof(g_aCpus) &&
+            (u64Off % (u64)sizeof(struct gj_cpu)) == 0) {
+            pCpu = &g_aCpus[(u32)(u64Off / (u64)sizeof(struct gj_cpu))];
+            if (pCpu->u32Online != 0) {
+                return pCpu;
+            }
+            return NULL;
         }
     }
     for (i = GJ_CPU_STATIC_MAX; i < GJ_MAX_CPUS; i++) {
         pCpu = g_apCpuDyn[i];
         if (pCpu != NULL && pCpu->u32Online != 0 &&
-            (u64)(gj_vaddr_t)pCpu == u64Va) {
-            return 1;
+            (u64)(gj_vaddr_t)pCpu == u64Gs) {
+            return pCpu;
         }
     }
-    return 0;
+    return NULL;
+}
+
+/**
+ * Soft: true if va matches a published online percpu (static or dyn).
+ * Used by GS sanity probe.
+ */
+static int
+cpu_soft_va_is_published(u64 u64Va)
+{
+    return cpu_published_at(u64Va) != NULL ? 1 : 0;
 }
 
 void
@@ -406,7 +429,7 @@ cpu_init_bsp(void)
     cpu_gs_init(pCpu);
     cpu_enable_fpu();
     /* Greppable: cpu: BSP ... */
-    kprintf("cpu: BSP id=0 percpu=%p kstack=%lx cr3=%lx static_max=%u max=%u\n",
+    kprintf_inv("cpu: BSP id=0 percpu=%p kstack=%lx cr3=%lx static_max=%u max=%u\n",
             (void *)pCpu, (unsigned long)pCpu->u64KernelRsp,
             (unsigned long)pCpu->u64Cr3, GJ_CPU_STATIC_MAX, GJ_MAX_CPUS);
     /* Greppable soft inventory after BSP publish. */
@@ -432,7 +455,7 @@ cpu_init_ap(u32 u32CpuId)
             cpu_soft_inc(&g_u32SoftRejectOob);
         }
         /* Greppable: cpu: soft reject */
-        kprintf("cpu: soft reject id=%u (bsp_or_oob) reject=%u\n",
+        kprintf_inv("cpu: soft reject id=%u (bsp_or_oob) reject=%u\n",
                 u32CpuId, g_u32SoftReject);
         return;
     }
@@ -442,15 +465,16 @@ cpu_init_ap(u32 u32CpuId)
         if (pCpu->u32Online != 0) {
             cpu_soft_inc(&g_u32SoftIdempotent);
             /* Greppable: cpu: soft idempotent */
-            kprintf("cpu: soft idempotent id=%u kind=%u n=%u\n",
+            kprintf_inv("cpu: soft idempotent id=%u kind=%u n=%u\n",
                     u32CpuId, GJ_CPU_SOFT_KIND_STATIC, g_u32SoftIdempotent);
             return;
         }
     } else {
         /*
          * PMM-backed percpu growth past the static BSS pool.
-         * Round sizeof(gj_cpu) up to whole pages; PMM frames are already
-         * reachable via low identity map or HHDM (once hhdm_ready()).
+         * Round sizeof(gj_cpu) up to whole pages. Map via HHDM when ready;
+         * identity only if !hhdm && pa < 4 GiB. HIGH + !hhdm is unmapped
+         * both as identity (186 #PF) and as HHDM+pa; fail closed.
          * Reuse a published dyn slot on re-entry; never install a null VA.
          */
         fDyn = 1;
@@ -458,7 +482,7 @@ cpu_init_ap(u32 u32CpuId)
         if (pCpu != NULL && pCpu->u32Online != 0) {
             cpu_soft_inc(&g_u32SoftIdempotent);
             /* Greppable: cpu: soft idempotent */
-            kprintf("cpu: soft idempotent id=%u kind=%u n=%u\n",
+            kprintf_inv("cpu: soft idempotent id=%u kind=%u n=%u\n",
                     u32CpuId, GJ_CPU_SOFT_KIND_DYN, g_u32SoftIdempotent);
             return; /* already published */
         }
@@ -485,17 +509,28 @@ cpu_init_ap(u32 u32CpuId)
                         u32CpuId, cPages, g_u32SoftOom);
                 return;
             }
-            if (hhdm_ready() || paBase >= 0x100000000ull) {
+            if (hhdm_ready()) {
                 pCpu = (struct gj_cpu *)(gj_vaddr_t)(GJ_HHDM_BASE +
                                                      (u64)paBase);
                 cpu_soft_inc(&g_u32SoftDynHhdm);
-            } else {
+            } else if ((u64)paBase < 0x100000000ull) {
+                /* Identity cover is [0, 4 GiB). */
                 pCpu = (struct gj_cpu *)(gj_vaddr_t)paBase;
                 cpu_soft_inc(&g_u32SoftDynIdent);
+            } else {
+                /* HIGH before HHDM: do not identity-cast, do not HHDM+pa. */
+                cpu_soft_inc(&g_u32SoftReject);
+                pmm_free_pages(paBase, cPages);
+                /* Greppable: cpu: soft reject */
+                kprintf_inv("cpu: soft reject id=%u (high_no_hhdm) pa=0x%lx "
+                        "reject=%u\n",
+                        u32CpuId, (unsigned long)paBase, g_u32SoftReject);
+                return;
             }
             if (pCpu == NULL) {
                 cpu_soft_inc(&g_u32SoftReject);
                 cpu_soft_inc(&g_u32SoftNullVa);
+                pmm_free_pages(paBase, cPages);
                 return; /* unreachable; keeps null-VA guard explicit */
             }
             g_apCpuDyn[u32CpuId] = pCpu;
@@ -509,7 +544,7 @@ cpu_init_ap(u32 u32CpuId)
                 g_u32SoftDynPagesSum = 0xffffffffu;
             }
             /* Greppable: cpu: ... PMM percpu pa= */
-            kprintf("cpu: AP id=%u PMM percpu pa=0x%lx pages=%u dyn=%u\n",
+            kprintf_inv("cpu: AP id=%u PMM percpu pa=0x%lx pages=%u dyn=%u\n",
                     u32CpuId, (unsigned long)paBase, cPages, g_u32DynPercpu);
         }
     }
@@ -533,7 +568,7 @@ cpu_init_ap(u32 u32CpuId)
         cpu_soft_inc(&g_u32SoftPublishStatic);
     }
     /* Greppable: cpu: AP id=... online= */
-    kprintf("cpu: AP id=%u percpu=%p online=%u dyn=%u kind=%u soft\n",
+    kprintf_inv("cpu: AP id=%u percpu=%p online=%u dyn=%u kind=%u soft\n",
             u32CpuId, (void *)pCpu, g_u32NOnline, g_u32DynPercpu,
             (u32CpuId < GJ_CPU_STATIC_MAX) ? GJ_CPU_SOFT_KIND_STATIC
                                            : GJ_CPU_SOFT_KIND_DYN);
@@ -730,7 +765,7 @@ cpu_soft_log(void)
      *   cpu: soft PASS|UP|PARTIAL|DEGRADED online=... static=... dyn=... ...
      * Field order stable - complementary data goes on lines below.
      */
-    kprintf("cpu: soft %s online=%u static=%u dyn=%u dyn_alloc=%u oom=%u "
+    kprintf_inv("cpu: soft %s online=%u static=%u dyn=%u dyn_alloc=%u oom=%u "
             "reject=%u idem=%u max_id=%u last_id=%u last_pa=0x%lx "
             "pages=%u percpu_cb=%u gs_sane=%u static_max=%u max_cpus=%u\n",
             szVerdict, stSoft.u32Online, stSoft.u32StaticOnline,
@@ -745,7 +780,7 @@ cpu_soft_log(void)
      *   cpu: soft counters ...
      *   cpu: soft probe ...
      */
-    kprintf("cpu: soft counters pub_static=%u pub_dyn=%u gs_init=%u "
+    kprintf_inv("cpu: soft counters pub_static=%u pub_dyn=%u gs_init=%u "
             "bsp_init=%u log_n=%u hhdm=%u ident=%u pages_sum=%u "
             "rej_bsp=%u rej_oob=%u zero_pages=%u dyn_reuse=%u null_va=%u\n",
             g_u32SoftPublishStatic, g_u32SoftPublishDyn, g_u32SoftGsInit,
@@ -753,7 +788,7 @@ cpu_soft_log(void)
             g_u32SoftDynIdent, g_u32SoftDynPagesSum, g_u32SoftRejectBsp,
             g_u32SoftRejectOob, g_u32SoftZeroPages, g_u32SoftDynReuse,
             g_u32SoftNullVa);
-    kprintf("cpu: soft probe walk=%u walk_match=%u dyn_ptrs=%u id_mis=%u "
+    kprintf_inv("cpu: soft probe walk=%u walk_match=%u dyn_ptrs=%u id_mis=%u "
             "id_mis_hwm=%u kgs_zero=%u pages_per=%u gs_sane=%u online=%u "
             "dyn_alloc=%u\n",
             u32Walk, u32WalkMatch, u32DynPtrs, u32IdMis,
@@ -771,7 +806,7 @@ cpu_soft_log(void)
             continue;
         }
         /* Greppable: cpu: soft slot= - field order stable. */
-        kprintf("cpu: soft slot=%u kind=%u kstack=0x%lx cr3=0x%lx thr=%p "
+        kprintf_inv("cpu: soft slot=%u kind=%u kstack=0x%lx cr3=0x%lx thr=%p "
                 "online=%u\n",
                 i, u32Kind, (unsigned long)pCpu->u64KernelRsp,
                 (unsigned long)pCpu->u64Cr3, (void *)pCpu->pCurrent,
@@ -887,7 +922,7 @@ cpu_soft_log(void)
         }
 
         /* Grep: cpu: soft residual | Soft!=product | G-AC-1 | stamp_free */
-        kprintf("cpu: soft residual verdict=%s online=%u static=%u dyn=%u "
+        kprintf_inv("cpu: soft residual verdict=%s online=%u static=%u dyn=%u "
                 "dyn_alloc=%u oom=%u reject=%u idem=%u max_id=%u "
                 "static_head=%u dyn_head=%u dyn_ceil=%u "
                 "gs_sane=%u base_match=%u kgs_zero=%u walk_match=%u "
@@ -920,7 +955,7 @@ cpu_soft_log(void)
          * C0 residual: integrity-first rollup (not a stamp storm).
          * Soft!=product; never gates product bring-up; Dual DoD OPEN.
          */
-        kprintf("cpu: soft residual lean verdict=%s integrity=%u "
+        kprintf_inv("cpu: soft residual lean verdict=%s integrity=%u "
                 "integrity_deep=%u walk_match=%u gs_sane=%u base_match=%u "
                 "kgs_zero=%u id_mis=%u dyn_match=%u kstack_ok=%u "
                 "cr3_nz_ok=%u publish_match=%u reject_class_ok=%u "
@@ -944,7 +979,7 @@ cpu_soft_log(void)
          * C0 STRONGER residual deepen: compact integrity lamp set only.
          * No wave= / ret*angle / image version. Dual DoD A/B stay OPEN.
          */
-        kprintf("cpu: soft residual lean deepen residual_lean=1 "
+        kprintf_inv("cpu: soft residual lean deepen residual_lean=1 "
                 "integrity=%u integrity_deep=%u kstack_ok=%u "
                 "cr3_nz_ok=%u publish_match=%u reject_class_ok=%u "
                 "kstack_bad=%u cr3_zero=%u walk_match=%u dyn_match=%u "
@@ -967,23 +1002,39 @@ struct gj_cpu *
 cpu_current(void)
 {
     u64 u64Gs;
+    struct gj_cpu *pCpu;
 
-    __asm__ volatile ("mov %%gs:0, %0" : "=r"(u64Gs));
     /*
-     * First field is u64KernelRsp - not a self pointer.
-     * Use MSR_GS_BASE value instead.
+     * Identity is IA32_GS_BASE, not gs:0 (u64KernelRsp). After swapgs
+     * to user, GS_BASE is 0 and percpu is KERNEL_GS_BASE. IRQ stubs do
+     * not swapgs. Unpublished GS -> BSP so cpu_id stays 0 on the boot
+     * CPU (pick_next / thr_ok_on_cpu affinity-0 = kmain).
      */
     u64Gs = rdmsr(MSR_GS_BASE);
     if (u64Gs == 0) {
+        u64Gs = rdmsr(MSR_KERNEL_GS_BASE);
+    }
+    pCpu = cpu_published_at(u64Gs);
+    if (pCpu == NULL) {
         return &g_aCpus[0];
     }
-    return (struct gj_cpu *)(gj_vaddr_t)u64Gs;
+    return pCpu;
 }
 
 u32
 cpu_id(void)
 {
-    return cpu_current()->u32CpuId;
+    struct gj_cpu *pCpu = cpu_current();
+    u32 u32Id = pCpu->u32CpuId;
+
+    /* Affinity key: boot kthread is 0. Reject a mismatched slot id. */
+    if (pCpu == &g_aCpus[0] || u32Id == 0) {
+        return 0;
+    }
+    if (u32Id >= GJ_MAX_CPUS || cpu_for_id(u32Id) != pCpu) {
+        return 0;
+    }
+    return u32Id;
 }
 
 void

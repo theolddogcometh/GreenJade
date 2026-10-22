@@ -215,7 +215,7 @@ entry_soft_inventory_log(void)
     u64Edge = s.u64BridgeEnter + s.u64DispatchEnter;
 
     /* Grep: syscall: soft inventory */
-    kprintf("syscall: soft inventory wave=%u areas=%u bridge=%llu "
+    kprintf_inv("syscall: soft inventory wave=%u areas=%u bridge=%llu "
             "disp=%llu native=%llu linux=%llu complete=%llu logs=%llu "
             "boot_default=LINUX hybrid=OptionC "
             "(soft inventory)\n",
@@ -232,7 +232,7 @@ entry_soft_inventory_log(void)
      * Legacy aggregate rollup - keep field order stable for existing greps.
      * Grep: syscall: soft stats
      */
-    kprintf("syscall: soft stats bridge=%llu bridge_null=%llu "
+    kprintf_inv("syscall: soft stats bridge=%llu bridge_null=%llu "
             "disp=%llu disp_null=%llu native=%llu linux=%llu "
             "pcb_n=%llu pcb_l=%llu def_pers=%llu bound=%llu unbound=%llu "
             "init=%llu set_ok=%llu set_rej=%llu complete=%llu "
@@ -261,7 +261,7 @@ entry_soft_inventory_log(void)
             (unsigned long long)s.u64DefaultIsNative);
 
     /* Grep: syscall: soft bridge */
-    kprintf("syscall: soft bridge enter=%llu null=%llu note=%llu "
+    kprintf_inv("syscall: soft bridge enter=%llu null=%llu note=%llu "
             "last_nr=%llu (LSTAR edge before route)\n",
             (unsigned long long)s.u64BridgeEnter,
             (unsigned long long)s.u64BridgeNull,
@@ -269,7 +269,7 @@ entry_soft_inventory_log(void)
             (unsigned long long)s.u64LastNr);
 
     /* Grep: syscall: soft route */
-    kprintf("syscall: soft route enter=%llu null=%llu native=%llu "
+    kprintf_inv("syscall: soft route enter=%llu null=%llu native=%llu "
             "linux=%llu route_sum=%llu bp_native=%llu bp_linux=%llu\n",
             (unsigned long long)s.u64DispatchEnter,
             (unsigned long long)s.u64DispatchNull,
@@ -280,7 +280,7 @@ entry_soft_inventory_log(void)
             (unsigned long long)u64BpLinux);
 
     /* Grep: syscall: soft personality */
-    kprintf("syscall: soft personality pcb_n=%llu pcb_l=%llu "
+    kprintf_inv("syscall: soft personality pcb_n=%llu pcb_l=%llu "
             "pcb_sum=%llu def_pers=%llu def_linux=%u def_native=%u "
             "set_ok=%llu set_rej=%llu\n",
             (unsigned long long)s.u64PcbNative,
@@ -292,14 +292,14 @@ entry_soft_inventory_log(void)
             (unsigned long long)s.u64SetPersReject);
 
     /* Grep: syscall: soft bind */
-    kprintf("syscall: soft bind bound=%llu unbound=%llu bp_bound=%llu "
+    kprintf_inv("syscall: soft bind bound=%llu unbound=%llu bp_bound=%llu "
             "linux_current=gj_linux_set_current\n",
             (unsigned long long)s.u64Bound,
             (unsigned long long)s.u64Unbound,
             (unsigned long long)u64BpBound);
 
     /* Grep: syscall: soft lifecycle */
-    kprintf("syscall: soft lifecycle init=%llu set_ok=%llu set_rej=%llu "
+    kprintf_inv("syscall: soft lifecycle init=%llu set_ok=%llu set_rej=%llu "
             "stats_get=%llu stats_get_null=%llu stats_reset=%llu "
             "soft_call=%llu logs=%llu\n",
             (unsigned long long)s.u64Init,
@@ -312,7 +312,7 @@ entry_soft_inventory_log(void)
             (unsigned long long)g_u64SoftLogN);
 
     /* Grep: syscall: soft outcome */
-    kprintf("syscall: soft outcome complete=%llu ret_neg=%llu ret0=%llu "
+    kprintf_inv("syscall: soft outcome complete=%llu ret_neg=%llu ret0=%llu "
             "ret_pos=%llu bp_neg=%llu last_ret_bits=0x%llx\n",
             (unsigned long long)s.u64Complete,
             (unsigned long long)s.u64RetNeg,
@@ -322,7 +322,7 @@ entry_soft_inventory_log(void)
             (unsigned long long)s.u64LastRetBits);
 
     /* Grep: syscall: soft last */
-    kprintf("syscall: soft last nr=%llu ret_bits=0x%llx logs=%llu "
+    kprintf_inv("syscall: soft last nr=%llu ret_bits=0x%llx logs=%llu "
             "once=%u\n",
             (unsigned long long)s.u64LastNr,
             (unsigned long long)s.u64LastRetBits,
@@ -330,7 +330,7 @@ entry_soft_inventory_log(void)
             g_fSoftInvOnce ? 1u : 0u);
 
     /* Grep: syscall: soft api */
-    kprintf("syscall: soft api stats_get=%llu stats_get_null=%llu "
+    kprintf_inv("syscall: soft api stats_get=%llu stats_get_null=%llu "
             "stats_reset=%llu soft_call=%llu bridge_note=%llu "
             "log_n=%llu\n",
             (unsigned long long)g_u64SoftStatsGet,
@@ -341,7 +341,7 @@ entry_soft_inventory_log(void)
             (unsigned long long)g_u64SoftLogN);
 
     /* Grep: syscall: soft rates */
-    kprintf("syscall: soft rates bp_native=%llu bp_linux=%llu "
+    kprintf_inv("syscall: soft rates bp_native=%llu bp_linux=%llu "
             "bp_bound=%llu bp_ret_neg=%llu route_sum=%llu complete=%llu\n",
             (unsigned long long)u64BpNative,
             (unsigned long long)u64BpLinux,
@@ -351,13 +351,13 @@ entry_soft_inventory_log(void)
             (unsigned long long)s.u64Complete);
 
     /* Grep: syscall: soft honesty */
-    kprintf("syscall: soft honesty hybrid=OptionC open=1 "
+    kprintf_inv("syscall: soft honesty hybrid=OptionC open=1 "
             "product_linux_abi=open soft_only=1 "
             " wave=%u (soft inventory; never closes hybrid)\n",
             (unsigned)SYSCALL_SOFT_WAVE);
 
     /* Grep: syscall: soft edge */
-    kprintf("syscall: soft edge bridge=%llu bridge_null=%llu "
+    kprintf_inv("syscall: soft edge bridge=%llu bridge_null=%llu "
             "disp=%llu disp_null=%llu edge_sum=%llu note=%llu "
             "wave=%u\n",
             (unsigned long long)s.u64BridgeEnter,
@@ -369,7 +369,7 @@ entry_soft_inventory_log(void)
             (unsigned)SYSCALL_SOFT_WAVE);
 
     /* Grep: syscall: soft share */
-    kprintf("syscall: soft share bp_native=%llu bp_linux=%llu "
+    kprintf_inv("syscall: soft share bp_native=%llu bp_linux=%llu "
             "bp_complete=%llu bp_bound=%llu bp_ret_neg=%llu "
             "route_sum=%llu complete=%llu wave=%u\n",
             (unsigned long long)u64BpNative,
@@ -382,7 +382,7 @@ entry_soft_inventory_log(void)
             (unsigned)SYSCALL_SOFT_WAVE);
 
     /* Grep: syscall: soft surfaces (Wave 20 deepen) */
-    kprintf("syscall: soft surfaces count=%u "
+    kprintf_inv("syscall: soft surfaces count=%u "
             "names=inventory,stats,bridge,route,personality,bind,"
             "lifecycle,outcome,last,api,rates,honesty,edge,share,"
             "catalog,surfaces,note,deepen,path,residual,residual_lean,"
@@ -391,7 +391,7 @@ entry_soft_inventory_log(void)
             SYSCALL_SOFT_AREAS, (unsigned)SYSCALL_SOFT_WAVE);
 
     /* Grep: syscall: soft note (Wave 20 deepen) */
-    kprintf("syscall: soft note milestone=wave98 exclusive=1 "
+    kprintf_inv("syscall: soft note milestone=wave98 exclusive=1 "
             "disp=%llu native=%llu linux=%llu wave=%u\n",
             (unsigned long long)s.u64DispatchEnter,
             (unsigned long long)s.u64Native,
@@ -399,7 +399,7 @@ entry_soft_inventory_log(void)
             (unsigned)SYSCALL_SOFT_WAVE);
 
     /* Grep: syscall: soft catalog */
-    kprintf("syscall: soft catalog wave=%u areas=%u "
+    kprintf_inv("syscall: soft catalog wave=%u areas=%u "
             "surfaces=inventory,stats,bridge,route,personality,bind,"
             "lifecycle,outcome,last,api,rates,honesty,edge,share,"
             "catalog,surfaces,note,deepen,path,residual,residual_lean,"
@@ -407,7 +407,7 @@ entry_soft_inventory_log(void)
             (unsigned)SYSCALL_SOFT_WAVE, SYSCALL_SOFT_AREAS);
 
     /* Grep: syscall: soft deepen - Soft!=product; no stamp storms; no version stamp */
-    kprintf("syscall: soft deepen wave=%u areas=%u ok=1 "
+    kprintf_inv("syscall: soft deepen wave=%u areas=%u ok=1 "
             "prefix=syscall:soft "
             "surfaces=inventory,stats,bridge,route,personality,bind,"
             "lifecycle,outcome,last,api,rates,honesty,edge,share,"
@@ -417,7 +417,7 @@ entry_soft_inventory_log(void)
             (unsigned)SYSCALL_SOFT_WAVE, SYSCALL_SOFT_AREAS);
 
     /* Grep: syscall: soft path */
-    kprintf("syscall: soft path claim=bridge+personality+bind+route "
+    kprintf_inv("syscall: soft path claim=bridge+personality+bind+route "
             "native=gj_native_syscall_dispatch "
             "linux=gj_linux_syscall_dispatch hybrid=OptionC "
             "boot_default=LINUX wave=%u "
@@ -517,7 +517,7 @@ entry_soft_inventory_log(void)
          * Net door is Dual DoD B soft stack path (sshd / netstackd).
          */
         u32Checks++;
-        if (GJ_SYS_SESSION == 95u && GJ_SYS_NET == 96u &&
+        if (GJ_SYS_SESSION == 95u && GJ_SYS_NET == 480u &&
             GJ_SYS_STORE == 97u && GJ_SYS_VFS == 100u) {
             u32DoorNrOk = 1;
             u32Ok++;
@@ -527,8 +527,8 @@ entry_soft_inventory_log(void)
          * (hosts: rtl8168_udx / xhci_udx / ddi_host_gj). Soft residual only.
          */
         u32Checks++;
-        if (GJ_SYS_PLATFORM_INFO == 98u && GJ_SYS_NOTIFY_WAIT == 99u &&
-            GJ_SYS_DDI == 103u) {
+        if (GJ_SYS_PLATFORM_INFO == 481u && GJ_SYS_NOTIFY_WAIT == 482u &&
+            GJ_SYS_DDI == 483u) {
             u32UdxNrOk = 1;
             u32Ok++;
         }
@@ -623,7 +623,7 @@ entry_soft_inventory_log(void)
             u32Ok++;
         }
 
-        kprintf("syscall: soft residual lean "
+        kprintf_inv("syscall: soft residual lean "
                 "ok=%u/%u bridge=%llu disp=%llu "
                 "native=%llu linux=%llu route_sum=%llu "
                 "bound=%llu unbound=%llu bind_sum=%llu live_enter=%llu "
@@ -716,7 +716,7 @@ entry_soft_inventory_log(void)
      * Grep: syscall: soft residual
      * Grep: Dual_DoD_A=OPEN Dual_DoD_B=OPEN freestanding_probe=SKIP
      */
-    kprintf("syscall: soft residual route=personality+bind "
+    kprintf_inv("syscall: soft residual route=personality+bind "
             "native=gj_native_syscall_dispatch "
             "linux=gj_linux_syscall_dispatch "
             "udx_ddi=userspace_over_native_DDI_or_hybrid_ABI "
@@ -749,7 +749,7 @@ entry_soft_inventory_log(void)
      * Grep: syscall: soft residual dual_dod
      * Grep: Dual_DoD_A=OPEN Dual_DoD_B=OPEN
      */
-    kprintf("syscall: soft residual dual_dod "
+    kprintf_inv("syscall: soft residual dual_dod "
             "Dual_DoD_A=OPEN Dual_DoD_B=OPEN "
             "dod_a=UDX_USB_xhci_udx dod_b=UDX_NIC_rtl8168_udx "
             "agent_close=0 residual_ne_close=1 "
@@ -793,14 +793,14 @@ entry_soft_inventory_log(void)
             (unsigned)SYSCALL_SOFT_AREAS);
 
     /* Grep: syscall: soft inventory PASS / syscall: soft PASS */
-    kprintf("syscall: soft inventory PASS wave=%u logs=%llu "
+    kprintf_inv("syscall: soft inventory PASS wave=%u logs=%llu "
             "disp=%llu native=%llu linux=%llu\n",
             (unsigned)SYSCALL_SOFT_WAVE,
             (unsigned long long)g_u64SoftLogN,
             (unsigned long long)s.u64DispatchEnter,
             (unsigned long long)s.u64Native,
             (unsigned long long)s.u64Linux);
-    kprintf("syscall: soft PASS wave=%u logs=%llu\n",
+    kprintf_inv("syscall: soft PASS wave=%u logs=%llu\n",
             (unsigned)SYSCALL_SOFT_WAVE,
             (unsigned long long)g_u64SoftLogN);
 }
@@ -929,6 +929,19 @@ current_personality(void)
     return g_eDefaultPersonality;
 }
 
+/**
+ * Private UDX/net band (480-486). Always native so LINUX UDX does not
+ * steal gettimeofday/getrusage/sysinfo/klogctl (96/98/99/103).
+ */
+static int
+nr_gj_private_door_p(u64 u64Nr)
+{
+    if (u64Nr >= 480ull && u64Nr <= 486ull) {
+        return 1;
+    }
+    return 0;
+}
+
 void
 gj_syscall_dispatch(struct gj_syscall_regs *pRegs)
 {
@@ -961,6 +974,13 @@ gj_syscall_dispatch(struct gj_syscall_regs *pRegs)
     }
 
     ePers = current_personality();
+    /*
+     * Private band always native (any personality). LINUX 96/98/99/103
+     * stay gettimeofday/getrusage/sysinfo/klogctl. Do not write PCB.
+     */
+    if (nr_gj_private_door_p(pRegs->u64Nr) != 0) {
+        ePers = GJ_PERSONALITY_NATIVE;
+    }
     if (ePers == GJ_PERSONALITY_NATIVE) {
         g_entryStats.u64Native++;
         gj_native_syscall_dispatch(pRegs);

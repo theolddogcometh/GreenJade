@@ -455,7 +455,7 @@ blk_soft_inventory_once(const char *szVia)
      * multi_seg=1 / depth1_flush=1: soft product depth honesty.
      * dual_dod_store=OPEN / C0: claim class residual (not product close).
      */
-    kprintf("virtio-blk: soft inventory via=%s ready=%u bus=%x slot=%x "
+    kprintf_inv("virtio-blk: soft inventory via=%s ready=%u bus=%x slot=%x "
             "kind=%u cap_secs=%lu soft_segs=%u flush_depth=%u sector=%u "
             "q_size=%u modern_id=0x%x transitional_id=0x%x "
             "t0_storage=1 store_door=1 export_map=1 multi_seg=1 "
@@ -511,7 +511,7 @@ blk_soft_residual_lean_once(const char *szVia)
      * T0 freestanding residual until UDX owns ring (lamp != DoD close).
      * dual_dod_store=OPEN C0: Dual DoD store product OPEN; freestanding SKIP.
      */
-    kprintf("virtio-blk: soft residual lean via=%s ready=%u bus=%x slot=%x "
+    kprintf_inv("virtio-blk: soft residual lean via=%s ready=%u bus=%x slot=%x "
             "cap_secs=%lu soft_segs=%u flush_depth=%u sector=%u q_size=%u "
             "io=%u kicks=%u multi=%u multi_segs=%u single=%u "
             "flush=%u flush_ok=%u flush_soft=%u "
@@ -564,7 +564,7 @@ blk_soft_residual_lean_once(const char *szVia)
     /* PASS: full lean + UDX host stack surface (export/map/kick residual). */
     if (u32Ok == u32Checks && g_u32UdxHandoffOk >= 6u) {
         /* Grep: virtio-blk: soft residual lean PASS */
-        kprintf("virtio-blk: soft residual lean PASS "
+        kprintf_inv("virtio-blk: soft residual lean PASS "
                 "checks=%u ok=%u udx_handoff_ok=%u "
                 "t0_storage=1 store_door=1 map_ring=1 "
                 "udx_host_stack=export|map_ring|kick "

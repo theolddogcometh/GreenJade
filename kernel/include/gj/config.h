@@ -19,6 +19,8 @@
  */
 #pragma once
 
+#include <gj/arch.h>
+
 /* ------------------------------------------------------------------ */
 /* Image identity (STATUS static title + boot log)                     */
 /* ------------------------------------------------------------------ */
@@ -29,16 +31,19 @@
  *
  * Semver product series (not date stamps):
  *   0.1.N  — foundation + Dual DoD eng (M0 OK; NIC/USB digs). N = fly cut.
- *   0.2.0  — reserved. Do not ship.
- * Panel shows v${GJ_IMAGE_VERSION} e.g. STATUS (static) v0.1.185
+ *   0.2.0  — reserved until Linux-ABI net + SSH shell login + file
+ *            transfer + USB write (operator 2026-09-09). Do not ship.
+ * Panel shows v${GJ_IMAGE_VERSION} e.g. STATUS (static) v0.1.300
  *
  * Assurance (C1 Dual DoD): host probes must target this stamp after flash
  * (L3 object code). Tree residual after pack is not media until re-image.
  * greppable: GJ_IMAGE_VERSION | test what you fly | v0.1. | 0.2.0
  */
 #ifndef GJ_IMAGE_VERSION
-/* Fly cut: 8168 live PCI Command MSE|BME (CF8). Dual DoD A/B OPEN. */
-#define GJ_IMAGE_VERSION  "0.1.185"
+/* Fly cut: operator debug. start_xmit
+ * log is in the napi poll object.
+ * Not a .ko. Dual DoD A/B OPEN. */
+#define GJ_IMAGE_VERSION  "0.1.428"
 #endif
 
 /*
@@ -64,6 +69,15 @@
  */
 #ifndef GJ_RTL8168_PROBE
 #define GJ_RTL8168_PROBE  0
+#endif
+
+/*
+ * Catalog + kmain live-elf mint of in-tree rtl8168_udx (userspace, not .ko).
+ * 1: operator 2026-09-16 VFIO NIC test. Dual DoD B OPEN.
+ * greppable: GJ_RTL8168_UDX_LAUNCH
+ */
+#ifndef GJ_RTL8168_UDX_LAUNCH
+#define GJ_RTL8168_UDX_LAUNCH  1
 #endif
 
 /* ------------------------------------------------------------------ */

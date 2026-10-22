@@ -400,7 +400,7 @@ sess_soft_inventory_log(void)
      * Honesty first: session door is interim policy bridge, not desktop product.
      * greppable: session_door: soft honesty
      */
-    kprintf("session_door: soft honesty interim_door=1 desktop_product=OPEN "
+    kprintf_inv("session_door: soft honesty interim_door=1 desktop_product=OPEN "
             "sessiond_claim=token soft_never_gates=1 "
             "dual_dod_a=OPEN dual_dod_b=OPEN Soft!=product wave=%u "
             "(soft; never closes desktop bar; Dual DoD OPEN)\n",
@@ -408,7 +408,7 @@ sess_soft_inventory_log(void)
     cAreas++;
 
     /* Grep: session_door: soft inventory */
-    kprintf("session_door: soft inventory calls=%u owned=%u token=0x%x "
+    kprintf_inv("session_door: soft inventory calls=%u owned=%u token=0x%x "
             "claims=%u reclaims=%u user_presents=%u multi=%u ready=%u "
             "input=%u gpu=%u w=%u h=%u max_dim=%u ok=%u ok_bp=%u "
             "logs=%u wave=%u\n",
@@ -419,7 +419,7 @@ sess_soft_inventory_log(void)
     cAreas++;
 
     /* Grep: session_door: soft claim */
-    kprintf("session_door: soft claim ok=%u reclaim=%u busy=%u inval=%u "
+    kprintf_inv("session_door: soft claim ok=%u reclaim=%u busy=%u inval=%u "
             "release=%u release_free=%u release_inval=%u peak_claim=%u "
             "peak_reclaim=%u\n",
             g_u32Claims, g_u32Reclaims, g_u32SoftClaimBusy,
@@ -429,7 +429,7 @@ sess_soft_inventory_log(void)
     cAreas++;
 
     /* Grep: session_door: soft present */
-    kprintf("session_door: soft present ok=%u nodev=%u io=%u fb_ok=%u "
+    kprintf_inv("session_door: soft present ok=%u nodev=%u io=%u fb_ok=%u "
             "fb_inval=%u fb_nodev=%u fb_fault=%u fb_io=%u fb_direct=%u "
             "fb_blit=%u fb_clip=%u fb_user=%u fb_kern=%u fb_total=%u "
             "user_fb=%u multi=%u\n",
@@ -443,14 +443,14 @@ sess_soft_inventory_log(void)
     cAreas++;
 
     /* Grep: session_door: soft input */
-    kprintf("session_door: soft input poll=%u pop_hit=%u pop_empty=%u "
+    kprintf_inv("session_door: soft input poll=%u pop_hit=%u pop_empty=%u "
             "pop_inval=%u pop_fault=%u ready=%u\n",
             g_u32SoftInputPoll, g_u32SoftInputPopHit, g_u32SoftInputPopEmpty,
             g_u32SoftInputPopInval, g_u32SoftInputPopFault, u32Input);
     cAreas++;
 
     /* Grep: session_door: soft meta */
-    kprintf("session_door: soft meta stats=%u stats_inval=%u stats_fault=%u "
+    kprintf_inv("session_door: soft meta stats=%u stats_inval=%u stats_fault=%u "
             "display=%u display_inval=%u display_fault=%u map=%u "
             "map_inval=%u map_nodev=%u map_fault=%u\n",
             g_u32SoftStatsOk, g_u32SoftStatsInval, g_u32SoftStatsFault,
@@ -460,7 +460,7 @@ sess_soft_inventory_log(void)
     cAreas++;
 
     /* Grep: session_door: soft op */
-    kprintf("session_door: soft op present=%u display=%u input_poll=%u "
+    kprintf_inv("session_door: soft op present=%u display=%u input_poll=%u "
             "input_pop=%u stats=%u present_fb=%u claim=%u release=%u "
             "map=%u unknown=%u\n",
             g_u32SoftOpPresent, g_u32SoftOpDisplay, g_u32SoftOpInputPoll,
@@ -470,14 +470,14 @@ sess_soft_inventory_log(void)
     cAreas++;
 
     /* Grep: session_door: soft copy */
-    kprintf("session_door: soft copy out_user=%u out_kern=%u in_user=%u "
+    kprintf_inv("session_door: soft copy out_user=%u out_kern=%u in_user=%u "
             "in_kern=%u\n",
             g_u32SoftCopyOutUser, g_u32SoftCopyOutKern, g_u32SoftCopyInUser,
             g_u32SoftCopyInKern);
     cAreas++;
 
     /* Grep: session_door: soft blit */
-    kprintf("session_door: soft blit enter=%u ok=%u inval=%u fault=%u "
+    kprintf_inv("session_door: soft blit enter=%u ok=%u inval=%u fault=%u "
             "rows=%u last_rows=%u clip=%u\n",
             g_u32SoftBlitEnter, g_u32SoftBlitOk, g_u32SoftBlitInval,
             g_u32SoftBlitFault, g_u32SoftBlitRows, g_u32SoftBlitLastRows,
@@ -485,19 +485,19 @@ sess_soft_inventory_log(void)
     cAreas++;
 
     /* Grep: session_door: soft peaks */
-    kprintf("session_door: soft peaks calls=%u claims=%u reclaims=%u "
+    kprintf_inv("session_door: soft peaks calls=%u claims=%u reclaims=%u "
             "user_presents=%u logs=%u\n",
             g_u32SoftPeakCalls, g_u32SoftPeakClaims, g_u32SoftPeakReclaims,
             g_u32SoftPeakUserPres, g_u32SoftLogs);
     cAreas++;
 
     /* Grep: session_door: soft last */
-    kprintf("session_door: soft last op=%u ret=%ld ok=%u calls=%u\n",
+    kprintf_inv("session_door: soft last op=%u ret=%ld ok=%u calls=%u\n",
             g_u32SoftLastOp, (long)g_i64SoftLastRet, g_u32SoftOk, g_u32Calls);
     cAreas++;
 
     /* Grep: session_door: soft flags */
-    kprintf("session_door: soft flags ready=%u input=%u owned=%u drop=%u "
+    kprintf_inv("session_door: soft flags ready=%u input=%u owned=%u drop=%u "
             "user_fb=%u multi=%u reclaim=%u\n",
             g_u32SoftFlagReady, g_u32SoftFlagInput, g_u32SoftFlagOwned,
             g_u32SoftFlagDrop, g_u32SoftFlagUserFb, g_u32SoftFlagMulti,
@@ -505,7 +505,7 @@ sess_soft_inventory_log(void)
     cAreas++;
 
     /* Grep: session_door: soft ratio */
-    kprintf("session_door: soft ratio ok_bp=%u calls=%u ok=%u err_sum=%u "
+    kprintf_inv("session_door: soft ratio ok_bp=%u calls=%u ok=%u err_sum=%u "
             "fb_ok=%u fb_fail=%u wave=%u\n",
             u32OkBp, g_u32Calls, g_u32SoftOk, u32ErrSum,
             g_u32SoftPresentFbOk,
@@ -515,14 +515,14 @@ sess_soft_inventory_log(void)
     cAreas++;
 
     /* Grep: session_door: soft err */
-    kprintf("session_door: soft err inval=%u nodev=%u busy=%u fault=%u "
+    kprintf_inv("session_door: soft err inval=%u nodev=%u busy=%u fault=%u "
             "io=%u nosupport=%u ok=%u logs=%u\n",
             g_u32SoftInval, g_u32SoftNodev, g_u32SoftBusy, g_u32SoftFault,
             g_u32SoftIo, g_u32SoftNosupport, g_u32SoftOk, g_u32SoftLogs);
     cAreas++;
 
     /* Grep: session_door: soft owner - Wave 15 ownership snapshot. */
-    kprintf("session_door: soft owner owned=%u token=0x%x claims=%u "
+    kprintf_inv("session_door: soft owner owned=%u token=0x%x claims=%u "
             "reclaims=%u release=%u busy=%u free_release=%u "
             "policy=token_reclaim soft %s\n",
             u32Owned, g_u32OwnerToken, g_u32Claims, g_u32Reclaims,
@@ -531,7 +531,7 @@ sess_soft_inventory_log(void)
     cAreas++;
 
     /* Grep: session_door: soft terminal - terminal status rollup. */
-    kprintf("session_door: soft terminal ok=%u inval=%u nodev=%u busy=%u "
+    kprintf_inv("session_door: soft terminal ok=%u inval=%u nodev=%u busy=%u "
             "fault=%u io=%u nosupport=%u err_sum=%u last_ret=%ld soft PASS\n",
             g_u32SoftOk, g_u32SoftInval, g_u32SoftNodev, g_u32SoftBusy,
             g_u32SoftFault, g_u32SoftIo, g_u32SoftNosupport, u32ErrSum,
@@ -539,14 +539,14 @@ sess_soft_inventory_log(void)
     cAreas++;
 
     /* Grep: session_door: soft capacity - Wave 19 design-constant lamps. */
-    kprintf("session_door: soft capacity max_dim=%u tmp=%ux%u bpp=4 "
+    kprintf_inv("session_door: soft capacity max_dim=%u tmp=%ux%u bpp=4 "
             "ops=9 reclaim=1 multi_frame=1 map_scanout=1 "
             "present_fb=direct|blit soft PASS wave=%u\n",
             GJ_SESS_MAX_DIM, GJ_SESS_TMP_W, GJ_SESS_TMP_H, GJ_SESS_SOFT_WAVE);
     cAreas++;
 
     /* Grep: session_door: soft headroom - Wave 19 live slack lamps. */
-    kprintf("session_door: soft headroom calls=%u peak_calls=%u "
+    kprintf_inv("session_door: soft headroom calls=%u peak_calls=%u "
             "claims=%u peak_claims=%u user_fb=%u peak_user_fb=%u "
             "ok=%u err_sum=%u wave=%u\n",
             g_u32Calls, g_u32SoftPeakCalls, g_u32Claims, g_u32SoftPeakClaims,
@@ -555,7 +555,7 @@ sess_soft_inventory_log(void)
     cAreas++;
 
     /* Grep: session_door: soft surface - Wave 19 surface bit lamps. */
-    kprintf("session_door: soft surface ready=%u input=%u gpu=%u owned=%u "
+    kprintf_inv("session_door: soft surface ready=%u input=%u gpu=%u owned=%u "
             "user_fb=%u multi=%u present_ok=%u fb_ok=%u map_ok=%u "
             "surf=0x%x wave=%u\n",
             u32Ready, u32Input, u32Gpu, u32Owned, u32UserFb, u32Multi,
@@ -571,7 +571,7 @@ sess_soft_inventory_log(void)
     cAreas++;
 
     /* Grep: session_door: soft geom - Wave 19 scanout geometry snapshot. */
-    kprintf("session_door: soft geom ready=%u w=%u h=%u max_dim=%u "
+    kprintf_inv("session_door: soft geom ready=%u w=%u h=%u max_dim=%u "
             "tmp=%ux%u bpp=bgra4 soft %s wave=%u\n",
             u32Ready, u32W, u32H, GJ_SESS_MAX_DIM, GJ_SESS_TMP_W,
             GJ_SESS_TMP_H, u32Ready != 0u ? "PASS" : "INIT",
@@ -579,7 +579,7 @@ sess_soft_inventory_log(void)
     cAreas++;
 
     /* Grep: session_door: soft catalog */
-    kprintf("session_door: soft catalog honesty,inventory,claim,present,"
+    kprintf_inv("session_door: soft catalog honesty,inventory,claim,present,"
             "input,meta,op,copy,blit,peaks,last,flags,ratio,err,owner,"
             "terminal,capacity,headroom,surface,geom,catalog,return,path,deepen "
             "wave=%u areas_expect=%u soft PASS\n",
@@ -591,7 +591,7 @@ sess_soft_inventory_log(void)
      * Terminal return classes for door opcodes (one line; no stamp cascade).
      * Soft != product desktop/compositor bar. product_kernel=OPEN.
      */
-    kprintf("session_door: soft return claim=ok|reclaim|busy|inval "
+    kprintf_inv("session_door: soft return claim=ok|reclaim|busy|inval "
             "release=ok|free|inval present=ok|nodev|io "
             "fb=ok|inval|nodev|fault|io|direct|blit "
             "pop=hit|empty|inval|fault map=ok|inval|nodev|fault "
@@ -600,7 +600,7 @@ sess_soft_inventory_log(void)
     cAreas++;
 
     /* Grep: session_door: soft path */
-    kprintf("session_door: soft path claim=sessiond present=comp|gpu_fb "
+    kprintf_inv("session_door: soft path claim=sessiond present=comp|gpu_fb "
             "input=hub_soft map=va_hint multi_frame=bit18 reclaim=bit19 "
             "copy=user|kern blit=clip wave=%u "
             "(soft inventory; not desktop product)\n",
@@ -609,14 +609,14 @@ sess_soft_inventory_log(void)
 
     /* Grep: session_door: soft deepen - area count (no stamp storms). */
     cAreas++;
-    kprintf("session_door: soft deepen wave=%u areas=%u verdict=%s "
+    kprintf_inv("session_door: soft deepen wave=%u areas=%u verdict=%s "
             "ready=%u owned=%u presents_user=%u claims=%u multi=%u "
             "desktop_product=OPEN soft_never_gates=1 Soft!=product (soft)\n",
             GJ_SESS_SOFT_WAVE, cAreas, szVerdict, u32Ready, u32Owned,
             g_u32UserPresents, g_u32Claims, u32Multi);
 
     /* Grep: session_door: soft PASS|PARTIAL|INIT */
-    kprintf("session_door: soft %s ready=%u owned=%u presents_user=%u "
+    kprintf_inv("session_door: soft %s ready=%u owned=%u presents_user=%u "
             "claims=%u multi=%u wave=%u Soft!=product (soft)\n",
             szVerdict, u32Ready, u32Owned, g_u32UserPresents, g_u32Claims,
             u32Multi, GJ_SESS_SOFT_WAVE);
@@ -658,7 +658,7 @@ sess_soft_residual_once(void)
      * One sparse residual path line (HARD: no stamp storms). Soft!=product.
      * greppable: handoff=sessiond | path=claim|present|input|map | G-AC-1
      */
-    kprintf("session_door: soft residual "
+    kprintf_inv("session_door: soft residual "
             "path=claim|present|input|map handoff=sessiond "
             "product_session=sessiond not_kernel_desktop_product "
             "claim->present->input->map sessiond=token "
@@ -892,7 +892,7 @@ sess_soft_residual_lean_once(void)
      * greppable: handoff=sessiond | path=claim|present|input|map | G-AC-1
      * greppable: dual_dod_a=OPEN | dual_dod_b=OPEN | Dual DoD OPEN
      */
-    kprintf("session_door: soft residual lean "
+    kprintf_inv("session_door: soft residual lean "
             "path=claim|present|input|map handoff=sessiond "
             "ops=%u dims=%u path=%u stats=%u handoff=%u input=%u "
             "multi=%u bgra=%u lic=%u ok=%u/%u "
@@ -922,7 +922,7 @@ sess_soft_residual_lean_once(void)
      * Emit PASS only when all lean arms hold (functional residual).
      */
     if (g_u32SoftLeanOk != 0u) {
-        kprintf("session_door: soft residual lean PASS "
+        kprintf_inv("session_door: soft residual lean PASS "
                 "ops=%u dims=%u path=%u stats=%u handoff=%u input=%u "
                 "multi=%u bgra=%u lic=%u ok=%u/%u "
                 "handoff=sessiond path=claim|present|input|map "
@@ -935,7 +935,7 @@ sess_soft_residual_lean_once(void)
                 u32InputOk, u32MultiOk, u32BgraOk, u32LicOk, u32Ok,
                 u32Checks);
     } else {
-        kprintf("session_door: soft residual lean FAIL "
+        kprintf_inv("session_door: soft residual lean FAIL "
                 "ops=%u dims=%u path=%u stats=%u handoff=%u input=%u "
                 "multi=%u bgra=%u lic=%u ok=%u/%u "
                 "handoff=sessiond soft=1 product=0 "

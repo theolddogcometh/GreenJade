@@ -296,6 +296,60 @@ void thread_block(void *pBlockObj, u32 u32Tag);
  */
 u32  thread_wake(void *pBlockObj, u32 u32Tag, u32 u32Max);
 
+/**
+ * Same as thread_wake. The woken thread gets one pick ahead of the
+ * NIC when no TX frame is queued. Poll wakes do not use this.
+ * Dual DoD B OPEN.
+ */
+u32  thread_wake_pipe(void *pBlockObj, u32 u32Tag, u32 u32Max);
+
+/**
+ * Like thread_wake_pipe, but the NIC runs before the waiter.
+ * Door-pending still runs the NIC. Dual DoD B OPEN.
+ */
+u32  thread_wake_pipe_after_nic(void *pBlockObj, u32 u32Tag, u32 u32Max);
+
+/**
+ * Wake a pipe reader that has unread bytes. It beats the listen
+ * walker. Door-pending still runs the NIC. Dual DoD B OPEN.
+ */
+u32  thread_wake_pipe_data(void *pBlockObj, u32 u32Tag, u32 u32Max);
+
+/**
+ * Same mark as thread_wake_pipe_data. If that waiter was already
+ * runnable, run it before the writer returns. Door-pending stays
+ * NIC. Dual DoD B OPEN.
+ */
+u32  thread_wake_pipe_data_run(void *pBlockObj, u32 u32Tag, u32 u32Max);
+
+/**
+ * Current thread wants one pick after the NIC drains a full TX queue.
+ * Door-pending still runs the NIC. Dual DoD B OPEN.
+ */
+void thread_note_pipe_woke_self(void);
+
+/**
+ * A post-auth ACK caught the send window up. The
+ * writer is yielded and would otherwise wait for
+ * the client FIN. Raise those yielders. Door-pending
+ * stays NIC. Dual DoD B OPEN.
+ */
+u32 thread_boost_yield_to_data(void);
+
+/**
+ * Current thread has a queued :22 write. It beats the
+ * listen walker once. Door-pending stays NIC.
+ * Dual DoD B OPEN.
+ */
+void thread_note_pipe_data_self(void);
+
+/**
+ * Current thread must run again without waiting for a NIC pick.
+ * Established :22 otherwise keeps a nanosleep off the CPU.
+ * Door-pending still runs the NIC. Dual DoD B OPEN.
+ */
+void thread_note_sleep_self(void);
+
 /** Current thread TCB or NULL if called off-thread / before init. */
 struct gj_thread *thread_current(void);
 

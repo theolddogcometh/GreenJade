@@ -108,11 +108,13 @@
 #include <gj/net_lo.h>
 #include <gj/net_tcp.h>
 #include <gj/string.h>
+#include <gj/thread.h>
 #include <gj/user_access.h>
 #include <gj/virtio_net.h>
 
 #define SOCK_STREAM 1
 #define SOCK_DGRAM  2
+#define NET_DOOR_AF_INET 2
 /* Linux-shaped SOCK_POLL want bits (match net_tcp_poll_mask / net_lo). */
 #define NET_DOOR_POLLIN  0x0001u
 #define NET_DOOR_POLLOUT 0x0004u
@@ -129,7 +131,9 @@
  * Eth/virtio L2 frames still reject >1514 inside virtio_net_tx.
  */
 #define NET_XFER_MAX 4096u
-#define NET_ETH_MAX  1514u
+#define NET_ETH_MAX  GJ_ETH_FRAME_LEN
+/* Untagged frame the r8169 shim programs. No FCS, no jumbo. */
+#define NET_DOOR_ETH_INJECT_MAX GJ_ETH_FRAME_LEN
 /* File-local page geometry (no config.h). Matches 4 KiB freestanding map. */
 #define NET_DOOR_PAGE_SIZE 4096u
 /*
@@ -212,6 +216,8 @@ _Static_assert(NET_DOOR_WIRE22_DENSE_SOCK_SUB == 6u,
 /* Keep multi-seg room: bounce >= bulk smoke and > one MSS. */
 typedef char net_xfer_ge_bulk[(NET_XFER_MAX >= 3000u) ? 1 : -1];
 typedef char net_xfer_ge_mss[(NET_XFER_MAX > 1024u) ? 1 : -1];
+typedef char net_door_inject_ge_eth[
+    (NET_DOOR_ETH_INJECT_MAX >= NET_ETH_MAX) ? 1 : -1];
 typedef char net_door_page_ge_xfer[(NET_DOOR_PAGE_SIZE >= NET_XFER_MAX) ? 1 : -1];
 /* Page size power-of-two for MAP_RING VA align residual (UDX attach). */
 typedef char net_door_page_pow2[
@@ -447,11 +453,26 @@ static u8 g_fSoftLean;     /* one-shot lean residual gate */
  * greppable: ETH_INJECT | ETH_TX_PULL | ETH_UDX_READY | udx_tx_soft
  */
 #define NET_DOOR_UDX_TX_SLOTS  32u
-#define NET_DOOR_UDX_TX_MAX    1514u
+#define NET_DOOR_UDX_TX_MAX    GJ_ETH_FRAME_LEN
+/*
+ * Unique-small :22 TCP payload (CHANNEL_OPEN_CONFIRMATION / WINDOW_ADJUST /
+ * CHANNEL_SUCCESS / EOF / close / FIN). chacha20-poly1305 record is 4
+ * length + padded (type+channel[+window]) + 16 MAC ≈ 36; coalesced
+ * 93+99 ≈ 72. Ident (22, SSH-2.0-) is leftover banner, not this class.
+ * KEXINIT (~960) is above the cap. Well below MSS (1024).
+ */
+#define NET_DOOR_UDX_TX_SMALL22 128u
+_Static_assert(NET_DOOR_UDX_TX_SMALL22 >= 72u &&
+               NET_DOOR_UDX_TX_SMALL22 < 512u,
+               "unique-small covers chacha20 91/93/99, not ident/KEXINIT/MSS");
+/* Pulled :22 payload seqs; RTX of the same seq is not pending. */
+#define NET_DOOR_UDX_TX_PULLED 8u
 static u8  g_fUdxReady;    /* product UDX host armed L2 soft */
 static u8  g_fUdxReadyLamp;
 static u8  g_fUdxInjLamp;
 static u8  g_fUdxTxLamp;
+static u8  g_fUdxGarpEnqLamp;
+static u8  g_fUdxGarpPullLamp;
 static u8  g_aUdxTx[NET_DOOR_UDX_TX_SLOTS][NET_DOOR_UDX_TX_MAX];
 static u16 g_aUdxTxLen[NET_DOOR_UDX_TX_SLOTS];
 static u32 g_u32UdxTxHead; /* next fill */
@@ -460,6 +481,11 @@ static u32 g_u32UdxTxN;    /* live count */
 static u32 g_u32UdxInjOk;
 static u32 g_u32UdxTxEnq;
 static u32 g_u32UdxTxPull;
+static u16 g_aUdxTxPulledSport[NET_DOOR_UDX_TX_PULLED];
+static u16 g_aUdxTxPulledDport[NET_DOOR_UDX_TX_PULLED];
+static u32 g_aUdxTxPulledSeq[NET_DOOR_UDX_TX_PULLED];
+static u8  g_aUdxTxPulledOk[NET_DOOR_UDX_TX_PULLED];
+static u8  g_u8UdxTxPulledI;
 
 static void net_door_soft_inc(u64 *pCtr);
 static void net_door_soft_note_ret(i64 i64Ret);
@@ -468,6 +494,20 @@ static void net_door_soft_residual_once(void);
 static void net_door_soft_residual_lean_once(void);
 static void net_door_soft_maybe_once(void);
 static i64  net_door_soft_done(i64 i64Ret);
+static int  net_door_udx_tx_head_tcp22_keep(void);
+static int  net_door_udx_tx_tcp22_keep(const u8 *pFrame, u32 cb);
+static int  net_door_udx_tx_tcp22_pure_ack(const u8 *pFrame, u32 cb);
+static int  net_door_udx_tx_tcp22_pay_info(const u8 *pFrame, u32 cb,
+    const u8 **ppPay, u32 *pcbPay, u16 *pu16Sport, u16 *pu16Dport,
+    u32 *pu32Seq);
+static int  net_door_udx_tx_ident22(const u8 *pFrame, u32 cb);
+static int  net_door_udx_tx_arp(const u8 *pFrame, u32 cb);
+static void net_door_udx_tx_drop_at(u32 u32Off);
+static void net_door_udx_tx_note_pulled(const u8 *pFrame, u32 cb);
+static int  net_door_udx_tx_keep_pulled(const u8 *pFrame, u32 cb);
+static void net_door_udx_tx_drop_acked(const u8 *pRx, u32 cbRx);
+static void net_door_trace44_pull(const u8 *pFrame, u32 cb, int fCopy);
+static u8   g_u8Trace44;
 
 /** Soft: bump path tally (u64 wrap is fine for telemetry). */
 static void
@@ -607,7 +647,7 @@ net_door_soft_residual_once(void)
      * greppable: thr_only=1 | net_eth_irq=0 | irq_path=0 | poll_own=door_thr
      * greppable: fault_class=H1_irq_stack_smash | dual_dod_b=OPEN
      */
-    kprintf("net_door: soft residual dual_dod_b=OPEN_UDX product_dod_b=UDX "
+    kprintf_inv("net_door: soft residual dual_dod_b=OPEN_UDX product_dod_b=UDX "
             "not_freestanding_rtl=1 product_sshd_tcp22=OPEN "
             "handoff=netstackd|sshd|UDX "
             "path=claim|ring|poll->net_eth_poll|socket|bind22|listen|accept|"
@@ -691,7 +731,7 @@ net_door_soft_residual_once(void)
      * C1 H1 thr-only residual deepen (Soft!=product; no stamp storms).
      * Sole door eth site + compile locks; Dual DoD OPEN (agent!=close).
      */
-    kprintf("net_door: soft residual h1 thr_only=%u net_eth_irq=%u "
+    kprintf_inv("net_door: soft residual h1 thr_only=%u net_eth_irq=%u "
             "irq_path=%u door_thr_only=%u h1_poll_sites=%u poll_own=door_thr "
             "h1_match=%u h1_thr_locks=%u poll=%lu poll_eth=%lu poll_h1=%lu "
             "fault_class=H1_irq_stack_smash net_eth_poll=run_loop_or_door "
@@ -718,7 +758,7 @@ net_door_soft_residual_once(void)
      * greppable: functional_ops=sock_poll|connect|close|send|recv|accept_eagain
      * greppable: functional_route=tcp|lo | accept_eagain22 | connect22
      */
-    kprintf("net_door: soft residual functional Soft!=product STRONGER=1 "
+    kprintf_inv("net_door: soft residual functional Soft!=product STRONGER=1 "
             "product_dod_b=UDX dual_dod_b=OPEN_UDX product_sshd_tcp22=OPEN "
             "handoff=netstackd|sshd|UDX "
             "functional_ops=sock_poll|connect|close|send|recv|accept_eagain "
@@ -812,7 +852,7 @@ net_door_soft_residual_once(void)
      * Dual DoD B hop is kernel net_tcp → sshd.elf (not leftover netstackd).
      * Dual DoD OPEN until USB path (A) / interactive SSH login (B).
      */
-    kprintf("net_door: soft residual functional catalog Soft!=product "
+    kprintf_inv("net_door: soft residual functional catalog Soft!=product "
             "STRONGER=1 product_dod_b=UDX dual_dod_b=OPEN_UDX "
             "product_sshd_tcp22=OPEN handoff=netstackd|sshd|UDX "
             "sshd_steps=%u udx_steps=%u yield_ops=%u catalog_min=%u "
@@ -862,7 +902,7 @@ net_door_soft_residual_once(void)
      * desc|avail|used at map_va+off_*; MAP_DMA grants bounce slots.
      * Outcome splits for desc/user_avail/bounce/avail/reap (UDX host stack).
      */
-    kprintf("net_door: ring map notes Soft!=product product_dod_b=UDX "
+    kprintf_inv("net_door: ring map notes Soft!=product product_dod_b=UDX "
             "handoff=netstackd|sshd|UDX page=%u map_held=%u map_va=0x%lx "
             "map_which=%u dma_held=%u dma_va=0x%lx "
             "map_enter=%lu map_ok=%lu map_reclaim=%lu map_nodev=%lu "
@@ -1368,7 +1408,7 @@ net_door_soft_residual_lean_once(void)
      * greppable: thr_only=1 | net_eth_irq=0 | irq_path=0 | poll_own=door_thr
      * greppable: fault_class=H1_irq_stack_smash | dual_dod_b=OPEN
      */
-    kprintf("net_door: soft residual lean "
+    kprintf_inv("net_door: soft residual lean "
             "poll_op=%u accept_op=%u xfer=%u eth_geom=%u "
             "claim_op=%u ring_op=%u user_avail_op=%u export_op=%u kick_op=%u "
             "sshd_op=%u functional_op=%u h1_ok=%u h1_thr_locks=%u wire22_ok=%u "
@@ -1464,7 +1504,7 @@ net_door_soft_residual_lean_once(void)
      * W11 Dual DoD B wire handoff + :22 stack honesty (once; Soft!=product).
      * STRONGER denser multi-arm surface (H2 once; Dual DoD OPEN).
      */
-    kprintf("net_door: soft residual wire22 Soft!=product "
+    kprintf_inv("net_door: soft residual wire22 Soft!=product "
             "wire_handoff+tcp22=1 wire22_ok=%u denser=1 denser_arms=%u/%u "
             "denser_h1=%u denser_h1_sub=%u/%u denser_sock_sub=%u/%u "
             "ssh_port=%u stack=eth|tcp|door|:22 product_sshd_tcp22=OPEN "
@@ -1509,7 +1549,7 @@ net_door_soft_residual_lean_once(void)
      * greppable: denser_h1 | thr-only door eth poll | poll_h1_wire22
      * greppable: denser_sock_sub | denser_h1_sub | thr-only_door_eth_poll
      */
-    kprintf("net_door: soft residual wire22 denser Soft!=product denser=1 "
+    kprintf_inv("net_door: soft residual wire22 denser Soft!=product denser=1 "
             "STRONGER=1 denser_arms=%u/%u denser_min=%u wire22_ok=%u "
             "arm_h1_poll=%u arm_h1_sub=%u/%u denser_h1=1 "
             "arm_sock22=%u denser_sock_sub=%u/%u arm_yield=%u "
@@ -1571,7 +1611,7 @@ net_door_soft_residual_lean_once(void)
          * Soft residual only - never product dual-license DoD close.
          * W11 STRONGER denser: functional_ok + wire22 denser + H1 thr-only.
          */
-        kprintf("net_door: soft residual lean PASS "
+        kprintf_inv("net_door: soft residual lean PASS "
                 "checks=%u ok=%u udx_handoff_ok=%u ring_map_notes_ok=%u "
                 "sshd_handoff_ok=%u functional_ok=%u functional_steps=%u "
                 "h1_ok=%u h1_thr_locks=%u wire22_ok=%u denser=1 denser_arms=%u "
@@ -1636,13 +1676,17 @@ net_door_init(void)
     g_fUdxReadyLamp = 0;
     g_fUdxInjLamp = 0;
     g_fUdxTxLamp = 0;
+    g_fUdxGarpEnqLamp = 0;
+    g_fUdxGarpPullLamp = 0;
     g_u32UdxTxHead = 0;
     g_u32UdxTxTail = 0;
     g_u32UdxTxN = 0;
     g_u32UdxInjOk = 0;
     g_u32UdxTxEnq = 0;
     g_u32UdxTxPull = 0;
+    g_u8UdxTxPulledI = 0;
     memset(g_aUdxTxLen, 0, sizeof(g_aUdxTxLen));
+    memset(g_aUdxTxPulledOk, 0, sizeof(g_aUdxTxPulledOk));
     /* Grep: net_door: soft residual (init lamp; sparse) */
     kprintf("net_door: init (POLL->net_eth_poll Dual DoD B=UDX "
             "Soft!=product G-AC-1 dual=MIT_OR_Apache-2.0 "
@@ -1655,7 +1699,7 @@ net_door_init(void)
             (unsigned)NET_DOOR_H1_THR_ONLY,
             (unsigned)NET_DOOR_H1_IRQ_POLL,
             (unsigned)NET_DOOR_H1_IRQ_PATH);
-    kprintf("net_door: soft residual init xfer_max=%u eth_max=%u page=%u "
+    kprintf_inv("net_door: soft residual init xfer_max=%u eth_max=%u page=%u "
             "path=claim|ring|poll->net_eth_poll|socket|bind22|send|recv|"
             "connect|close|sock_poll eth_advance=1 "
             "irq=0 door_thr_only=1 H1=1 h1_poll_sites=%u thr_only=%u "
@@ -1673,7 +1717,7 @@ net_door_init(void)
             (unsigned)NET_DOOR_H1_IRQ_POLL,
             (unsigned)NET_DOOR_H1_IRQ_PATH);
     /* Grep: net_door: soft residual h1 (init; sparse; C1 thr-only deepen) */
-    kprintf("net_door: soft residual h1 init thr_only=%u net_eth_irq=%u "
+    kprintf_inv("net_door: soft residual h1 init thr_only=%u net_eth_irq=%u "
             "irq_path=%u door_thr_only=%u h1_poll_sites=%u poll_own=door_thr "
             "poll_h1=0 h1_match=1 h1_thr_locks=1 "
             "fault_class=H1_irq_stack_smash net_eth_poll=run_loop_or_door "
@@ -1687,7 +1731,7 @@ net_door_init(void)
             (unsigned)NET_DOOR_H1_DOOR_THR,
             (unsigned)NET_DOOR_H1_POLL_SITES);
     /* Grep: net_door: soft residual lean (init lean; sparse) */
-    kprintf("net_door: soft residual lean init "
+    kprintf_inv("net_door: soft residual lean init "
             "poll_op=%u claim_op=%u map_ring=%u map_dma=%u user_avail=%u "
             "export=%u kick=%u socket=%u bind=%u listen=%u accept=%u "
             "connect=%u close=%u send=%u recv=%u sock_poll=%u "
@@ -1713,7 +1757,7 @@ net_door_init(void)
             (unsigned)NET_DOOR_H1_IRQ_POLL,
             (unsigned)NET_DOOR_H1_IRQ_PATH);
     /* Grep: net_door: soft residual functional (init; sparse) */
-    kprintf("net_door: soft residual functional init Soft!=product STRONGER=1 "
+    kprintf_inv("net_door: soft residual functional init Soft!=product STRONGER=1 "
             "product_dod_b=UDX dual_dod_b=OPEN_UDX product_sshd_tcp22=OPEN "
             "handoff=netstackd|sshd|UDX "
             "wire_handoff+tcp22=1 stack=eth|tcp|door|:22 "
@@ -1743,7 +1787,7 @@ net_door_init(void)
             (unsigned)NET_DOOR_POLLIN,
             (unsigned)NET_DOOR_POLLOUT);
     /* Grep: net_door: soft residual functional catalog (init; sparse) */
-    kprintf("net_door: soft residual functional catalog init Soft!=product "
+    kprintf_inv("net_door: soft residual functional catalog init Soft!=product "
             "STRONGER=1 product_dod_b=UDX dual_dod_b=OPEN_UDX "
             "product_sshd_tcp22=OPEN handoff=netstackd|sshd|UDX "
             "sshd_steps=%u udx_steps=%u yield_ops=%u catalog_min=%u "
@@ -1768,7 +1812,7 @@ net_door_init(void)
      * denser H1 thr-only door eth poll (arm0 sublocks + poll_h1_wire22).
      * greppable: denser_h1 | thr-only door eth poll | poll_h1_wire22
      */
-    kprintf("net_door: soft residual wire22 denser init Soft!=product denser=1 "
+    kprintf_inv("net_door: soft residual wire22 denser init Soft!=product denser=1 "
             "STRONGER=1 denser_arms=%u denser_min=%u denser_h1_sub=%u "
             "denser_sock_sub=%u "
             "wire22_stack=%u denser_h1=1 thr-only_door_eth_poll=1 "
@@ -1798,7 +1842,7 @@ net_door_init(void)
             (unsigned)NET_DOOR_H1_IRQ_PATH,
             (unsigned)NET_DOOR_H1_DOOR_THR);
     /* Grep: net_door: ring map notes (init; sparse) */
-    kprintf("net_door: ring map notes init Soft!=product product_dod_b=UDX "
+    kprintf_inv("net_door: ring map notes init Soft!=product product_dod_b=UDX "
             "page=%u map_ring_op=%u map_dma_op=%u desc_op=%u user_avail_op=%u "
             "export_op=%u kick_op=%u avail_push_op=%u used_reap_op=%u "
             "ring_state_op=%u map_va=0 dma_va=0 reclaim=soft_same_va "
@@ -1867,7 +1911,7 @@ net_door_soft_done(i64 i64Ret)
     return i64Ret;
 }
 
-/* ETH_TX_PULL head: any completed attempt that will not retry this slot. */
+/* ETH_TX_PULL head: drop oldest slot (not :22 payload on truncate/FAULT). */
 static void
 net_door_udx_tx_drop_head(void)
 {
@@ -1883,9 +1927,10 @@ net_door_udx_tx_drop_head(void)
 }
 
 /*
- * Product UDX L2: arm ready so ETH_INJECT demux + ETH_TX_PULL enqueue work.
- * Driver may inject before GJ_NET_OP_ETH_UDX_READY; missing arm was NODEV
- * and ARP never demuxed (0.1.185 L3 FAIL). No new lamp. Soft!=product.
+ * Product UDX L2: arm only from GJ_NET_OP_ETH_UDX_READY.
+ * Inject / SET_MAC / TX enqueue stay fail-closed until this bit.
+ * GARP is applied from ETH_TX_PULL when N==0 (VFIO 269/270
+ * announce PASS + tx=0 hang cap 2). Soft!=product Dual DoD B OPEN.
  */
 static void
 net_door_udx_arm_soft(void)
@@ -1893,6 +1938,120 @@ net_door_udx_arm_soft(void)
     g_fUdxReady = 1u;
     net_l2_udx_ready_identity();
     net_tcp_ensure_listen22();
+}
+
+static int
+net_door_u32_ok(u64 u64V)
+{
+    return ((u64V >> 32) == 0ull) ? 1 : 0;
+}
+
+static int
+net_door_u16_ok(u64 u64V)
+{
+    return ((u64V >> 16) == 0ull) ? 1 : 0;
+}
+
+static int
+net_door_user_thr(void)
+{
+    struct gj_thread *pThr;
+
+    pThr = thread_current();
+    if (pThr == NULL) {
+        return 0;
+    }
+    if ((pThr->u32Flags & (GJ_THR_F_USER_ENTRY | GJ_THR_F_USER32_ENTRY)) !=
+        0u) {
+        return 1;
+    }
+    return 0;
+}
+
+/*
+ * User SYSCALL: copy_*_user only. Kernel smokes may pass HHDM/static.
+ * G-PTR-2: no kernel-pointer bypass from a user thread.
+ */
+static i64
+net_door_copy_from(void *pKdst, u64 u64Src, size_t cb)
+{
+    if (pKdst == NULL || u64Src == 0ull || cb == 0u) {
+        return GJ_ERR_INVAL;
+    }
+    if (user_range_ok(u64Src, (u64)cb)) {
+        if (copy_from_user(pKdst, u64Src, cb) != GJ_OK) {
+            return GJ_ERR_FAULT;
+        }
+        return 0;
+    }
+    if (net_door_user_thr() != 0) {
+        return GJ_ERR_FAULT;
+    }
+    memcpy(pKdst, (const void *)(gj_vaddr_t)u64Src, cb);
+    return 0;
+}
+
+static i64
+net_door_copy_to(u64 u64Dst, const void *pKsrc, size_t cb)
+{
+    if (pKsrc == NULL || u64Dst == 0ull || cb == 0u) {
+        return GJ_ERR_INVAL;
+    }
+    if (user_range_ok(u64Dst, (u64)cb)) {
+        if (copy_to_user(u64Dst, pKsrc, cb) != GJ_OK) {
+            return GJ_ERR_FAULT;
+        }
+        return 0;
+    }
+    if (net_door_user_thr() != 0) {
+        return GJ_ERR_FAULT;
+    }
+    memcpy((void *)(gj_vaddr_t)u64Dst, pKsrc, cb);
+    return 0;
+}
+
+/*
+ * ETH_INJECT length for demux. DIX IPv4 TCP uses IPv4 tot_len so ethernet
+ * pad and trailing FCS are not parsed as TCP window/checksum. Short :22
+ * ACK (14+tot > cb) keeps the copied length. ARP/ICMP keep cb.
+ */
+static u32
+net_door_eth_inject_in_len(const u8 *pFrame, u32 cb)
+{
+    const u8 *pIp;
+    const u8 *pTcp;
+    u16 u16Etype;
+    u16 u16Ihl;
+    u16 u16Tot;
+    u16 u16Dport;
+    u32 cbWire;
+
+    if (pFrame == NULL || cb < 14u + 20u) {
+        return cb;
+    }
+    u16Etype = (u16)(((u16)pFrame[12] << 8) | (u16)pFrame[13]);
+    if (u16Etype != 0x0800u) {
+        return cb;
+    }
+    pIp = pFrame + 14;
+    if ((pIp[0] & 0xf0) != 0x40 || pIp[9] != 6u) {
+        return cb;
+    }
+    u16Ihl = (u16)((pIp[0] & 0x0fu) * 4u);
+    u16Tot = (u16)(((u16)pIp[2] << 8) | (u16)pIp[3]);
+    cbWire = 14u + (u32)u16Tot;
+    if (u16Ihl >= 20u && u16Tot >= (u16)(u16Ihl + 20u) && u16Tot <= 1500u &&
+        cbWire <= cb && cbWire >= 14u + 20u + 14u) {
+        return cbWire;
+    }
+    if (cbWire > cb && cb >= 14u + (u32)u16Ihl + 14u) {
+        pTcp = pIp + u16Ihl;
+        u16Dport = (u16)(((u16)pTcp[2] << 8) | (u16)pTcp[3]);
+        if (u16Dport == (u16)NET_DOOR_SSH_PORT) {
+            return cb;
+        }
+    }
+    return cb;
 }
 
 i64
@@ -1909,7 +2068,7 @@ net_door_call(u32 u32Op, u64 u64Arg1, u64 u64Arg2, u64 u64Arg3)
     switch (u32Op) {
     case GJ_NET_OP_CLAIM:
         /* arg1 = non-zero ownership token (low 32 bits only). */
-        if (u64Arg1 == 0 || (u64Arg1 >> 32) != 0) {
+        if (u64Arg1 == 0ull || !net_door_u32_ok(u64Arg1)) {
             /* Path tally only; terminal class via note_ret (no double-count). */
             net_door_soft_inc(&g_soft.u64ClaimInval);
             return net_door_soft_done(GJ_ERR_INVAL);
@@ -1936,7 +2095,7 @@ net_door_call(u32 u32Op, u64 u64Arg1, u64 u64Arg2, u64 u64Arg3)
             net_door_soft_inc(&g_soft.u64ReleaseFree);
             return net_door_soft_done(0);
         }
-        if ((u64Arg1 >> 32) != 0 || (u32)u64Arg1 != g_u32OwnerToken) {
+        if (!net_door_u32_ok(u64Arg1) || (u32)u64Arg1 != g_u32OwnerToken) {
             /* Path tally only; terminal class via note_ret (no double-count). */
             net_door_soft_inc(&g_soft.u64ReleaseInval);
             return net_door_soft_done(GJ_ERR_INVAL);
@@ -1978,7 +2137,7 @@ net_door_call(u32 u32Op, u64 u64Arg1, u64 u64Arg2, u64 u64Arg3)
     case GJ_NET_OP_STATS: {
         u32 aSt[4];
 
-        if (u64Arg1 == 0) {
+        if (u64Arg1 == 0ull) {
             return net_door_soft_done(GJ_ERR_INVAL);
         }
         /*
@@ -1990,12 +2149,13 @@ net_door_call(u32 u32Op, u64 u64Arg1, u64 u64Arg2, u64 u64Arg3)
         aSt[1] = net_eth_udp_echoes();
         aSt[2] = net_eth_icmp_echoes();
         aSt[3] = g_u32Calls;
-        if (user_range_ok(u64Arg1, sizeof(aSt))) {
-            if (copy_to_user(u64Arg1, aSt, sizeof(aSt)) != GJ_OK) {
-                return net_door_soft_done(GJ_ERR_FAULT);
+        {
+            i64 i64Cpy;
+
+            i64Cpy = net_door_copy_to(u64Arg1, aSt, sizeof(aSt));
+            if (i64Cpy < 0) {
+                return net_door_soft_done(i64Cpy);
             }
-        } else {
-            memcpy((void *)(gj_vaddr_t)u64Arg1, aSt, sizeof(aSt));
         }
         return net_door_soft_done(0);
     }
@@ -2003,19 +2163,31 @@ net_door_call(u32 u32Op, u64 u64Arg1, u64 u64Arg2, u64 u64Arg3)
         /*
          * sshd interim residual soft path (Soft!=product; product_dod_b=UDX):
          * sshd-gj SOCKET -> BIND(:22) -> LISTEN -> ACCEPT(+POLL yield).
-         * STRONGER FUNCTIONAL: TCP vs lo route tallies.
+         * AF_INET STREAM -> net_tcp; else net_lo (fail-closed domain/type).
+         * Linux sshd uses Linux sockets — this door is native/UDX/netstackd.
          */
         i64 i64R;
         int fTcp;
+        int nDomain;
+        int nType;
+        int nProto;
 
         net_door_soft_inc(&g_soft.u64Socket);
-        fTcp = ((int)u64Arg2 == SOCK_STREAM) ? 1 : 0;
+        if (!net_door_u32_ok(u64Arg1) || !net_door_u32_ok(u64Arg2) ||
+            !net_door_u32_ok(u64Arg3)) {
+            return net_door_soft_done(GJ_ERR_INVAL);
+        }
+        nDomain = (int)u64Arg1;
+        nType = (int)u64Arg2;
+        nProto = (int)u64Arg3;
+        fTcp = (nType == SOCK_STREAM && nDomain == NET_DOOR_AF_INET) ? 1 : 0;
         if (fTcp != 0) {
             net_door_soft_inc(&g_soft.u64SocketTcp);
             i64R = net_tcp_socket();
+            (void)nProto;
         } else {
             net_door_soft_inc(&g_soft.u64SocketLo);
-            i64R = net_lo_socket((int)u64Arg1, (int)u64Arg2, (int)u64Arg3);
+            i64R = net_lo_socket(nDomain, nType, nProto);
         }
         return net_door_soft_done(i64R);
     }
@@ -2031,6 +2203,9 @@ net_door_call(u32 u32Op, u64 u64Arg1, u64 u64Arg2, u64 u64Arg3)
         int f22;
 
         net_door_soft_inc(&g_soft.u64Bind);
+        if (!net_door_u32_ok(u64Arg1) || !net_door_u16_ok(u64Arg2)) {
+            return net_door_soft_done(GJ_ERR_INVAL);
+        }
         u16Port = (u16)u64Arg2;
         f22 = (u16Port == (u16)NET_DOOR_SSH_PORT) ? 1 : 0;
         fTcp = net_tcp_fd_ok((i64)u64Arg1) ? 1 : 0;
@@ -2053,6 +2228,9 @@ net_door_call(u32 u32Op, u64 u64Arg1, u64 u64Arg2, u64 u64Arg3)
         int fTcp;
 
         net_door_soft_inc(&g_soft.u64Listen);
+        if (!net_door_u32_ok(u64Arg1) || !net_door_u32_ok(u64Arg2)) {
+            return net_door_soft_done(GJ_ERR_INVAL);
+        }
         fTcp = net_tcp_fd_ok((i64)u64Arg1) ? 1 : 0;
         if (g_fSoftSshd22 != 0) {
             net_door_soft_inc(&g_soft.u64Listen22);
@@ -2079,6 +2257,9 @@ net_door_call(u32 u32Op, u64 u64Arg1, u64 u64Arg2, u64 u64Arg3)
         int fTcp;
 
         net_door_soft_inc(&g_soft.u64Accept);
+        if (!net_door_u32_ok(u64Arg1)) {
+            return net_door_soft_done(GJ_ERR_INVAL);
+        }
         fTcp = net_tcp_fd_ok((i64)u64Arg1) ? 1 : 0;
         if (g_fSoftSshd22 != 0) {
             net_door_soft_inc(&g_soft.u64Accept22);
@@ -2113,6 +2294,9 @@ net_door_call(u32 u32Op, u64 u64Arg1, u64 u64Arg2, u64 u64Arg3)
         int f22;
 
         net_door_soft_inc(&g_soft.u64Connect);
+        if (!net_door_u32_ok(u64Arg1) || !net_door_u16_ok(u64Arg2)) {
+            return net_door_soft_done(GJ_ERR_INVAL);
+        }
         fTcp = net_tcp_fd_ok((i64)u64Arg1) ? 1 : 0;
         f22 = ((u16)u64Arg2 == (u16)NET_DOOR_SSH_PORT) ? 1 : 0;
         if (f22 != 0) {
@@ -2144,6 +2328,9 @@ net_door_call(u32 u32Op, u64 u64Arg1, u64 u64Arg2, u64 u64Arg3)
         int fTcp;
 
         net_door_soft_inc(&g_soft.u64Close);
+        if (!net_door_u32_ok(u64Arg1)) {
+            return net_door_soft_done(GJ_ERR_INVAL);
+        }
         if (g_fSoftSshd22 != 0) {
             net_door_soft_inc(&g_soft.u64Close22);
         }
@@ -2171,18 +2358,19 @@ net_door_call(u32 u32Op, u64 u64Arg1, u64 u64Arg2, u64 u64Arg3)
         if (g_fSoftSshd22 != 0) {
             net_door_soft_inc(&g_soft.u64Send22);
         }
-        if (u64Arg2 == 0 || cb == 0) {
+        if (!net_door_u32_ok(u64Arg1) || u64Arg2 == 0ull || cb == 0u) {
             return net_door_soft_done(GJ_ERR_INVAL);
         }
         if (cb > NET_XFER_MAX) {
             cb = NET_XFER_MAX;
         }
-        if (user_range_ok(u64Arg2, cb)) {
-            if (copy_from_user(aBuf, u64Arg2, cb) != GJ_OK) {
-                return net_door_soft_done(GJ_ERR_FAULT);
+        {
+            i64 i64Cpy;
+
+            i64Cpy = net_door_copy_from(aBuf, u64Arg2, cb);
+            if (i64Cpy < 0) {
+                return net_door_soft_done(i64Cpy);
             }
-        } else {
-            memcpy(aBuf, (const void *)(gj_vaddr_t)u64Arg2, cb);
         }
         fTcp = net_tcp_fd_ok((i64)u64Arg1) ? 1 : 0;
         if (fTcp != 0) {
@@ -2214,7 +2402,7 @@ net_door_call(u32 u32Op, u64 u64Arg1, u64 u64Arg2, u64 u64Arg3)
         if (g_fSoftSshd22 != 0) {
             net_door_soft_inc(&g_soft.u64Recv22);
         }
-        if (u64Arg2 == 0 || cb == 0) {
+        if (!net_door_u32_ok(u64Arg1) || u64Arg2 == 0ull || cb == 0u) {
             return net_door_soft_done(GJ_ERR_INVAL);
         }
         if (cb > NET_XFER_MAX) {
@@ -2229,15 +2417,14 @@ net_door_call(u32 u32Op, u64 u64Arg1, u64 u64Arg2, u64 u64Arg3)
             n = net_lo_recv((i64)u64Arg1, aBuf, cb);
         }
         if (n > 0) {
+            i64 i64Cpy;
+
             if ((size_t)n > NET_XFER_MAX) {
                 return net_door_soft_done(GJ_ERR_IO); /* defensive */
             }
-            if (user_range_ok(u64Arg2, (size_t)n)) {
-                if (copy_to_user(u64Arg2, aBuf, (size_t)n) != GJ_OK) {
-                    return net_door_soft_done(GJ_ERR_FAULT);
-                }
-            } else {
-                memcpy((void *)(gj_vaddr_t)u64Arg2, aBuf, (size_t)n);
+            i64Cpy = net_door_copy_to(u64Arg2, aBuf, (size_t)n);
+            if (i64Cpy < 0) {
+                return net_door_soft_done(i64Cpy);
             }
             /* Functional residual RECV ok (sshd session / multi-seg drain). */
             net_door_soft_inc(&g_soft.u64RecvOk);
@@ -2261,7 +2448,7 @@ net_door_call(u32 u32Op, u64 u64Arg1, u64 u64Arg2, u64 u64Arg3)
          * getters zero when quiet; never hard-fail on empty stack.
          */
         net_door_soft_inc(&g_soft.u64TcpStats);
-        if (u64Arg1 == 0) {
+        if (u64Arg1 == 0ull) {
             return net_door_soft_done(GJ_ERR_INVAL);
         }
         segs = net_tcp_segments();
@@ -2270,12 +2457,13 @@ net_door_call(u32 u32Op, u64 u64Arg1, u64 u64Arg2, u64 u64Arg3)
         aSt[1] = (rtx << 16) | (segs & 0xffffu);
         aSt[2] = net_tcp_bytes_rx();
         aSt[3] = net_tcp_bytes_tx();
-        if (user_range_ok(u64Arg1, sizeof(aSt))) {
-            if (copy_to_user(u64Arg1, aSt, sizeof(aSt)) != GJ_OK) {
-                return net_door_soft_done(GJ_ERR_FAULT);
+        {
+            i64 i64Cpy;
+
+            i64Cpy = net_door_copy_to(u64Arg1, aSt, sizeof(aSt));
+            if (i64Cpy < 0) {
+                return net_door_soft_done(i64Cpy);
             }
-        } else {
-            memcpy((void *)(gj_vaddr_t)u64Arg1, aSt, sizeof(aSt));
         }
         return net_door_soft_done(0);
     }
@@ -2294,6 +2482,9 @@ net_door_call(u32 u32Op, u64 u64Arg1, u64 u64Arg2, u64 u64Arg3)
         int fLo;
 
         net_door_soft_inc(&g_soft.u64SockPoll);
+        if (!net_door_u32_ok(u64Arg1) || !net_door_u32_ok(u64Arg2)) {
+            return net_door_soft_done(GJ_ERR_INVAL);
+        }
         u32Want = (u32)u64Arg2;
         if ((u32Want & NET_DOOR_POLLIN) != 0u) {
             net_door_soft_inc(&g_soft.u64SockPollIn);
@@ -2756,11 +2947,15 @@ net_door_call(u32 u32Op, u64 u64Arg1, u64 u64Arg2, u64 u64Arg3)
          * freestanding rtl SKIP) so ARP/ICMP demux + ETH_TX_PULL work.
          * greppable: ETH_UDX_READY | path=rtl8168_udx | net_l2: soft udx ready
          */
+        if (u64Arg1 > 1ull) {
+            return net_door_soft_done(GJ_ERR_INVAL);
+        }
         if (u64Arg1 != 0ull) {
             net_door_udx_arm_soft();
+            net_eth_apply_l2_identity();
             if (g_fUdxReadyLamp == 0u) {
                 g_fUdxReadyLamp = 1u;
-                kprintf("net_door: soft ETH_UDX_READY arm=1 "
+                kprintf_inv("net_door: soft ETH_UDX_READY arm=1 "
                         "path=rtl8168_udx owner=product_udx_abi "
                         "lab_ip=10.200.125.50 listen=:22 "
                         "product_net_owns_wire=1 "
@@ -2780,20 +2975,17 @@ net_door_call(u32 u32Op, u64 u64Arg1, u64 u64Arg2, u64 u64Arg3)
          * Soft!=product Dual DoD B. greppable: ETH_SET_MAC
          */
         u8 aMac[6];
+        i64 i64Cpy;
 
         if (u64Arg1 == 0ull) {
             return net_door_soft_done(GJ_ERR_INVAL);
         }
-        if (user_range_ok(u64Arg1, 6u)) {
-            if (copy_from_user(aMac, u64Arg1, 6u) != GJ_OK) {
-                return net_door_soft_done(GJ_ERR_FAULT);
-            }
-        } else {
-            memcpy(aMac, (const void *)(gj_vaddr_t)u64Arg1, 6u);
+        i64Cpy = net_door_copy_from(aMac, u64Arg1, 6u);
+        if (i64Cpy < 0) {
+            return net_door_soft_done(i64Cpy);
         }
         net_l2_set_station_mac(aMac);
-        /* IDR published: arm UDX L2 so ARP SHA TX can ETH_TX_PULL. */
-        net_door_udx_arm_soft();
+        /* IDR MAC only. Ready is GJ_NET_OP_ETH_UDX_READY, not SET_MAC. */
         return net_door_soft_done(0);
     }
     case GJ_NET_OP_ETH_INJECT: {
@@ -2801,37 +2993,46 @@ net_door_call(u32 u32Op, u64 u64Arg1, u64 u64Arg2, u64 u64Arg3)
          * UDX thr-poll RX residual → demux (ARP/ICMP/TCP:22).
          * TCP SYN is not virtio-only: net_eth_input_frame ->
          * net_tcp_input / ensure :22; SYN-ACK net_l2_tx -> ETH_TX_PULL.
-         * Missing ETH_UDX_READY used to NODEV (ARP never demuxed). Arm
-         * on first valid inject so handle_arp / ICMP / :22 SYN can TX.
-         * Soft!=product Dual DoD B.
+         * Fail-closed until ETH_UDX_READY (no auto-arm). Soft!=product.
          * greppable: ETH_INJECT | net_eth: soft udx inject
          */
-        u8 aFrame[NET_DOOR_UDX_TX_MAX];
+        u8 aFrame[NET_DOOR_ETH_INJECT_MAX];
         u32 cb;
+        u32 cbIn;
         int nOk;
+        i64 i64Cpy;
 
-        cb = (u32)u64Arg2;
-        if (u64Arg1 == 0ull || cb < 14u || cb > NET_DOOR_UDX_TX_MAX) {
+        if (u64Arg1 == 0ull || u64Arg2 < 14ull ||
+            u64Arg2 > (u64)NET_DOOR_ETH_INJECT_MAX) {
             return net_door_soft_done(GJ_ERR_INVAL);
         }
         if (g_fUdxReady == 0u) {
-            net_door_udx_arm_soft();
+            return net_door_soft_done(GJ_ERR_NODEV);
         }
-        if (user_range_ok(u64Arg1, cb)) {
-            if (copy_from_user(aFrame, u64Arg1, cb) != GJ_OK) {
-                return net_door_soft_done(GJ_ERR_FAULT);
+        cb = (u32)u64Arg2;
+        if (cb >= 90u) {
+            static u8 s_u8RxLargeOnce;
+
+            if (s_u8RxLargeOnce == 0u) {
+                s_u8RxLargeOnce = 1u;
+                kprintf("net_door: rx large len=%u\n", (unsigned)cb);
             }
-        } else {
-            memcpy(aFrame, (const void *)(gj_vaddr_t)u64Arg1, cb);
         }
-        nOk = net_eth_input_frame(aFrame, cb);
+        i64Cpy = net_door_copy_from(aFrame, u64Arg1, (size_t)cb);
+        if (i64Cpy < 0) {
+            return net_door_soft_done(i64Cpy);
+        }
+        cbIn = net_door_eth_inject_in_len(aFrame, cb);
+        nOk = net_eth_input_frame(aFrame, cbIn);
+        /* :22 ACK (STAT) drops TX keeps it covers; unpulled ATTRS RTX. */
+        net_door_udx_tx_drop_acked(aFrame, cbIn);
         if (nOk != 0) {
             if (g_u32UdxInjOk < 0xfffffffeu) {
                 g_u32UdxInjOk++;
             }
             if (g_fUdxInjLamp == 0u) {
                 g_fUdxInjLamp = 1u;
-                kprintf("net_door: soft ETH_INJECT first len=%u ok=1 "
+                kprintf_inv("net_door: soft ETH_INJECT first len=%u ok=1 "
                         "path=rtl8168_udx dual_dod_b=OPEN_UDX "
                         "Soft!=product G-AC-1\n",
                         (unsigned)cb);
@@ -2841,16 +3042,26 @@ net_door_call(u32 u32Op, u64 u64Arg1, u64 u64Arg2, u64 u64Arg3)
     }
     case GJ_NET_OP_ETH_TX_PULL: {
         /*
-         * Host park pulls demux soft TX for UDX DMA. Soft!=product.
-         * greppable: ETH_TX_PULL
+         * Oldest frame only. ARP, ICMP, and TCP stay in order.
+         * Do not drop a neighbor to reach a later :22 segment.
+         * greppable: ETH_TX_PULL. Dual DoD B OPEN.
          */
         u32 cb;
         u32 u32Max;
         u32 iSlot;
+        i64 i64Cpy;
+        int fGarpOnce;
 
-        u32Max = (u32)u64Arg2;
-        if (u64Arg1 == 0ull || u32Max < 14u) {
+        if (u64Arg1 == 0ull || !net_door_u32_ok(u64Arg2) || u64Arg2 < 14ull) {
             return net_door_soft_done(GJ_ERR_INVAL);
+        }
+        if (g_fUdxReady == 0u) {
+            return net_door_soft_done(0);
+        }
+        u32Max = (u32)u64Arg2;
+        /* Sticky GARP / first-PULL announce; apply_l2 once-flag lives in net_eth. */
+        if (g_u32UdxTxN == 0u) {
+            net_eth_apply_l2_identity();
         }
         if (g_u32UdxTxN == 0u) {
             return net_door_soft_done(0);
@@ -2858,24 +3069,60 @@ net_door_call(u32 u32Op, u64 u64Arg1, u64 u64Arg2, u64 u64Arg3)
         iSlot = g_u32UdxTxTail % NET_DOOR_UDX_TX_SLOTS;
         cb = (u32)g_aUdxTxLen[iSlot];
         if (cb < 14u || cb > NET_DOOR_UDX_TX_MAX) {
+            net_door_trace44_pull(NULL, cb, 0);
             net_door_udx_tx_drop_head();
             return net_door_soft_done(0);
         }
-        /*
-         * Truncating max / copy FAULT: drop. Same slot is not retried.
-         * TCP rtx holds SYN-ACK; FIFO is not the only copy.
-         */
         if (cb > u32Max) {
-            net_door_udx_tx_drop_head();
+            net_door_trace44_pull(g_aUdxTx[iSlot], cb, 0);
             return net_door_soft_done(GJ_ERR_INVAL);
         }
-        if (user_range_ok(u64Arg1, cb)) {
-            if (copy_to_user(u64Arg1, g_aUdxTx[iSlot], cb) != GJ_OK) {
-                net_door_udx_tx_drop_head();
-                return net_door_soft_done(GJ_ERR_FAULT);
+        i64Cpy = net_door_copy_to(u64Arg1, g_aUdxTx[iSlot], (size_t)cb);
+        if (i64Cpy < 0) {
+            net_door_trace44_pull(g_aUdxTx[iSlot], cb, 0);
+            return net_door_soft_done(i64Cpy);
+        }
+        fGarpOnce = 0;
+        if (g_fUdxGarpPullLamp == 0u &&
+            net_door_udx_tx_arp(g_aUdxTx[iSlot], cb) != 0) {
+            g_fUdxGarpPullLamp = 1u;
+            fGarpOnce = 1;
+            kprintf("net_door: GARP pull len=%u\n", (unsigned)cb);
+        }
+        if (net_door_udx_tx_tcp22_keep(g_aUdxTx[iSlot], cb) != 0) {
+            const u8 *pPayK;
+            u32 cbPayK;
+            static u8 s_u8KexPullOnce;
+
+            net_door_udx_tx_note_pulled(g_aUdxTx[iSlot], cb);
+            if (s_u8KexPullOnce == 0u &&
+                net_door_udx_tx_ident22(g_aUdxTx[iSlot], cb) == 0 &&
+                net_door_udx_tx_tcp22_pay_info(g_aUdxTx[iSlot], cb,
+                    &pPayK, &cbPayK, NULL, NULL, NULL) != 0 &&
+                cbPayK > 0u) {
+                s_u8KexPullOnce = 1u;
+                kprintf("net_door: kex pull len=%u pay=%u\n",
+                    (unsigned)cb, (unsigned)cbPayK);
             }
-        } else {
-            memcpy((void *)(gj_vaddr_t)u64Arg1, g_aUdxTx[iSlot], cb);
+        }
+        net_door_trace44_pull(g_aUdxTx[iSlot], cb, 1);
+        if (net_door_udx_tx_tcp22_pure_ack(g_aUdxTx[iSlot], cb) != 0) {
+            static u8 s_u8Ack22PullOnce;
+            const u8 *pIpA;
+            const u8 *pTcpA;
+            u16 u16IhlA;
+            u32 u32AckA;
+
+            if (s_u8Ack22PullOnce == 0u) {
+                s_u8Ack22PullOnce = 1u;
+                pIpA = g_aUdxTx[iSlot] + 14;
+                u16IhlA = (u16)((pIpA[0] & 0x0fu) * 4u);
+                pTcpA = pIpA + u16IhlA;
+                u32AckA = ((u32)pTcpA[8] << 24) | ((u32)pTcpA[9] << 16) |
+                    ((u32)pTcpA[10] << 8) | (u32)pTcpA[11];
+                kprintf("net_door: ack22 pull len=%u ack=%u\n",
+                    (unsigned)cb, u32AckA);
+            }
         }
         net_door_udx_tx_drop_head();
         if (g_u32UdxTxPull < 0xfffffffeu) {
@@ -2883,10 +3130,18 @@ net_door_call(u32 u32Op, u64 u64Arg1, u64 u64Arg2, u64 u64Arg3)
         }
         if (g_fUdxTxLamp == 0u) {
             g_fUdxTxLamp = 1u;
-            kprintf("net_door: soft ETH_TX_PULL first len=%u "
+            kprintf_inv("net_door: soft ETH_TX_PULL first len=%u "
                     "path=rtl8168_udx dual_dod_b=OPEN_UDX "
                     "Soft!=product G-AC-1\n",
                     (unsigned)cb);
+        }
+        /*
+         * First 0x0806 copy: one yield so sshd/idle can run (host
+         * who-has). H1: no net_eth_poll here (POLL door-thr only).
+         * UDX user syscall yield is OK. Dual DoD B OPEN.
+         */
+        if (fGarpOnce != 0) {
+            thread_yield();
         }
         return net_door_soft_done((i64)cb);
     }
@@ -2904,7 +3159,1150 @@ net_door_udx_ready(void)
 u32
 net_door_udx_tx_pending(void)
 {
-    return g_u32UdxTxN;
+    u32 iOff;
+    u32 iSlot;
+    u32 u32Keep;
+
+    /*
+     * :22 keep only (payload / SYN / FIN / RST). Pure ACK / ARP / UDP
+     * must not stick skip_rtl_yield after a host-visible CLOSE ACK.
+     * Pulled payload seq is not pending (RTX after ETH_TX_PULL).
+     */
+    u32Keep = 0u;
+    for (iOff = 0u; iOff < g_u32UdxTxN; iOff++) {
+        iSlot = (g_u32UdxTxTail + iOff) % NET_DOOR_UDX_TX_SLOTS;
+        if (net_door_udx_tx_tcp22_keep(g_aUdxTx[iSlot],
+            (u32)g_aUdxTxLen[iSlot]) != 0 &&
+            net_door_udx_tx_keep_pulled(g_aUdxTx[iSlot],
+            (u32)g_aUdxTxLen[iSlot]) == 0) {
+            u32Keep++;
+        }
+    }
+    return u32Keep;
+}
+
+static u16
+net_door_udx_tx_be16(const u8 *pB)
+{
+    return (u16)(((u16)pB[0] << 8) | (u16)pB[1]);
+}
+
+/* 1 = DIX ethertype 0x0806 (GARP / who-has reply). */
+static int
+net_door_udx_tx_arp(const u8 *pFrame, u32 cb)
+{
+    if (pFrame == NULL || cb < 14u) {
+        return 0;
+    }
+    return (net_door_udx_tx_be16(pFrame + 12) == 0x0806u) ? 1 : 0;
+}
+
+/*
+ * 1 = DIX IPv4 TCP sport|dport 22. tot_len, not pad-to-60. Payload may
+ * be 0 (SYN-ACK / ACK / FIN). Min stored frame is 60. Out may be NULL.
+ */
+static int
+net_door_udx_tx_tcp22_hdr(const u8 *pFrame, u32 cb, const u8 **ppPay,
+    u32 *pcbPay, u16 *pu16Sport, u16 *pu16Dport, u32 *pu32Seq, u8 *pu8Flags)
+{
+    const u8 *pIp;
+    const u8 *pTcp;
+    u16 u16Etype;
+    u16 u16Ihl;
+    u16 u16Tot;
+    u16 u16Sport;
+    u16 u16Dport;
+    u16 u16Do;
+    u32 cbPay;
+
+    if (pFrame == NULL || cb < 60u || cb > NET_DOOR_UDX_TX_MAX) {
+        return 0;
+    }
+    u16Etype = net_door_udx_tx_be16(pFrame + 12);
+    if (u16Etype != 0x0800u) {
+        return 0;
+    }
+    pIp = pFrame + 14;
+    if ((pIp[0] & 0xf0) != 0x40 || pIp[9] != 6u) {
+        return 0;
+    }
+    u16Ihl = (u16)((pIp[0] & 0x0fu) * 4u);
+    if (u16Ihl < 20u) {
+        return 0;
+    }
+    u16Tot = net_door_udx_tx_be16(pIp + 2);
+    if (u16Tot < (u16)(u16Ihl + 20u) || (u32)u16Tot > 1500u ||
+        (14u + (u32)u16Tot) > cb ||
+        (14u + (u32)u16Ihl + 20u) > cb) {
+        return 0;
+    }
+    pTcp = pIp + u16Ihl;
+    u16Sport = net_door_udx_tx_be16(pTcp);
+    u16Dport = net_door_udx_tx_be16(pTcp + 2);
+    if (u16Sport != (u16)NET_DOOR_SSH_PORT &&
+        u16Dport != (u16)NET_DOOR_SSH_PORT) {
+        return 0;
+    }
+    u16Do = (u16)(((u16)(pTcp[12] >> 4)) * 4u);
+    if (u16Do < 20u || u16Tot < (u16)(u16Ihl + u16Do) ||
+        (14u + (u32)u16Ihl + (u32)u16Do) > cb) {
+        return 0;
+    }
+    cbPay = (u32)u16Tot - (u32)u16Ihl - (u32)u16Do;
+    if (ppPay != NULL) {
+        *ppPay = pTcp + u16Do;
+    }
+    if (pcbPay != NULL) {
+        *pcbPay = cbPay;
+    }
+    if (pu16Sport != NULL) {
+        *pu16Sport = u16Sport;
+    }
+    if (pu16Dport != NULL) {
+        *pu16Dport = u16Dport;
+    }
+    if (pu32Seq != NULL) {
+        *pu32Seq = ((u32)pTcp[4] << 24) | ((u32)pTcp[5] << 16) |
+            ((u32)pTcp[6] << 8) | (u32)pTcp[7];
+    }
+    if (pu8Flags != NULL) {
+        *pu8Flags = pTcp[13];
+    }
+    return 1;
+}
+
+static int
+net_door_udx_tx_tcp22_pay_info(const u8 *pFrame, u32 cb, const u8 **ppPay,
+    u32 *pcbPay, u16 *pu16Sport, u16 *pu16Dport, u32 *pu32Seq)
+{
+    u32 cbPay;
+    u32 *pcb;
+
+    pcb = (pcbPay != NULL) ? pcbPay : &cbPay;
+    if (net_door_udx_tx_tcp22_hdr(pFrame, cb, ppPay, pcb, pu16Sport,
+        pu16Dport, pu32Seq, NULL) == 0) {
+        return 0;
+    }
+    if (*pcb == 0u) {
+        return 0;
+    }
+    return 1;
+}
+
+static int
+net_door_udx_tx_tcp22_pay(const u8 *pFrame, u32 cb)
+{
+    return net_door_udx_tx_tcp22_pay_info(pFrame, cb, NULL, NULL, NULL, NULL,
+        NULL);
+}
+
+/* 1 = DIX IPv4 TCP :22 with payload or SYN/FIN/RST (pTcp[13] & 0x07). */
+static int
+net_door_udx_tx_tcp22_keep(const u8 *pFrame, u32 cb)
+{
+    u32 cbPay;
+    u8 u8Flags;
+
+    if (net_door_udx_tx_tcp22_hdr(pFrame, cb, NULL, &cbPay, NULL, NULL,
+        NULL, &u8Flags) == 0) {
+        return 0;
+    }
+    if (cbPay != 0u || (u8Flags & 0x07u) != 0u) {
+        return 1;
+    }
+    return 0;
+}
+
+void
+net_door_udx_tx_trace_arm(void)
+{
+    g_u8Trace44 = 1u;
+}
+
+/* Head of one ETH_TX_PULL after the 44-byte confirm. Log only. Cap 64. */
+static void
+net_door_trace44_pull(const u8 *pFrame, u32 cb, int fCopy)
+{
+    static u8 s_u8N;
+    u16 u16Et;
+    u16 u16Sp;
+    u16 u16Dp;
+    u32 cbPay;
+    u8 u8Proto;
+    int fKeep;
+
+    if (g_u8Trace44 == 0u || s_u8N >= 64u) {
+        return;
+    }
+    s_u8N++;
+    u16Et = 0;
+    u16Sp = 0;
+    u16Dp = 0;
+    cbPay = 0;
+    u8Proto = 0;
+    fKeep = 0;
+    if (pFrame != NULL && cb >= 14u) {
+        u16Et = (u16)(((u16)pFrame[12] << 8) | (u16)pFrame[13]);
+        if (cb >= 34u && u16Et == 0x0800u) {
+            u8Proto = pFrame[23];
+        }
+        if (net_door_udx_tx_tcp22_hdr(pFrame, cb, NULL, &cbPay, &u16Sp,
+                &u16Dp, NULL, NULL) == 0) {
+            cbPay = 0;
+            u16Sp = 0;
+            u16Dp = 0;
+        }
+        fKeep = net_door_udx_tx_tcp22_keep(pFrame, cb);
+    }
+    kprintf("trace44: pull len=%u et=%04x proto=%u sp=%u dp=%u pay=%u "
+            "keep=%d copy=%d keeps=%u\n",
+            (unsigned)cb, (unsigned)u16Et, (unsigned)u8Proto,
+            (unsigned)u16Sp, (unsigned)u16Dp, (unsigned)cbPay,
+            fKeep, fCopy, (unsigned)net_door_udx_tx_pending());
+}
+
+/* 1 = :22 ACK with no payload and no SYN/FIN/RST. Carries RcvNxt. */
+static int
+net_door_udx_tx_tcp22_pure_ack(const u8 *pFrame, u32 cb)
+{
+    u32 cbPay;
+    u8 u8Flags;
+
+    if (net_door_udx_tx_tcp22_hdr(pFrame, cb, NULL, &cbPay, NULL, NULL,
+        NULL, &u8Flags) == 0) {
+        return 0;
+    }
+    if (cbPay != 0u || (u8Flags & 0x07u) != 0u) {
+        return 0;
+    }
+    if ((u8Flags & 0x10u) == 0u) {
+        return 0;
+    }
+    return 1;
+}
+
+/* Record ETH_TX_PULL payload keep seq. SYN/FIN/RST (cbPay==0) stay pending. */
+static void
+net_door_udx_tx_note_pulled(const u8 *pFrame, u32 cb)
+{
+    u16 u16Sport;
+    u16 u16Dport;
+    u32 u32Seq;
+    u32 cbPay;
+    u32 i;
+
+    if (net_door_udx_tx_tcp22_hdr(pFrame, cb, NULL, &cbPay, &u16Sport,
+        &u16Dport, &u32Seq, NULL) == 0) {
+        return;
+    }
+    if (cbPay == 0u) {
+        return;
+    }
+    for (i = 0u; i < NET_DOOR_UDX_TX_PULLED; i++) {
+        if (g_aUdxTxPulledOk[i] != 0u &&
+            g_aUdxTxPulledSport[i] == u16Sport &&
+            g_aUdxTxPulledDport[i] == u16Dport &&
+            g_aUdxTxPulledSeq[i] == u32Seq) {
+            return;
+        }
+    }
+    i = (u32)g_u8UdxTxPulledI % NET_DOOR_UDX_TX_PULLED;
+    g_aUdxTxPulledSport[i] = u16Sport;
+    g_aUdxTxPulledDport[i] = u16Dport;
+    g_aUdxTxPulledSeq[i] = u32Seq;
+    g_aUdxTxPulledOk[i] = 1u;
+    g_u8UdxTxPulledI++;
+}
+
+/* 1 = this :22 payload keep seq was already ETH_TX_PULL'd. */
+static int
+net_door_udx_tx_keep_pulled(const u8 *pFrame, u32 cb)
+{
+    u16 u16Sport;
+    u16 u16Dport;
+    u32 u32Seq;
+    u32 cbPay;
+    u32 i;
+
+    if (net_door_udx_tx_tcp22_hdr(pFrame, cb, NULL, &cbPay, &u16Sport,
+        &u16Dport, &u32Seq, NULL) == 0) {
+        return 0;
+    }
+    if (cbPay == 0u) {
+        return 0;
+    }
+    for (i = 0u; i < NET_DOOR_UDX_TX_PULLED; i++) {
+        if (g_aUdxTxPulledOk[i] != 0u &&
+            g_aUdxTxPulledSport[i] == u16Sport &&
+            g_aUdxTxPulledDport[i] == u16Dport &&
+            g_aUdxTxPulledSeq[i] == u32Seq) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* 1 = DIX IPv4 TCP :22 with ACK. RX min is 14+20+20, not pad-to-60. */
+static int
+net_door_udx_rx_tcp22_ack(const u8 *pFrame, u32 cb, u16 *pu16Sport,
+    u16 *pu16Dport, u32 *pu32Ack)
+{
+    const u8 *pIp;
+    const u8 *pTcp;
+    u16 u16Etype;
+    u16 u16Ihl;
+    u16 u16Tot;
+    u16 u16Sport;
+    u16 u16Dport;
+    u16 u16Do;
+
+    if (pFrame == NULL || cb < 14u + 20u + 20u) {
+        return 0;
+    }
+    u16Etype = net_door_udx_tx_be16(pFrame + 12);
+    if (u16Etype != 0x0800u) {
+        return 0;
+    }
+    pIp = pFrame + 14;
+    if ((pIp[0] & 0xf0) != 0x40 || pIp[9] != 6u) {
+        return 0;
+    }
+    u16Ihl = (u16)((pIp[0] & 0x0fu) * 4u);
+    if (u16Ihl < 20u || (14u + (u32)u16Ihl + 20u) > cb) {
+        return 0;
+    }
+    u16Tot = net_door_udx_tx_be16(pIp + 2);
+    if (u16Tot < (u16)(u16Ihl + 20u)) {
+        return 0;
+    }
+    pTcp = pIp + u16Ihl;
+    u16Sport = net_door_udx_tx_be16(pTcp);
+    u16Dport = net_door_udx_tx_be16(pTcp + 2);
+    if (u16Sport != (u16)NET_DOOR_SSH_PORT &&
+        u16Dport != (u16)NET_DOOR_SSH_PORT) {
+        return 0;
+    }
+    u16Do = (u16)(((u16)(pTcp[12] >> 4)) * 4u);
+    if (u16Do < 20u || (14u + (u32)u16Ihl + (u32)u16Do) > cb) {
+        return 0;
+    }
+    if ((pTcp[13] & 0x10u) == 0u) {
+        return 0;
+    }
+    if (pu16Sport != NULL) {
+        *pu16Sport = u16Sport;
+    }
+    if (pu16Dport != NULL) {
+        *pu16Dport = u16Dport;
+    }
+    if (pu32Ack != NULL) {
+        *pu32Ack = ((u32)pTcp[8] << 24) | ((u32)pTcp[9] << 16) |
+            ((u32)pTcp[10] << 8) | (u32)pTcp[11];
+    }
+    return 1;
+}
+
+/* Drop TX :22 payload already covered by SndUna. Pure ACKs stay. */
+void
+net_door_udx_tx_drop_covered(u16 u16Sport, u16 u16Dport, u32 u32Una)
+{
+    u32 iOff;
+
+    if (u16Sport == 0u) {
+        return;
+    }
+    iOff = g_u32UdxTxN;
+    while (iOff > 0u) {
+        u32 iSlot;
+        u16 u16S;
+        u16 u16D;
+        u32 u32Seq;
+        u32 cbPay;
+        u8 u8Flags;
+        u32 u32End;
+
+        iOff--;
+        iSlot = (g_u32UdxTxTail + iOff) % NET_DOOR_UDX_TX_SLOTS;
+        if (net_door_udx_tx_tcp22_hdr(g_aUdxTx[iSlot],
+            (u32)g_aUdxTxLen[iSlot], NULL, &cbPay, &u16S, &u16D,
+            &u32Seq, &u8Flags) == 0) {
+            continue;
+        }
+        if (u16S != u16Sport || u16D != u16Dport) {
+            continue;
+        }
+        /* Pure ACK seq is SndNxt. Dropping it loses the client ACK. */
+        if (cbPay == 0u && (u8Flags & 0x07u) == 0u) {
+            continue;
+        }
+        u32End = u32Seq + cbPay;
+        if ((u8Flags & 0x03u) != 0u) {
+            u32End++;
+        }
+        if ((i32)(u32Una - u32End) < 0) {
+            continue;
+        }
+        if (cbPay != 0u) {
+            net_door_udx_tx_note_pulled(g_aUdxTx[iSlot],
+                (u32)g_aUdxTxLen[iSlot]);
+        }
+        net_door_udx_tx_drop_at(iOff);
+    }
+}
+
+/* Drop TX :22 keeps this ACK covers (unpulled ATTRS while STAT is in RX). */
+static void
+net_door_udx_tx_drop_acked(const u8 *pRx, u32 cbRx)
+{
+    u16 u16SportRx;
+    u16 u16DportRx;
+    u32 u32Ack;
+    u32 iOff;
+
+    if (net_door_udx_rx_tcp22_ack(pRx, cbRx, &u16SportRx, &u16DportRx,
+        &u32Ack) == 0) {
+        return;
+    }
+    iOff = g_u32UdxTxN;
+    while (iOff > 0u) {
+        u32 iSlot;
+        u16 u16S;
+        u16 u16D;
+        u32 u32Seq;
+        u32 cbPay;
+        u8 u8Flags;
+        u32 u32End;
+
+        iOff--;
+        iSlot = (g_u32UdxTxTail + iOff) % NET_DOOR_UDX_TX_SLOTS;
+        if (net_door_udx_tx_tcp22_hdr(g_aUdxTx[iSlot],
+            (u32)g_aUdxTxLen[iSlot], NULL, &cbPay, &u16S, &u16D,
+            &u32Seq, &u8Flags) == 0) {
+            continue;
+        }
+        if (u16S != u16DportRx || u16D != u16SportRx) {
+            continue;
+        }
+        /*
+         * Pure ACK carries RcvNxt, not data. Its seq is SndNxt, which
+         * this peer ACK already covers, so dropping it here deletes
+         * the only ack of the client KEX before ETH_TX_PULL.
+         */
+        if (cbPay == 0u && (u8Flags & 0x07u) == 0u) {
+            continue;
+        }
+        u32End = u32Seq + cbPay;
+        if ((u8Flags & 0x03u) != 0u) {
+            u32End++;
+        }
+        if ((i32)(u32Ack - u32End) < 0) {
+            continue;
+        }
+        if (cbPay != 0u) {
+            net_door_udx_tx_note_pulled(g_aUdxTx[iSlot],
+                (u32)g_aUdxTxLen[iSlot]);
+        }
+        net_door_udx_tx_drop_at(iOff);
+    }
+}
+
+/* 1 = SSH-2.0- ident payload (leftover banner, not CHANNEL_*). */
+static int
+net_door_udx_tx_ident_pay(const u8 *pPay, u32 cbPay)
+{
+    if (pPay == NULL || cbPay < 8u) {
+        return 0;
+    }
+    return (memcmp(pPay, "SSH-2.0-", 8) == 0) ? 1 : 0;
+}
+
+/* 1 = :22 frame whose payload is leftover SSH-2.0- ident, not 91/93/99. */
+static int
+net_door_udx_tx_ident22(const u8 *pFrame, u32 cb)
+{
+    const u8 *pPay;
+    u32 cbPay;
+
+    if (net_door_udx_tx_tcp22_pay_info(pFrame, cb, &pPay, &cbPay, NULL,
+        NULL, NULL) == 0) {
+        return 0;
+    }
+    return net_door_udx_tx_ident_pay(pPay, cbPay);
+}
+
+/*
+ * 1 = unique small :22 (CHANNEL_OPEN_CONFIRMATION / CHANNEL_SUCCESS /
+ * WINDOW_ADJUST / EOF / close / FIN). Ident (SSH-2.0-) is leftover
+ * banner, not this class. KEXINIT (~960) is above SMALL22. Cap covers
+ * chacha20 91/93/99 (~36) well below MSS.
+ */
+static int
+net_door_udx_tx_small22(const u8 *pFrame, u32 cb, u16 *pu16Sport,
+    u16 *pu16Dport, u32 *pu32Seq)
+{
+    const u8 *pPay;
+    u32 cbPay;
+    u8 u8Flags;
+
+    if (net_door_udx_tx_tcp22_hdr(pFrame, cb, &pPay, &cbPay, pu16Sport,
+        pu16Dport, pu32Seq, &u8Flags) == 0) {
+        return 0;
+    }
+    if ((u8Flags & 0x01u) != 0u) {
+        return 1;
+    }
+    if (cbPay == 0u || cbPay > (u32)NET_DOOR_UDX_TX_SMALL22) {
+        return 0;
+    }
+    if (net_door_udx_tx_ident_pay(pPay, cbPay) != 0) {
+        return 0;
+    }
+    return 1;
+}
+
+/*
+ * 1 = same :22 flow ident/last-seg (ports + seq + payload). IP ID / ACK
+ * may differ on rtx. Distinct sessions keep distinct copies.
+ */
+static int
+net_door_udx_tx_tcp22_pay_eq(const u8 *pA, u32 cbA, const u8 *pB, u32 cbB)
+{
+    const u8 *pPayA;
+    const u8 *pPayB;
+    u32 cbPayA;
+    u32 cbPayB;
+    u16 u16SportA;
+    u16 u16SportB;
+    u16 u16DportA;
+    u16 u16DportB;
+    u32 u32SeqA;
+    u32 u32SeqB;
+
+    if (net_door_udx_tx_tcp22_pay_info(pA, cbA, &pPayA, &cbPayA, &u16SportA,
+        &u16DportA, &u32SeqA) == 0) {
+        return 0;
+    }
+    if (net_door_udx_tx_tcp22_pay_info(pB, cbB, &pPayB, &cbPayB, &u16SportB,
+        &u16DportB, &u32SeqB) == 0) {
+        return 0;
+    }
+    if (u16SportA != u16SportB || u16DportA != u16DportB ||
+        u32SeqA != u32SeqB || cbPayA != cbPayB) {
+        return 0;
+    }
+    return (memcmp(pPayA, pPayB, (size_t)cbPayA) == 0) ? 1 : 0;
+}
+
+/* 1 = ETH_TX_PULL oldest slot is :22 keep (payload or SYN/FIN/RST). */
+static int
+net_door_udx_tx_head_tcp22_keep(void)
+{
+    u32 iHead;
+
+    if (g_u32UdxTxN == 0u) {
+        return 0;
+    }
+    iHead = g_u32UdxTxTail % NET_DOOR_UDX_TX_SLOTS;
+    return net_door_udx_tx_tcp22_keep(g_aUdxTx[iHead],
+        (u32)g_aUdxTxLen[iHead]);
+}
+
+/* Drop FIFO offset u32Off (0 = head). Compact toward tail. */
+static void
+net_door_udx_tx_drop_at(u32 u32Off)
+{
+    u32 i;
+    u32 iDst;
+    u32 iSrc;
+    u16 u16Len;
+
+    if (u32Off >= g_u32UdxTxN) {
+        return;
+    }
+    if (u32Off == 0u) {
+        net_door_udx_tx_drop_head();
+        return;
+    }
+    for (i = u32Off; (i + 1u) < g_u32UdxTxN; i++) {
+        iDst = (g_u32UdxTxTail + i) % NET_DOOR_UDX_TX_SLOTS;
+        iSrc = (g_u32UdxTxTail + i + 1u) % NET_DOOR_UDX_TX_SLOTS;
+        u16Len = g_aUdxTxLen[iSrc];
+        if (u16Len > 0u && u16Len <= (u16)NET_DOOR_UDX_TX_MAX) {
+            memcpy(g_aUdxTx[iDst], g_aUdxTx[iSrc], (size_t)u16Len);
+        }
+        g_aUdxTxLen[iDst] = u16Len;
+    }
+    iDst = (g_u32UdxTxTail + g_u32UdxTxN - 1u) % NET_DOOR_UDX_TX_SLOTS;
+    g_aUdxTxLen[iDst] = 0u;
+    g_u32UdxTxHead--;
+    g_u32UdxTxN--;
+}
+
+/* 1 = dropped oldest non-:22 keep. 0 = none (all keep, empty, or sole ARP). */
+static int
+net_door_udx_tx_drop_non_tcp22(void)
+{
+    u32 iOff;
+    u32 iSlot;
+    u32 cbSlot;
+
+    for (iOff = 0u; iOff < g_u32UdxTxN; iOff++) {
+        iSlot = (g_u32UdxTxTail + iOff) % NET_DOOR_UDX_TX_SLOTS;
+        cbSlot = (u32)g_aUdxTxLen[iSlot];
+        if (net_door_udx_tx_tcp22_keep(g_aUdxTx[iSlot], cbSlot) == 0) {
+            /* Sole N==1 ARP (GARP) stays; :22 keep must not eat it.
+             * Pure :22 ACK carries RcvNxt. Dropping it left the banner
+             * retransmit at ack 44 after the stack had accepted data. */
+            if (net_door_udx_tx_tcp22_pure_ack(g_aUdxTx[iSlot],
+                cbSlot) != 0) {
+                continue;
+            }
+            if (g_u32UdxTxN == 1u &&
+                net_door_udx_tx_arp(g_aUdxTx[iSlot], cbSlot) != 0) {
+                return 0;
+            }
+            net_door_udx_tx_drop_at(iOff);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* 1 = dropped one pure :22 ACK. Newest enqueue replaces the old ack. */
+static int
+net_door_udx_tx_drop_pure_ack(void)
+{
+    u32 iOff;
+    u32 iSlot;
+
+    for (iOff = 0u; iOff < g_u32UdxTxN; iOff++) {
+        iSlot = (g_u32UdxTxTail + iOff) % NET_DOOR_UDX_TX_SLOTS;
+        if (net_door_udx_tx_tcp22_pure_ack(g_aUdxTx[iSlot],
+            (u32)g_aUdxTxLen[iSlot]) != 0) {
+            net_door_udx_tx_drop_at(iOff);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/*
+ * Extra identical :22 payload copies (ident / last-seg rtx). Keep the
+ * nearest-to-head copy of each unique flow+seq for ETH_TX_PULL. Never
+ * drop offset 0. 1 = dropped at least one extra.
+ */
+static int
+net_door_udx_tx_drop_dup_tcp22(void)
+{
+    u32 iOff;
+    u32 iKeep;
+    u32 iSlot;
+    u32 iKeepSlot;
+    int fDrop;
+
+    fDrop = 0;
+    if (g_u32UdxTxN < 2u) {
+        return 0;
+    }
+    iOff = g_u32UdxTxN;
+    while (iOff > 1u) {
+        iOff--;
+        iSlot = (g_u32UdxTxTail + iOff) % NET_DOOR_UDX_TX_SLOTS;
+        if (net_door_udx_tx_tcp22_pay(g_aUdxTx[iSlot],
+            (u32)g_aUdxTxLen[iSlot]) == 0) {
+            continue;
+        }
+        for (iKeep = 0u; iKeep < iOff; iKeep++) {
+            iKeepSlot = (g_u32UdxTxTail + iKeep) % NET_DOOR_UDX_TX_SLOTS;
+            if (net_door_udx_tx_tcp22_pay_eq(g_aUdxTx[iKeepSlot],
+                (u32)g_aUdxTxLen[iKeepSlot], g_aUdxTx[iSlot],
+                (u32)g_aUdxTxLen[iSlot]) != 0) {
+                net_door_udx_tx_drop_at(iOff);
+                fDrop = 1;
+                break;
+            }
+        }
+    }
+    return fDrop;
+}
+
+/*
+ * 1 = this 4-tuple has a non-ident :22 keep in the queue (live 91).
+ */
+static int
+net_door_udx_tx_flow_live_pay(u16 u16Sport, u16 u16Dport)
+{
+    u32 iOff;
+    u32 iSlot;
+    u16 u16S;
+    u16 u16D;
+
+    for (iOff = 0u; iOff < g_u32UdxTxN; iOff++) {
+        iSlot = (g_u32UdxTxTail + iOff) % NET_DOOR_UDX_TX_SLOTS;
+        if (net_door_udx_tx_tcp22_hdr(g_aUdxTx[iSlot],
+            (u32)g_aUdxTxLen[iSlot], NULL, NULL, &u16S, &u16D, NULL,
+            NULL) == 0) {
+            continue;
+        }
+        if (u16S != u16Sport || u16D != u16Dport) {
+            continue;
+        }
+        if (net_door_udx_tx_tcp22_keep(g_aUdxTx[iSlot],
+            (u32)g_aUdxTxLen[iSlot]) == 0) {
+            continue;
+        }
+        if (net_door_udx_tx_ident22(g_aUdxTx[iSlot],
+            (u32)g_aUdxTxLen[iSlot]) != 0) {
+            continue;
+        }
+        return 1;
+    }
+    return 0;
+}
+
+/*
+ * Unique new :22 payload or FIN vs leftover ident. Extra leftover
+ * ident (SSH-2.0-) of a dead 4-tuple yields. Unique live same-flow
+ * (CHANNEL_OPEN_CONFIRMATION ~ 91, not only 93/99) stays — leftover
+ * dead ident may yield; live 91 of the incoming 4-tuple is not
+ * extra. Unique small of any flow stays. Incoming ident never drops
+ * head. Live un-ACKed same-flow payload at head is not dropped for a
+ * unique small of a new flow. 1 = dropped.
+ */
+static int
+net_door_udx_tx_drop_extra_tcp22(const u8 *pFrame, u32 cb)
+{
+    const u8 *pPay;
+    const u8 *pPayIn;
+    const u8 *pPayH;
+    u32 iOff;
+    u32 iSlot;
+    u32 iHead;
+    u32 cbPay;
+    u32 cbPayIn;
+    u32 cbPayH;
+    u16 u16SportIn;
+    u16 u16DportIn;
+    u16 u16Sport;
+    u16 u16Dport;
+    u16 u16SportH;
+    u16 u16DportH;
+    u8 u8FlagsIn;
+    int fInPay;
+    int fInFin;
+    int fInIdent;
+    int fInSmall;
+
+    if (pFrame == NULL || g_u32UdxTxN == 0u) {
+        return 0;
+    }
+    if (net_door_udx_tx_tcp22_hdr(pFrame, cb, &pPayIn, &cbPayIn,
+        &u16SportIn, &u16DportIn, NULL, &u8FlagsIn) == 0) {
+        return 0;
+    }
+    fInPay = (cbPayIn != 0u) ? 1 : 0;
+    fInFin = ((u8FlagsIn & 0x01u) != 0u) ? 1 : 0;
+    if (fInPay == 0 && fInFin == 0) {
+        return 0;
+    }
+    fInIdent = net_door_udx_tx_ident_pay(pPayIn, cbPayIn);
+    fInSmall = 0;
+    if (fInFin != 0 ||
+        (fInPay != 0 && fInIdent == 0 &&
+        cbPayIn <= (u32)NET_DOOR_UDX_TX_SMALL22)) {
+        fInSmall = 1;
+    }
+    for (iOff = 0u; iOff < g_u32UdxTxN; iOff++) {
+        iSlot = (g_u32UdxTxTail + iOff) % NET_DOOR_UDX_TX_SLOTS;
+        if (fInPay != 0 &&
+            net_door_udx_tx_tcp22_pay_eq(g_aUdxTx[iSlot],
+            (u32)g_aUdxTxLen[iSlot], pFrame, cb) != 0) {
+            return 0;
+        }
+    }
+    for (iOff = 1u; iOff < g_u32UdxTxN; iOff++) {
+        iSlot = (g_u32UdxTxTail + iOff) % NET_DOOR_UDX_TX_SLOTS;
+        if (net_door_udx_tx_tcp22_pay_info(g_aUdxTx[iSlot],
+            (u32)g_aUdxTxLen[iSlot], &pPay, &cbPay, &u16Sport,
+            &u16Dport, NULL) == 0) {
+            continue;
+        }
+        /* Unique small 91/93/99 of any flow stays. */
+        if (net_door_udx_tx_small22(g_aUdxTx[iSlot],
+            (u32)g_aUdxTxLen[iSlot], NULL, NULL, NULL) != 0) {
+            continue;
+        }
+        /* Unique live same-flow (coalesced 91) stays. */
+        if (u16Sport == u16SportIn && u16Dport == u16DportIn) {
+            continue;
+        }
+        /* Leftover dead ident only. Ident of a live 91 flow stays. */
+        if (net_door_udx_tx_ident_pay(pPay, cbPay) != 0) {
+            if (net_door_udx_tx_flow_live_pay(u16Sport, u16Dport) != 0) {
+                continue;
+            }
+            net_door_udx_tx_drop_at(iOff);
+            return 1;
+        }
+    }
+    if (fInSmall == 0 || fInIdent != 0) {
+        return 0;
+    }
+    iHead = g_u32UdxTxTail % NET_DOOR_UDX_TX_SLOTS;
+    if (net_door_udx_tx_tcp22_pay_info(g_aUdxTx[iHead],
+        (u32)g_aUdxTxLen[iHead], &pPayH, &cbPayH, &u16SportH,
+        &u16DportH, NULL) == 0) {
+        return 0;
+    }
+    /* Live same-flow payload (un-ACKed 91) at head stays. */
+    if (u16SportH == u16SportIn && u16DportH == u16DportIn) {
+        return 0;
+    }
+    if (net_door_udx_tx_ident_pay(pPayH, cbPayH) == 0) {
+        return 0;
+    }
+    if (net_door_udx_tx_flow_live_pay(u16SportH, u16DportH) != 0) {
+        return 0;
+    }
+    /* Leftover ident of a dead flow; new live unique small yields. */
+    net_door_udx_tx_drop_at(0u);
+    return 1;
+}
+
+/*
+ * Insert after last same-flow :22. New flow: FIFO head only if head
+ * is leftover ident or non-keep. Live un-ACKed 91 at head stays
+ * first (unique small of a new flow does not jump it).
+ */
+static u32
+net_door_udx_tx_insert_off(u16 u16Sport, u16 u16Dport)
+{
+    u32 iOff;
+    u32 iSlot;
+    u32 iHead;
+    u32 iLast;
+    u32 iLastHead;
+    u16 u16S;
+    u16 u16D;
+    u16 u16SportH;
+    u16 u16DportH;
+    int fHave;
+
+    iLast = 0u;
+    fHave = 0;
+    for (iOff = 0u; iOff < g_u32UdxTxN; iOff++) {
+        iSlot = (g_u32UdxTxTail + iOff) % NET_DOOR_UDX_TX_SLOTS;
+        if (net_door_udx_tx_tcp22_hdr(g_aUdxTx[iSlot],
+            (u32)g_aUdxTxLen[iSlot], NULL, NULL, &u16S, &u16D, NULL,
+            NULL) == 0) {
+            continue;
+        }
+        if (u16S == u16Sport && u16D == u16Dport) {
+            iLast = iOff + 1u;
+            fHave = 1;
+        }
+    }
+    if (fHave != 0) {
+        return iLast;
+    }
+    if (g_u32UdxTxN == 0u) {
+        return 0u;
+    }
+    iHead = g_u32UdxTxTail % NET_DOOR_UDX_TX_SLOTS;
+    if (net_door_udx_tx_tcp22_keep(g_aUdxTx[iHead],
+        (u32)g_aUdxTxLen[iHead]) == 0) {
+        return 0u;
+    }
+    if (net_door_udx_tx_tcp22_hdr(g_aUdxTx[iHead],
+        (u32)g_aUdxTxLen[iHead], NULL, NULL, &u16SportH, &u16DportH,
+        NULL, NULL) == 0) {
+        return g_u32UdxTxN;
+    }
+    if (net_door_udx_tx_ident22(g_aUdxTx[iHead],
+        (u32)g_aUdxTxLen[iHead]) != 0 &&
+        net_door_udx_tx_flow_live_pay(u16SportH, u16DportH) == 0) {
+        return 0u;
+    }
+    /* Live un-ACKed 91 at head (or ident of that 4-tuple): after it. */
+    iLastHead = 0u;
+    for (iOff = 0u; iOff < g_u32UdxTxN; iOff++) {
+        iSlot = (g_u32UdxTxTail + iOff) % NET_DOOR_UDX_TX_SLOTS;
+        if (net_door_udx_tx_tcp22_hdr(g_aUdxTx[iSlot],
+            (u32)g_aUdxTxLen[iSlot], NULL, NULL, &u16S, &u16D, NULL,
+            NULL) == 0) {
+            continue;
+        }
+        if (u16S == u16SportH && u16D == u16DportH) {
+            iLastHead = iOff + 1u;
+        }
+    }
+    return iLastHead;
+}
+
+/* 1 = inserted at u32Off. 0 = tail fill (u32Off==N or full). */
+static int
+net_door_udx_tx_insert_at(u32 u32Off, const u8 *pFrame, u32 cb, u32 cbOut)
+{
+    u32 i;
+    u32 iDst;
+    u32 iSrc;
+    u16 u16Len;
+
+    if (pFrame == NULL || cb < 14u || cbOut < cb ||
+        cbOut > NET_DOOR_UDX_TX_MAX ||
+        g_u32UdxTxN >= NET_DOOR_UDX_TX_SLOTS) {
+        return 0;
+    }
+    if (u32Off >= g_u32UdxTxN) {
+        return 0;
+    }
+    i = g_u32UdxTxN;
+    while (i > u32Off) {
+        i--;
+        iDst = (g_u32UdxTxTail + i + 1u) % NET_DOOR_UDX_TX_SLOTS;
+        iSrc = (g_u32UdxTxTail + i) % NET_DOOR_UDX_TX_SLOTS;
+        u16Len = g_aUdxTxLen[iSrc];
+        if (u16Len > 0u && u16Len <= (u16)NET_DOOR_UDX_TX_MAX) {
+            memcpy(g_aUdxTx[iDst], g_aUdxTx[iSrc], (size_t)u16Len);
+        }
+        g_aUdxTxLen[iDst] = u16Len;
+    }
+    iDst = (g_u32UdxTxTail + u32Off) % NET_DOOR_UDX_TX_SLOTS;
+    memcpy(g_aUdxTx[iDst], pFrame, cb);
+    if (cbOut > cb) {
+        memset(g_aUdxTx[iDst] + cb, 0, cbOut - cb);
+    }
+    g_aUdxTxLen[iDst] = (u16)cbOut;
+    g_u32UdxTxHead++;
+    g_u32UdxTxN++;
+    return 1;
+}
+
+/* RFC 1071 over the TCP pseudo-header plus the TCP segment. */
+static u16
+net_door_udx_tx_tcp_csum(const u8 *pIp, const u8 *pTcp, u32 cbTcp)
+{
+    u32 u32Sum;
+    u32 i;
+    u8 aPh[12];
+
+    u32Sum = 0u;
+    memcpy(aPh, pIp + 12, 4);
+    memcpy(aPh + 4, pIp + 16, 4);
+    aPh[8] = 0;
+    aPh[9] = 6;
+    aPh[10] = (u8)(cbTcp >> 8);
+    aPh[11] = (u8)cbTcp;
+    for (i = 0u; i < 12u; i += 2u) {
+        u32Sum += (u32)(((u32)aPh[i] << 8) | (u32)aPh[i + 1u]);
+    }
+    for (i = 0u; i + 1u < cbTcp; i += 2u) {
+        u32Sum += (u32)(((u32)pTcp[i] << 8) | (u32)pTcp[i + 1u]);
+    }
+    if ((cbTcp & 1u) != 0u) {
+        u32Sum += (u32)pTcp[cbTcp - 1u] << 8;
+    }
+    while ((u32Sum >> 16) != 0u) {
+        u32Sum = (u32Sum & 0xffffu) + (u32Sum >> 16);
+    }
+    return (u16)~(u16)u32Sum;
+}
+
+/*
+ * Copy this frame's ACK number into already-queued :22 segments of
+ * the same 4-tuple and recompute the TCP checksum. A banner
+ * retransmit otherwise keeps the ack from when it was built.
+ */
+static void
+net_door_udx_tx_stamp_ack(const u8 *pSrc, u32 cbSrc)
+{
+    const u8 *pSrcIp;
+    const u8 *pSrcTcp;
+    u32 u32Ack;
+    u32 iOff;
+    u16 u16Ihl;
+    u16 u16Sport;
+    u16 u16Dport;
+    u8 u8Flags;
+    static u8 s_u8Ack22Once;
+
+    if (net_door_udx_tx_tcp22_hdr(pSrc, cbSrc, NULL, NULL, &u16Sport,
+        &u16Dport, NULL, &u8Flags) == 0) {
+        return;
+    }
+    if ((u8Flags & 0x10u) == 0u) {
+        return;
+    }
+    pSrcIp = pSrc + 14;
+    u16Ihl = (u16)((pSrcIp[0] & 0x0fu) * 4u);
+    if (u16Ihl < 20u || (14u + (u32)u16Ihl + 20u) > cbSrc) {
+        return;
+    }
+    pSrcTcp = pSrcIp + u16Ihl;
+    u32Ack = ((u32)pSrcTcp[8] << 24) | ((u32)pSrcTcp[9] << 16) |
+        ((u32)pSrcTcp[10] << 8) | (u32)pSrcTcp[11];
+    for (iOff = 0u; iOff < g_u32UdxTxN; iOff++) {
+        u8 *pFrame;
+        u8 *pIp;
+        u8 *pTcp;
+        u32 iSlot;
+        u32 cb;
+        u32 cbTcp;
+        u32 u32Old;
+        u16 u16Tot;
+        u16 u16Do;
+        u16 u16S;
+        u16 u16D;
+        u16 u16Sum;
+
+        iSlot = (g_u32UdxTxTail + iOff) % NET_DOOR_UDX_TX_SLOTS;
+        pFrame = g_aUdxTx[iSlot];
+        cb = (u32)g_aUdxTxLen[iSlot];
+        if (net_door_udx_tx_tcp22_hdr(pFrame, cb, NULL, NULL, &u16S,
+            &u16D, NULL, NULL) == 0) {
+            continue;
+        }
+        if (u16S != u16Sport || u16D != u16Dport) {
+            continue;
+        }
+        pIp = pFrame + 14;
+        u16Ihl = (u16)((pIp[0] & 0x0fu) * 4u);
+        if (u16Ihl < 20u || (14u + (u32)u16Ihl + 20u) > cb) {
+            continue;
+        }
+        u16Tot = net_door_udx_tx_be16(pIp + 2);
+        pTcp = pIp + u16Ihl;
+        u16Do = (u16)(((u16)(pTcp[12] >> 4)) * 4u);
+        if (u16Do < 20u || u16Tot < (u16)(u16Ihl + u16Do)) {
+            continue;
+        }
+        cbTcp = (u32)u16Tot - (u32)u16Ihl;
+        if ((14u + (u32)u16Ihl + cbTcp) > cb) {
+            continue;
+        }
+        u32Old = ((u32)pTcp[8] << 24) | ((u32)pTcp[9] << 16) |
+            ((u32)pTcp[10] << 8) | (u32)pTcp[11];
+        if (u32Old == u32Ack) {
+            continue;
+        }
+        pTcp[8] = (u8)(u32Ack >> 24);
+        pTcp[9] = (u8)(u32Ack >> 16);
+        pTcp[10] = (u8)(u32Ack >> 8);
+        pTcp[11] = (u8)u32Ack;
+        pTcp[16] = 0;
+        pTcp[17] = 0;
+        u16Sum = net_door_udx_tx_tcp_csum(pIp, pTcp, cbTcp);
+        pTcp[16] = (u8)(u16Sum >> 8);
+        pTcp[17] = (u8)u16Sum;
+        if (s_u8Ack22Once == 0u) {
+            s_u8Ack22Once = 1u;
+            kprintf("net_door: ack22 stamp ack=%u\n", u32Ack);
+        }
+    }
+}
+
+/*
+ * Same rewrite as stamp, driven by the live RcvNxt before enqueue.
+ * pull_off copies queued KEX before a pure ACK, so those frames must
+ * already carry the ack. A queued ack ahead of u32Ack stays.
+ */
+void
+net_door_udx_tx_set_ack(u16 u16Sport, u16 u16Dport, u32 u32Ack)
+{
+    u32 iOff;
+    u32 u32N;
+    static u8 s_u8Ack22SetOnce;
+
+    if (u16Sport == 0u || u16Dport == 0u || g_u32UdxTxN == 0u) {
+        return;
+    }
+    u32N = 0u;
+    for (iOff = 0u; iOff < g_u32UdxTxN; iOff++) {
+        u8 *pFrame;
+        u8 *pIp;
+        u8 *pTcp;
+        u32 iSlot;
+        u32 cb;
+        u32 cbTcp;
+        u32 u32Old;
+        u16 u16Ihl;
+        u16 u16Tot;
+        u16 u16Do;
+        u16 u16S;
+        u16 u16D;
+        u16 u16Sum;
+
+        iSlot = (g_u32UdxTxTail + iOff) % NET_DOOR_UDX_TX_SLOTS;
+        pFrame = g_aUdxTx[iSlot];
+        cb = (u32)g_aUdxTxLen[iSlot];
+        if (net_door_udx_tx_tcp22_hdr(pFrame, cb, NULL, NULL, &u16S,
+            &u16D, NULL, NULL) == 0) {
+            continue;
+        }
+        if (u16S != u16Sport || u16D != u16Dport) {
+            continue;
+        }
+        pIp = pFrame + 14;
+        u16Ihl = (u16)((pIp[0] & 0x0fu) * 4u);
+        if (u16Ihl < 20u || (14u + (u32)u16Ihl + 20u) > cb) {
+            continue;
+        }
+        u16Tot = net_door_udx_tx_be16(pIp + 2);
+        pTcp = pIp + u16Ihl;
+        u16Do = (u16)(((u16)(pTcp[12] >> 4)) * 4u);
+        if (u16Do < 20u || u16Tot < (u16)(u16Ihl + u16Do)) {
+            continue;
+        }
+        cbTcp = (u32)u16Tot - (u32)u16Ihl;
+        if ((14u + (u32)u16Ihl + cbTcp) > cb) {
+            continue;
+        }
+        u32Old = ((u32)pTcp[8] << 24) | ((u32)pTcp[9] << 16) |
+            ((u32)pTcp[10] << 8) | (u32)pTcp[11];
+        if (u32Old == u32Ack) {
+            continue;
+        }
+        /* Queued ack already ahead of this RcvNxt. Do not regress. */
+        if ((i32)(u32Old - u32Ack) > 0) {
+            continue;
+        }
+        pTcp[8] = (u8)(u32Ack >> 24);
+        pTcp[9] = (u8)(u32Ack >> 16);
+        pTcp[10] = (u8)(u32Ack >> 8);
+        pTcp[11] = (u8)u32Ack;
+        pTcp[16] = 0;
+        pTcp[17] = 0;
+        u16Sum = net_door_udx_tx_tcp_csum(pIp, pTcp, cbTcp);
+        pTcp[16] = (u8)(u16Sum >> 8);
+        pTcp[17] = (u8)u16Sum;
+        if (u32N < 0xfffffffeu) {
+            u32N++;
+        }
+    }
+    if (u32N != 0u && s_u8Ack22SetOnce == 0u) {
+        s_u8Ack22SetOnce = 1u;
+        kprintf("net_door: ack22 set ack=%u n=%u\n", u32Ack, u32N);
+    }
+}
+
+/* First queued ethertype 0x0806 only. Does not drop or resend. */
+static void
+net_door_udx_tx_garp_bytes_once(const u8 *pFrame, u32 cb)
+{
+    if (g_fUdxGarpEnqLamp != 0u || pFrame == NULL || cb < 14u) {
+        return;
+    }
+    if (net_door_udx_tx_arp(pFrame, cb) == 0) {
+        return;
+    }
+    g_fUdxGarpEnqLamp = 1u;
+    kprintf("net_door: GARP bytes dst=%02x:%02x:%02x:%02x:%02x:%02x "
+        "src=%02x:%02x:%02x:%02x:%02x:%02x type=%02x%02x\n",
+        (unsigned)pFrame[0], (unsigned)pFrame[1], (unsigned)pFrame[2],
+        (unsigned)pFrame[3], (unsigned)pFrame[4], (unsigned)pFrame[5],
+        (unsigned)pFrame[6], (unsigned)pFrame[7], (unsigned)pFrame[8],
+        (unsigned)pFrame[9], (unsigned)pFrame[10], (unsigned)pFrame[11],
+        (unsigned)pFrame[12], (unsigned)pFrame[13]);
 }
 
 int
@@ -2912,12 +4310,13 @@ net_door_udx_tx_soft(const void *pFrame, u32 cb)
 {
     u32 iSlot;
     u32 cbOut;
+    u32 u32Off;
+    u16 u16Sport;
+    u16 u16Dport;
+    int fSmall;
 
     if (pFrame == NULL || cb < 14u || cb > NET_DOOR_UDX_TX_MAX) {
         return -1;
-    }
-    if (g_fUdxReady == 0u) {
-        net_door_udx_arm_soft();
     }
     if (g_fUdxReady == 0u) {
         return -1;
@@ -2927,12 +4326,70 @@ net_door_udx_tx_soft(const void *pFrame, u32 cb)
     if (cbOut < 60u) {
         cbOut = 60u;
     }
+    fSmall = net_door_udx_tx_small22((const u8 *)pFrame, cb, &u16Sport,
+        &u16Dport, NULL);
+    /* One pure :22 ACK. The new segment replaces any older RcvNxt. */
+    if (net_door_udx_tx_tcp22_pure_ack((const u8 *)pFrame, cb) != 0) {
+        while (net_door_udx_tx_drop_pure_ack() != 0) {
+        }
+    }
+    /*
+     * :22 keep (payload or SYN/FIN/RST) + N>0: drop UDP :9.
+     * Pure :22 ACK stays (it carries RcvNxt). Sole N==1 ARP stays.
+     * Extra ident copies and leftover dead ident yield for unique
+     * small 91/93/99. Unique live same-flow (91) stays. Live
+     * un-ACKed 91 at head stays.
+     */
+    if (g_u32UdxTxN > 0u &&
+        net_door_udx_tx_tcp22_keep((const u8 *)pFrame, cb) != 0) {
+        while (net_door_udx_tx_drop_non_tcp22() != 0) {
+        }
+        (void)net_door_udx_tx_drop_dup_tcp22();
+        if (fSmall != 0) {
+            while (net_door_udx_tx_drop_extra_tcp22((const u8 *)pFrame,
+                cb) != 0) {
+            }
+        }
+    }
     if (g_u32UdxTxN >= NET_DOOR_UDX_TX_SLOTS) {
-        /* Newest ARP/ICMP/SYN-ACK wins; oldest unsent slot is dropped. */
-        net_door_udx_tx_drop_head();
+        /*
+         * :22 keep head stays ETH_TX_PULL (unpulled ident / SYN-ACK
+         * / FIN / 91 is not drop_head). Extra identical :22 copies,
+         * then oldest non-:22, then leftover dead ident so unique
+         * small 91/93/99 can enqueue. Unique live same-flow stays.
+         */
+        if (net_door_udx_tx_head_tcp22_keep() != 0) {
+            if (net_door_udx_tx_drop_dup_tcp22() == 0 &&
+                net_door_udx_tx_drop_non_tcp22() == 0 &&
+                net_door_udx_tx_drop_extra_tcp22((const u8 *)pFrame, cb) == 0) {
+                return -1;
+            }
+        } else {
+            net_door_udx_tx_drop_head();
+        }
     }
     if (g_u32UdxTxN >= NET_DOOR_UDX_TX_SLOTS) {
         return -1;
+    }
+    /*
+     * Unique small of a live 4-tuple: insert after last same-flow.
+     * New flow: FIFO head only if leftover ident / UDP :9; do not
+     * jump live un-ACKed 91 at head.
+     */
+    if (fSmall != 0 && g_u32UdxTxN > 0u) {
+        u32Off = net_door_udx_tx_insert_off(u16Sport, u16Dport);
+        if (net_door_udx_tx_insert_at(u32Off, (const u8 *)pFrame, cb,
+            cbOut) != 0) {
+            if (g_u32UdxTxEnq < 0xfffffffeu) {
+                g_u32UdxTxEnq++;
+            }
+            net_door_udx_tx_garp_bytes_once((const u8 *)pFrame, cb);
+            net_door_udx_tx_stamp_ack(g_aUdxTx[
+                (g_u32UdxTxTail + u32Off) % NET_DOOR_UDX_TX_SLOTS],
+                (u32)g_aUdxTxLen[(g_u32UdxTxTail + u32Off) %
+                NET_DOOR_UDX_TX_SLOTS]);
+            return 0;
+        }
     }
     iSlot = g_u32UdxTxHead % NET_DOOR_UDX_TX_SLOTS;
     memcpy(g_aUdxTx[iSlot], pFrame, cb);
@@ -2945,5 +4402,7 @@ net_door_udx_tx_soft(const void *pFrame, u32 cb)
     if (g_u32UdxTxEnq < 0xfffffffeu) {
         g_u32UdxTxEnq++;
     }
+    net_door_udx_tx_garp_bytes_once((const u8 *)pFrame, cb);
+    net_door_udx_tx_stamp_ack(g_aUdxTx[iSlot], (u32)g_aUdxTxLen[iSlot]);
     return 0;
 }

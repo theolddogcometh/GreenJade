@@ -14,8 +14,8 @@
  *   Functional residual toward OPEN_UDX host spawn: soft ddi bind stash +
  *   weak host ELF probe (ddi_host / xhci_udx / rtl8168_udx) + multi-server
  *   spawn path honesty + process_spawn_host_launch residual (catalog
- *   park stub G-PROC mint; keep_live when host ELF embed present —
- *   never reintroduce kill on embed; kill+wait reap H3 only if no embed)
+ *   park stub G-PROC mint; spawn.c ELF-prefer; keep_live catalog hosts —
+ *   never process_kill ddi_host / xhci_udx / rtl8168_udx)
  *   after soft DDI path. STRONGER denser host_launch live residual (H2
  *   once-lamps: launch_ok|keep_live|embed|thr_live|product_host_live|
  *   keep_live_rock|soft_ne_product|dual_dod=OPEN|product_hosts=UDX|
@@ -178,12 +178,26 @@ linux_pci_soft_last_probe_st(void)
 }
 
 /* Multiboot2 tag types */
-#define MB2_TAG_END  0
-#define MB2_TAG_MMAP 6
+#define MB2_TAG_END         0
+#define MB2_TAG_MMAP        6
+#define MB2_TAG_FRAMEBUFFER 8
+#define MB2_FB_RGB          1u
 
 struct mb2_tag {
     u32 u32Type;
     u32 u32Size;
+};
+
+struct mb2_tag_fb {
+    u32 u32Type;
+    u32 u32Size;
+    u64 u64Addr;
+    u32 u32Pitch;
+    u32 u32Width;
+    u32 u32Height;
+    u8  u8Bpp;
+    u8  u8FbType;
+    u8  u8Reserved;
 };
 
 struct mb2_tag_mmap {
@@ -216,6 +230,59 @@ static struct gj_process   g_persProc;
 static struct gj_cnode     g_persCnode;
 static struct gj_cap_slot  g_aPersSlots[GJ_BOOT_CNODE_SLOTS];
 static struct gj_root_meta g_persMeta;
+
+/*
+ * Fill a PMM frame for live-stack / COW smoke.
+ * Identity VA=PA is [0, 4GiB). Refuse PA==0. Refuse PA>=4GiB when
+ * HHDM is not ready (186: HIGH identity memset #PF). HHDM covers any
+ * RAM PA under the shared kernel half (no CR3 switch).
+ * Returns 1 if filled, 0 if refused.
+ */
+static u32
+boot_fill_pmm_frame(gj_paddr_t pa, u8 u8Fill)
+{
+    void *pK;
+
+    if (pa == 0) {
+        return 0u;
+    }
+    if (hhdm_ready()) {
+        pK = (void *)hhdm_to_virt(pa);
+        memset(pK, (int)u8Fill, GJ_PAGE_SIZE);
+        return 1u;
+    }
+    if (pa >= (gj_paddr_t)(1ull << 32)) {
+        return 0u;
+    }
+    {
+        u64 u64Saved = cpu_read_cr3();
+
+        cpu_load_cr3(vmm_kernel_cr3());
+        memset((void *)(gj_vaddr_t)pa, (int)u8Fill, GJ_PAGE_SIZE);
+        cpu_load_cr3(u64Saved);
+    }
+    return 1u;
+}
+
+/* Alloc, fill, map one U|W user page. 0 if PA==0 or HIGH without HHDM. */
+static u32
+boot_map_zero_uw(gj_vaddr_t va)
+{
+    gj_paddr_t pa;
+
+    pa = pmm_alloc();
+    if (pa == 0) {
+        return 0u;
+    }
+    if (boot_fill_pmm_frame(pa, 0) == 0u) {
+        pmm_free(pa);
+        return 0u;
+    }
+    (void)vmm_map_page(va, pa,
+                       GJ_VMM_PROT_READ | GJ_VMM_PROT_WRITE |
+                           GJ_VMM_PROT_USER);
+    return 1u;
+}
 
 static void
 spawn_child_entry(void *pArg)
@@ -549,10 +616,10 @@ boot_process_smoke(void)
         gj_process_confine(&g_bootProc, GJ_PROMISE_STDIO | GJ_PROMISE_RPATH);
         fOk = gj_process_promise_ok(&g_bootProc, GJ_PROMISE_STDIO) &&
               !gj_process_promise_ok(&g_bootProc, GJ_PROMISE_INET);
-        kprintf("confine: soft promises=0x%x inet_denied=%d\n",
+        kprintf_inv("confine: soft promises=0x%x inet_denied=%d\n",
                 g_bootProc.u32Promises, fOk ? 1 : 0);
         if (fOk) {
-            kprintf("confine: soft PASS\n");
+            kprintf_inv("confine: soft PASS\n");
         }
         /*
          * Policy hot path: cold service sees g_pLinuxProc confine mask.
@@ -769,14 +836,14 @@ linux_hybrid_smoke(void)
     i64 i64Pid;
     i64 i64Map;
 
-    kprintf("linux: hybrid smoke enter\n");
+    kprintf_inv("linux: hybrid smoke enter\n");
     gj_syscall_init();
     /* doors + protonrt already attached in kmain before smoke when possible */
     if (!cold_ipc_personality_attached()) {
         gj_protonrt_attach_cold();
     }
     gj_linux_dispatch_stats_reset();
-    kprintf("linux: hybrid dispatch ready\n");
+    kprintf_inv("linux: hybrid dispatch ready\n");
 
     /* getpid hot */
     regs.u64Nr = LINUX_NR_getpid;
@@ -785,7 +852,7 @@ linux_hybrid_smoke(void)
     regs.i64Ret = 0;
     gj_linux_syscall_dispatch(&regs);
     i64Pid = regs.i64Ret;
-    kprintf("linux: getpid => %ld (hot)\n", (long)i64Pid);
+    kprintf_inv("linux: getpid => %ld (hot)\n", (long)i64Pid);
 
     /* write hot */
     regs.u64Nr = LINUX_NR_write;
@@ -793,7 +860,7 @@ linux_hybrid_smoke(void)
     regs.u64Arg1 = (u64)(gj_vaddr_t)szMsg;
     regs.u64Arg2 = sizeof(szMsg) - 1;
     gj_linux_syscall_dispatch(&regs);
-    kprintf("linux: write => %ld\n", (long)regs.i64Ret);
+    kprintf_inv("linux: write => %ld\n", (long)regs.i64Ret);
     /* writev hot (stdio) */
     {
         static struct {
@@ -812,9 +879,9 @@ linux_hybrid_smoke(void)
         regs.u64Arg1 = (u64)(uintptr_t)aIov;
         regs.u64Arg2 = 2;
         gj_linux_syscall_dispatch(&regs);
-        kprintf("linux: writev => %ld\n", (long)regs.i64Ret);
+        kprintf_inv("linux: writev => %ld\n", (long)regs.i64Ret);
         if (regs.i64Ret == (i64)(aIov[0].len + aIov[1].len)) {
-            kprintf("linux: writev PASS\n");
+            kprintf_inv("linux: writev PASS\n");
         }
     }
 
@@ -823,7 +890,7 @@ linux_hybrid_smoke(void)
     regs.u64Arg0 = LINUX_CLOCK_MONOTONIC;
     regs.u64Arg1 = (u64)(gj_vaddr_t)&ts;
     gj_linux_syscall_dispatch(&regs);
-    kprintf("linux: clock_gettime => %ld  sec=%ld nsec=%ld\n",
+    kprintf_inv("linux: clock_gettime => %ld  sec=%ld nsec=%ld\n",
             (long)regs.i64Ret, (long)ts.i64Sec, (long)ts.i64Nsec);
     /* clock_getres hot */
     {
@@ -837,10 +904,10 @@ linux_hybrid_smoke(void)
         regs.u64Arg0 = LINUX_CLOCK_MONOTONIC;
         regs.u64Arg1 = (u64)(gj_vaddr_t)&tres;
         gj_linux_syscall_dispatch(&regs);
-        kprintf("linux: clock_getres => %ld nsec=%ld\n", (long)regs.i64Ret,
+        kprintf_inv("linux: clock_getres => %ld nsec=%ld\n", (long)regs.i64Ret,
                 (long)tres.i64Nsec);
         if (regs.i64Ret == 0 && tres.i64Nsec > 0) {
-            kprintf("linux: clock_getres PASS\n");
+            kprintf_inv("linux: clock_getres PASS\n");
         }
         /* clock_nanosleep relative 0 ns */
         {
@@ -857,9 +924,9 @@ linux_hybrid_smoke(void)
             regs.u64Arg2 = (u64)(uintptr_t)&treq;
             regs.u64Arg3 = 0;
             gj_linux_syscall_dispatch(&regs);
-            kprintf("linux: clock_nanosleep => %ld\n", (long)regs.i64Ret);
+            kprintf_inv("linux: clock_nanosleep => %ld\n", (long)regs.i64Ret);
             if (regs.i64Ret == 0) {
-                kprintf("linux: clock_nanosleep PASS\n");
+                kprintf_inv("linux: clock_nanosleep PASS\n");
             }
         }
     }
@@ -874,15 +941,15 @@ linux_hybrid_smoke(void)
         regs.u64Nr = LINUX_NR_uname;
         regs.u64Arg0 = (u64)(uintptr_t)aUts;
         gj_linux_syscall_dispatch(&regs);
-        kprintf("linux: uname => %ld sys=%s\n", (long)regs.i64Ret, aUts);
+        kprintf_inv("linux: uname => %ld sys=%s\n", (long)regs.i64Ret, aUts);
         if (regs.i64Ret == 0 && aUts[0] == 'L') {
-            kprintf("linux: uname PASS\n");
+            kprintf_inv("linux: uname PASS\n");
         }
         regs.u64Nr = LINUX_NR_getuid;
         gj_linux_syscall_dispatch(&regs);
-        kprintf("linux: getuid => %ld\n", (long)regs.i64Ret);
+        kprintf_inv("linux: getuid => %ld\n", (long)regs.i64Ret);
         if (regs.i64Ret >= 0) {
-            kprintf("linux: getuid PASS\n");
+            kprintf_inv("linux: getuid PASS\n");
         }
         /* rt_sigprocmask / rt_sigaction stubs */
         {
@@ -901,9 +968,9 @@ linux_hybrid_smoke(void)
             regs.u64Arg2 = (u64)(uintptr_t)aOld;
             regs.u64Arg3 = 8;
             gj_linux_syscall_dispatch(&regs);
-            kprintf("linux: rt_sigprocmask => %ld\n", (long)regs.i64Ret);
+            kprintf_inv("linux: rt_sigprocmask => %ld\n", (long)regs.i64Ret);
             if (regs.i64Ret == 0) {
-                kprintf("linux: rt_sigprocmask PASS\n");
+                kprintf_inv("linux: rt_sigprocmask PASS\n");
             }
             for (zi = 0; zi < 32; zi++) {
                 aSa[zi] = 0;
@@ -915,7 +982,7 @@ linux_hybrid_smoke(void)
             regs.u64Arg3 = 8;
             gj_linux_syscall_dispatch(&regs);
             if (regs.i64Ret == 0) {
-                kprintf("linux: rt_sigaction PASS\n");
+                kprintf_inv("linux: rt_sigaction PASS\n");
             }
         }
         {
@@ -926,17 +993,17 @@ linux_hybrid_smoke(void)
             regs.u64Arg0 = 4;
             regs.u64Arg1 = (u64)(uintptr_t)aGids;
             gj_linux_syscall_dispatch(&regs);
-            kprintf("linux: getgroups => %ld gid0=%u\n", (long)regs.i64Ret,
+            kprintf_inv("linux: getgroups => %ld gid0=%u\n", (long)regs.i64Ret,
                     aGids[0]);
             if (regs.i64Ret == 1) {
-                kprintf("linux: getgroups PASS\n");
+                kprintf_inv("linux: getgroups PASS\n");
             }
             regs.u64Nr = LINUX_NR_set_tid_address;
             regs.u64Arg0 = (u64)(uintptr_t)&aGids[1];
             gj_linux_syscall_dispatch(&regs);
-            kprintf("linux: set_tid_address => %ld\n", (long)regs.i64Ret);
+            kprintf_inv("linux: set_tid_address => %ld\n", (long)regs.i64Ret);
             if (regs.i64Ret > 0) {
-                kprintf("linux: set_tid_address PASS\n");
+                kprintf_inv("linux: set_tid_address PASS\n");
             }
         }
     }
@@ -951,7 +1018,7 @@ linux_hybrid_smoke(void)
     regs.u64Arg5 = 0;
     gj_linux_syscall_dispatch(&regs);
     i64Map = regs.i64Ret;
-    kprintf("linux: mmap anon => 0x%lx\n", (unsigned long)i64Map);
+    kprintf_inv("linux: mmap anon => 0x%lx\n", (unsigned long)i64Map);
     if (i64Map > 0) {
         /* mremap grow in place or maymove */
         {
@@ -965,9 +1032,9 @@ linux_hybrid_smoke(void)
             regs.u64Arg4 = 0;
             gj_linux_syscall_dispatch(&regs);
             i64Rm = regs.i64Ret;
-            kprintf("linux: mremap => 0x%lx\n", (unsigned long)i64Rm);
+            kprintf_inv("linux: mremap => 0x%lx\n", (unsigned long)i64Rm);
             if (i64Rm > 0) {
-                kprintf("linux: mremap PASS\n");
+                kprintf_inv("linux: mremap PASS\n");
                 i64Map = i64Rm;
             }
         }
@@ -981,19 +1048,19 @@ linux_hybrid_smoke(void)
             regs.u64Arg1 = 4096;
             regs.u64Arg2 = (u64)(uintptr_t)aMc;
             gj_linux_syscall_dispatch(&regs);
-            kprintf("linux: mincore => %ld bit0=%u\n", (long)regs.i64Ret,
+            kprintf_inv("linux: mincore => %ld bit0=%u\n", (long)regs.i64Ret,
                     aMc[0]);
             if (regs.i64Ret == 0 && (aMc[0] & 1u) != 0) {
-                kprintf("linux: mincore PASS\n");
+                kprintf_inv("linux: mincore PASS\n");
             }
             regs.u64Nr = LINUX_NR_msync;
             regs.u64Arg0 = (u64)i64Map;
             regs.u64Arg1 = 4096;
             regs.u64Arg2 = 4; /* MS_SYNC-shaped */
             gj_linux_syscall_dispatch(&regs);
-            kprintf("linux: msync => %ld\n", (long)regs.i64Ret);
+            kprintf_inv("linux: msync => %ld\n", (long)regs.i64Ret);
             if (regs.i64Ret == 0) {
-                kprintf("linux: msync PASS\n");
+                kprintf_inv("linux: msync PASS\n");
             }
         }
         /* SMAP: use user_store path (STAC/CLAC) for poke */
@@ -1001,22 +1068,22 @@ linux_hybrid_smoke(void)
             u32 u32Val = 0;
 
             (void)user_load_u32((u64)i64Map, &u32Val);
-            kprintf("linux: mmap poke ok val=0x%x\n", u32Val);
+            kprintf_inv("linux: mmap poke ok val=0x%x\n", u32Val);
         } else {
-            kprintf("linux: mmap poke failed (EFAULT)\n");
+            kprintf_inv("linux: mmap poke failed (EFAULT)\n");
         }
         regs.u64Nr = LINUX_NR_mprotect;
         regs.u64Arg0 = (u64)i64Map;
         regs.u64Arg1 = 4096;
         regs.u64Arg2 = LINUX_PROT_READ | LINUX_PROT_WRITE | LINUX_PROT_EXEC;
         gj_linux_syscall_dispatch(&regs);
-        kprintf("linux: mprotect WX no-JIT => %ld (expect -EACCES)\n",
+        kprintf_inv("linux: mprotect WX no-JIT => %ld (expect -EACCES)\n",
                 (long)regs.i64Ret);
         if (g_pLinuxProc != NULL) {
             gj_process_set_jit(g_pLinuxProc, 1);
         }
         gj_linux_syscall_dispatch(&regs);
-        kprintf("linux: mprotect WX +JIT => %ld (expect 0)\n",
+        kprintf_inv("linux: mprotect WX +JIT => %ld (expect 0)\n",
                 (long)regs.i64Ret);
         if (g_pLinuxProc != NULL) {
             gj_process_set_jit(g_pLinuxProc, 0);
@@ -1025,7 +1092,7 @@ linux_hybrid_smoke(void)
         regs.u64Arg0 = (u64)i64Map;
         regs.u64Arg1 = 4096;
         gj_linux_syscall_dispatch(&regs);
-        kprintf("linux: munmap => %ld\n", (long)regs.i64Ret);
+        kprintf_inv("linux: munmap => %ld\n", (long)regs.i64Ret);
     }
 
     /* futex wake (no waiters) */
@@ -1035,7 +1102,7 @@ linux_hybrid_smoke(void)
     regs.u64Arg2 = 1;
     regs.u64Arg3 = regs.u64Arg4 = regs.u64Arg5 = 0;
     gj_linux_syscall_dispatch(&regs);
-    kprintf("linux: futex_wake => %ld\n", (long)regs.i64Ret);
+    kprintf_inv("linux: futex_wake => %ld\n", (long)regs.i64Ret);
 
     /* futex wait value mismatch -> EAGAIN */
     u32FutexWord = 2;
@@ -1044,7 +1111,7 @@ linux_hybrid_smoke(void)
     regs.u64Arg1 = GJ_FUTEX_WAIT | GJ_FUTEX_PRIVATE_FLAG;
     regs.u64Arg2 = 1; /* expected 1, actual 2 */
     gj_linux_syscall_dispatch(&regs);
-    kprintf("linux: futex_wait mismatch => %ld (expect -EAGAIN)\n",
+    kprintf_inv("linux: futex_wait mismatch => %ld (expect -EAGAIN)\n",
             (long)regs.i64Ret);
 
     /* cold openat/read via cold_ipc -> vfs_ram + protonrt */
@@ -1059,12 +1126,12 @@ linux_hybrid_smoke(void)
         regs.u64Arg0 = (u64)(gj_vaddr_t)aCwd;
         regs.u64Arg1 = sizeof(aCwd);
         gj_linux_syscall_dispatch(&regs);
-        kprintf("linux: getcwd => %ld cwd=\"%s\"\n", (long)regs.i64Ret, aCwd);
+        kprintf_inv("linux: getcwd => %ld cwd=\"%s\"\n", (long)regs.i64Ret, aCwd);
 
         regs.u64Nr = LINUX_NR_chdir;
         regs.u64Arg0 = (u64)(gj_vaddr_t)"/tmp";
         gj_linux_syscall_dispatch(&regs);
-        kprintf("linux: chdir => %ld\n", (long)regs.i64Ret);
+        kprintf_inv("linux: chdir => %ld\n", (long)regs.i64Ret);
         if (regs.i64Ret == 0) {
             static char aCwd2[16];
             u32 zi;
@@ -1076,9 +1143,9 @@ linux_hybrid_smoke(void)
             regs.u64Arg0 = (u64)(uintptr_t)aCwd2;
             regs.u64Arg1 = sizeof(aCwd2);
             gj_linux_syscall_dispatch(&regs);
-            kprintf("linux: getcwd after chdir => \"%s\"\n", aCwd2);
+            kprintf_inv("linux: getcwd after chdir => \"%s\"\n", aCwd2);
             if (aCwd2[0] == '/' && aCwd2[1] == 't') {
-                kprintf("linux: chdir PASS\n");
+                kprintf_inv("linux: chdir PASS\n");
             }
         }
         /* sysinfo / times / getrusage */
@@ -1090,31 +1157,31 @@ linux_hybrid_smoke(void)
             regs.u64Nr = LINUX_NR_sysinfo;
             regs.u64Arg0 = (u64)(uintptr_t)aSi;
             gj_linux_syscall_dispatch(&regs);
-            kprintf("linux: sysinfo => %ld\n", (long)regs.i64Ret);
+            kprintf_inv("linux: sysinfo => %ld\n", (long)regs.i64Ret);
             if (regs.i64Ret == 0) {
-                kprintf("linux: sysinfo PASS\n");
+                kprintf_inv("linux: sysinfo PASS\n");
             }
             regs.u64Nr = LINUX_NR_times;
             regs.u64Arg0 = (u64)(uintptr_t)aTms;
             gj_linux_syscall_dispatch(&regs);
-            kprintf("linux: times => %ld\n", (long)regs.i64Ret);
+            kprintf_inv("linux: times => %ld\n", (long)regs.i64Ret);
             if (regs.i64Ret >= 0) {
-                kprintf("linux: times PASS\n");
+                kprintf_inv("linux: times PASS\n");
             }
             regs.u64Nr = LINUX_NR_getrusage;
             regs.u64Arg0 = 0;
             regs.u64Arg1 = (u64)(uintptr_t)aRu;
             gj_linux_syscall_dispatch(&regs);
-            kprintf("linux: getrusage => %ld\n", (long)regs.i64Ret);
+            kprintf_inv("linux: getrusage => %ld\n", (long)regs.i64Ret);
             if (regs.i64Ret == 0) {
-                kprintf("linux: getrusage PASS\n");
+                kprintf_inv("linux: getrusage PASS\n");
             }
             regs.u64Nr = LINUX_NR_getpriority;
             regs.u64Arg0 = 0;
             regs.u64Arg1 = 0;
             gj_linux_syscall_dispatch(&regs);
             if (regs.i64Ret == 20) {
-                kprintf("linux: getpriority PASS\n");
+                kprintf_inv("linux: getpriority PASS\n");
             }
         }
 
@@ -1138,9 +1205,9 @@ linux_hybrid_smoke(void)
                 regs.u64Arg0 = (u64)i64Rfd;
                 regs.u64Arg1 = 64;
                 gj_linux_syscall_dispatch(&regs);
-                kprintf("linux: ftruncate => %ld\n", (long)regs.i64Ret);
+                kprintf_inv("linux: ftruncate => %ld\n", (long)regs.i64Ret);
                 if (regs.i64Ret == 0) {
-                    kprintf("linux: ftruncate PASS\n");
+                    kprintf_inv("linux: ftruncate PASS\n");
                 }
                 regs.u64Nr = LINUX_NR_close;
                 regs.u64Arg0 = (u64)i64Rfd;
@@ -1149,9 +1216,9 @@ linux_hybrid_smoke(void)
                 regs.u64Arg0 = (u64)(uintptr_t)szRenOld;
                 regs.u64Arg1 = (u64)(uintptr_t)szRenNew;
                 gj_linux_syscall_dispatch(&regs);
-                kprintf("linux: rename => %ld\n", (long)regs.i64Ret);
+                kprintf_inv("linux: rename => %ld\n", (long)regs.i64Ret);
                 if (regs.i64Ret == 0) {
-                    kprintf("linux: rename PASS\n");
+                    kprintf_inv("linux: rename PASS\n");
                 }
             }
         }
@@ -1168,7 +1235,7 @@ linux_hybrid_smoke(void)
             regs.u64Arg0 = (u64)(uintptr_t)szTgt;
             regs.u64Arg1 = (u64)(uintptr_t)szSym;
             gj_linux_syscall_dispatch(&regs);
-            kprintf("linux: symlink => %ld\n", (long)regs.i64Ret);
+            kprintf_inv("linux: symlink => %ld\n", (long)regs.i64Ret);
             if (regs.i64Ret == 0) {
                 for (zi = 0; zi < sizeof(aRl); zi++) {
                     aRl[zi] = 0;
@@ -1179,7 +1246,7 @@ linux_hybrid_smoke(void)
                 regs.u64Arg2 = sizeof(aRl);
                 gj_linux_syscall_dispatch(&regs);
                 if (regs.i64Ret > 0 && aRl[0] == '/') {
-                    kprintf("linux: symlink PASS\n");
+                    kprintf_inv("linux: symlink PASS\n");
                 }
             }
             regs.u64Nr = LINUX_NR_utimensat;
@@ -1189,7 +1256,7 @@ linux_hybrid_smoke(void)
             regs.u64Arg3 = 0;
             gj_linux_syscall_dispatch(&regs);
             if (regs.i64Ret == 0) {
-                kprintf("linux: utimensat PASS\n");
+                kprintf_inv("linux: utimensat PASS\n");
             }
             regs.u64Nr = LINUX_NR_select;
             regs.u64Arg0 = 0;
@@ -1199,17 +1266,17 @@ linux_hybrid_smoke(void)
             regs.u64Arg4 = 0;
             gj_linux_syscall_dispatch(&regs);
             if (regs.i64Ret == 0) {
-                kprintf("linux: select PASS\n");
+                kprintf_inv("linux: select PASS\n");
             }
             aPipe[0] = aPipe[1] = -1;
             regs.u64Nr = LINUX_NR_pipe2;
             regs.u64Arg0 = (u64)(uintptr_t)aPipe;
             regs.u64Arg1 = 0;
             gj_linux_syscall_dispatch(&regs);
-            kprintf("linux: pipe2 => %ld fds=%d,%d\n", (long)regs.i64Ret,
+            kprintf_inv("linux: pipe2 => %ld fds=%d,%d\n", (long)regs.i64Ret,
                     aPipe[0], aPipe[1]);
             if (regs.i64Ret == 0 && aPipe[0] >= 3 && aPipe[1] >= 3) {
-                kprintf("linux: pipe2 PASS\n");
+                kprintf_inv("linux: pipe2 PASS\n");
                 regs.u64Nr = LINUX_NR_close;
                 regs.u64Arg0 = (u64)aPipe[0];
                 gj_linux_syscall_dispatch(&regs);
@@ -1220,20 +1287,20 @@ linux_hybrid_smoke(void)
             regs.u64Arg0 = (u64)(uintptr_t)szTgt;
             regs.u64Arg1 = (u64)(uintptr_t)szLink;
             gj_linux_syscall_dispatch(&regs);
-            kprintf("linux: link => %ld\n", (long)regs.i64Ret);
+            kprintf_inv("linux: link => %ld\n", (long)regs.i64Ret);
             if (regs.i64Ret == 0) {
-                kprintf("linux: link PASS\n");
+                kprintf_inv("linux: link PASS\n");
             }
             regs.u64Nr = LINUX_NR_alarm;
             regs.u64Arg0 = 0;
             gj_linux_syscall_dispatch(&regs);
             if (regs.i64Ret >= 0) {
-                kprintf("linux: alarm PASS\n");
+                kprintf_inv("linux: alarm PASS\n");
             }
             regs.u64Nr = LINUX_NR_pause;
             gj_linux_syscall_dispatch(&regs);
             if (regs.i64Ret == -(i64)LINUX_EINTR) {
-                kprintf("linux: pause PASS\n");
+                kprintf_inv("linux: pause PASS\n");
             }
             /* fchmod + rmdir on empty mkdir marker */
             {
@@ -1251,7 +1318,7 @@ linux_hybrid_smoke(void)
                     regs.u64Arg1 = 0600;
                     gj_linux_syscall_dispatch(&regs);
                     if (regs.i64Ret == 0) {
-                        kprintf("linux: fchmod PASS\n");
+                        kprintf_inv("linux: fchmod PASS\n");
                     }
                     regs.u64Nr = LINUX_NR_close;
                     regs.u64Arg0 = (u64)i64Fd2;
@@ -1265,7 +1332,7 @@ linux_hybrid_smoke(void)
                 regs.u64Arg0 = (u64)(uintptr_t)szDir;
                 gj_linux_syscall_dispatch(&regs);
                 if (regs.i64Ret == 0) {
-                    kprintf("linux: rmdir PASS\n");
+                    kprintf_inv("linux: rmdir PASS\n");
                 }
             }
             /* fallocate + sendfile */
@@ -1298,7 +1365,7 @@ linux_hybrid_smoke(void)
                     regs.u64Arg3 = 64;
                     gj_linux_syscall_dispatch(&regs);
                     if (regs.i64Ret == 0) {
-                        kprintf("linux: fallocate PASS\n");
+                        kprintf_inv("linux: fallocate PASS\n");
                     }
                     regs.u64Nr = LINUX_NR_lseek;
                     regs.u64Arg0 = (u64)iIn;
@@ -1312,10 +1379,10 @@ linux_hybrid_smoke(void)
                     regs.u64Arg2 = (u64)(uintptr_t)&off;
                     regs.u64Arg3 = sizeof(aMsg) - 1;
                     gj_linux_syscall_dispatch(&regs);
-                    kprintf("linux: sendfile => %ld off=%lu\n",
+                    kprintf_inv("linux: sendfile => %ld off=%lu\n",
                             (long)regs.i64Ret, (unsigned long)off);
                     if (regs.i64Ret > 0) {
-                        kprintf("linux: sendfile PASS\n");
+                        kprintf_inv("linux: sendfile PASS\n");
                     }
                     regs.u64Nr = LINUX_NR_close;
                     regs.u64Arg0 = (u64)iIn;
@@ -1347,7 +1414,7 @@ linux_hybrid_smoke(void)
                 regs.u64Arg1 = (u64)(uintptr_t)aName;
                 gj_linux_syscall_dispatch(&regs);
                 if (regs.i64Ret == 0 && aName[0] == 'g') {
-                    kprintf("linux: prctl PASS\n");
+                    kprintf_inv("linux: prctl PASS\n");
                 }
                 regs.u64Nr = LINUX_NR_set_robust_list;
                 regs.u64Arg0 = 0x1000;
@@ -1361,7 +1428,7 @@ linux_hybrid_smoke(void)
                 regs.u64Arg2 = (u64)(uintptr_t)&len;
                 gj_linux_syscall_dispatch(&regs);
                 if (regs.i64Ret == 0 && head == 0x1000 && len == 24) {
-                    kprintf("linux: robust_list PASS\n");
+                    kprintf_inv("linux: robust_list PASS\n");
                 }
             }
             /* waitid (no children -> ECHILD) */
@@ -1375,7 +1442,7 @@ linux_hybrid_smoke(void)
                 regs.u64Arg3 = 1; /* WNOHANG */
                 gj_linux_syscall_dispatch(&regs);
                 if (regs.i64Ret == -(i64)LINUX_ECHILD || regs.i64Ret == 0) {
-                    kprintf("linux: waitid PASS\n");
+                    kprintf_inv("linux: waitid PASS\n");
                 }
             }
         }
@@ -1423,10 +1490,10 @@ linux_hybrid_smoke(void)
                 regs.u64Arg2 = 0;
                 gj_linux_syscall_dispatch(&regs);
                 i64A = regs.i64Ret;
-                kprintf("linux: accept => %ld (L=%ld C=%ld)\n", (long)i64A,
+                kprintf_inv("linux: accept => %ld (L=%ld C=%ld)\n", (long)i64A,
                         (long)i64L, (long)i64C);
                 if (i64A >= 0) {
-                    kprintf("linux: accept PASS\n");
+                    kprintf_inv("linux: accept PASS\n");
                     /* getsockopt SO_TYPE + getsockname */
                     {
                         static int optv;
@@ -1443,10 +1510,10 @@ linux_hybrid_smoke(void)
                         regs.u64Arg3 = (u64)(uintptr_t)&optv;
                         regs.u64Arg4 = (u64)(uintptr_t)&optl;
                         gj_linux_syscall_dispatch(&regs);
-                        kprintf("linux: getsockopt => %ld type=%d\n",
+                        kprintf_inv("linux: getsockopt => %ld type=%d\n",
                                 (long)regs.i64Ret, optv);
                         if (regs.i64Ret == 0 && optv == 1) {
-                            kprintf("linux: getsockopt PASS\n");
+                            kprintf_inv("linux: getsockopt PASS\n");
                         }
                         namelen = 16;
                         regs.u64Nr = LINUX_NR_getsockname;
@@ -1455,7 +1522,7 @@ linux_hybrid_smoke(void)
                         regs.u64Arg2 = (u64)(uintptr_t)&namelen;
                         gj_linux_syscall_dispatch(&regs);
                         if (regs.i64Ret == 0 && aName[0] == 2) {
-                            kprintf("linux: getsockname PASS\n");
+                            kprintf_inv("linux: getsockname PASS\n");
                         }
                         regs.u64Nr = LINUX_NR_setsockopt;
                         regs.u64Arg0 = (u64)i64A;
@@ -1466,14 +1533,14 @@ linux_hybrid_smoke(void)
                         regs.u64Arg4 = 4;
                         gj_linux_syscall_dispatch(&regs);
                         if (regs.i64Ret == 0) {
-                            kprintf("linux: setsockopt PASS\n");
+                            kprintf_inv("linux: setsockopt PASS\n");
                         }
                         regs.u64Nr = LINUX_NR_shutdown;
                         regs.u64Arg0 = (u64)i64A;
                         regs.u64Arg1 = 1; /* SHUT_WR */
                         gj_linux_syscall_dispatch(&regs);
                         if (regs.i64Ret == 0) {
-                            kprintf("linux: shutdown PASS\n");
+                            kprintf_inv("linux: shutdown PASS\n");
                         }
                     }
                     regs.u64Nr = LINUX_NR_close;
@@ -1487,7 +1554,7 @@ linux_hybrid_smoke(void)
                 gj_linux_syscall_dispatch(&regs);
             }
         }
-        kprintf("linux: mkdir cold => %ld\n", (long)regs.i64Ret);
+        kprintf_inv("linux: mkdir cold => %ld\n", (long)regs.i64Ret);
 
         regs.u64Nr = LINUX_NR_openat;
         regs.u64Arg0 = (u64)-100; /* AT_FDCWD */
@@ -1495,7 +1562,7 @@ linux_hybrid_smoke(void)
         regs.u64Arg2 = 0;
         gj_linux_syscall_dispatch(&regs);
         i64Fd = regs.i64Ret;
-        kprintf("linux: openat cold/vfs => %ld\n", (long)i64Fd);
+        kprintf_inv("linux: openat cold/vfs => %ld\n", (long)i64Fd);
         if (i64Fd >= 0) {
             regs.u64Nr = LINUX_NR_read;
             regs.u64Arg0 = (u64)i64Fd;
@@ -1507,12 +1574,12 @@ linux_hybrid_smoke(void)
             } else {
                 aReadBuf[0] = '\0';
             }
-            kprintf("linux: read hostname => %ld \"%s\"\n",
+            kprintf_inv("linux: read hostname => %ld \"%s\"\n",
                     (long)regs.i64Ret, aReadBuf);
             regs.u64Nr = LINUX_NR_close;
             regs.u64Arg0 = (u64)i64Fd;
             gj_linux_syscall_dispatch(&regs);
-            kprintf("linux: close => %ld\n", (long)regs.i64Ret);
+            kprintf_inv("linux: close => %ld\n", (long)regs.i64Ret);
         }
         /* socket loopback stub */
         regs.u64Nr = LINUX_NR_socket;
@@ -1520,7 +1587,7 @@ linux_hybrid_smoke(void)
         regs.u64Arg1 = 1; /* SOCK_STREAM */
         regs.u64Arg2 = 0;
         gj_linux_syscall_dispatch(&regs);
-        kprintf("linux: socket lo => %ld\n", (long)regs.i64Ret);
+        kprintf_inv("linux: socket lo => %ld\n", (long)regs.i64Ret);
         if (regs.i64Ret >= 0) {
             i64 i64Sock = regs.i64Ret;
             static const u8 aMsg[] = { 'n', 'e', 't' };
@@ -1535,12 +1602,12 @@ linux_hybrid_smoke(void)
             regs.u64Arg4 = 0;
             regs.u64Arg5 = 0;
             gj_linux_syscall_dispatch(&regs);
-            kprintf("linux: sendto => %ld\n", (long)regs.i64Ret);
+            kprintf_inv("linux: sendto => %ld\n", (long)regs.i64Ret);
             regs.u64Nr = LINUX_NR_recvfrom;
             regs.u64Arg1 = (u64)(gj_vaddr_t)aGot;
             regs.u64Arg2 = 4;
             gj_linux_syscall_dispatch(&regs);
-            kprintf("linux: recvfrom => %ld b0=%c\n", (long)regs.i64Ret,
+            kprintf_inv("linux: recvfrom => %ld b0=%c\n", (long)regs.i64Ret,
                     regs.i64Ret > 0 ? aGot[0] : '?');
             regs.u64Nr = LINUX_NR_close;
             regs.u64Arg0 = (u64)i64Sock;
@@ -1558,7 +1625,7 @@ linux_hybrid_smoke(void)
             regs.u64Arg2 = 0;
             regs.u64Arg3 = (u64)(gj_vaddr_t)aSv;
             gj_linux_syscall_dispatch(&regs);
-            kprintf("linux: socketpair => %ld fds=%d,%d\n", (long)regs.i64Ret,
+            kprintf_inv("linux: socketpair => %ld fds=%d,%d\n", (long)regs.i64Ret,
                     aSv[0], aSv[1]);
             if (regs.i64Ret == 0 && aSv[0] >= 0 && aSv[1] >= 0) {
                 regs.u64Nr = LINUX_NR_write;
@@ -1571,7 +1638,7 @@ linux_hybrid_smoke(void)
                 regs.u64Arg1 = (u64)(gj_vaddr_t)aGot;
                 regs.u64Arg2 = 4;
                 gj_linux_syscall_dispatch(&regs);
-                kprintf("linux: socketpair xfer => %ld b0=%c\n",
+                kprintf_inv("linux: socketpair xfer => %ld b0=%c\n",
                         (long)regs.i64Ret, aGot[0]);
                 regs.u64Nr = LINUX_NR_close;
                 regs.u64Arg0 = (u64)aSv[0];
@@ -1589,7 +1656,7 @@ linux_hybrid_smoke(void)
             regs.u64Arg0 = 0;
             regs.u64Arg1 = 0;
             gj_linux_syscall_dispatch(&regs);
-            kprintf("linux: eventfd2 => %ld\n", (long)regs.i64Ret);
+            kprintf_inv("linux: eventfd2 => %ld\n", (long)regs.i64Ret);
             if (regs.i64Ret >= 0) {
                 i64 i64Efd = regs.i64Ret;
 
@@ -1601,10 +1668,10 @@ linux_hybrid_smoke(void)
                 regs.u64Nr = LINUX_NR_read;
                 regs.u64Arg1 = (u64)(gj_vaddr_t)&u64Got;
                 gj_linux_syscall_dispatch(&regs);
-                kprintf("linux: eventfd xfer => %ld val=%lu\n",
+                kprintf_inv("linux: eventfd xfer => %ld val=%lu\n",
                         (long)regs.i64Ret, (unsigned long)u64Got);
                 if (regs.i64Ret == 8 && u64Got == 1) {
-                    kprintf("linux: eventfd2 PASS\n");
+                    kprintf_inv("linux: eventfd2 PASS\n");
                 }
                 regs.u64Nr = LINUX_NR_close;
                 regs.u64Arg0 = (u64)i64Efd;
@@ -1626,7 +1693,7 @@ linux_hybrid_smoke(void)
             regs.u64Nr = LINUX_NR_epoll_create1;
             regs.u64Arg0 = 0;
             gj_linux_syscall_dispatch(&regs);
-            kprintf("linux: epoll_create1 => %ld\n", (long)regs.i64Ret);
+            kprintf_inv("linux: epoll_create1 => %ld\n", (long)regs.i64Ret);
             if (regs.i64Ret >= 0) {
                 i64 i64Ep = regs.i64Ret;
                 i64 i64Efd = -1;
@@ -1648,7 +1715,7 @@ linux_hybrid_smoke(void)
                     regs.u64Arg2 = (u64)i64Efd;
                     regs.u64Arg3 = (u64)(gj_vaddr_t)aCtl;
                     gj_linux_syscall_dispatch(&regs);
-                    kprintf("linux: epoll_ctl => %ld\n", (long)regs.i64Ret);
+                    kprintf_inv("linux: epoll_ctl => %ld\n", (long)regs.i64Ret);
                     if (regs.i64Ret == 0) {
                         regs.u64Nr = LINUX_NR_epoll_wait;
                         regs.u64Arg0 = (u64)i64Ep;
@@ -1656,7 +1723,7 @@ linux_hybrid_smoke(void)
                         regs.u64Arg2 = 1;
                         regs.u64Arg3 = 0;
                         gj_linux_syscall_dispatch(&regs);
-                        kprintf("linux: epoll_wait => %ld\n",
+                        kprintf_inv("linux: epoll_wait => %ld\n",
                                 (long)regs.i64Ret);
                         if (regs.i64Ret == 1) {
                             u32 u32Got = 0;
@@ -1666,7 +1733,7 @@ linux_hybrid_smoke(void)
                             memcpy(&u64GotData, aEv + 4, 8);
                             if ((u32Got & 0x001u) &&
                                 u64GotData == u64CtlData) {
-                                kprintf("linux: epoll PASS\n");
+                                kprintf_inv("linux: epoll PASS\n");
                             }
                         }
                     }
@@ -1692,9 +1759,9 @@ linux_hybrid_smoke(void)
             regs.u64Arg3 = 0x7ffu;
             regs.u64Arg4 = (u64)(gj_vaddr_t)aSx;
             gj_linux_syscall_dispatch(&regs);
-            kprintf("linux: statx => %ld\n", (long)regs.i64Ret);
+            kprintf_inv("linux: statx => %ld\n", (long)regs.i64Ret);
             if (regs.i64Ret == 0) {
-                kprintf("linux: statx PASS\n");
+                kprintf_inv("linux: statx PASS\n");
             }
         }
         /* fork (live) + vfork (zombie) + wait4 reaper */
@@ -1706,18 +1773,18 @@ linux_hybrid_smoke(void)
             regs.u64Nr = LINUX_NR_fork;
             gj_linux_syscall_dispatch(&regs);
             i64Pid = regs.i64Ret;
-            kprintf("linux: fork => %ld\n", (long)i64Pid);
+            kprintf_inv("linux: fork => %ld\n", (long)i64Pid);
             regs.u64Nr = LINUX_NR_vfork;
             gj_linux_syscall_dispatch(&regs);
             i64V = regs.i64Ret;
-            kprintf("linux: vfork => %ld\n", (long)i64V);
+            kprintf_inv("linux: vfork => %ld\n", (long)i64V);
             if (i64Pid > 0 && i64V > 0) {
                 regs.u64Nr = LINUX_NR_wait4;
                 regs.u64Arg0 = (u64)i64V; /* reap vfork zombie */
                 regs.u64Arg1 = (u64)(gj_vaddr_t)&i32St;
                 regs.u64Arg2 = 0;
                 gj_linux_syscall_dispatch(&regs);
-                kprintf("linux: wait4 after vfork => %ld st=%d\n",
+                kprintf_inv("linux: wait4 after vfork => %ld st=%d\n",
                         (long)regs.i64Ret, (int)i32St);
                 if (regs.i64Ret == i64V) {
                     /* Live fork child: WNOHANG -> 0, then exit+reap to clear */
@@ -1726,7 +1793,7 @@ linux_hybrid_smoke(void)
                     regs.u64Arg1 = (u64)(gj_vaddr_t)&i32St;
                     regs.u64Arg2 = 1; /* WNOHANG - still live -> 0 */
                     gj_linux_syscall_dispatch(&regs);
-                    kprintf("linux: wait4 WNOHANG live => %ld\n",
+                    kprintf_inv("linux: wait4 WNOHANG live => %ld\n",
                             (long)regs.i64Ret);
                     if (regs.i64Ret == 0 &&
                         process_linux_exit_pid((u32)i64Pid, 0) == 0) {
@@ -1736,7 +1803,7 @@ linux_hybrid_smoke(void)
                         regs.u64Arg2 = 0;
                         gj_linux_syscall_dispatch(&regs);
                         if (regs.i64Ret == i64Pid) {
-                            kprintf("linux: fork PASS\n");
+                            kprintf_inv("linux: fork PASS\n");
                         }
                     }
                 }
@@ -1751,9 +1818,9 @@ linux_hybrid_smoke(void)
             regs.u64Arg1 = 0;
             regs.u64Arg2 = 0;
             gj_linux_syscall_dispatch(&regs);
-            kprintf("linux: execve => %ld\n", (long)regs.i64Ret);
+            kprintf_inv("linux: execve => %ld\n", (long)regs.i64Ret);
             if (regs.i64Ret == 0) {
-                kprintf("linux: execve PASS\n");
+                kprintf_inv("linux: execve PASS\n");
             }
         }
         /*
@@ -2347,7 +2414,7 @@ linux_hybrid_smoke(void)
                     (void)vfs_ram_ftruncate(i64Fd, 0);
                     i64Wn = vfs_ram_write(i64Fd, aApp, u32FileSz);
                     (void)vfs_ram_close(i64Fd);
-                    kprintf("linux: stage interp_app n=%ld b0=%x\n",
+                    kprintf_inv("linux: stage interp_app n=%ld b0=%x\n",
                             (long)i64Wn, (unsigned)aApp[0]);
                 } else {
                     i64Wn = -1;
@@ -2360,12 +2427,12 @@ linux_hybrid_smoke(void)
                     regs.u64Arg1 = 0;
                     regs.u64Arg2 = 0;
                     gj_linux_syscall_dispatch(&regs);
-                    kprintf("linux: execve INTERP => %ld\n",
+                    kprintf_inv("linux: execve INTERP => %ld\n",
                             (long)regs.i64Ret);
                     if (regs.i64Ret == 0) {
-                        kprintf("linux: dynlink path PASS\n");
+                        kprintf_inv("linux: dynlink path PASS\n");
                         if (g_execSmokeProc.cAuxv > 0) {
-                            kprintf("linux: dynlink auxv ready pairs=%u\n",
+                            kprintf_inv("linux: dynlink auxv ready pairs=%u\n",
                                     g_execSmokeProc.cAuxv);
                         }
                         /*
@@ -2381,7 +2448,7 @@ linux_hybrid_smoke(void)
                             u32 thr = g_execSmokeProc.u32StartThr;
                             u32 st = 0;
 
-                            kprintf(
+                            kprintf_inv(
                                 "linux: INTERP-first ready entry=0x%lx "
                                 "sp=0x%lx PASS\n",
                                 (unsigned long)g_execSmokeProc.u64StartEntry,
@@ -2396,7 +2463,7 @@ linux_hybrid_smoke(void)
                                 }
                                 st = thread_get_state(thr);
                                 if (st == GJ_THR_EXITED) {
-                                    kprintf(
+                                    kprintf_inv(
                                         "linux: INTERP-first live ring3 thr=%u "
                                         "entry=0x%lx sp=0x%lx PASS\n",
                                         thr,
@@ -2405,7 +2472,7 @@ linux_hybrid_smoke(void)
                                         (unsigned long)
                                             g_execSmokeProc.u64ExecStack);
                                 } else {
-                                    kprintf(
+                                    kprintf_inv(
                                         "linux: INTERP-first live thr=%u "
                                         "state=%u (scheduled)\n",
                                         thr, st);
@@ -2433,11 +2500,16 @@ linux_hybrid_smoke(void)
                     process_as_activate(&g_bootProc);
                     pa = pmm_alloc();
                     paLow = pmm_alloc();
+                    if (pa != 0 && boot_fill_pmm_frame(pa, 0xA5u) == 0u) {
+                        pmm_free(pa);
+                        pa = 0;
+                    }
+                    if (paLow != 0 && boot_fill_pmm_frame(paLow, 0xB6u) == 0u) {
+                        pmm_free(paLow);
+                        paLow = 0;
+                    }
                     if (pa != 0) {
-                        memset((void *)(gj_vaddr_t)pa, 0xA5, GJ_PAGE_SIZE);
                         if (paLow != 0) {
-                            memset((void *)(gj_vaddr_t)paLow, 0xB6,
-                                   GJ_PAGE_SIZE);
                             /*
                              * Low product band reclaim smoke - use 8 MiB base
                              * so we never overwrite kernel identity/BSS (embeds
@@ -2454,13 +2526,13 @@ linux_hybrid_smoke(void)
                                          GJ_VMM_PROT_READ | GJ_VMM_PROT_WRITE |
                                              GJ_VMM_PROT_USER) == GJ_OK) {
                             i64Child = process_linux_fork(1, 1);
-                            kprintf("linux: fork clone smoke pid=%ld\n",
+                            kprintf_inv("linux: fork clone smoke pid=%ld\n",
                                     (long)i64Child);
                             if (i64Child > 0) {
                                 /* Reap so later ECHILD wait4 smoke stays clean */
                                 if (process_wait4_ppid(1, i64Child, &i32CloneSt,
                                                        0) == i64Child) {
-                                    kprintf("linux: fork clone path PASS\n");
+                                    kprintf_inv("linux: fork clone path PASS\n");
                                 }
                                 /*
                                  * Parent write after COW demote: break leaf.
@@ -2481,7 +2553,7 @@ linux_hybrid_smoke(void)
                                             if (copy_to_user(
                                                     0x0000000061000000ull,
                                                     &u8Byte, 1) == GJ_OK) {
-                                                kprintf(
+                                                kprintf_inv(
                                                     "linux: fork COW break "
                                                     "PASS\n");
                                             }
@@ -2489,7 +2561,7 @@ linux_hybrid_smoke(void)
                                     } else if (copy_to_user(
                                                    0x0000000061000000ull,
                                                    &u8Byte, 1) == GJ_OK) {
-                                        kprintf(
+                                        kprintf_inv(
                                             "linux: fork COW path (no share) "
                                             "PASS\n");
                                     }
@@ -2507,9 +2579,9 @@ linux_hybrid_smoke(void)
             regs.u64Arg0 = 0x10000ull; /* CLONE_THREAD */
             regs.u64Arg1 = 0;
             gj_linux_syscall_dispatch(&regs);
-            kprintf("linux: clone thread => %ld\n", (long)regs.i64Ret);
+            kprintf_inv("linux: clone thread => %ld\n", (long)regs.i64Ret);
             if (regs.i64Ret >= 0) {
-                kprintf("linux: clone PASS\n");
+                kprintf_inv("linux: clone PASS\n");
             }
         }
         /* timerfd_create + settime + read */
@@ -2525,7 +2597,7 @@ linux_hybrid_smoke(void)
             regs.u64Arg0 = 1; /* CLOCK_MONOTONIC */
             regs.u64Arg1 = 0;
             gj_linux_syscall_dispatch(&regs);
-            kprintf("linux: timerfd_create => %ld\n", (long)regs.i64Ret);
+            kprintf_inv("linux: timerfd_create => %ld\n", (long)regs.i64Ret);
             if (regs.i64Ret >= 0) {
                 i64 i64Tfd = regs.i64Ret;
 
@@ -2535,17 +2607,17 @@ linux_hybrid_smoke(void)
                 regs.u64Arg2 = (u64)(gj_vaddr_t)aIt;
                 regs.u64Arg3 = 0;
                 gj_linux_syscall_dispatch(&regs);
-                kprintf("linux: timerfd_settime => %ld\n", (long)regs.i64Ret);
+                kprintf_inv("linux: timerfd_settime => %ld\n", (long)regs.i64Ret);
                 if (regs.i64Ret == 0) {
                     regs.u64Nr = LINUX_NR_read;
                     regs.u64Arg0 = (u64)i64Tfd;
                     regs.u64Arg1 = (u64)(gj_vaddr_t)&u64Got;
                     regs.u64Arg2 = 8;
                     gj_linux_syscall_dispatch(&regs);
-                    kprintf("linux: timerfd read => %ld val=%lu\n",
+                    kprintf_inv("linux: timerfd read => %ld val=%lu\n",
                             (long)regs.i64Ret, (unsigned long)u64Got);
                     if (regs.i64Ret == 8 && u64Got >= 1) {
-                        kprintf("linux: timerfd PASS\n");
+                        kprintf_inv("linux: timerfd PASS\n");
                     }
                 }
                 regs.u64Nr = LINUX_NR_close;
@@ -2564,7 +2636,7 @@ linux_hybrid_smoke(void)
             regs.u64Arg1 = (u64)(gj_vaddr_t)&u64Mask;
             regs.u64Arg2 = 0;
             gj_linux_syscall_dispatch(&regs);
-            kprintf("linux: signalfd4 => %ld\n", (long)regs.i64Ret);
+            kprintf_inv("linux: signalfd4 => %ld\n", (long)regs.i64Ret);
             if (regs.i64Ret >= 0) {
                 i64 i64Sfd = regs.i64Ret;
 
@@ -2574,13 +2646,13 @@ linux_hybrid_smoke(void)
                 regs.u64Arg1 = (u64)(gj_vaddr_t)aInfo;
                 regs.u64Arg2 = 128;
                 gj_linux_syscall_dispatch(&regs);
-                kprintf("linux: signalfd read => %ld\n", (long)regs.i64Ret);
+                kprintf_inv("linux: signalfd read => %ld\n", (long)regs.i64Ret);
                 if (regs.i64Ret == 128) {
                     u32 u32Sig = 0;
 
                     memcpy(&u32Sig, aInfo, 4);
                     if (u32Sig == 10) {
-                        kprintf("linux: signalfd PASS\n");
+                        kprintf_inv("linux: signalfd PASS\n");
                     }
                 }
                 regs.u64Nr = LINUX_NR_close;
@@ -2601,22 +2673,22 @@ linux_hybrid_smoke(void)
             regs.u64Nr = LINUX_NR_setuid;
             regs.u64Arg0 = 0;
             gj_linux_syscall_dispatch(&regs);
-            kprintf("linux: setuid => %ld\n", (long)regs.i64Ret);
+            kprintf_inv("linux: setuid => %ld\n", (long)regs.i64Ret);
             regs.u64Nr = LINUX_NR_getresuid;
             regs.u64Arg0 = (u64)(gj_vaddr_t)&aUid[0];
             regs.u64Arg1 = (u64)(gj_vaddr_t)&aUid[1];
             regs.u64Arg2 = (u64)(gj_vaddr_t)&aUid[2];
             gj_linux_syscall_dispatch(&regs);
-            kprintf("linux: getresuid => %ld r=%u e=%u s=%u\n",
+            kprintf_inv("linux: getresuid => %ld r=%u e=%u s=%u\n",
                     (long)regs.i64Ret, aUid[0], aUid[1], aUid[2]);
             if (regs.i64Ret == 0) {
                 regs.u64Nr = LINUX_NR_mlock;
                 regs.u64Arg0 = (u64)(gj_vaddr_t)aUid;
                 regs.u64Arg1 = sizeof(aUid);
                 gj_linux_syscall_dispatch(&regs);
-                kprintf("linux: mlock => %ld\n", (long)regs.i64Ret);
+                kprintf_inv("linux: mlock => %ld\n", (long)regs.i64Ret);
                 if (regs.i64Ret == 0) {
-                    kprintf("linux: creds_mlock PASS\n");
+                    kprintf_inv("linux: creds_mlock PASS\n");
                 }
             }
         }
@@ -2644,9 +2716,9 @@ linux_hybrid_smoke(void)
             regs.u64Arg4 = 1;
             regs.u64Arg5 = 0;
             gj_linux_syscall_dispatch(&regs);
-            kprintf("linux: process_vm_readv => %ld\n", (long)regs.i64Ret);
+            kprintf_inv("linux: process_vm_readv => %ld\n", (long)regs.i64Ret);
             if (regs.i64Ret == 16 && aDst[0] == 0xA0 && aDst[15] == 0xAF) {
-                kprintf("linux: process_vm PASS\n");
+                kprintf_inv("linux: process_vm PASS\n");
             }
         }
         /* pidfd_open + send_signal */
@@ -2655,7 +2727,7 @@ linux_hybrid_smoke(void)
             regs.u64Arg0 = 1;
             regs.u64Arg1 = 0;
             gj_linux_syscall_dispatch(&regs);
-            kprintf("linux: pidfd_open => %ld\n", (long)regs.i64Ret);
+            kprintf_inv("linux: pidfd_open => %ld\n", (long)regs.i64Ret);
             if (regs.i64Ret >= 0) {
                 i64 i64Pfd = regs.i64Ret;
 
@@ -2665,10 +2737,10 @@ linux_hybrid_smoke(void)
                 regs.u64Arg2 = 0;
                 regs.u64Arg3 = 0;
                 gj_linux_syscall_dispatch(&regs);
-                kprintf("linux: pidfd_send_signal => %ld\n",
+                kprintf_inv("linux: pidfd_send_signal => %ld\n",
                         (long)regs.i64Ret);
                 if (regs.i64Ret == 0) {
-                    kprintf("linux: pidfd PASS\n");
+                    kprintf_inv("linux: pidfd PASS\n");
                 }
                 regs.u64Nr = LINUX_NR_close;
                 regs.u64Arg0 = (u64)i64Pfd;
@@ -2681,20 +2753,20 @@ linux_hybrid_smoke(void)
             regs.u64Arg0 = 0;
             regs.u64Arg1 = 0;
             gj_linux_syscall_dispatch(&regs);
-            kprintf("linux: membarrier => %ld\n", (long)regs.i64Ret);
+            kprintf_inv("linux: membarrier => %ld\n", (long)regs.i64Ret);
             regs.u64Nr = LINUX_NR_rseq;
             regs.u64Arg0 = 0;
             regs.u64Arg1 = 0;
             regs.u64Arg2 = 0;
             regs.u64Arg3 = 0;
             gj_linux_syscall_dispatch(&regs);
-            kprintf("linux: rseq => %ld\n", (long)regs.i64Ret);
+            kprintf_inv("linux: rseq => %ld\n", (long)regs.i64Ret);
             if (regs.i64Ret == 0) {
                 /* re-check membarrier ret stored? re-issue */
                 regs.u64Nr = LINUX_NR_membarrier;
                 gj_linux_syscall_dispatch(&regs);
                 if (regs.i64Ret == 0) {
-                    kprintf("linux: membarrier_rseq PASS\n");
+                    kprintf_inv("linux: membarrier_rseq PASS\n");
                 }
             }
         }
@@ -2712,9 +2784,9 @@ linux_hybrid_smoke(void)
                 regs.u64Arg1 = (u64)i64E;
                 regs.u64Arg2 = 0;
                 gj_linux_syscall_dispatch(&regs);
-                kprintf("linux: close_range => %ld\n", (long)regs.i64Ret);
+                kprintf_inv("linux: close_range => %ld\n", (long)regs.i64Ret);
                 if (regs.i64Ret == 0 && !vfs_ram_fd_ok(i64E)) {
-                    kprintf("linux: close_range PASS\n");
+                    kprintf_inv("linux: close_range PASS\n");
                 }
             }
         }
@@ -2728,7 +2800,7 @@ linux_hybrid_smoke(void)
             regs.u64Arg1 = sizeof(aMask);
             regs.u64Arg2 = (u64)(gj_vaddr_t)aMask;
             gj_linux_syscall_dispatch(&regs);
-            kprintf("linux: sched_getaffinity => %ld mask0=%u\n",
+            kprintf_inv("linux: sched_getaffinity => %ld mask0=%u\n",
                     (long)regs.i64Ret, (unsigned)aMask[0]);
             if (regs.i64Ret == 8 && (aMask[0] & 1u)) {
                 regs.u64Nr = LINUX_NR_sched_setaffinity;
@@ -2737,7 +2809,7 @@ linux_hybrid_smoke(void)
                 regs.u64Arg2 = (u64)(gj_vaddr_t)aMask;
                 gj_linux_syscall_dispatch(&regs);
                 if (regs.i64Ret == 0) {
-                    kprintf("linux: affinity PASS\n");
+                    kprintf_inv("linux: affinity PASS\n");
                 }
             }
         }
@@ -2754,30 +2826,30 @@ linux_hybrid_smoke(void)
             regs.u64Arg0 = (u64)(gj_vaddr_t)aHdr;
             regs.u64Arg1 = (u64)(gj_vaddr_t)aData;
             gj_linux_syscall_dispatch(&regs);
-            kprintf("linux: capget => %ld ver=0x%x\n", (long)regs.i64Ret,
+            kprintf_inv("linux: capget => %ld ver=0x%x\n", (long)regs.i64Ret,
                     aHdr[0]);
             regs.u64Nr = LINUX_NR_getcpu;
             regs.u64Arg0 = (u64)(gj_vaddr_t)&u32Cpu;
             regs.u64Arg1 = (u64)(gj_vaddr_t)&u32Node;
             regs.u64Arg2 = 0;
             gj_linux_syscall_dispatch(&regs);
-            kprintf("linux: getcpu => %ld cpu=%u node=%u\n",
+            kprintf_inv("linux: getcpu => %ld cpu=%u node=%u\n",
                     (long)regs.i64Ret, u32Cpu, u32Node);
             if (regs.i64Ret == 0 && u32Cpu == 0) {
-                kprintf("linux: cap_getcpu PASS\n");
+                kprintf_inv("linux: cap_getcpu PASS\n");
             }
         }
         /* sync / syncfs */
         {
             regs.u64Nr = LINUX_NR_sync;
             gj_linux_syscall_dispatch(&regs);
-            kprintf("linux: sync => %ld\n", (long)regs.i64Ret);
+            kprintf_inv("linux: sync => %ld\n", (long)regs.i64Ret);
             regs.u64Nr = LINUX_NR_syncfs;
             regs.u64Arg0 = 1; /* stdout-shaped */
             gj_linux_syscall_dispatch(&regs);
-            kprintf("linux: syncfs => %ld\n", (long)regs.i64Ret);
+            kprintf_inv("linux: syncfs => %ld\n", (long)regs.i64Ret);
             if (regs.i64Ret == 0) {
-                kprintf("linux: sync PASS\n");
+                kprintf_inv("linux: sync PASS\n");
             }
         }
         /* inotify */
@@ -2790,7 +2862,7 @@ linux_hybrid_smoke(void)
             regs.u64Nr = LINUX_NR_inotify_init1;
             regs.u64Arg0 = 0;
             gj_linux_syscall_dispatch(&regs);
-            kprintf("linux: inotify_init1 => %ld\n", (long)regs.i64Ret);
+            kprintf_inv("linux: inotify_init1 => %ld\n", (long)regs.i64Ret);
             if (regs.i64Ret >= 0) {
                 i64 i64Ifd = regs.i64Ret;
 
@@ -2800,7 +2872,7 @@ linux_hybrid_smoke(void)
                 regs.u64Arg2 = 0x00000100u; /* IN_CREATE */
                 gj_linux_syscall_dispatch(&regs);
                 i32Wd = (i32)regs.i64Ret;
-                kprintf("linux: inotify_add_watch => %ld\n",
+                kprintf_inv("linux: inotify_add_watch => %ld\n",
                         (long)regs.i64Ret);
                 if (i32Wd > 0) {
                     regs.u64Nr = LINUX_NR_read;
@@ -2808,10 +2880,10 @@ linux_hybrid_smoke(void)
                     regs.u64Arg1 = (u64)(gj_vaddr_t)aEv;
                     regs.u64Arg2 = sizeof(aEv);
                     gj_linux_syscall_dispatch(&regs);
-                    kprintf("linux: inotify read => %ld\n",
+                    kprintf_inv("linux: inotify read => %ld\n",
                             (long)regs.i64Ret);
                     if (regs.i64Ret >= 16) {
-                        kprintf("linux: inotify PASS\n");
+                        kprintf_inv("linux: inotify PASS\n");
                     }
                     regs.u64Nr = LINUX_NR_inotify_rm_watch;
                     regs.u64Arg0 = (u64)i64Ifd;
@@ -2869,11 +2941,11 @@ linux_hybrid_smoke(void)
                 regs.u64Arg4 = 8;
                 regs.u64Arg5 = 0;
                 gj_linux_syscall_dispatch(&regs);
-                kprintf("linux: copy_file_range => %ld offIn=%lu offOut=%lu\n",
+                kprintf_inv("linux: copy_file_range => %ld offIn=%lu offOut=%lu\n",
                         (long)regs.i64Ret, (unsigned long)offIn,
                         (unsigned long)offOut);
                 if (regs.i64Ret == 8 && offIn == 8 && offOut == 8) {
-                    kprintf("linux: copy_file_range PASS\n");
+                    kprintf_inv("linux: copy_file_range PASS\n");
                 }
             }
             if (i64In >= 0) {
@@ -2904,7 +2976,7 @@ linux_hybrid_smoke(void)
             regs.u64Arg2 = 0644;
             gj_linux_syscall_dispatch(&regs);
             i64Fd = regs.i64Ret;
-            kprintf("linux: renameat2 open => %ld\n", (long)i64Fd);
+            kprintf_inv("linux: renameat2 open => %ld\n", (long)i64Fd);
             if (i64Fd >= 0) {
                 regs.u64Nr = LINUX_NR_close;
                 regs.u64Arg0 = (u64)i64Fd;
@@ -2916,9 +2988,9 @@ linux_hybrid_smoke(void)
                 regs.u64Arg3 = (u64)(gj_vaddr_t)aNew;
                 regs.u64Arg4 = 0;
                 gj_linux_syscall_dispatch(&regs);
-                kprintf("linux: renameat2 => %ld\n", (long)regs.i64Ret);
+                kprintf_inv("linux: renameat2 => %ld\n", (long)regs.i64Ret);
                 if (regs.i64Ret == 0) {
-                    kprintf("linux: renameat2 PASS\n");
+                    kprintf_inv("linux: renameat2 PASS\n");
                 }
                 regs.u64Nr = LINUX_NR_unlink;
                 regs.u64Arg0 = (u64)(gj_vaddr_t)aNew;
@@ -2949,7 +3021,7 @@ linux_hybrid_smoke(void)
                 regs.u64Arg2 = (u64)(i64)-100;
                 regs.u64Arg3 = (u64)(gj_vaddr_t)aRn;
                 gj_linux_syscall_dispatch(&regs);
-                kprintf("linux: renameat => %ld\n", (long)regs.i64Ret);
+                kprintf_inv("linux: renameat => %ld\n", (long)regs.i64Ret);
                 if (regs.i64Ret == 0) {
                     regs.u64Nr = LINUX_NR_linkat;
                     regs.u64Arg0 = (u64)(i64)-100;
@@ -2958,15 +3030,15 @@ linux_hybrid_smoke(void)
                     regs.u64Arg3 = (u64)(gj_vaddr_t)aLk;
                     regs.u64Arg4 = 0;
                     gj_linux_syscall_dispatch(&regs);
-                    kprintf("linux: linkat => %ld\n", (long)regs.i64Ret);
+                    kprintf_inv("linux: linkat => %ld\n", (long)regs.i64Ret);
                     regs.u64Nr = LINUX_NR_symlinkat;
                     regs.u64Arg0 = (u64)(gj_vaddr_t)aRn;
                     regs.u64Arg1 = (u64)(i64)-100;
                     regs.u64Arg2 = (u64)(gj_vaddr_t)aSy;
                     gj_linux_syscall_dispatch(&regs);
-                    kprintf("linux: symlinkat => %ld\n", (long)regs.i64Ret);
+                    kprintf_inv("linux: symlinkat => %ld\n", (long)regs.i64Ret);
                     if (regs.i64Ret == 0) {
-                        kprintf("linux: renameat_link PASS\n");
+                        kprintf_inv("linux: renameat_link PASS\n");
                     }
                     regs.u64Nr = LINUX_NR_unlink;
                     regs.u64Arg0 = (u64)(gj_vaddr_t)aRn;
@@ -2988,15 +3060,15 @@ linux_hybrid_smoke(void)
             regs.u64Arg0 = (u64)(gj_vaddr_t)aTv;
             regs.u64Arg1 = 0;
             gj_linux_syscall_dispatch(&regs);
-            kprintf("linux: gettimeofday => %ld sec=%ld usec=%ld\n",
+            kprintf_inv("linux: gettimeofday => %ld sec=%ld usec=%ld\n",
                     (long)regs.i64Ret, (long)aTv[0], (long)aTv[1]);
             regs.u64Nr = LINUX_NR_time;
             regs.u64Arg0 = (u64)(gj_vaddr_t)&i64T;
             gj_linux_syscall_dispatch(&regs);
-            kprintf("linux: time => %ld t=%ld\n", (long)regs.i64Ret,
+            kprintf_inv("linux: time => %ld t=%ld\n", (long)regs.i64Ret,
                     (long)i64T);
             if (regs.i64Ret >= 0 && i64T >= 0) {
-                kprintf("linux: gettimeofday PASS\n");
+                kprintf_inv("linux: gettimeofday PASS\n");
             }
         }
         /* clock_settime + clock_adjtime + seccomp stubs */
@@ -3009,27 +3081,27 @@ linux_hybrid_smoke(void)
             regs.u64Arg0 = LINUX_CLOCK_REALTIME;
             regs.u64Arg1 = (u64)(gj_vaddr_t)aTs;
             gj_linux_syscall_dispatch(&regs);
-            kprintf("linux: clock_settime => %ld\n", (long)regs.i64Ret);
+            kprintf_inv("linux: clock_settime => %ld\n", (long)regs.i64Ret);
             regs.u64Nr = LINUX_NR_clock_adjtime;
             regs.u64Arg0 = 0;
             regs.u64Arg1 = 0;
             gj_linux_syscall_dispatch(&regs);
-            kprintf("linux: clock_adjtime => %ld\n", (long)regs.i64Ret);
+            kprintf_inv("linux: clock_adjtime => %ld\n", (long)regs.i64Ret);
             regs.u64Nr = LINUX_NR_seccomp;
             regs.u64Arg0 = 0;
             regs.u64Arg1 = 0;
             regs.u64Arg2 = 0;
             gj_linux_syscall_dispatch(&regs);
-            kprintf("linux: seccomp => %ld\n", (long)regs.i64Ret);
+            kprintf_inv("linux: seccomp => %ld\n", (long)regs.i64Ret);
             if (regs.i64Ret == 0) {
-                kprintf("linux: clock_seccomp PASS\n");
+                kprintf_inv("linux: clock_seccomp PASS\n");
             }
             /* fanotify soft path for Wine probes */
             regs.u64Nr = LINUX_NR_fanotify_init;
             regs.u64Arg0 = 0;
             regs.u64Arg1 = 0;
             gj_linux_syscall_dispatch(&regs);
-            kprintf("linux: fanotify_init => %ld\n", (long)regs.i64Ret);
+            kprintf_inv("linux: fanotify_init => %ld\n", (long)regs.i64Ret);
             if (regs.i64Ret >= 0) {
                 i64 i64Fan = regs.i64Ret;
 
@@ -3040,9 +3112,9 @@ linux_hybrid_smoke(void)
                 regs.u64Arg3 = 0;
                 regs.u64Arg4 = 0;
                 gj_linux_syscall_dispatch(&regs);
-                kprintf("linux: fanotify_mark => %ld\n", (long)regs.i64Ret);
+                kprintf_inv("linux: fanotify_mark => %ld\n", (long)regs.i64Ret);
                 if (regs.i64Ret == 0) {
-                    kprintf("linux: fanotify PASS\n");
+                    kprintf_inv("linux: fanotify PASS\n");
                 }
             }
         }
@@ -3062,7 +3134,7 @@ linux_hybrid_smoke(void)
             regs.u64Arg1 = 0;
             gj_linux_syscall_dispatch(&regs);
             i64Pfd = regs.i64Ret;
-            kprintf("linux: pidfd_open => %ld\n", (long)i64Pfd);
+            kprintf_inv("linux: pidfd_open => %ld\n", (long)i64Pfd);
             if (i64Pfd >= 0 && i64Tgt >= 0) {
                 regs.u64Nr = LINUX_NR_pidfd_getfd;
                 regs.u64Arg0 = (u64)i64Pfd;
@@ -3070,7 +3142,7 @@ linux_hybrid_smoke(void)
                 regs.u64Arg2 = 0;
                 gj_linux_syscall_dispatch(&regs);
                 i64Got = regs.i64Ret;
-                kprintf("linux: pidfd_getfd => %ld (tgt=%ld)\n", (long)i64Got,
+                kprintf_inv("linux: pidfd_getfd => %ld (tgt=%ld)\n", (long)i64Got,
                         (long)i64Tgt);
             }
             memset(aParams, 0, sizeof(aParams));
@@ -3079,7 +3151,7 @@ linux_hybrid_smoke(void)
             regs.u64Arg1 = (u64)(gj_vaddr_t)aParams;
             gj_linux_syscall_dispatch(&regs);
             i64Uring = regs.i64Ret;
-            kprintf("linux: io_uring_setup => %ld\n", (long)i64Uring);
+            kprintf_inv("linux: io_uring_setup => %ld\n", (long)i64Uring);
             if (i64Uring >= 0) {
                 regs.u64Nr = LINUX_NR_io_uring_enter;
                 regs.u64Arg0 = (u64)i64Uring;
@@ -3088,7 +3160,7 @@ linux_hybrid_smoke(void)
                 regs.u64Arg3 = 0;
                 gj_linux_syscall_dispatch(&regs);
                 i64Enter = regs.i64Ret;
-                kprintf("linux: io_uring_enter => %ld\n", (long)i64Enter);
+                kprintf_inv("linux: io_uring_enter => %ld\n", (long)i64Enter);
             }
             regs.u64Nr = LINUX_NR_process_madvise;
             regs.u64Arg0 = 0;
@@ -3097,11 +3169,11 @@ linux_hybrid_smoke(void)
             regs.u64Arg3 = 0;
             gj_linux_syscall_dispatch(&regs);
             i64Madv = regs.i64Ret;
-            kprintf("linux: process_madvise => %ld\n", (long)i64Madv);
+            kprintf_inv("linux: process_madvise => %ld\n", (long)i64Madv);
             if (i64Madv == 0 && i64Pfd >= 0 && i64Got >= 0 && i64Uring >= 0 &&
                 i64Enter == 0) {
-                kprintf("linux: pidfd_uring PASS\n");
-                kprintf("linux: io_uring min rings PASS\n");
+                kprintf_inv("linux: pidfd_uring PASS\n");
+                kprintf_inv("linux: io_uring min rings PASS\n");
             }
             /* SQE I/O + SQ/CQ mmap fill (userspace-shaped, no inject). */
             if (i64Uring >= 0) {
@@ -3166,7 +3238,7 @@ linux_hybrid_smoke(void)
                     pSqArray[2] = 2;
                     *pSqTail = *pSqHead + 3u;
                     i64Sub = gj_io_uring_enter(i64Uring, 3, 3, 0);
-                    kprintf("linux: io_uring SQE enter => %ld (mmap fill)\n",
+                    kprintf_inv("linux: io_uring SQE enter => %ld (mmap fill)\n",
                             (long)i64Sub);
                     if (i64Sub == 3) {
                         if (gj_io_uring_cqe_peek(i64Uring, &u64Ud, &i32Res) ==
@@ -3190,12 +3262,12 @@ linux_hybrid_smoke(void)
                     (void)vfs_ram_close(i64File);
                 }
                 if (fMmapOk) {
-                    kprintf("linux: io_uring mmap PASS\n");
+                    kprintf_inv("linux: io_uring mmap PASS\n");
                 }
                 if (fSqeOk) {
-                    kprintf("linux: io_uring SQE I/O PASS\n");
+                    kprintf_inv("linux: io_uring SQE I/O PASS\n");
                 } else {
-                    kprintf("linux: io_uring SQE I/O soft FAIL\n");
+                    kprintf_inv("linux: io_uring SQE I/O soft FAIL\n");
                 }
                 /* More opcodes + register files/buffers depth. */
                 if (i64Uring >= 0 && pPkg != NULL) {
@@ -3224,7 +3296,7 @@ linux_hybrid_smoke(void)
                     if (i64Reg == 0) {
                         fRegOk = 1;
                     }
-                    kprintf("linux: io_uring_register files+bufs => %ld\n",
+                    kprintf_inv("linux: io_uring_register files+bufs => %ld\n",
                             (long)i64Reg);
                     /* SYNC_FILE_RANGE + MADVISE + TIMEOUT soft SQEs */
                     if (fMmapOk) {
@@ -3250,7 +3322,7 @@ linux_hybrid_smoke(void)
                             pSqArray[2] = 2;
                             *pSqTail = *pSqHead + 3u;
                             i64Op = gj_io_uring_enter(i64Uring, 3, 3, 0);
-                            kprintf("linux: io_uring more-ops enter => %ld\n",
+                            kprintf_inv("linux: io_uring more-ops enter => %ld\n",
                                     (long)i64Op);
                             if (i64Op == 3) {
                                 fOpOk = 1;
@@ -3262,10 +3334,10 @@ linux_hybrid_smoke(void)
                         }
                     }
                     if (fRegOk) {
-                        kprintf("linux: io_uring register depth PASS\n");
+                        kprintf_inv("linux: io_uring register depth PASS\n");
                     }
                     if (fOpOk) {
-                        kprintf("linux: io_uring more opcodes PASS\n");
+                        kprintf_inv("linux: io_uring more opcodes PASS\n");
                     }
                 }
             }
@@ -3281,22 +3353,22 @@ linux_hybrid_smoke(void)
             regs.u64Arg2 = 48;
             regs.u64Arg3 = 0;
             gj_linux_syscall_dispatch(&regs);
-            kprintf("linux: sched_getattr => %ld size=%u\n", (long)regs.i64Ret,
+            kprintf_inv("linux: sched_getattr => %ld size=%u\n", (long)regs.i64Ret,
                     aAttr[0]);
             regs.u64Nr = LINUX_NR_sched_setattr;
             regs.u64Arg0 = 0;
             regs.u64Arg1 = (u64)(gj_vaddr_t)aAttr;
             regs.u64Arg2 = 0;
             gj_linux_syscall_dispatch(&regs);
-            kprintf("linux: sched_setattr => %ld\n", (long)regs.i64Ret);
+            kprintf_inv("linux: sched_setattr => %ld\n", (long)regs.i64Ret);
             regs.u64Nr = LINUX_NR_kcmp;
             regs.u64Arg0 = 1;
             regs.u64Arg1 = 1;
             regs.u64Arg2 = 0;
             gj_linux_syscall_dispatch(&regs);
-            kprintf("linux: kcmp => %ld\n", (long)regs.i64Ret);
+            kprintf_inv("linux: kcmp => %ld\n", (long)regs.i64Ret);
             if (regs.i64Ret == 0) {
-                kprintf("linux: sched_kcmp PASS\n");
+                kprintf_inv("linux: sched_kcmp PASS\n");
             }
         }
         /* mbind / mempolicy */
@@ -3311,7 +3383,7 @@ linux_hybrid_smoke(void)
             regs.u64Arg4 = 0;
             regs.u64Arg5 = 0;
             gj_linux_syscall_dispatch(&regs);
-            kprintf("linux: mbind => %ld\n", (long)regs.i64Ret);
+            kprintf_inv("linux: mbind => %ld\n", (long)regs.i64Ret);
             regs.u64Nr = LINUX_NR_get_mempolicy;
             regs.u64Arg0 = (u64)(gj_vaddr_t)&mode;
             regs.u64Arg1 = 0;
@@ -3319,10 +3391,10 @@ linux_hybrid_smoke(void)
             regs.u64Arg3 = 0;
             regs.u64Arg4 = 0;
             gj_linux_syscall_dispatch(&regs);
-            kprintf("linux: get_mempolicy => %ld mode=%ld\n", (long)regs.i64Ret,
+            kprintf_inv("linux: get_mempolicy => %ld mode=%ld\n", (long)regs.i64Ret,
                     (long)mode);
             if (regs.i64Ret == 0 && mode == 0) {
-                kprintf("linux: mempolicy PASS\n");
+                kprintf_inv("linux: mempolicy PASS\n");
             }
         }
         /* POSIX timer_create/settime/delete + inotify_init */
@@ -3334,7 +3406,7 @@ linux_hybrid_smoke(void)
             regs.u64Arg1 = 0; /* sevp NULL */
             regs.u64Arg2 = (u64)(gj_vaddr_t)&u32Tid;
             gj_linux_syscall_dispatch(&regs);
-            kprintf("linux: timer_create => %ld tid=%u\n", (long)regs.i64Ret,
+            kprintf_inv("linux: timer_create => %ld tid=%u\n", (long)regs.i64Ret,
                     u32Tid);
             regs.u64Nr = LINUX_NR_timer_settime;
             regs.u64Arg0 = u32Tid;
@@ -3342,16 +3414,16 @@ linux_hybrid_smoke(void)
             regs.u64Arg2 = 0;
             regs.u64Arg3 = 0;
             gj_linux_syscall_dispatch(&regs);
-            kprintf("linux: timer_settime => %ld\n", (long)regs.i64Ret);
+            kprintf_inv("linux: timer_settime => %ld\n", (long)regs.i64Ret);
             regs.u64Nr = LINUX_NR_timer_delete;
             regs.u64Arg0 = u32Tid;
             gj_linux_syscall_dispatch(&regs);
-            kprintf("linux: timer_delete => %ld\n", (long)regs.i64Ret);
+            kprintf_inv("linux: timer_delete => %ld\n", (long)regs.i64Ret);
             regs.u64Nr = LINUX_NR_inotify_init;
             gj_linux_syscall_dispatch(&regs);
-            kprintf("linux: inotify_init => %ld\n", (long)regs.i64Ret);
+            kprintf_inv("linux: inotify_init => %ld\n", (long)regs.i64Ret);
             if (u32Tid == 1 && regs.i64Ret >= 0) {
-                kprintf("linux: posix_timer PASS\n");
+                kprintf_inv("linux: posix_timer PASS\n");
             }
         }
         /* readlinkat + xattr + fchmodat */
@@ -3369,16 +3441,16 @@ linux_hybrid_smoke(void)
             regs.u64Arg3 = sizeof(aLink);
             gj_linux_syscall_dispatch(&regs);
             n = regs.i64Ret;
-            kprintf("linux: readlinkat => %ld\n", (long)n);
+            kprintf_inv("linux: readlinkat => %ld\n", (long)n);
             regs.u64Nr = LINUX_NR_getxattr;
             regs.u64Arg0 = (u64)(gj_vaddr_t)aExe;
             regs.u64Arg1 = (u64)(gj_vaddr_t)aXattr;
             regs.u64Arg2 = 0;
             regs.u64Arg3 = 0;
             gj_linux_syscall_dispatch(&regs);
-            kprintf("linux: getxattr => %ld\n", (long)regs.i64Ret);
+            kprintf_inv("linux: getxattr => %ld\n", (long)regs.i64Ret);
             if (n > 0 && regs.i64Ret == -61) {
-                kprintf("linux: xattr_readlinkat PASS\n");
+                kprintf_inv("linux: xattr_readlinkat PASS\n");
             }
         }
         /* dup3 */
@@ -3398,10 +3470,10 @@ linux_hybrid_smoke(void)
                 regs.u64Arg2 = 0;
                 gj_linux_syscall_dispatch(&regs);
                 i64B = regs.i64Ret;
-                kprintf("linux: dup3 => %ld (from %ld)\n", (long)i64B,
+                kprintf_inv("linux: dup3 => %ld (from %ld)\n", (long)i64B,
                         (long)i64A);
                 if (i64B == i64A + 10) {
-                    kprintf("linux: dup3 PASS\n");
+                    kprintf_inv("linux: dup3 PASS\n");
                 }
                 regs.u64Nr = LINUX_NR_close;
                 regs.u64Arg0 = (u64)i64A;
@@ -3427,14 +3499,14 @@ linux_hybrid_smoke(void)
             regs.u64Arg0 = (u64)(gj_vaddr_t)aRoot;
             regs.u64Arg1 = (u64)(gj_vaddr_t)aSf;
             gj_linux_syscall_dispatch(&regs);
-            kprintf("linux: statfs => %ld\n", (long)regs.i64Ret);
+            kprintf_inv("linux: statfs => %ld\n", (long)regs.i64Ret);
             regs.u64Nr = LINUX_NR_openat2;
             regs.u64Arg0 = (u64)(i64)-100;
             regs.u64Arg1 = (u64)(gj_vaddr_t)aTmpF;
             regs.u64Arg2 = (u64)(gj_vaddr_t)aHow;
             regs.u64Arg3 = 24;
             gj_linux_syscall_dispatch(&regs);
-            kprintf("linux: openat2 => %ld\n", (long)regs.i64Ret);
+            kprintf_inv("linux: openat2 => %ld\n", (long)regs.i64Ret);
             if (regs.i64Ret >= 0) {
                 i64 i64Fd = regs.i64Ret;
 
@@ -3444,7 +3516,7 @@ linux_hybrid_smoke(void)
                 regs.u64Nr = LINUX_NR_unlink;
                 regs.u64Arg0 = (u64)(gj_vaddr_t)aTmpF;
                 gj_linux_syscall_dispatch(&regs);
-                kprintf("linux: statfs_openat2 PASS\n");
+                kprintf_inv("linux: statfs_openat2 PASS\n");
             }
         }
         /* getrlimit */
@@ -3456,10 +3528,10 @@ linux_hybrid_smoke(void)
             regs.u64Arg0 = 3; /* RLIMIT_STACK-shaped */
             regs.u64Arg1 = (u64)(gj_vaddr_t)aLim;
             gj_linux_syscall_dispatch(&regs);
-            kprintf("linux: getrlimit => %ld cur=%lu\n", (long)regs.i64Ret,
+            kprintf_inv("linux: getrlimit => %ld cur=%lu\n", (long)regs.i64Ret,
                     (unsigned long)aLim[0]);
             if (regs.i64Ret == 0 && aLim[0] > 0) {
-                kprintf("linux: getrlimit PASS\n");
+                kprintf_inv("linux: getrlimit PASS\n");
             }
         }
         /* tkill + sched + sigaltstack + preadv */
@@ -3471,28 +3543,28 @@ linux_hybrid_smoke(void)
             regs.u64Arg0 = 1;
             regs.u64Arg1 = 10;
             gj_linux_syscall_dispatch(&regs);
-            kprintf("linux: tkill => %ld\n", (long)regs.i64Ret);
+            kprintf_inv("linux: tkill => %ld\n", (long)regs.i64Ret);
             regs.u64Nr = LINUX_NR_sched_get_priority_max;
             regs.u64Arg0 = 0;
             gj_linux_syscall_dispatch(&regs);
-            kprintf("linux: sched_priority_max => %ld\n", (long)regs.i64Ret);
+            kprintf_inv("linux: sched_priority_max => %ld\n", (long)regs.i64Ret);
             regs.u64Nr = LINUX_NR_sched_getscheduler;
             regs.u64Arg0 = 0;
             gj_linux_syscall_dispatch(&regs);
-            kprintf("linux: sched_getscheduler => %ld\n", (long)regs.i64Ret);
+            kprintf_inv("linux: sched_getscheduler => %ld\n", (long)regs.i64Ret);
             memset(aSs, 0, sizeof(aSs));
             aSs[1] = 2; /* SS_DISABLE */
             regs.u64Nr = LINUX_NR_sigaltstack;
             regs.u64Arg0 = (u64)(gj_vaddr_t)aSs;
             regs.u64Arg1 = 0;
             gj_linux_syscall_dispatch(&regs);
-            kprintf("linux: sigaltstack => %ld\n", (long)regs.i64Ret);
+            kprintf_inv("linux: sigaltstack => %ld\n", (long)regs.i64Ret);
             regs.u64Nr = LINUX_NR_sched_getparam;
             regs.u64Arg0 = 0;
             regs.u64Arg1 = (u64)(gj_vaddr_t)&prio;
             gj_linux_syscall_dispatch(&regs);
             if (regs.i64Ret == 0) {
-                kprintf("linux: tkill_sched PASS\n");
+                kprintf_inv("linux: tkill_sched PASS\n");
             }
         }
         /* pkey_alloc + execveat */
@@ -3503,7 +3575,7 @@ linux_hybrid_smoke(void)
             regs.u64Arg0 = 0;
             regs.u64Arg1 = 0;
             gj_linux_syscall_dispatch(&regs);
-            kprintf("linux: pkey_alloc => %ld\n", (long)regs.i64Ret);
+            kprintf_inv("linux: pkey_alloc => %ld\n", (long)regs.i64Ret);
             regs.u64Nr = LINUX_NR_execveat;
             regs.u64Arg0 = (u64)(i64)-100;
             regs.u64Arg1 = (u64)(gj_vaddr_t)aEx;
@@ -3511,9 +3583,9 @@ linux_hybrid_smoke(void)
             regs.u64Arg3 = 0;
             regs.u64Arg4 = 0;
             gj_linux_syscall_dispatch(&regs);
-            kprintf("linux: execveat => %ld\n", (long)regs.i64Ret);
+            kprintf_inv("linux: execveat => %ld\n", (long)regs.i64Ret);
             if (regs.i64Ret == 0) {
-                kprintf("linux: pkey_execveat PASS\n");
+                kprintf_inv("linux: pkey_execveat PASS\n");
             }
         }
         /* io_setup / epoll_create legacy */
@@ -3524,12 +3596,12 @@ linux_hybrid_smoke(void)
             regs.u64Arg0 = 32;
             regs.u64Arg1 = (u64)(gj_vaddr_t)&ctx;
             gj_linux_syscall_dispatch(&regs);
-            kprintf("linux: io_setup => %ld ctx=%lu\n", (long)regs.i64Ret,
+            kprintf_inv("linux: io_setup => %ld ctx=%lu\n", (long)regs.i64Ret,
                     (unsigned long)ctx);
             regs.u64Nr = LINUX_NR_epoll_create;
             regs.u64Arg0 = 8;
             gj_linux_syscall_dispatch(&regs);
-            kprintf("linux: epoll_create => %ld\n", (long)regs.i64Ret);
+            kprintf_inv("linux: epoll_create => %ld\n", (long)regs.i64Ret);
             if (regs.i64Ret >= 0 && ctx == 1) {
                 i64 i64Ep = regs.i64Ret;
 
@@ -3539,7 +3611,7 @@ linux_hybrid_smoke(void)
                 regs.u64Nr = LINUX_NR_io_destroy;
                 regs.u64Arg0 = ctx;
                 gj_linux_syscall_dispatch(&regs);
-                kprintf("linux: aio_epoll PASS\n");
+                kprintf_inv("linux: aio_epoll PASS\n");
             }
         }
         /* mount/umount stubs */
@@ -3555,14 +3627,14 @@ linux_hybrid_smoke(void)
             regs.u64Arg3 = 0;
             regs.u64Arg4 = 0;
             gj_linux_syscall_dispatch(&regs);
-            kprintf("linux: mount => %ld\n", (long)regs.i64Ret);
+            kprintf_inv("linux: mount => %ld\n", (long)regs.i64Ret);
             regs.u64Nr = LINUX_NR_umount2;
             regs.u64Arg0 = (u64)(gj_vaddr_t)aTgt;
             regs.u64Arg1 = 0;
             gj_linux_syscall_dispatch(&regs);
-            kprintf("linux: umount2 => %ld\n", (long)regs.i64Ret);
+            kprintf_inv("linux: umount2 => %ld\n", (long)regs.i64Ret);
             if (regs.i64Ret == 0) {
-                kprintf("linux: mount PASS\n");
+                kprintf_inv("linux: mount PASS\n");
             }
         }
         /* getsid + personality */
@@ -3570,13 +3642,13 @@ linux_hybrid_smoke(void)
             regs.u64Nr = LINUX_NR_getsid;
             regs.u64Arg0 = 0;
             gj_linux_syscall_dispatch(&regs);
-            kprintf("linux: getsid => %ld\n", (long)regs.i64Ret);
+            kprintf_inv("linux: getsid => %ld\n", (long)regs.i64Ret);
             regs.u64Nr = LINUX_NR_personality;
             regs.u64Arg0 = (u64)(i64)-1;
             gj_linux_syscall_dispatch(&regs);
-            kprintf("linux: personality => %ld\n", (long)regs.i64Ret);
+            kprintf_inv("linux: personality => %ld\n", (long)regs.i64Ret);
             if (regs.i64Ret >= 0) {
-                kprintf("linux: getsid_pers PASS\n");
+                kprintf_inv("linux: getsid_pers PASS\n");
             }
         }
     }
@@ -3584,14 +3656,14 @@ linux_hybrid_smoke(void)
     /* unknown -> ENOSYS */
     regs.u64Nr = 999;
     gj_linux_syscall_dispatch(&regs);
-    kprintf("linux: nr=999 => %ld (expect -ENOSYS)\n", (long)regs.i64Ret);
+    kprintf_inv("linux: nr=999 => %ld (expect -ENOSYS)\n", (long)regs.i64Ret);
 
     gj_linux_dispatch_stats_get(&stats);
-    kprintf("linux: stats hot=%lu cold=%lu enosys=%lu\n",
+    kprintf_inv("linux: stats hot=%lu cold=%lu enosys=%lu\n",
             (unsigned long)stats.u64HotHits,
             (unsigned long)stats.u64ColdHits,
             (unsigned long)stats.u64Enosys);
-    kprintf("linux: hybrid Option C open-list smoke ok\n");
+    kprintf_inv("linux: hybrid Option C open-list smoke ok\n");
 }
 
 /*
@@ -3664,9 +3736,9 @@ main_pin_lab_ip(void)
  *   process_spawn_host_launch (G-PROC mint + park stub thr residual) ->
  *   elf_load -> user_as -> thr -> udx_bind -> cap_mint OPEN.
  * When weak host ELF present: elf_probe (no map thrash) + keep_live host
- * thr (never kill embed). Absent: OPEN need=host_elf; kill+wait reap H3
- * for park stub only. Soft residual invokes process_spawn_host_launch
- * after soft DDI - soft launch residual never closes Dual DoD (H5).
+ * thr (never kill embed). spawn.c ELF-prefer on catalog launch; never
+ * process_kill ddi_host / xhci_udx / rtl8168_udx. Soft residual invokes
+ * process_spawn_host_launch after soft DDI - never closes Dual DoD (H5).
  * H2: once-lamps only (no stamp storm). STRONGER denser host_launch live:
  *   launch_ok|keep_live|embed|thr_live|product_host_live|keep_live_rock|
  *   soft_ne_product once-lamps; denser multi-arm residual (denser_arms=8):
@@ -3700,7 +3772,7 @@ main_soft_udx_host_try(const char *szName, const char *szDod,
     if (pBlob == NULL || pBlobEnd == NULL ||
         (uintptr_t)pBlob == 0ull ||
         (uintptr_t)pBlobEnd <= (uintptr_t)pBlob) {
-        kprintf("main: soft residual host_spawn OPEN name=%s "
+        kprintf_inv("main: soft residual host_spawn OPEN name=%s "
                 "dod=%s id=%s soft_bind=%u need=host_elf "
                 "embed=0 probe=0 status=OPEN_UDX until_dut=1 "
                 "soft_no_close=1 dod_close=0 "
@@ -3714,7 +3786,7 @@ main_soft_udx_host_try(const char *szName, const char *szDod,
     memset(&info, 0, sizeof(info));
     st = elf_probe_image(pBlob, cb, &info);
     if (st != GJ_OK) {
-        kprintf("main: soft residual host_spawn OPEN name=%s "
+        kprintf_inv("main: soft residual host_spawn OPEN name=%s "
                 "dod=%s id=%s soft_bind=%u embed=1 probe_fail st=%d "
                 "cb=%lu need=host_elf_ok status=OPEN_UDX until_dut=1 "
                 "soft_no_close=1 dod_close=0 soft=1 product=0 "
@@ -3728,7 +3800,7 @@ main_soft_udx_host_try(const char *szName, const char *szDod,
      * Dual DoD OPEN_UDX (need=host_launch|elf_load|user_as|thr|udx_bind).
      * Full product host ELF map is OPEN until embeds land in cut.
      */
-    kprintf("main: soft residual host_spawn OPEN name=%s "
+    kprintf_inv("main: soft residual host_spawn OPEN name=%s "
             "dod=%s id=%s soft_bind=%u embed=1 probe=PASS "
             "entry=0x%lx cb=%lu need=host_launch|elf_load|user_as|"
             "thr|udx_bind "
@@ -3754,11 +3826,11 @@ main_soft_udx_host_try(const char *szName, const char *szDod,
  *   belt_never_kill | product_hosts_udx | dual_dod_open |
  *   soft_ne_product | host_blob_preserve
  * Quaternary refuse-kill belt re-samples weak embeds before process_kill.
- * No embed: kill + process_wait reap (H3; no park thrash). Soft launch !=
- * Dual DoD close (H5 agent!=close). Soft!=product · G-AC-1 · dual_dod A/B
- * OPEN product_hosts=UDX Dual DoD OPEN Soft!=product.
+ * Catalog spawn ok: keep_live always (spawn.c ELF-prefer + park stub).
+ * Never process_kill ddi_host / xhci_udx / rtl8168_udx (embed or stub).
+ * Soft launch != Dual DoD close (H5 agent!=close). Soft!=product · G-AC-1.
  * Product UDX hosts stay live for Dual DoD (keep_live rock-solid).
- * *puKeepLiveOut set 1 only on keep_live path (0 otherwise / on fail).
+ * *puKeepLiveOut set 1 on keep_live path (0 on launch fail).
  * Never invent .76; bar v2026.08.04.75; ASCII Soft!= only (no unicode).
  * greppable: main: soft residual host_launch
  * greppable: main: soft residual host_launch live
@@ -3780,9 +3852,6 @@ main_soft_udx_host_launch_try(const char *szCatName, const char *szDod,
     struct gj_process *pChild;
     struct gj_cap_ref ref;
     gj_status_t st;
-    gj_status_t stK;
-    gj_status_t stW;
-    u32 u32Exit;
     u32 fKeepLive;
     u32 fEmbDdi;
     u32 fEmbRtl;
@@ -3805,11 +3874,9 @@ main_soft_udx_host_launch_try(const char *szCatName, const char *szDod,
     u32 fArmBlob;
     u32 cDenseOk;
     u64 cbEmbed;
-    int iY;
 
     pChild = NULL;
     memset(&ref, 0, sizeof(ref));
-    u32Exit = 0u;
     fKeepLive = 0u;
     fEmbDdi = 0u;
     fEmbRtl = 0u;
@@ -3851,7 +3918,7 @@ main_soft_udx_host_launch_try(const char *szCatName, const char *szDod,
 
     if (st != GJ_OK) {
         /* H2 once-lamp: launch_ok=0 keep_live=0 embed=0 thr_live=0 denser */
-        kprintf("main: soft residual host_launch OPEN name=%s "
+        kprintf_inv("main: soft residual host_launch OPEN name=%s "
                 "dod=%s id=%s soft_bind=%u class=%u "
                 "api=process_spawn_host_launch invoke=1 ok=0 "
                 "launch_ok=0 launch_st=%d keep_live=0 kill=0 "
@@ -3874,6 +3941,14 @@ main_soft_udx_host_launch_try(const char *szCatName, const char *szDod,
                 (int)st);
         return 0u;
     }
+
+    /*
+     * Catalog UDX/DDI host: stay live. spawn.c ELF-loads + prefers the
+     * product thr when the embed is linked (NULL pfnEntry is the stub
+     * that exits once prefer_elf_thr arms). Never process_kill — that
+     * path was UDX HOST TEARDOWN after dash isolate.
+     */
+    fKeepLive = 1u;
 
     /*
      * Product path: when host ELF embed is linked (ddi/rtl/xhci blobs),
@@ -4030,7 +4105,7 @@ main_soft_udx_host_launch_try(const char *szCatName, const char *szDod,
          * greppable: host_blob
          * greppable: denser_arms=
          */
-        kprintf("main: soft residual host_launch live name=%s "
+        kprintf_inv("main: soft residual host_launch live name=%s "
                 "dod=%s id=%s soft_bind=%u class=%u "
                 "api=process_spawn_host_launch invoke=1 ok=1 "
                 "launch_ok=1 launch_st=0 child=%p "
@@ -4078,7 +4153,7 @@ main_soft_udx_host_launch_try(const char *szCatName, const char *szDod,
                 (unsigned)fArmBelt, (unsigned)fArmPhUdx, (unsigned)fArmDod,
                 (unsigned)fArmSne, (unsigned)fArmBlob);
         /* greppable: main: soft residual host_launch live denser */
-        kprintf("main: soft residual host_launch live denser name=%s "
+        kprintf_inv("main: soft residual host_launch live denser name=%s "
                 "keep_live=1 denser=1 denser_arms=%u denser_ok=%u "
                 "denser_min=%u denser_pass=%u denser_residual=1 "
                 "arms=keep_live_on_embed|never_kill_embed|"
@@ -4094,7 +4169,7 @@ main_soft_udx_host_launch_try(const char *szCatName, const char *szDod,
                 (unsigned)MAIN_HL_DENSE_MIN,
                 (unsigned)((cDenseOk >= MAIN_HL_DENSE_MIN) ? 1u : 0u));
         /* greppable: main: soft residual host_launch live denser residual */
-        kprintf("main: soft residual host_launch live denser residual "
+        kprintf_inv("main: soft residual host_launch live denser residual "
                 "name=%s keep_live=1 denser=1 denser_residual=1 "
                 "denser_arms=%u denser_ok=%u denser_min=%u denser_pass=%u "
                 "never_kill_embed=1 kill_on_embed=0 belt_never_kill=%u "
@@ -4111,16 +4186,12 @@ main_soft_udx_host_launch_try(const char *szCatName, const char *szDod,
                 (unsigned)MAIN_HL_DENSE_MIN,
                 (unsigned)((cDenseOk >= MAIN_HL_DENSE_MIN) ? 1u : 0u),
                 (unsigned)fBelt);
+        /* sshd already minted; do not 32-yield (DRIVER hosts starve kmain). */
         return 1u; /* keep_live=1: NEVER fall through to process_kill */
     }
 
     /*
-     * No embed: H3 death residual — kill park stub thr + wait reap so
-     * soft residual does not leave yield thrash (H2 once).
-     * NEVER reached when embed present (keep_live / belt above).
-     * CRITICAL denser belt refuse: if match+embed ever set, no kill.
-     * keep_live=0 kill_wait=1 honesty; Soft!=product dual_dod OPEN
-     * product_hosts=UDX.
+     * Belt: catalog host already keep_live above. Never process_kill.
      */
     if (fBelt != 0u || fKeepLive != 0u ||
         (fEmbDdi != 0u && fMatchDdi != 0u) ||
@@ -4130,7 +4201,7 @@ main_soft_udx_host_launch_try(const char *szCatName, const char *szDod,
         if (puKeepLiveOut != NULL) {
             *puKeepLiveOut = 1u;
         }
-        kprintf("main: soft residual host_launch live name=%s "
+        kprintf_inv("main: soft residual host_launch live name=%s "
                 "dod=%s id=%s soft_bind=%u class=%u "
                 "api=process_spawn_host_launch invoke=1 ok=1 "
                 "launch_ok=1 keep_live=1 keep_live_rock=1 kill=0 "
@@ -4197,7 +4268,7 @@ main_soft_udx_host_launch_try(const char *szCatName, const char *szDod,
                 cbEmbed = (u64)((uintptr_t)gj_xhci_udx_elf_blob_end -
                                 (uintptr_t)gj_xhci_udx_elf_blob);
             }
-            kprintf("main: soft residual host_launch live name=%s "
+            kprintf_inv("main: soft residual host_launch live name=%s "
                     "dod=%s id=%s soft_bind=%u class=%u "
                     "api=process_spawn_host_launch invoke=1 ok=1 "
                     "launch_ok=1 keep_live=1 keep_live_rock=1 kill=0 "
@@ -4223,55 +4294,153 @@ main_soft_udx_host_launch_try(const char *szCatName, const char *szDod,
         }
     }
 
-    stK = process_kill(&g_bootProc, &ref, 0u);
-    stW = GJ_ERR_AGAIN;
-    for (iY = 0; iY < 8; iY++) {
-        stW = process_wait(&g_bootProc, &ref, &u32Exit);
-        if (stW != GJ_ERR_AGAIN) {
-            break;
-        }
-        thread_yield();
+    /* Catalog host: never process_kill (TEARDOWN was this path). */
+    if (puKeepLiveOut != NULL) {
+        *puKeepLiveOut = 1u;
     }
-
-    /* H2 once-lamp: launch_ok=1 keep_live=0 kill_wait=1 embed=0 thr_live=0 */
-    kprintf("main: soft residual host_launch OPEN name=%s "
-            "dod=%s id=%s soft_bind=%u class=%u "
-            "api=process_spawn_host_launch invoke=1 ok=1 "
-            "launch_ok=1 launch_st=0 child=%p kill_st=%d wait_st=%d "
-            "exit=%u keep_live=0 kill_wait=1 never_kill_embed=1 "
-            "kill_on_embed=0 belt_never_kill=1 "
-            "embed=0 thr_live=0 product_host_live=0 "
-            "embed_ddi=%u embed_rtl=%u embed_xhci=%u "
-            "match_ddi=%u match_rtl=%u match_xhci=%u "
-            "keep_live_rock=1 soft_ne_product=1 denser=1 "
-            "denser_arms=%u denser_ok=%u denser_min=%u "
-            "arm_kl=%u arm_nk=%u arm_match=%u arm_belt=%u "
-            "arm_ph_udx=%u arm_dod=%u arm_sne=%u arm_blob=%u "
-            "status=OPEN_UDX until_dut=1 soft_no_close=1 dod_close=0 "
-            "dual_dod_open=1 dual_dod=OPEN dual_dod_a=OPEN_UDX "
-            "dual_dod_b=OPEN_UDX "
-            "product_hosts=UDX Soft!=product "
-            "need=host_elf|elf_load|user_as|udx_bind|cap_mint|wire|USB|sshd "
-            "path=soft_ddi|host_launch|kill_wait "
-            "product=UDX+ABI freestanding_class=SKIP never_fs_rtl_usb=1 "
-            "soft=1 product=0 G-AC-1 dual=MIT_OR_Apache-2.0 "
-            "H2=once H3=1 H5=1 "
-            "(Soft!=product; process_spawn_host_launch residual; "
-            "soft park stub != Dual DoD close; kill only when no embed; "
-            "never kill on embed (quaternary refused above); "
-            "dual_dod OPEN product_hosts=UDX Dual DoD OPEN "
-            "Soft!=product; agent!=close; G-AC-1; H3; H5)\n",
-            (szCatName != NULL) ? szCatName : "?",
-            szDod, szId, (unsigned)u32SoftBind, (unsigned)u32ClassIdx,
-            (void *)pChild, (int)stK, (int)stW, (unsigned)u32Exit,
-            (unsigned)fEmbDdi, (unsigned)fEmbRtl, (unsigned)fEmbXhci,
-            (unsigned)fMatchDdi, (unsigned)fMatchRtl, (unsigned)fMatchXhci,
-            (unsigned)MAIN_HL_DENSE_ARMS, (unsigned)cDenseOk,
-            (unsigned)MAIN_HL_DENSE_MIN,
-            (unsigned)fArmKl, (unsigned)fArmNk, (unsigned)fArmMatch,
-            (unsigned)fArmBelt, (unsigned)fArmPhUdx, (unsigned)fArmDod,
-            (unsigned)fArmSne, (unsigned)fArmBlob);
     return 1u;
+}
+
+/*
+ * LINUX UDX user thr via the sshd/netstackd elf_load + handoff stack.
+ * 191 glass: catalog spawn_host_elf_try_run never painted hold3/4, so
+ * rtl8168_udx never entered. Pin miss first; overwrite elf when the
+ * user thr is minted. _start / op11 overwrite with live inj=/rs=0.
+ * Dual DoD A/B OPEN. Soft!=product. G-AC-1.
+ */
+static u32
+main_udx_linux_elf_spawn(u32 u32Slot, u32 u32Hold, const char *szName,
+                         const char *szPath, const char *szMiss,
+                         const char *szElfOk, const char *pBlob,
+                         const char *pBlobEnd)
+{
+    static struct gj_process aProc[2];
+    static struct gj_cnode aCnode[2];
+    static struct gj_cap_slot aSlots[2][GJ_BOOT_CNODE_SLOTS];
+    static struct gj_root_meta aMeta[2];
+    struct gj_process *pProc;
+    struct gj_elf_info info;
+    gj_status_t st;
+    u64 cb;
+    u32 u32Thr;
+    u32 i;
+
+    fb_console_hold(u32Hold, szMiss);
+    if (u32Slot > 1u || szName == NULL || szPath == NULL ||
+        szMiss == NULL || szElfOk == NULL) {
+        return 0u;
+    }
+    if (pBlob == NULL || pBlobEnd == NULL ||
+        (uintptr_t)pBlob == 0ull ||
+        (uintptr_t)pBlobEnd <= (uintptr_t)pBlob) {
+        return 0u;
+    }
+    cb = (u64)((uintptr_t)pBlobEnd - (uintptr_t)pBlob);
+    pProc = &aProc[u32Slot];
+    gj_process_init(pProc, &aCnode[u32Slot], aSlots[u32Slot],
+                    GJ_BOOT_CNODE_SLOTS);
+    (void)gj_process_bootstrap_root_meta(pProc, &aMeta[u32Slot], NULL);
+    pProc->u32Personality = GJ_SPAWN_HOST_PERSONA_LINUX;
+    pProc->u32Alive = 1u;
+    i = 0u;
+    for (; i + 1u < (u32)sizeof(pProc->szExecPath) && szPath[i] != '\0';
+         i++) {
+        pProc->szExecPath[i] = szPath[i];
+    }
+    pProc->szExecPath[i] = '\0';
+    memset(&info, 0, sizeof(info));
+    st = elf_load_image(pProc, pBlob, cb, &info);
+    if (st != GJ_OK) {
+        kprintf("udx: live elf_load fail name=%s st=%d cb=%lu\n", szName,
+                (int)st, (unsigned long)cb);
+        process_as_activate(&g_bootProc);
+        return 0u;
+    }
+    elf_fill_auxv(pProc, &info, NULL);
+    st = elf_publish_handoff_argv(pProc, szPath, &info, NULL, 0, 0);
+    if (st != GJ_OK || elf_stack_rsp_live_ok(pProc->u64ExecStack) == 0) {
+        kprintf("udx: live handoff fail name=%s st=%d\n", szName, (int)st);
+        process_as_activate(&g_bootProc);
+        return 0u;
+    }
+    u32Thr = thread_create_user(pProc, info.u64Entry, pProc->u64ExecStack);
+    if (u32Thr == 0u) {
+        kprintf("udx: live thr fail name=%s\n", szName);
+        process_as_activate(&g_bootProc);
+        return 0u;
+    }
+    thread_soft_tag_set(u32Thr, szName);
+    /* Catalog spawn_host sets DRIVER; live elf must too. sshd is DRIVER —
+     * NORMAL UDX loses even-gen pick and cannot ETH_INJECT the 3WHS ACK. */
+    thread_set_qos(u32Thr, GJ_QOS_DRIVER);
+    pProc->u32StartThr = u32Thr;
+    fb_console_hold(u32Hold, szElfOk);
+    kprintf("udx: live elf thr=%u name=%s entry=0x%lx stack=0x%lx\n",
+            u32Thr, szName, (unsigned long)info.u64Entry,
+            (unsigned long)pProc->u64ExecStack);
+    process_as_activate(&g_bootProc);
+    return u32Thr;
+}
+
+/*
+ * Mint OpenSSH DRIVER user thr after UDX elf mint, before host_try /
+ * host_launch_try. UDX stays RUNNABLE until kmain yields; caller
+ * short-yields AFTER sshd mint so tagged empty-waiter prefers rtl.
+ * Do not 32-yield after ddi (that starved mint). Dual DoD B OPEN
+ * until interactive login.
+ */
+static void
+main_openssh_sshd_spawn(void)
+{
+    extern char gj_openssh_sshd_elf_blob[];
+    extern char gj_openssh_sshd_elf_blob_end[];
+    static struct gj_process g_sshdProc;
+    static struct gj_cnode g_sshdCnode;
+    static struct gj_cap_slot g_aSshdSlots[GJ_BOOT_CNODE_SLOTS];
+    static struct gj_root_meta g_sshdMeta;
+    struct gj_elf_info sshdInfo;
+    u64 cbSshd;
+    gj_status_t stSshd;
+
+    cbSshd =
+        (u64)(gj_openssh_sshd_elf_blob_end - gj_openssh_sshd_elf_blob);
+    gj_process_init(&g_sshdProc, &g_sshdCnode, g_aSshdSlots,
+                    GJ_BOOT_CNODE_SLOTS);
+    (void)gj_process_bootstrap_root_meta(&g_sshdProc, &g_sshdMeta, NULL);
+    g_sshdProc.u32Personality = 1; /* LINUX */
+    stSshd = elf_load_image(&g_sshdProc, gj_openssh_sshd_elf_blob, cbSshd,
+                            &sshdInfo);
+    if (stSshd == GJ_OK) {
+        gj_status_t stHo;
+
+        elf_fill_auxv(&g_sshdProc, &sshdInfo, NULL);
+        stHo = elf_publish_handoff_argv(&g_sshdProc, "/usr/sbin/sshd",
+                                        &sshdInfo, NULL, 0, 0);
+        if (stHo == GJ_OK &&
+            elf_stack_rsp_live_ok(g_sshdProc.u64ExecStack) != 0) {
+            u32 u32SshdThr;
+
+            u32SshdThr = thread_create_user(&g_sshdProc, sshdInfo.u64Entry,
+                                            g_sshdProc.u64ExecStack);
+            if (u32SshdThr != 0u) {
+                thread_soft_tag_set(u32SshdThr, "sshd");
+                thread_set_qos(u32SshdThr, GJ_QOS_DRIVER);
+                kprintf("sshd: live OpenSSH thr=%u entry=0x%lx "
+                        "stack=0x%lx\n",
+                        u32SshdThr,
+                        (unsigned long)sshdInfo.u64Entry,
+                        (unsigned long)g_sshdProc.u64ExecStack);
+            } else {
+                kprintf("sshd: SKIP (thread_create_user failed)\n");
+            }
+        } else {
+            kprintf("sshd: SKIP (handoff/stack not live)\n");
+        }
+    } else {
+        kprintf("sshd: SKIP (elf_load failed %d cb=%lu)\n", (int)stSshd,
+                (unsigned long)cbSshd);
+    }
+    process_as_activate(&g_bootProc);
 }
 
 static void
@@ -4299,6 +4468,10 @@ main_soft_udx_host_spawn_residual(void)
     const char *pXhci = NULL;
     const char *pXhciEnd = NULL;
 
+    /* 192 glass: miss-first after netstackd never painted. Pin before kprintf. */
+    fb_console_hold(3u, "UDX xhci miss");
+    fb_console_hold(4u, "UDX rtl miss");
+
     if ((uintptr_t)gj_ddi_host_elf_blob != 0ull &&
         (uintptr_t)gj_ddi_host_elf_blob_end >
             (uintptr_t)gj_ddi_host_elf_blob) {
@@ -4322,8 +4495,53 @@ main_soft_udx_host_spawn_residual(void)
     }
     cEmbed = fDdiEmb + fXhciEmb + fRtlEmb;
 
+    /*
+     * Product UDX ELF before densify kprintf / host_try (192: those
+     * ran first and hold3/4 stayed blank). NIC first. Dual DoD A/B OPEN.
+     */
+    {
+        u32 u32RtlThr;
+        u32 u32XhciThr;
+
+        u32RtlThr = 0u;
+        if (GJ_RTL8168_UDX_LAUNCH != 0) {
+            u32RtlThr = main_udx_linux_elf_spawn(
+                1u, 4u, "rtl8168_udx", "/usr/lib/udx/rtl8168_udx",
+                "UDX rtl miss", "UDX inj=0 tx=0 lnk=0", pRtl, pRtlEnd);
+        } else {
+            kprintf("main: rtl8168_udx skip GJ_RTL8168_UDX_LAUNCH=0 "
+                    "Dual_DoD_B=OPEN\n");
+        }
+        u32XhciThr = main_udx_linux_elf_spawn(
+            0u, 3u, "xhci_udx", "/bin/xhci_udx", "UDX xhci miss",
+            "UDX xhci elf", pXhci, pXhciEnd);
+        if (u32RtlThr != 0u) {
+            cThrLive++;
+            cProductHostLive++;
+            fKlRtl = 1u;
+        }
+        if (u32XhciThr != 0u) {
+            cThrLive++;
+            cProductHostLive++;
+            fKlXhci = 1u;
+        }
+        main_openssh_sshd_spawn();
+        /* Short-yield AFTER sshd mint so tagged empty-waiter prefers rtl.
+         * Not 32 after ddi. */
+        {
+            int iY;
+
+            for (iY = 0; iY < 8; iY++) {
+                thread_yield();
+            }
+        }
+        /* greppable: kmain: after sshd yield
+         * 8 short-yields after sshd mint. Dual DoD B OPEN. */
+        kprintf("kmain: after sshd yield n=8\n");
+    }
+
     /* greppable: main: soft residual host_spawn path */
-    kprintf("main: soft residual host_spawn path "
+    kprintf_inv("main: soft residual host_spawn path "
             "product=UDX+ABI product_hosts=UDX Soft!=product "
             "soft_ne_product=1 dual_dod_open=1 keep_live_rock=1 "
             "steps=soft_ddi|host_elf|elf_probe|host_launch|keep_live|"
@@ -4363,9 +4581,9 @@ main_soft_udx_host_spawn_residual(void)
     /*
      * Functional residual: invoke process_spawn_host_launch for catalog
      * UDX hosts after soft DDI (stash) + multi-server READY.
-     * Catalog: 0 ddi_host_gj · 1 rtl8168_udx · 2 xhci_udx.
-     * keep_live when embed present (NEVER kill embed); kill+wait only
-     * when no embed (H3 park stub). Dual DoD OPEN_UDX (agent!=close).
+     * Launch order: ddi_host_gj · xhci_udx · rtl8168_udx (spawn.c ELF
+     * prefer when embed present; keep_live always; never kill).
+     * Dual DoD OPEN_UDX (agent!=close).
      * STRONGER denser host_launch live residual lamps. greppable:
      *   main: soft residual host_launch
      *   main: soft residual host_launch live
@@ -4387,33 +4605,37 @@ main_soft_udx_host_spawn_residual(void)
         }
     }
     fKL = 0u;
-    r = main_soft_udx_host_launch_try(
-        GJ_SPAWN_HOST_XHCI_NAME, "A", "8086:a12f", g_u32SoftDdiXhciBind,
-        2u, &fKL);
-    cLaunch += r;
-    if (r != 0u) {
-        if (fKL != 0u) {
-            cKeepLive++;
-            cProductHostLive++;
-            cThrLive++;
-            fKlXhci = 1u;
-        } else {
-            cKillWait++;
+    if (fKlXhci == 0u) {
+        r = main_soft_udx_host_launch_try(
+            GJ_SPAWN_HOST_XHCI_NAME, "A", "8086:a12f", g_u32SoftDdiXhciBind,
+            2u, &fKL);
+        cLaunch += r;
+        if (r != 0u) {
+            if (fKL != 0u) {
+                cKeepLive++;
+                cProductHostLive++;
+                cThrLive++;
+                fKlXhci = 1u;
+            } else {
+                cKillWait++;
+            }
         }
     }
     fKL = 0u;
-    r = main_soft_udx_host_launch_try(
-        GJ_SPAWN_HOST_RTL_NAME, "B", "10ec:8168", g_u32SoftDdiRtlBind,
-        1u, &fKL);
-    cLaunch += r;
-    if (r != 0u) {
-        if (fKL != 0u) {
-            cKeepLive++;
-            cProductHostLive++;
-            cThrLive++;
-            fKlRtl = 1u;
-        } else {
-            cKillWait++;
+    if (fKlRtl == 0u) {
+        r = main_soft_udx_host_launch_try(
+            GJ_SPAWN_HOST_RTL_NAME, "B", "10ec:8168", g_u32SoftDdiRtlBind,
+            1u, &fKL);
+        cLaunch += r;
+        if (r != 0u) {
+            if (fKL != 0u) {
+                cKeepLive++;
+                cProductHostLive++;
+                cThrLive++;
+                fKlRtl = 1u;
+            } else {
+                cKillWait++;
+            }
         }
     }
 
@@ -4430,7 +4652,7 @@ main_soft_udx_host_spawn_residual(void)
      * Product UDX hosts stay live for Dual DoD (keep_live rock-solid
      * when embed). CRITICAL: keep_live=1 on embed; never kill embed.
      */
-    kprintf("main: soft residual host_launch live "
+    kprintf_inv("main: soft residual host_launch live "
             "keep_live=%u/%u kill_wait=%u launch_ok=%u/%u "
             "product_host_live=%u thr_live=%u embed=%u "
             "embed_ddi=%u embed_xhci=%u embed_rtl=%u "
@@ -4479,7 +4701,7 @@ main_soft_udx_host_spawn_residual(void)
      * greppable: main: soft residual host_launch live
      * greppable: keep_live=1
      */
-    kprintf("main: soft residual host_launch live "
+    kprintf_inv("main: soft residual host_launch live "
             "tally keep_live=%u kill_wait=%u launch_ok=%u "
             "product_host_live=%u thr_live=%u embed=%u "
             "kl_ddi=%u kl_xhci=%u kl_rtl=%u "
@@ -4571,7 +4793,7 @@ main_soft_udx_host_spawn_residual(void)
         } else {
             szVerdict = "MISS";
         }
-        kprintf("main: soft residual host_launch live denser "
+        kprintf_inv("main: soft residual host_launch live denser "
                 "denser=1 denser_arms=%u denser_min=%u denser_pass=%u "
                 "denser_ok=%u denser_residual=1 "
                 "keep_live=%u kill_wait=%u launch_ok=%u embed=%u "
@@ -4602,7 +4824,7 @@ main_soft_udx_host_spawn_residual(void)
                 (unsigned)fDdiEmb, (unsigned)fXhciEmb, (unsigned)fRtlEmb,
                 (unsigned)fKlRock, (unsigned)fKlEqEmb);
         /* greppable: main: soft residual host_launch live denser residual */
-        kprintf("main: soft residual host_launch live denser residual "
+        kprintf_inv("main: soft residual host_launch live denser residual "
                 "denser=1 denser_residual=%u denser_arms=%u denser_ok=%u "
                 "denser_min=%u denser_pass=%u "
                 "keep_live=%u kill_wait=%u launch_ok=%u embed=%u "
@@ -4624,7 +4846,7 @@ main_soft_udx_host_spawn_residual(void)
                 (unsigned)fKlDdi, (unsigned)fKlXhci, (unsigned)fKlRtl,
                 (unsigned)fKlRock);
         /* greppable: main: soft residual host_launch live confirm keep_live */
-        kprintf("main: soft residual host_launch live confirm keep_live "
+        kprintf_inv("main: soft residual host_launch live confirm keep_live "
                 "keep_live=1 confirm=%u keep_live_count=%u embed=%u "
                 "kill_wait=%u never_kill_embed=1 kill_on_embed=0 "
                 "belt_never_kill=1 quaternary_refuse_kill=1 "
@@ -4649,7 +4871,7 @@ main_soft_udx_host_spawn_residual(void)
          * CRITICAL denser residual VERDICT confirm keep_live.
          * denser residual != Dual DoD close; Soft!=product; bar .75.
          */
-        kprintf("main: soft residual host_launch live denser residual VERDICT %s "
+        kprintf_inv("main: soft residual host_launch live denser residual VERDICT %s "
                 "confirm_keep_live=%u keep_live=1 keep_live_count=%u "
                 "embed=%u kill_wait=%u kill_on_embed=0 never_kill_embed=1 "
                 "belt_never_kill=1 quaternary_refuse_kill=1 "
@@ -4678,7 +4900,7 @@ main_soft_udx_host_spawn_residual(void)
     }
 
     /* greppable: main: soft residual host_launch */
-    kprintf("main: soft residual host_launch "
+    kprintf_inv("main: soft residual host_launch "
             "launch_ok=%u/%u keep_live=%u kill_wait=%u "
             "product_host_live=%u thr_live=%u embed=%u "
             "keep_live_rock=%u soft_ne_product=1 "
@@ -4716,7 +4938,7 @@ main_soft_udx_host_spawn_residual(void)
             (unsigned)fKlDdi, (unsigned)fKlXhci, (unsigned)fKlRtl);
 
     /* greppable: main: soft residual OPEN_UDX host spawn */
-    kprintf("main: soft residual OPEN_UDX host spawn "
+    kprintf_inv("main: soft residual OPEN_UDX host spawn "
             "probe_ok=%u launch_ok=%u/%u keep_live=%u kill_wait=%u "
             "product_host_live=%u thr_live=%u embed=%u "
             "keep_live_rock=%u soft_ne_product=1 "
@@ -5087,12 +5309,10 @@ kernel_after_mmap(struct gj_mem_region *aRegions, size_t cRegions)
         u32 u32Dh = 0;
 
         if (virtio_gpu_get_display(&u32Dw, &u32Dh) != 0) {
-            u32Dw = 640;
-            u32Dh = 480;
+            u32Dw = 1280;
+            u32Dh = 720;
         }
-        (void)virtio_gpu_present_stub(64, 64, 0);
-        (void)u32Dw;
-        (void)u32Dh;
+        (void)fb_console_bind_gpu_scanout(u32Dw, u32Dh);
         /* Session compositor + Vulkan-shaped ICD present (A1 T0) */
         session_door_init();
         if (session_compositor_init() == 0) {
@@ -5762,7 +5982,7 @@ kernel_after_mmap(struct gj_mem_region *aRegions, size_t cRegions)
          * Grep: main: soft residual Dual DoD B
          * Grep: main: soft residual soft ddi bind (after soft ddi block)
          */
-        kprintf("main: soft residual freestanding class SKIP "
+        kprintf_inv("main: soft residual freestanding class SKIP "
                 "msc_probe=%u rtl_probe=%u "
                 "never_fs_rtl_usb=1 freestanding_class=SKIP "
                 "hold=1 thrash=0 not_dual_dod=1 "
@@ -5772,7 +5992,7 @@ kernel_after_mmap(struct gj_mem_region *aRegions, size_t cRegions)
                 "dual_dod stays OPEN_UDX until_dut; host_spawn=OPEN)\n",
                 (unsigned)GJ_XHCI_MSC_PROBE,
                 (unsigned)GJ_RTL8168_PROBE);
-        kprintf("main: soft residual product=UDX+ABI "
+        kprintf_inv("main: soft residual product=UDX+ABI "
                 "host_a=xhci_udx host_b=rtl8168_udx host_ddi=ddi_host "
                 "bind=SCAN->GET->OPEN->MAP_BAR "
                 "life=IRQ_BIND/DMA_NOTE/DMA_BUF/CLOSE "
@@ -5790,7 +6010,7 @@ kernel_after_mmap(struct gj_mem_region *aRegions, size_t cRegions)
                 "soft=1 product=0 G-AC-1 dual=MIT_OR_Apache-2.0 "
                 "(Soft!=product; once-lamp lean; no R0 thrash; H5; "
                 "agent!=close)\n");
-        kprintf("main: soft residual Dual DoD A "
+        kprintf_inv("main: soft residual Dual DoD A "
                 "class=USB path=xhci_udx OPEN_UDX "
                 "host_spawn=OPEN need=host_elf "
                 "status=OPEN until_dut=1 soft_no_close=1 dod_close=0 "
@@ -5799,7 +6019,7 @@ kernel_after_mmap(struct gj_mem_region *aRegions, size_t cRegions)
                 "G-AC-1 dual=MIT_OR_Apache-2.0 "
                 "(Soft!=product; once-lamp lean; H5 soft!=DoD close; "
                 "agent!=close)\n");
-        kprintf("main: soft residual Dual DoD B "
+        kprintf_inv("main: soft residual Dual DoD B "
                 "class=NIC path=rtl8168_udx OPEN_UDX "
                 "host_spawn=OPEN need=host_elf "
                 "status=OPEN until_dut=1 soft_no_close=1 dod_close=0 "
@@ -5818,7 +6038,7 @@ kernel_after_mmap(struct gj_mem_region *aRegions, size_t cRegions)
          * Grep: main: soft residual lean
          * Grep: main: soft residual OPEN_UDX host spawn (post multi-server)
          */
-        kprintf("main: soft residual lean "
+        kprintf_inv("main: soft residual lean "
                 "c0=1 stamp_free=1 stamp_storm=0 invent_next=0 "
                 "fs_class=SKIP never_fs_rtl_usb=1 "
                 "msc_probe=%u rtl_probe=%u "
@@ -6180,7 +6400,7 @@ kernel_after_mmap(struct gj_mem_region *aRegions, size_t cRegions)
             i64N = 0;
         }
         /* Freestanding SKIP hold (once): lab honesty != product DoD. */
-        kprintf("main: soft freestanding lab only "
+        kprintf_inv("main: soft freestanding lab only "
                 "(xhci stage/net t-f-b-r != product; ABI=DDI+UDX; "
                 "product=UDX+ABI; freestanding class SKIP hold; "
                 "never_fs_rtl_usb=1 msc_probe=%u rtl_probe=%u; "
@@ -6197,7 +6417,7 @@ kernel_after_mmap(struct gj_mem_region *aRegions, size_t cRegions)
             }
             if (info.u16Vend == 0x10ecu && info.u16Dev == 0x8168u) {
                 fRtl = 1u;
-                kprintf("main: soft ddi found 10ec:8168 @ %02x:%02x.%u "
+                kprintf_inv("main: soft ddi found 10ec:8168 @ %02x:%02x.%u "
                         "bar0=0x%lx/%lu bar2=0x%lx/%lu\n",
                         (unsigned)info.u8Bus, (unsigned)info.u8Slot,
                         (unsigned)info.u8Func,
@@ -6228,7 +6448,7 @@ kernel_after_mmap(struct gj_mem_region *aRegions, size_t cRegions)
                                 u64DmaNotePa = note.u64Pa;
                                 u64DmaNoteCb = note.u64Cb;
                             }
-                            kprintf("main: soft ddi map 10ec:8168 bar%u "
+                            kprintf_inv("main: soft ddi map 10ec:8168 bar%u "
                                     "pa=0x%lx va=0x%lx cb=0x%lx\n",
                                     (unsigned)u32Bar,
                                     (unsigned long)note.u64Pa,
@@ -6258,7 +6478,7 @@ kernel_after_mmap(struct gj_mem_region *aRegions, size_t cRegions)
                     }
                     if (u32MapOk != 0u) {
                         fRtlBind = 1u;
-                        kprintf("main: soft ddi bind 10ec:8168 PASS "
+                        kprintf_inv("main: soft ddi bind 10ec:8168 PASS "
                                 "h=%ld maps=%u dma_note=%u dma_buf=%u "
                                 "close=1 soft=1 product=0 "
                                 "(not freestanding wire; "
@@ -6268,18 +6488,18 @@ kernel_after_mmap(struct gj_mem_region *aRegions, size_t cRegions)
                                 (unsigned)u32RtlDmaNote,
                                 (unsigned)(i64DmaPa > 0 ? 1u : 0u));
                     } else {
-                        kprintf("main: soft ddi bind 10ec:8168 SKIP "
+                        kprintf_inv("main: soft ddi bind 10ec:8168 SKIP "
                                 "open ok map fail soft=1 product=0 "
                                 "(product=rtl8168_udx OPEN_UDX)\n");
                     }
                 } else {
-                    kprintf("main: soft ddi bind 10ec:8168 SKIP open "
+                    kprintf_inv("main: soft ddi bind 10ec:8168 SKIP open "
                             "soft=1 product=0\n");
                 }
             }
             if (info.u16Vend == 0x8086u && info.u16Dev == 0xa12fu) {
                 fXhci = 1u;
-                kprintf("main: soft ddi found 8086:a12f @ %02x:%02x.%u "
+                kprintf_inv("main: soft ddi found 8086:a12f @ %02x:%02x.%u "
                         "bar0=0x%lx/%lu\n",
                         (unsigned)info.u8Bus, (unsigned)info.u8Slot,
                         (unsigned)info.u8Func,
@@ -6325,7 +6545,7 @@ kernel_after_mmap(struct gj_mem_region *aRegions, size_t cRegions)
                             u32Close++;
                         }
                         fXhciBind = 1u;
-                        kprintf("main: soft ddi bind 8086:a12f PASS "
+                        kprintf_inv("main: soft ddi bind 8086:a12f PASS "
                                 "h=%ld bar0_va=0x%lx cfg0=0x%x "
                                 "dma_note=%u dma_buf=%u close=1 "
                                 "soft=1 product=0 (not freestanding stage; "
@@ -6340,25 +6560,25 @@ kernel_after_mmap(struct gj_mem_region *aRegions, size_t cRegions)
                                              0) >= 0) {
                             u32Close++;
                         }
-                        kprintf("main: soft ddi bind 8086:a12f SKIP map "
+                        kprintf_inv("main: soft ddi bind 8086:a12f SKIP map "
                                 "soft=1 product=0 "
                                 "(product=xhci_udx OPEN_UDX)\n");
                     }
                 } else {
-                    kprintf("main: soft ddi bind 8086:a12f SKIP open "
+                    kprintf_inv("main: soft ddi bind 8086:a12f SKIP open "
                             "soft=1 product=0\n");
                 }
             }
         }
         if (fRtl == 0u) {
-            kprintf("main: soft ddi miss 10ec:8168 "
+            kprintf_inv("main: soft ddi miss 10ec:8168 "
                     "(soft residual; product=rtl8168_udx OPEN_UDX)\n");
         }
         if (fXhci == 0u) {
-            kprintf("main: soft ddi miss 8086:a12f "
+            kprintf_inv("main: soft ddi miss 8086:a12f "
                     "(soft residual; product=xhci_udx OPEN_UDX)\n");
         }
-        kprintf("main: soft ddi laptop smoke PASS n=%ld rtl=%u/%u "
+        kprintf_inv("main: soft ddi laptop smoke PASS n=%ld rtl=%u/%u "
                 "xhci_a12f=%u/%u (found/bind) "
                 "dma_note=%u/%u dma_buf=%u close=%u "
                 "abi_first=1 soft=1 product=0 product=UDX+ABI "
@@ -6374,7 +6594,7 @@ kernel_after_mmap(struct gj_mem_region *aRegions, size_t cRegions)
          * Soft ddi PASS != Dual DoD close (H5). status=OPEN until_dut.
          * Stamp-free residual: never bump GJ_IMAGE_VERSION. H2 once only.
          */
-        kprintf("main: soft residual soft ddi bind "
+        kprintf_inv("main: soft residual soft ddi bind "
                 "rtl=%u/%u xhci=%u/%u "
                 "bind=SCAN->GET->OPEN->MAP_BAR "
                 "life=IRQ_BIND/DMA_NOTE/DMA_BUF/CLOSE "
@@ -6615,19 +6835,79 @@ kernel_after_mmap(struct gj_mem_region *aRegions, size_t cRegions)
         u32 i;
         int stW;
         int stR;
+        int fGptMbr;
+        u64 u64Cap;
+        u64 u64SmokeLba;
+        u64 u64Store1;
+        u64 u64Store3;
 
-        /* Sector 0: write marker, re-read, verify (T0 storage smoke) */
+        /*
+         * T0 smoke must not wipe GPT/MBR (LBA 0-33) or ESP at 2048.
+         * Blank 16MiB disks (no 55AA, no "EFI PART") still write 0/1/3.
+         */
+        u64Cap = virtio_blk_capacity_sectors();
+        fGptMbr = 0;
+        u64SmokeLba = 0;
+        u64Store1 = 1;
+        u64Store3 = 3;
+        memset(aSec, 0, sizeof(aSec));
+        stR = virtio_blk_read(0, aSec, GJ_VIRTIO_BLK_SECTOR);
+        if (stR == 0 && aSec[510] == 0x55u && aSec[511] == 0xAAu) {
+            fGptMbr = 1;
+        }
+        if (!fGptMbr && u64Cap > 1ull) {
+            memset(aSec, 0, sizeof(aSec));
+            if (virtio_blk_read(1, aSec, GJ_VIRTIO_BLK_SECTOR) == 0 &&
+                memcmp(aSec, "EFI PART", 8) == 0) {
+                fGptMbr = 1;
+            }
+        }
+        if (fGptMbr) {
+            u64Store1 = 0;
+            u64Store3 = 0;
+            if (u64Cap >= 42ull) {
+                u64SmokeLba = u64Cap - 8ull;
+                if (u64SmokeLba >= 34ull &&
+                    !(u64SmokeLba <= 2048ull &&
+                      (u64Cap - 1ull) >= 2048ull)) {
+                    u64Store1 = u64Cap - 7ull;
+                    u64Store3 = u64Cap - 4ull;
+                } else {
+                    u64SmokeLba = 0;
+                }
+            }
+        }
         memset(aSec, 0, sizeof(aSec));
         for (i = 0; i < sizeof(szMark) - 1 && i < sizeof(aSec); i++) {
             aSec[i] = (u8)szMark[i];
         }
-        stW = virtio_blk_write(0, aSec, GJ_VIRTIO_BLK_SECTOR);
-        memset(aSec, 0, sizeof(aSec));
-        stR = virtio_blk_read(0, aSec, GJ_VIRTIO_BLK_SECTOR);
-        kprintf("virtio-blk: write0=%d read0=%d io=%u magic=\"%c%c%c%c%c%c%c%c%c\"\n",
-                stW, stR, virtio_blk_io_count(),
-                aSec[0], aSec[1], aSec[2], aSec[3],
-                aSec[4], aSec[5], aSec[6], aSec[7], aSec[8]);
+        if (!fGptMbr) {
+            stW = virtio_blk_write(0, aSec, GJ_VIRTIO_BLK_SECTOR);
+            memset(aSec, 0, sizeof(aSec));
+            stR = virtio_blk_read(0, aSec, GJ_VIRTIO_BLK_SECTOR);
+            kprintf("virtio-blk: write0=%d read0=%d io=%u magic=\"%c%c%c%c%c%c%c%c%c\"\n",
+                    stW, stR, virtio_blk_io_count(),
+                    aSec[0], aSec[1], aSec[2], aSec[3],
+                    aSec[4], aSec[5], aSec[6], aSec[7], aSec[8]);
+        } else if (u64SmokeLba != 0) {
+            stW = virtio_blk_write(u64SmokeLba, aSec, GJ_VIRTIO_BLK_SECTOR);
+            memset(aSec, 0, sizeof(aSec));
+            stR = virtio_blk_read(u64SmokeLba, aSec, GJ_VIRTIO_BLK_SECTOR);
+            kprintf("virtio-blk: write0 skipped GPT/MBR smoke_lba=%lu "
+                    "write=%d read=%d io=%u magic=\"%c%c%c%c%c%c%c%c%c\"\n",
+                    (unsigned long)u64SmokeLba, stW, stR,
+                    virtio_blk_io_count(),
+                    aSec[0], aSec[1], aSec[2], aSec[3],
+                    aSec[4], aSec[5], aSec[6], aSec[7], aSec[8]);
+        } else {
+            memset(aSec, 0, sizeof(aSec));
+            stR = virtio_blk_read(0, aSec, GJ_VIRTIO_BLK_SECTOR);
+            kprintf("virtio-blk: write0 skipped GPT/MBR read0=%d io=%u "
+                    "magic=\"%c%c%c%c%c%c%c%c%c\"\n",
+                    stR, virtio_blk_io_count(),
+                    aSec[0], aSec[1], aSec[2], aSec[3],
+                    aSec[4], aSec[5], aSec[6], aSec[7], aSec[8]);
+        }
         vfs_ram_mount_blk();
         {
             i64 i64Fd = vfs_ram_open("/dev/vda", 0);
@@ -6698,24 +6978,31 @@ kernel_after_mmap(struct gj_mem_region *aRegions, size_t cRegions)
                 nr.u64Arg0 = GJ_STORE_OP_CAP;
                 nr.u64Arg1 = (u64)(uintptr_t)&cap;
                 gj_native_syscall_dispatch(&nr);
-                nr.u64Arg0 = GJ_STORE_OP_WRITE;
-                nr.u64Arg1 = 1; /* LBA 1 */
-                nr.u64Arg2 = (u64)(uintptr_t)aW;
-                nr.u64Arg3 = 512;
-                gj_native_syscall_dispatch(&nr);
-                if (nr.i64Ret == 512) {
-                    nr.u64Arg0 = GJ_STORE_OP_READ;
-                    nr.u64Arg1 = 1;
-                    nr.u64Arg2 = (u64)(uintptr_t)aR;
+                if (u64Store1 != 0) {
+                    nr.u64Arg0 = GJ_STORE_OP_WRITE;
+                    nr.u64Arg1 = u64Store1;
+                    nr.u64Arg2 = (u64)(uintptr_t)aW;
                     nr.u64Arg3 = 512;
                     gj_native_syscall_dispatch(&nr);
-                    if (nr.i64Ret == 512 && aR[0] == aW[0] && aR[1] == aW[1]) {
-                        kprintf("store_door: rw lba1 cap=%lu PASS\n",
-                                (unsigned long)cap);
-                    } else {
-                        kprintf("store_door: rw verify FAIL ret=%ld\n",
-                                (long)nr.i64Ret);
+                    if (nr.i64Ret == 512) {
+                        nr.u64Arg0 = GJ_STORE_OP_READ;
+                        nr.u64Arg1 = u64Store1;
+                        nr.u64Arg2 = (u64)(uintptr_t)aR;
+                        nr.u64Arg3 = 512;
+                        gj_native_syscall_dispatch(&nr);
+                        if (nr.i64Ret == 512 && aR[0] == aW[0] &&
+                            aR[1] == aW[1]) {
+                            kprintf("store_door: rw lba1 cap=%lu lba=%lu PASS\n",
+                                    (unsigned long)cap,
+                                    (unsigned long)u64Store1);
+                        } else {
+                            kprintf("store_door: rw verify FAIL ret=%ld\n",
+                                    (long)nr.i64Ret);
+                        }
                     }
+                } else {
+                    kprintf("store_door: rw lba1 skipped GPT/MBR cap=%lu\n",
+                            (unsigned long)cap);
                 }
                 {
                     static u32 aQ[4];
@@ -6728,17 +7015,21 @@ kernel_after_mmap(struct gj_mem_region *aRegions, size_t cRegions)
                     }
                     aQ[0] = aQ[1] = aQ[2] = aQ[3] = 0;
                     nr.u64Nr = GJ_SYS_STORE;
-                    nr.u64Arg0 = GJ_STORE_OP_WRITE;
-                    nr.u64Arg1 = 3;
-                    nr.u64Arg2 = (u64)(uintptr_t)aM;
-                    nr.u64Arg3 = 1024; /* 2 sectors */
-                    gj_native_syscall_dispatch(&nr);
-                    if (nr.i64Ret == 1024) {
-                        nr.u64Arg0 = GJ_STORE_OP_READ;
-                        nr.u64Arg1 = 3;
-                        nr.u64Arg2 = (u64)(uintptr_t)aMr;
-                        nr.u64Arg3 = 1024;
+                    if (u64Store3 != 0) {
+                        nr.u64Arg0 = GJ_STORE_OP_WRITE;
+                        nr.u64Arg1 = u64Store3;
+                        nr.u64Arg2 = (u64)(uintptr_t)aM;
+                        nr.u64Arg3 = 1024; /* 2 sectors */
                         gj_native_syscall_dispatch(&nr);
+                        if (nr.i64Ret == 1024) {
+                            nr.u64Arg0 = GJ_STORE_OP_READ;
+                            nr.u64Arg1 = u64Store3;
+                            nr.u64Arg2 = (u64)(uintptr_t)aMr;
+                            nr.u64Arg3 = 1024;
+                            gj_native_syscall_dispatch(&nr);
+                        }
+                    } else {
+                        kprintf("store_door: multi skipped GPT/MBR\n");
                     }
                     nr.u64Arg0 = GJ_STORE_OP_FLUSH;
                     nr.u64Arg1 = 0;
@@ -6752,7 +7043,8 @@ kernel_after_mmap(struct gj_mem_region *aRegions, size_t cRegions)
                     gj_native_syscall_dispatch(&nr);
                     kprintf("store_door: multi + flush queue io=%u rw=%u => %ld\n",
                             aQ[0], aQ[2], (long)nr.i64Ret);
-                    if (nr.i64Ret == 0 && aQ[2] >= 1 && aMr[0] == aM[0]) {
+                    if (nr.i64Ret == 0 && aQ[2] >= 1 && u64Store3 != 0 &&
+                        aMr[0] == aM[0]) {
                         kprintf("store_door: virtio queue PASS\n");
                     }
                     {
@@ -7034,7 +7326,7 @@ kernel_after_mmap(struct gj_mem_region *aRegions, size_t cRegions)
                 regs.u64Nr = LINUX_NR_fsync;
                 regs.u64Arg0 = (u64)i64Fd;
                 gj_linux_syscall_dispatch(&regs);
-                kprintf("linux: fsync => %ld\n", (long)regs.i64Ret);
+                kprintf_inv("linux: fsync => %ld\n", (long)regs.i64Ret);
                 /* poll: one fd POLLOUT (BSS buffer - process CR3 may lack stack maps) */
                 {
                     static struct {
@@ -7051,10 +7343,10 @@ kernel_after_mmap(struct gj_mem_region *aRegions, size_t cRegions)
                     regs.u64Arg1 = 1;
                     regs.u64Arg2 = 0;
                     gj_linux_syscall_dispatch(&regs);
-                    kprintf("linux: poll => %ld revents=0x%x\n",
+                    kprintf_inv("linux: poll => %ld revents=0x%x\n",
                             (long)regs.i64Ret, pfd.revents);
                     if (regs.i64Ret > 0 && (pfd.revents & 0x0004) != 0) {
-                        kprintf("linux: poll PASS\n");
+                        kprintf_inv("linux: poll PASS\n");
                     }
                     {
                         static u16 aWs[4];
@@ -7065,10 +7357,10 @@ kernel_after_mmap(struct gj_mem_region *aRegions, size_t cRegions)
                         regs.u64Arg1 = 0x5413u; /* TIOCGWINSZ */
                         regs.u64Arg2 = (u64)(uintptr_t)aWs;
                         gj_linux_syscall_dispatch(&regs);
-                        kprintf("linux: ioctl TIOCGWINSZ => %ld %ux%u\n",
+                        kprintf_inv("linux: ioctl TIOCGWINSZ => %ld %ux%u\n",
                                 (long)regs.i64Ret, aWs[0], aWs[1]);
                         if (regs.i64Ret == 0 && aWs[1] == 80) {
-                            kprintf("linux: ioctl PASS\n");
+                            kprintf_inv("linux: ioctl PASS\n");
                         }
                     }
                     /* pread64 at offset 0 */
@@ -7085,10 +7377,10 @@ kernel_after_mmap(struct gj_mem_region *aRegions, size_t cRegions)
                         regs.u64Arg2 = 16;
                         regs.u64Arg3 = 0;
                         gj_linux_syscall_dispatch(&regs);
-                        kprintf("linux: pread64 => %ld b0=0x%x\n",
+                        kprintf_inv("linux: pread64 => %ld b0=0x%x\n",
                                 (long)regs.i64Ret, aPr[0]);
                         if (regs.i64Ret > 0) {
-                            kprintf("linux: pread64 PASS\n");
+                            kprintf_inv("linux: pread64 PASS\n");
                         }
                         /* readv single vector */
                         {
@@ -7110,9 +7402,9 @@ kernel_after_mmap(struct gj_mem_region *aRegions, size_t cRegions)
                             regs.u64Arg1 = (u64)(uintptr_t)&iov;
                             regs.u64Arg2 = 1;
                             gj_linux_syscall_dispatch(&regs);
-                            kprintf("linux: readv => %ld\n", (long)regs.i64Ret);
+                            kprintf_inv("linux: readv => %ld\n", (long)regs.i64Ret);
                             if (regs.i64Ret > 0) {
-                                kprintf("linux: readv PASS\n");
+                                kprintf_inv("linux: readv PASS\n");
                             }
                         }
                         /* pwrite64 back same offset */
@@ -7123,9 +7415,9 @@ kernel_after_mmap(struct gj_mem_region *aRegions, size_t cRegions)
                         regs.u64Arg2 = 1;
                         regs.u64Arg3 = 0;
                         gj_linux_syscall_dispatch(&regs);
-                        kprintf("linux: pwrite64 => %ld\n", (long)regs.i64Ret);
+                        kprintf_inv("linux: pwrite64 => %ld\n", (long)regs.i64Ret);
                         if (regs.i64Ret == 1) {
-                            kprintf("linux: pwrite64 PASS\n");
+                            kprintf_inv("linux: pwrite64 PASS\n");
                         }
                     }
                     /* getdents64 of seeded vfs names (offset is dent cursor) */
@@ -7144,9 +7436,9 @@ kernel_after_mmap(struct gj_mem_region *aRegions, size_t cRegions)
                         regs.u64Arg2 = sizeof(aDent);
                         gj_linux_syscall_dispatch(&regs);
                         n = regs.i64Ret;
-                        kprintf("linux: getdents64 => %ld\n", (long)n);
+                        kprintf_inv("linux: getdents64 => %ld\n", (long)n);
                         if (n > 0) {
-                            kprintf("linux: getdents64 PASS\n");
+                            kprintf_inv("linux: getdents64 PASS\n");
                         }
                     }
                     /* dup / dup2 / F_DUPFD */
@@ -7159,16 +7451,16 @@ kernel_after_mmap(struct gj_mem_region *aRegions, size_t cRegions)
                         regs.u64Arg0 = (u64)i64Fd;
                         gj_linux_syscall_dispatch(&regs);
                         i64Dup = regs.i64Ret;
-                        kprintf("linux: dup => %ld\n", (long)i64Dup);
+                        kprintf_inv("linux: dup => %ld\n", (long)i64Dup);
                         if (i64Dup >= 3) {
                             regs.u64Nr = LINUX_NR_dup2;
                             regs.u64Arg0 = (u64)i64Dup;
                             regs.u64Arg1 = 20;
                             gj_linux_syscall_dispatch(&regs);
                             i64Dup2 = regs.i64Ret;
-                            kprintf("linux: dup2 => %ld\n", (long)i64Dup2);
+                            kprintf_inv("linux: dup2 => %ld\n", (long)i64Dup2);
                             if (i64Dup2 == 20) {
-                                kprintf("linux: dup PASS\n");
+                                kprintf_inv("linux: dup PASS\n");
                             }
                             regs.u64Nr = LINUX_NR_fcntl;
                             regs.u64Arg0 = (u64)i64Fd;
@@ -7176,9 +7468,9 @@ kernel_after_mmap(struct gj_mem_region *aRegions, size_t cRegions)
                             regs.u64Arg2 = 10;
                             gj_linux_syscall_dispatch(&regs);
                             i64Dup3 = regs.i64Ret;
-                            kprintf("linux: F_DUPFD => %ld\n", (long)i64Dup3);
+                            kprintf_inv("linux: F_DUPFD => %ld\n", (long)i64Dup3);
                             if (i64Dup3 >= 10) {
-                                kprintf("linux: F_DUPFD PASS\n");
+                                kprintf_inv("linux: F_DUPFD PASS\n");
                                 regs.u64Nr = LINUX_NR_close;
                                 regs.u64Arg0 = (u64)i64Dup3;
                                 gj_linux_syscall_dispatch(&regs);
@@ -7203,9 +7495,9 @@ kernel_after_mmap(struct gj_mem_region *aRegions, size_t cRegions)
                         regs.u64Arg1 = (u64)(uintptr_t)aLink;
                         regs.u64Arg2 = sizeof(aLink);
                         gj_linux_syscall_dispatch(&regs);
-                        kprintf("linux: readlink => %ld\n", (long)regs.i64Ret);
+                        kprintf_inv("linux: readlink => %ld\n", (long)regs.i64Ret);
                         if (regs.i64Ret > 0 && aLink[0] == '/') {
-                            kprintf("linux: readlink PASS\n");
+                            kprintf_inv("linux: readlink PASS\n");
                         }
                     }
                     /* wait4: no children -> ECHILD */
@@ -7219,9 +7511,9 @@ kernel_after_mmap(struct gj_mem_region *aRegions, size_t cRegions)
                         regs.u64Arg2 = 1; /* WNOHANG-shaped */
                         regs.u64Arg3 = 0;
                         gj_linux_syscall_dispatch(&regs);
-                        kprintf("linux: wait4 => %ld\n", (long)regs.i64Ret);
+                        kprintf_inv("linux: wait4 => %ld\n", (long)regs.i64Ret);
                         if (regs.i64Ret == -(i64)LINUX_ECHILD) {
-                            kprintf("linux: wait4 PASS\n");
+                            kprintf_inv("linux: wait4 PASS\n");
                         }
                     }
                     /* kill: self/pid1 no-op */
@@ -7230,9 +7522,9 @@ kernel_after_mmap(struct gj_mem_region *aRegions, size_t cRegions)
                         regs.u64Arg0 = 1;
                         regs.u64Arg1 = 0;
                         gj_linux_syscall_dispatch(&regs);
-                        kprintf("linux: kill => %ld\n", (long)regs.i64Ret);
+                        kprintf_inv("linux: kill => %ld\n", (long)regs.i64Ret);
                         if (regs.i64Ret == 0) {
-                            kprintf("linux: kill PASS\n");
+                            kprintf_inv("linux: kill PASS\n");
                         }
                     }
                     /* access F_OK on known path */
@@ -7241,9 +7533,9 @@ kernel_after_mmap(struct gj_mem_region *aRegions, size_t cRegions)
                         regs.u64Arg0 = (u64)(uintptr_t)"/proc/self/exe";
                         regs.u64Arg1 = 0;
                         gj_linux_syscall_dispatch(&regs);
-                        kprintf("linux: access => %ld\n", (long)regs.i64Ret);
+                        kprintf_inv("linux: access => %ld\n", (long)regs.i64Ret);
                         if (regs.i64Ret == 0) {
-                            kprintf("linux: access PASS\n");
+                            kprintf_inv("linux: access PASS\n");
                         }
                     }
                     /* fstat on open fd */
@@ -7258,9 +7550,9 @@ kernel_after_mmap(struct gj_mem_region *aRegions, size_t cRegions)
                         regs.u64Arg0 = (u64)i64Fd;
                         regs.u64Arg1 = (u64)(uintptr_t)aSt;
                         gj_linux_syscall_dispatch(&regs);
-                        kprintf("linux: fstat => %ld\n", (long)regs.i64Ret);
+                        kprintf_inv("linux: fstat => %ld\n", (long)regs.i64Ret);
                         if (regs.i64Ret == 0) {
-                            kprintf("linux: fstat PASS\n");
+                            kprintf_inv("linux: fstat PASS\n");
                         }
                     }
                     /* prlimit64 get RLIMIT_AS-shaped */
@@ -7277,10 +7569,10 @@ kernel_after_mmap(struct gj_mem_region *aRegions, size_t cRegions)
                         regs.u64Arg2 = 0;
                         regs.u64Arg3 = (u64)(uintptr_t)&lim;
                         gj_linux_syscall_dispatch(&regs);
-                        kprintf("linux: prlimit64 => %ld cur=%lu\n",
+                        kprintf_inv("linux: prlimit64 => %ld cur=%lu\n",
                                 (long)regs.i64Ret, (unsigned long)lim.cur);
                         if (regs.i64Ret == 0 && lim.cur > 0) {
-                            kprintf("linux: prlimit64 PASS\n");
+                            kprintf_inv("linux: prlimit64 PASS\n");
                         }
                     }
                 }
@@ -7400,22 +7692,11 @@ kernel_after_mmap(struct gj_mem_region *aRegions, size_t cRegions)
 
                 process_as_activate(&g_initProc);
                 for (iPg = 0; iPg < 4; iPg++) {
-                    gj_paddr_t pa = pmm_alloc();
                     u64 va = u64Stack - (u32)(iPg + 1) * 4096ull;
 
-                    if (pa == 0) {
+                    if (boot_map_zero_uw((gj_vaddr_t)va) == 0u) {
                         break;
                     }
-                    {
-                        u64 u64Saved = cpu_read_cr3();
-
-                        cpu_load_cr3(vmm_kernel_cr3());
-                        memset((void *)(gj_vaddr_t)pa, 0, 4096);
-                        cpu_load_cr3(u64Saved);
-                    }
-                    (void)vmm_map_page(va, pa,
-                                       GJ_VMM_PROT_READ | GJ_VMM_PROT_WRITE |
-                                           GJ_VMM_PROT_USER);
                 }
             }
             u32InitThr = thread_create_user(&g_initProc, elfInfo.u64Entry,
@@ -7467,22 +7748,11 @@ kernel_after_mmap(struct gj_mem_region *aRegions, size_t cRegions)
 
                 process_as_activate(&g_sessProc);
                 for (iPg = 0; iPg < 4; iPg++) {
-                    gj_paddr_t pa = pmm_alloc();
                     u64 va = u64Stack - (u32)(iPg + 1) * 4096ull;
 
-                    if (pa == 0) {
+                    if (boot_map_zero_uw((gj_vaddr_t)va) == 0u) {
                         break;
                     }
-                    {
-                        u64 u64Saved = cpu_read_cr3();
-
-                        cpu_load_cr3(vmm_kernel_cr3());
-                        memset((void *)(gj_vaddr_t)pa, 0, 4096);
-                        cpu_load_cr3(u64Saved);
-                    }
-                    (void)vmm_map_page(va, pa,
-                                       GJ_VMM_PROT_READ | GJ_VMM_PROT_WRITE |
-                                           GJ_VMM_PROT_USER);
                 }
             }
             u32SessThr = thread_create_user(&g_sessProc, sessInfo.u64Entry,
@@ -7516,6 +7786,15 @@ kernel_after_mmap(struct gj_mem_region *aRegions, size_t cRegions)
         process_as_activate(&g_bootProc);
     }
 
+    /*
+     * UDX product hosts before netstackd. 192 glass: residual after
+     * netstackd 32-yield never painted hold3/4 (densify flood on LOG).
+     */
+    main_soft_udx_host_spawn_residual();
+    fb_console_state("UDX hosts");
+    /* OpenSSH minted in residual after UDX elf; short yield before live. */
+    fb_console_state("sshd");
+
     /* Live netstackd.elf (native) */
     {
         extern char gj_netstackd_elf_blob[];
@@ -7542,22 +7821,11 @@ kernel_after_mmap(struct gj_mem_region *aRegions, size_t cRegions)
 
             process_as_activate(&g_netProc);
             for (iPg = 0; iPg < 4; iPg++) {
-                gj_paddr_t pa = pmm_alloc();
                 u64 va = u64Stack - (u32)(iPg + 1) * 4096ull;
 
-                if (pa == 0) {
+                if (boot_map_zero_uw((gj_vaddr_t)va) == 0u) {
                     break;
                 }
-                {
-                    u64 u64Saved = cpu_read_cr3();
-
-                    cpu_load_cr3(vmm_kernel_cr3());
-                    memset((void *)(gj_vaddr_t)pa, 0, 4096);
-                    cpu_load_cr3(u64Saved);
-                }
-                (void)vmm_map_page(va, pa,
-                                   GJ_VMM_PROT_READ | GJ_VMM_PROT_WRITE |
-                                       GJ_VMM_PROT_USER);
             }
             thr = thread_create_user(&g_netProc, netInfo.u64Entry, u64Stack);
             kprintf("netstackd: live elf thr=%u entry=0x%lx\n", thr,
@@ -7572,67 +7840,6 @@ kernel_after_mmap(struct gj_mem_region *aRegions, size_t cRegions)
             kprintf("netstackd: live spawn PASS\n");
         } else {
             kprintf("netstackd: live elf_load failed %d\n", (int)stNet);
-        }
-        process_as_activate(&g_bootProc);
-    }
-
-    /*
-     * OpenSSH-portable LINUX spawn. Dual DoD B OPEN (listen != login).
-     * Not sshd_gj. Stack is published handoff top -- not 0x4100000
-     * (OpenSSH ET_EXEC text at 0x4000000 is ~11MiB; that VA collides).
-     */
-    {
-        extern char gj_openssh_sshd_elf_blob[];
-        extern char gj_openssh_sshd_elf_blob_end[];
-        static struct gj_process g_sshdProc;
-        static struct gj_cnode g_sshdCnode;
-        static struct gj_cap_slot g_aSshdSlots[GJ_BOOT_CNODE_SLOTS];
-        static struct gj_root_meta g_sshdMeta;
-        struct gj_elf_info sshdInfo;
-        u64 cbSshd;
-        gj_status_t stSshd;
-
-        cbSshd =
-            (u64)(gj_openssh_sshd_elf_blob_end - gj_openssh_sshd_elf_blob);
-        gj_process_init(&g_sshdProc, &g_sshdCnode, g_aSshdSlots,
-                        GJ_BOOT_CNODE_SLOTS);
-        (void)gj_process_bootstrap_root_meta(&g_sshdProc, &g_sshdMeta, NULL);
-        g_sshdProc.u32Personality = 1; /* LINUX */
-        stSshd = elf_load_image(&g_sshdProc, gj_openssh_sshd_elf_blob, cbSshd,
-                                &sshdInfo);
-        if (stSshd == GJ_OK) {
-            gj_status_t stHo;
-
-            elf_fill_auxv(&g_sshdProc, &sshdInfo, NULL);
-            stHo = elf_publish_handoff_argv(&g_sshdProc, "/usr/sbin/sshd",
-                                            &sshdInfo, NULL, 0, 0);
-            if (stHo == GJ_OK &&
-                elf_stack_rsp_live_ok(g_sshdProc.u64ExecStack) != 0) {
-                u32 u32SshdThr;
-
-                u32SshdThr = thread_create_user(&g_sshdProc, sshdInfo.u64Entry,
-                                                g_sshdProc.u64ExecStack);
-                if (u32SshdThr != 0u) {
-                    int iY;
-
-                    thread_soft_tag_set(u32SshdThr, "sshd");
-                    kprintf("sshd: live OpenSSH thr=%u entry=0x%lx "
-                            "stack=0x%lx\n",
-                            u32SshdThr,
-                            (unsigned long)sshdInfo.u64Entry,
-                            (unsigned long)g_sshdProc.u64ExecStack);
-                    for (iY = 0; iY < 16; iY++) {
-                        thread_yield();
-                    }
-                } else {
-                    kprintf("sshd: SKIP (thread_create_user failed)\n");
-                }
-            } else {
-                kprintf("sshd: SKIP (handoff/stack not live)\n");
-            }
-        } else {
-            kprintf("sshd: SKIP (elf_load failed %d cb=%lu)\n", (int)stSshd,
-                    (unsigned long)cbSshd);
         }
         process_as_activate(&g_bootProc);
     }
@@ -7663,22 +7870,11 @@ kernel_after_mmap(struct gj_mem_region *aRegions, size_t cRegions)
 
             process_as_activate(&g_stoProc);
             for (iPg = 0; iPg < 4; iPg++) {
-                gj_paddr_t pa = pmm_alloc();
                 u64 va = u64Stack - (u32)(iPg + 1) * 4096ull;
 
-                if (pa == 0) {
+                if (boot_map_zero_uw((gj_vaddr_t)va) == 0u) {
                     break;
                 }
-                {
-                    u64 u64Saved = cpu_read_cr3();
-
-                    cpu_load_cr3(vmm_kernel_cr3());
-                    memset((void *)(gj_vaddr_t)pa, 0, 4096);
-                    cpu_load_cr3(u64Saved);
-                }
-                (void)vmm_map_page(va, pa,
-                                   GJ_VMM_PROT_READ | GJ_VMM_PROT_WRITE |
-                                       GJ_VMM_PROT_USER);
             }
             thr = thread_create_user(&g_stoProc, stoInfo.u64Entry, u64Stack);
             kprintf("storaged: live elf thr=%u entry=0x%lx\n", thr,
@@ -7723,22 +7919,11 @@ kernel_after_mmap(struct gj_mem_region *aRegions, size_t cRegions)
 
             process_as_activate(&g_scsiProc);
             for (iPg = 0; iPg < 4; iPg++) {
-                gj_paddr_t pa = pmm_alloc();
                 u64 va = u64Stack - (u32)(iPg + 1) * 4096ull;
 
-                if (pa == 0) {
+                if (boot_map_zero_uw((gj_vaddr_t)va) == 0u) {
                     break;
                 }
-                {
-                    u64 u64Saved = cpu_read_cr3();
-
-                    cpu_load_cr3(vmm_kernel_cr3());
-                    memset((void *)(gj_vaddr_t)pa, 0, 4096);
-                    cpu_load_cr3(u64Saved);
-                }
-                (void)vmm_map_page(va, pa,
-                                   GJ_VMM_PROT_READ | GJ_VMM_PROT_WRITE |
-                                       GJ_VMM_PROT_USER);
             }
             thr = thread_create_user(&g_scsiProc, scsiInfo.u64Entry, u64Stack);
             kprintf("scsi_mid: live elf thr=%u entry=0x%lx cb=%lu\n", thr,
@@ -7783,22 +7968,11 @@ kernel_after_mmap(struct gj_mem_region *aRegions, size_t cRegions)
 
             process_as_activate(&g_hdaProc);
             for (iPg = 0; iPg < 4; iPg++) {
-                gj_paddr_t pa = pmm_alloc();
                 u64 va = u64Stack - (u32)(iPg + 1) * 4096ull;
 
-                if (pa == 0) {
+                if (boot_map_zero_uw((gj_vaddr_t)va) == 0u) {
                     break;
                 }
-                {
-                    u64 u64Saved = cpu_read_cr3();
-
-                    cpu_load_cr3(vmm_kernel_cr3());
-                    memset((void *)(gj_vaddr_t)pa, 0, 4096);
-                    cpu_load_cr3(u64Saved);
-                }
-                (void)vmm_map_page(va, pa,
-                                   GJ_VMM_PROT_READ | GJ_VMM_PROT_WRITE |
-                                       GJ_VMM_PROT_USER);
             }
             thr = thread_create_user(&g_hdaProc, hdaInfo.u64Entry, u64Stack);
             kprintf("hda_client: live elf thr=%u entry=0x%lx cb=%lu\n", thr,
@@ -7841,22 +8015,11 @@ kernel_after_mmap(struct gj_mem_region *aRegions, size_t cRegions)
 
             process_as_activate(&g_vfsProc);
             for (iPg = 0; iPg < 4; iPg++) {
-                gj_paddr_t pa = pmm_alloc();
                 u64 va = u64Stack - (u32)(iPg + 1) * 4096ull;
 
-                if (pa == 0) {
+                if (boot_map_zero_uw((gj_vaddr_t)va) == 0u) {
                     break;
                 }
-                {
-                    u64 u64Saved = cpu_read_cr3();
-
-                    cpu_load_cr3(vmm_kernel_cr3());
-                    memset((void *)(gj_vaddr_t)pa, 0, 4096);
-                    cpu_load_cr3(u64Saved);
-                }
-                (void)vmm_map_page(va, pa,
-                                   GJ_VMM_PROT_READ | GJ_VMM_PROT_WRITE |
-                                       GJ_VMM_PROT_USER);
             }
             thr = thread_create_user(&g_vfsProc, vfsInfo.u64Entry, u64Stack);
             kprintf("vfsd: live elf thr=%u entry=0x%lx\n", thr,
@@ -7948,40 +8111,6 @@ kernel_after_mmap(struct gj_mem_region *aRegions, size_t cRegions)
     fb_console_state("dash SKIP isolate");
     process_as_activate(&g_bootProc);
 
-    /*
-     * Functional residual toward OPEN_UDX host spawn (after multi-server
-     * live spawn proves elf_load|user_as|thr path). Soft ddi bind stash
-     * from earlier residual; weak UDX host ELF probe when embeds land;
-     * process_spawn_host_launch residual (catalog park stub; keep_live
-     * when embed present — never kill embed; kill/wait only if no embed)
-     * for ddi_host_gj / xhci_udx / rtl8168_udx after soft DDI path.
-     * STRONGER denser host_launch live residual lamps (H2 once:
-     * launch_ok|keep_live|embed|thr_live|product_host_live|
-     * keep_live_rock|soft_ne_product; denser multi-arm denser_arms=8;
-     * quaternary refuse-kill; confirm keep_live VERDICT; aggregate tally
-     * keep_live vs kill_wait honesty; Soft!=product dual_dod A/B OPEN
-     * product_hosts=UDX Dual DoD OPEN Soft!=product wire+USB+sshd).
-     * Product UDX hosts stay live for Dual DoD (keep_live rock-solid).
-     * CRITICAL: keep_live=1 on embed; never kill embed.
-     * Soft!=product · G-AC-1 · Dual DoD A/B stay OPEN_UDX (agent!=close).
-     * H2 once-lamps; never bump GJ_IMAGE_VERSION; never invent .76.
-     * Bar honesty v2026.08.04.75.
-     * greppable: main: soft residual OPEN_UDX host spawn
-     * greppable: main: soft residual host_spawn
-     * greppable: main: soft residual host_launch
-     * greppable: main: soft residual host_launch live
-     * greppable: main: soft residual host_launch live denser
-     * greppable: main: soft residual host_launch live denser residual
-     * greppable: main: soft residual host_launch live denser residual VERDICT
-     * greppable: main: soft residual host_launch live confirm keep_live
-     * greppable: process_spawn_host_launch
-     * greppable: keep_live=1
-     * greppable: denser_arms=
-     * greppable: VERDICT=confirm_keep_live
-     */
-    main_soft_udx_host_spawn_residual();
-    fb_console_state("UDX hosts");
-
     kprintf("timer: preempts=%lu quantum=%u\n",
             (unsigned long)timer_preempt_count(), timer_quantum_ticks());
     if (timer_quantum_ticks() > 0) {
@@ -8015,7 +8144,7 @@ kernel_after_mmap(struct gj_mem_region *aRegions, size_t cRegions)
         /* Wave 62 soft inventory stamp (file-local; never product gate). */
         enum { MAIN_SOFT_SMOKE_WAVE = 126u, MAIN_SOFT_SMOKE_AREAS = 230u };
 
-        kprintf("soft: stats smoke begin wave=%u areas=%u\n",
+        kprintf_inv("soft: stats smoke begin wave=%u areas=%u\n",
                 (unsigned)MAIN_SOFT_SMOKE_WAVE,
                 (unsigned)MAIN_SOFT_SMOKE_AREAS);
 
@@ -8054,7 +8183,7 @@ kernel_after_mmap(struct gj_mem_region *aRegions, size_t cRegions)
         cWow64 = wow64_calls();
 
         /* Grep: soft: inventory (Wave 16 rollup of smoke surfaces) */
-        kprintf("soft: inventory wave=%u areas=%u hit=%u "
+        kprintf_inv("soft: inventory wave=%u areas=%u hit=%u "
                 "cpu=1 timer=1 serial=%u native=1 linux_nr=1 entry=1 "
                 "wow64_calls=%u wow64_map=%u wow64_thunk=%u "
                 "(soft)\n",
@@ -8064,14 +8193,14 @@ kernel_after_mmap(struct gj_mem_region *aRegions, size_t cRegions)
                 wow64_map_hits(), wow64_thunk_hits());
 
         /* Grep: soft: path (honesty claim) */
-        kprintf("soft: path claim=cpu|timer|serial|native|linux_nr|entry|"
+        kprintf_inv("soft: path claim=cpu|timer|serial|native|linux_nr|entry|"
                 "wow64_snap hybrid=M0_smoke enter_only=1 "
                 "areas=%u wave=%u (soft inventory)\n",
                 (unsigned)MAIN_SOFT_SMOKE_AREAS,
                 (unsigned)MAIN_SOFT_SMOKE_WAVE);
 
         /* Grep: soft: capacity (smoke geometry) */
-        kprintf("soft: capacity areas=%u hit=%u serial=%u wow64_calls=%u "
+        kprintf_inv("soft: capacity areas=%u hit=%u serial=%u wow64_calls=%u "
                 "wow64_map=%u wow64_thunk=%u wave=%u "
                 "(soft inventory)\n",
                 (unsigned)MAIN_SOFT_SMOKE_AREAS, cHit, cSerial, cWow64,
@@ -8085,13 +8214,13 @@ kernel_after_mmap(struct gj_mem_region *aRegions, size_t cRegions)
          */
 
 /* Grep: soft: deepen wave */
-        kprintf("soft: deepen wave=%u areas=%u hit=%u wow64_calls=%u "
+        kprintf_inv("soft: deepen wave=%u areas=%u hit=%u wow64_calls=%u "
                 "(Wave 92 exclusive)\n",
                 (unsigned)MAIN_SOFT_SMOKE_WAVE,
                 (unsigned)MAIN_SOFT_SMOKE_AREAS,
                 cHit, cWow64);
 
-        kprintf("soft: stats smoke PASS hit=%u wave=%u\n",
+        kprintf_inv("soft: stats smoke PASS hit=%u wave=%u\n",
                 cHit, (unsigned)MAIN_SOFT_SMOKE_WAVE);
     }
 
@@ -8183,12 +8312,40 @@ kmain(u32 paMb2Info)
                 }
                 pEntry += pMmap->u32EntrySize;
             }
+        } else if (pTag->u32Type == MB2_TAG_FRAMEBUFFER &&
+                   pTag->u32Size >= 32u) {
+            struct mb2_tag_fb *pFb = (struct mb2_tag_fb *)pTag;
+
+            if (pFb->u8FbType == (u8)MB2_FB_RGB && pFb->u8Bpp == 32u &&
+                pFb->u32Width >= 320u && pFb->u32Height >= 200u &&
+                pFb->u32Pitch != 0u && pFb->u64Addr != 0) {
+                struct gj_boot_info biFb;
+
+                biFb = *boot_info_get();
+                biFb.u64FbBase = pFb->u64Addr;
+                biFb.u32FbWidth = pFb->u32Width;
+                biFb.u32FbHeight = pFb->u32Height;
+                biFb.u32FbPitch = pFb->u32Pitch;
+                biFb.u32FbBpp = (u32)pFb->u8Bpp;
+                boot_info_set_global(&biFb);
+            }
         }
         /* tags aligned to 8 bytes */
         {
             u32 cbTag = (pTag->u32Size + 7u) & ~7u;
 
             pTag = (struct mb2_tag *)((u8 *)pTag + cbTag);
+        }
+    }
+
+    {
+        const struct gj_boot_info *pBi = boot_info_get();
+
+        fb_console_init(pBi);
+        if (pBi != NULL && pBi->u64FbBase != 0) {
+            kprintf("boot: GOP fb=0x%lx %ux%u pitch=%u bpp=%u\n",
+                    (unsigned long)pBi->u64FbBase, pBi->u32FbWidth,
+                    pBi->u32FbHeight, pBi->u32FbPitch, pBi->u32FbBpp);
         }
     }
 

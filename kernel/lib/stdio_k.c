@@ -39,6 +39,7 @@
  * greppable: stdio_k: soft rate
  * greppable: Soft!=product | G-AC-1 | dual_dod=OPEN | stamp_storm=0
  */
+#include <gj/arch.h>
 #include <gj/console.h>
 #include <gj/klog.h>
 #include <gj/types.h>
@@ -236,6 +237,7 @@ kpf_soft_inc(u64 *pCtr)
  * Soft: emit "key=<decimal>" without calling kprintf (reentrancy-safe).
  * Used only by rate-limited soft inventory dumps.
  */
+#if 0
 static void
 kpf_soft_kv(const char *szKey, u64 u64Val)
 {
@@ -244,6 +246,7 @@ kpf_soft_kv(const char *szKey, u64 u64Val)
     }
     print_u64(u64Val, 10u, 0, ' ');
 }
+#endif
 
 /**
  * H2 rate residual - one dense greppable line (console_* only; no kprintf).
@@ -254,6 +257,8 @@ kpf_soft_kv(const char *szKey, u64 u64Val)
 static void
 kprintf_soft_rate_line(void)
 {
+    return;
+#if 0
     u32 u32AtCap;
     u32 u32RateAtCap;
 
@@ -309,6 +314,7 @@ kprintf_soft_rate_line(void)
     kpf_soft_kv(" dual_dod_open=", 1ull);
     console_write(" policy=pow2+hard_cap outer_only=1 stamp_storm=0 "
                   "version_stamp=0 Soft!=product\n");
+#endif
 }
 
 /**
@@ -344,6 +350,9 @@ kprintf_soft_rate_log(void)
 static void
 kprintf_soft_log(void)
 {
+    g_u64SoftLastMile = g_u64SoftCalls;
+    return;
+#if 0
     u64 u64ConvAll;
 
     if (g_fSoftBusy != 0) {
@@ -550,6 +559,7 @@ kprintf_soft_log(void)
                   "stack_safe=1 rate_safe=1 no_gpl=1 Soft!=product\n");
 
     g_fSoftBusy = 0;
+#endif
 }
 
 /**
@@ -619,6 +629,16 @@ kprintf_soft_maybe_log(void)
     }
 
     kprintf_soft_log();
+}
+
+void
+kprintf_inv(const char *szFmt, ...)
+{
+    va_list vaArgs;
+
+    (void)szFmt;
+    va_start(vaArgs, szFmt);
+    va_end(vaArgs);
 }
 
 void
@@ -820,11 +840,5 @@ panic(const char *szMsg)
     console_write("PANIC: ");
     console_write(szMsg);
     console_write("\n");
-    for (;;) {
-#if defined(GJ_ARCH_AARCH64)
-        __asm__ volatile("wfe");
-#else
-        __asm__ volatile("cli; hlt");
-#endif
-    }
+    gj_arch_halt_forever();
 }

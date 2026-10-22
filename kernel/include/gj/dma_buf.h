@@ -205,6 +205,17 @@ void dma_buf_free_page(gj_paddr_t pa);
  */
 void dma_buf_free_pages(gj_paddr_t pa, u32 cPages);
 
+/**
+ * Allocate cPages contiguous force32 frames and map them into the
+ * calling user address space. cPages is 1..16 and a power of two.
+ * Returns the user VA, or 0. Pair with dma_buf_user_unmap.
+ * Soft!=product. Not a DMA-window cap mint.
+ */
+gj_vaddr_t dma_buf_user_map(u32 cPages);
+
+/** Unmap and free a range from dma_buf_user_map. 0 on success, -1 on miss. */
+int dma_buf_user_unmap(gj_vaddr_t va, u32 cPages);
+
 /** Non-zero if pa is in the preferred low DMA zone (PA < 4 GiB). */
 int dma_buf_is_low(gj_paddr_t pa);
 

@@ -84,6 +84,10 @@
  * H2: residual PASS lamps are once-shot only (no ret*angle storms).
  *
  * Driver-host soft wire (soft!=product; multi-slot residual for later UDX):
+ *   KD-8: irq_msix_soft_user_bind assigns a distinct badge bit per live
+ *   DDI handle on the existing global Notification (never silent share of
+ *   bit 0). Exact residual masks use irq_msix_soft_user_bind_mask.
+ *   Never pci_msix_program_first / pci_msix_enable_first (xHCI BME).
  *   soft user bind (handle->badge, up to IRQ_MSIX_SOFT_USER_SLOTS) ->
  *   soft inject / table fire -> notify_pulse(notify_msix_global) ->
  *   userspace GJ_SYS_NOTIFY_WAIT which=0 mask=badge block=0|1 reaps bits.
@@ -238,6 +242,7 @@ struct irq_msix_soft_user_slot {
     u32 u32Handle; /* DDI soft handle id; 0 = free */
     u64 u64Mask;   /* wait mask for GJ_SYS_NOTIFY_WAIT */
     u32 u32Hits;   /* inject match hits for this slot */
+    u32 u32Bit;    /* exclusive badge bit 0..63; 64 = none (KD-8) */
 };
 
 static struct irq_msix_soft_user_slot g_aSoftUser[IRQ_MSIX_SOFT_USER_SLOTS];
@@ -286,6 +291,9 @@ static u32  irq_msix_soft_user_count_live(void);
 static int  irq_msix_soft_user_slot_bound(u32 u32Handle);
 static u32  irq_msix_soft_user_slot_hits(u32 u32Handle);
 static u64  irq_msix_soft_user_slot_mask(u32 u32Handle);
+static u32  irq_msix_soft_ctz64(u64 u64Mask);
+static u64  irq_msix_soft_user_used_bits(void);
+static int  irq_msix_soft_user_alloc_bit(u32 *pu32Bit);
 static u32  irq_msix_soft_primary_vs_table_ok(void);
 static void irq_msix_soft_residual_log(const char *szVia);
 static u32  irq_msix_soft_multi_host_selftest(void);
@@ -358,6 +366,7 @@ irq_msix_soft_user_clear_all(void)
         g_aSoftUser[i].u32Handle = 0u;
         g_aSoftUser[i].u64Mask = 0ull;
         g_aSoftUser[i].u32Hits = 0u;
+        g_aSoftUser[i].u32Bit = 64u;
     }
     g_u32SoftUserLive = 0u;
     g_u32SoftUserHandle = 0u;
@@ -413,6 +422,69 @@ irq_msix_soft_user_slot_mask(u32 u32Handle)
         }
     }
     return 0ull;
+}
+
+/** Soft: lowest set bit index (64 if mask is 0). */
+static u32
+irq_msix_soft_ctz64(u64 u64Mask)
+{
+    u32 u32Bit;
+
+    if (u64Mask == 0ull) {
+        return 64u;
+    }
+    for (u32Bit = 0u; u32Bit < 64u; u32Bit++) {
+        if ((u64Mask & (1ull << u32Bit)) != 0ull) {
+            return u32Bit;
+        }
+    }
+    return 64u;
+}
+
+/**
+ * Soft: bits already claimed by live wait masks / exclusive bits (KD-8).
+ * Product bind() will not assign a bit another live handle is waiting on.
+ */
+static u64
+irq_msix_soft_user_used_bits(void)
+{
+    u32 i;
+    u64 u64Used;
+
+    u64Used = 0ull;
+    for (i = 0u; i < IRQ_MSIX_SOFT_USER_SLOTS; i++) {
+        if (g_aSoftUser[i].u32Handle == 0u) {
+            continue;
+        }
+        u64Used |= g_aSoftUser[i].u64Mask;
+        if (g_aSoftUser[i].u32Bit < 64u) {
+            u64Used |= (1ull << g_aSoftUser[i].u32Bit);
+        }
+    }
+    return u64Used;
+}
+
+/**
+ * KD-8: lowest free badge bit on the global Notification word.
+ * Returns 0 and writes 0..63; -1 if none free.
+ */
+static int
+irq_msix_soft_user_alloc_bit(u32 *pu32Bit)
+{
+    u64 u64Used;
+    u32 u32Bit;
+
+    if (pu32Bit == NULL) {
+        return -1;
+    }
+    u64Used = irq_msix_soft_user_used_bits();
+    for (u32Bit = 0u; u32Bit < 64u; u32Bit++) {
+        if ((u64Used & (1ull << u32Bit)) == 0ull) {
+            *pu32Bit = u32Bit;
+            return 0;
+        }
+    }
+    return -1;
 }
 
 /**
@@ -483,14 +555,14 @@ irq_msix_soft_multi_host_selftest(void)
      * when those remain live). Prefer handles 11/12/13 so rebind is clean
      * even if soft_path_exercise left 1..3 bound.
      */
-    if (irq_msix_soft_user_bind(11u, GJ_MSIX_BADGE_SOFT) != 0) {
+    if (irq_msix_soft_user_bind_mask(11u, GJ_MSIX_BADGE_SOFT) != 0) {
         return 0u;
     }
-    if (irq_msix_soft_user_bind(12u, GJ_MSIX_BADGE_HW) != 0) {
+    if (irq_msix_soft_user_bind_mask(12u, GJ_MSIX_BADGE_HW) != 0) {
         (void)irq_msix_soft_user_unbind(11u);
         return 0u;
     }
-    if (irq_msix_soft_user_bind(13u, GJ_MSIX_BADGE_TBL(0)) != 0) {
+    if (irq_msix_soft_user_bind_mask(13u, GJ_MSIX_BADGE_TBL(0)) != 0) {
         (void)irq_msix_soft_user_unbind(11u);
         (void)irq_msix_soft_user_unbind(12u);
         return 0u;
@@ -593,13 +665,13 @@ irq_msix_soft_user_bind_residual_selftest(void)
     u32RebindsBefore = g_u32SoftUserRebinds;
     u32MultiBindsBefore = g_u32SoftUserMultiHostBinds;
 
-    if (irq_msix_soft_user_bind(21u, GJ_MSIX_BADGE_SOFT) != 0) {
+    if (irq_msix_soft_user_bind_mask(21u, GJ_MSIX_BADGE_SOFT) != 0) {
         return 0u;
     }
     u32LiveAfterFirst = irq_msix_soft_user_count_live();
 
     /* Multi-host bind residual: second host while peer live. */
-    if (irq_msix_soft_user_bind(22u, GJ_MSIX_BADGE_HW) != 0) {
+    if (irq_msix_soft_user_bind_mask(22u, GJ_MSIX_BADGE_HW) != 0) {
         (void)irq_msix_soft_user_unbind(21u);
         return 0u;
     }
@@ -607,7 +679,7 @@ irq_msix_soft_user_bind_residual_selftest(void)
 
     /* Rebind residual: DDI_OP_IRQ_BIND on already-bound handle updates mask. */
     u64MaskH21 = GJ_MSIX_BADGE_SOFT | GJ_MSIX_BADGE_TBL(0);
-    if (irq_msix_soft_user_bind(21u, u64MaskH21) != 0) {
+    if (irq_msix_soft_user_bind_mask(21u, u64MaskH21) != 0) {
         (void)irq_msix_soft_user_unbind(21u);
         (void)irq_msix_soft_user_unbind(22u);
         return 0u;
@@ -715,16 +787,16 @@ irq_msix_soft_badge_iso_selftest(void)
     (void)irq_msix_soft_user_unbind(41u);
     (void)irq_msix_soft_user_unbind(42u);
 
-    if (irq_msix_soft_user_bind(41u, GJ_MSIX_BADGE_SOFT) != 0) {
+    if (irq_msix_soft_user_bind_mask(41u, GJ_MSIX_BADGE_SOFT) != 0) {
         return 0u;
     }
-    if (irq_msix_soft_user_bind(42u, GJ_MSIX_BADGE_HW) != 0) {
+    if (irq_msix_soft_user_bind_mask(42u, GJ_MSIX_BADGE_HW) != 0) {
         (void)irq_msix_soft_user_unbind(41u);
         return 0u;
     }
 
     /* Rebind A only - peer B mask must stay HW. Soft!=product. */
-    if (irq_msix_soft_user_bind(41u, GJ_MSIX_BADGE_SOFT | GJ_MSIX_BADGE_TBL(0))
+    if (irq_msix_soft_user_bind_mask(41u, GJ_MSIX_BADGE_SOFT | GJ_MSIX_BADGE_TBL(0))
         != 0) {
         (void)irq_msix_soft_user_unbind(41u);
         (void)irq_msix_soft_user_unbind(42u);
@@ -756,7 +828,7 @@ irq_msix_soft_badge_iso_selftest(void)
      * on the subsequent HW inject (notify_maybe ORs pending & mask).
      * Peer B mask must remain HW through this rebind. Soft!=product.
      */
-    if (irq_msix_soft_user_bind(41u, GJ_MSIX_BADGE_TBL(1)) != 0) {
+    if (irq_msix_soft_user_bind_mask(41u, GJ_MSIX_BADGE_TBL(1)) != 0) {
         (void)irq_msix_soft_user_unbind(41u);
         (void)irq_msix_soft_user_unbind(42u);
         return 0u;
@@ -911,7 +983,7 @@ irq_msix_soft_slot_cap_selftest(void)
             u32H++;
             continue;
         }
-        if (irq_msix_soft_user_bind(u32H, GJ_MSIX_BADGE_SOFT) != 0) {
+        if (irq_msix_soft_user_bind_mask(u32H, GJ_MSIX_BADGE_SOFT) != 0) {
             break;
         }
         if (u32FirstSyn == 0u) {
@@ -955,7 +1027,7 @@ irq_msix_soft_slot_cap_selftest(void)
            u32Extra < u32H + 16u) {
         u32Extra++;
     }
-    iBindExtra = irq_msix_soft_user_bind(u32Extra, GJ_MSIX_BADGE_HW);
+    iBindExtra = irq_msix_soft_user_bind_mask(u32Extra, GJ_MSIX_BADGE_HW);
     if (iBindExtra != -1) {
         /* Unexpected accept - clean and fail. */
         (void)irq_msix_soft_user_unbind(u32Extra);
@@ -978,7 +1050,7 @@ irq_msix_soft_slot_cap_selftest(void)
         return 0u;
     }
     u32LiveAfterUnbind = irq_msix_soft_user_count_live();
-    iBindReclaim = irq_msix_soft_user_bind(u32Extra, GJ_MSIX_BADGE_HW);
+    iBindReclaim = irq_msix_soft_user_bind_mask(u32Extra, GJ_MSIX_BADGE_HW);
     u32LiveAfterRebind = irq_msix_soft_user_count_live();
 
     fOk = 0u;
@@ -1111,10 +1183,10 @@ irq_msix_soft_multi_match_selftest(void)
     (void)irq_msix_soft_user_unbind(61u);
     (void)irq_msix_soft_user_unbind(62u);
 
-    if (irq_msix_soft_user_bind(61u, GJ_MSIX_BADGE_SOFT) != 0) {
+    if (irq_msix_soft_user_bind_mask(61u, GJ_MSIX_BADGE_SOFT) != 0) {
         return 0u;
     }
-    if (irq_msix_soft_user_bind(62u, GJ_MSIX_BADGE_SOFT | GJ_MSIX_BADGE_HW)
+    if (irq_msix_soft_user_bind_mask(62u, GJ_MSIX_BADGE_SOFT | GJ_MSIX_BADGE_HW)
         != 0) {
         (void)irq_msix_soft_user_unbind(61u);
         return 0u;
@@ -1239,10 +1311,10 @@ irq_msix_soft_bulk_clear_selftest(void)
     (void)irq_msix_soft_user_unbind(51u);
     (void)irq_msix_soft_user_unbind(52u);
 
-    if (irq_msix_soft_user_bind(51u, GJ_MSIX_BADGE_SOFT) != 0) {
+    if (irq_msix_soft_user_bind_mask(51u, GJ_MSIX_BADGE_SOFT) != 0) {
         return 0u;
     }
-    if (irq_msix_soft_user_bind(52u, GJ_MSIX_BADGE_HW) != 0) {
+    if (irq_msix_soft_user_bind_mask(52u, GJ_MSIX_BADGE_HW) != 0) {
         (void)irq_msix_soft_user_unbind(51u);
         return 0u;
     }
@@ -1261,7 +1333,7 @@ irq_msix_soft_bulk_clear_selftest(void)
      * Bulk clear API: bind(0,*) clears ALL soft notes (not DDI CLOSE).
      * Soft residual honesty - product CLOSE must use unbind(handle).
      */
-    if (irq_msix_soft_user_bind(0u, 0ull) != 0) {
+    if (irq_msix_soft_user_bind_mask(0u, 0ull) != 0) {
         return 0u;
     }
     u32LiveAfterBulk = irq_msix_soft_user_count_live();
@@ -1316,8 +1388,8 @@ irq_msix_soft_bulk_clear_selftest(void)
      * Re-seed residual hosts for inventory greps after bulk clear.
      * Soft residual only; Soft!=product; product_notify_mint=OPEN.
      */
-    (void)irq_msix_soft_user_bind(11u, GJ_MSIX_BADGE_SOFT);
-    (void)irq_msix_soft_user_bind(21u, GJ_MSIX_BADGE_SOFT | GJ_MSIX_BADGE_HW);
+    (void)irq_msix_soft_user_bind_mask(11u, GJ_MSIX_BADGE_SOFT);
+    (void)irq_msix_soft_user_bind_mask(21u, GJ_MSIX_BADGE_SOFT | GJ_MSIX_BADGE_HW);
     return fOk;
 }
 
@@ -1394,11 +1466,11 @@ irq_msix_soft_table_user_selftest(void)
     (void)irq_msix_soft_user_unbind(72u);
 
     /* H71: TBL(0) only — product MSI-X table badge wait. Soft!=product. */
-    if (irq_msix_soft_user_bind(71u, GJ_MSIX_BADGE_TBL(0)) != 0) {
+    if (irq_msix_soft_user_bind_mask(71u, GJ_MSIX_BADGE_TBL(0)) != 0) {
         return 0u;
     }
     /* H72: SOFT|TBL — multi-badge host (concurrent UDX shape). */
-    if (irq_msix_soft_user_bind(72u, GJ_MSIX_BADGE_SOFT | GJ_MSIX_BADGE_TBL(0))
+    if (irq_msix_soft_user_bind_mask(72u, GJ_MSIX_BADGE_SOFT | GJ_MSIX_BADGE_TBL(0))
         != 0) {
         (void)irq_msix_soft_user_unbind(71u);
         return 0u;
@@ -1691,7 +1763,7 @@ irq_msix_soft_bind_honesty_residual(void)
      *   H82 = xhci-like (8086:a12f Dual DoD A) HW-only
      * Soft!=product; dual_dod OPEN; never freestanding product close.
      */
-    if (irq_msix_soft_user_bind(81u, GJ_MSIX_BADGE_SOFT) != 0) {
+    if (irq_msix_soft_user_bind_mask(81u, GJ_MSIX_BADGE_SOFT) != 0) {
         return 0u;
     }
     u32Live1 = irq_msix_soft_user_count_live();
@@ -1700,7 +1772,7 @@ irq_msix_soft_bind_honesty_residual(void)
         irq_msix_soft_inc(&g_u32SoftPrimaryVsTableOk);
     }
 
-    if (irq_msix_soft_user_bind(82u, GJ_MSIX_BADGE_HW) != 0) {
+    if (irq_msix_soft_user_bind_mask(82u, GJ_MSIX_BADGE_HW) != 0) {
         (void)irq_msix_soft_user_unbind(81u);
         return 0u;
     }
@@ -1735,7 +1807,7 @@ irq_msix_soft_bind_honesty_residual(void)
      * inject (notify_maybe ORs pending & mask). Peer H82 mask must remain
      * HW through rebind denser. Soft!=product multi-host UDX residual.
      */
-    if (irq_msix_soft_user_bind(81u, GJ_MSIX_BADGE_TBL(1)) != 0) {
+    if (irq_msix_soft_user_bind_mask(81u, GJ_MSIX_BADGE_TBL(1)) != 0) {
         (void)irq_msix_soft_user_unbind(81u);
         (void)irq_msix_soft_user_unbind(82u);
         return 0u;
@@ -1762,7 +1834,7 @@ irq_msix_soft_bind_honesty_residual(void)
 
     /* Rebind residual denser: restore H81 SOFT|TBL0; peer H82 live-stable. */
     u64Mask81 = GJ_MSIX_BADGE_SOFT | GJ_MSIX_BADGE_TBL(0);
-    if (irq_msix_soft_user_bind(81u, u64Mask81) != 0) {
+    if (irq_msix_soft_user_bind_mask(81u, u64Mask81) != 0) {
         (void)irq_msix_soft_user_unbind(81u);
         (void)irq_msix_soft_user_unbind(82u);
         return 0u;
@@ -2040,14 +2112,14 @@ irq_msix_soft_irq_dma_dual_residual(void)
      *   H82 = xhci 8086:a12f Dual DoD A (HW)
      *   H83 = ddi_host DMA bind peer residual (TBL0)
      */
-    if (irq_msix_soft_user_bind(81u, GJ_MSIX_BADGE_SOFT) != 0) {
+    if (irq_msix_soft_user_bind_mask(81u, GJ_MSIX_BADGE_SOFT) != 0) {
         return 0u;
     }
-    if (irq_msix_soft_user_bind(82u, GJ_MSIX_BADGE_HW) != 0) {
+    if (irq_msix_soft_user_bind_mask(82u, GJ_MSIX_BADGE_HW) != 0) {
         (void)irq_msix_soft_user_unbind(81u);
         return 0u;
     }
-    if (irq_msix_soft_user_bind(83u, u64MaskTbl0) != 0) {
+    if (irq_msix_soft_user_bind_mask(83u, u64MaskTbl0) != 0) {
         (void)irq_msix_soft_user_unbind(81u);
         (void)irq_msix_soft_user_unbind(82u);
         return 0u;
@@ -3388,7 +3460,7 @@ irq_msix_soft_inject(u64 u64Badge)
 }
 
 int
-irq_msix_soft_user_bind(u32 u32Handle, u64 u64BadgeMask)
+irq_msix_soft_user_bind_mask(u32 u32Handle, u64 u64BadgeMask)
 {
     u32 i;
     u32 u32Free;
@@ -3421,13 +3493,14 @@ irq_msix_soft_user_bind(u32 u32Handle, u64 u64BadgeMask)
     for (i = 0u; i < IRQ_MSIX_SOFT_USER_SLOTS; i++) {
         if (g_aSoftUser[i].u32Handle == u32Handle) {
             g_aSoftUser[i].u64Mask = u64BadgeMask;
+            g_aSoftUser[i].u32Bit = irq_msix_soft_ctz64(u64BadgeMask);
             g_u32SoftUserHandle = u32Handle;
             g_u64SoftUserMask = u64BadgeMask;
             irq_msix_soft_inc(&g_u32SoftUserBinds);
             irq_msix_soft_inc(&g_u32SoftUserRebinds);
             (void)irq_msix_soft_user_count_live();
             /* Grep: irq_msix: soft user bind (rebind residual) */
-            kprintf("irq_msix: soft user bind handle=%u mask=0x%lx "
+            kprintf_inv("irq_msix: soft user bind handle=%u mask=0x%lx "
                     "slot=%u rebind=1 live=%u cap=%u "
                     "multi_host=1 ddi_op=IRQ_BIND "
                     "product_notify_mint=OPEN soft_note_only=1 "
@@ -3466,12 +3539,13 @@ irq_msix_soft_user_bind(u32 u32Handle, u64 u64BadgeMask)
     g_aSoftUser[u32Slot].u32Handle = u32Handle;
     g_aSoftUser[u32Slot].u64Mask = u64BadgeMask;
     g_aSoftUser[u32Slot].u32Hits = 0u;
+    g_aSoftUser[u32Slot].u32Bit = irq_msix_soft_ctz64(u64BadgeMask);
     g_u32SoftUserHandle = u32Handle;
     g_u64SoftUserMask = u64BadgeMask;
     irq_msix_soft_inc(&g_u32SoftUserBinds);
     (void)irq_msix_soft_user_count_live();
     /* Grep: irq_msix: soft user bind / product_notify_mint=OPEN */
-    kprintf("irq_msix: soft user bind handle=%u mask=0x%lx "
+    kprintf_inv("irq_msix: soft user bind handle=%u mask=0x%lx "
             "slot=%u rebind=0 live=%u cap=%u "
             "multi_host=%u multi_host_binds=%u ddi_op=IRQ_BIND "
             "product_notify_mint=OPEN soft_note_only=1 "
@@ -3482,6 +3556,41 @@ irq_msix_soft_user_bind(u32 u32Handle, u64 u64BadgeMask)
             (unsigned)fMultiHostBind,
             (unsigned)g_u32SoftUserMultiHostBinds);
     return 0;
+}
+
+int
+irq_msix_soft_user_bind(u32 u32Handle, u64 u64BadgeMask)
+{
+    u32 i;
+    u32 u32Bit;
+
+    /*
+     * KD-8 M-shim: wrapper allocates a distinct badge bit per live handle
+     * on the existing global Notification. u64BadgeMask is ABI-kept for
+     * ddi_door; assignment does not silently share bit 0.
+     * Never pci_msix_program_first / pci_msix_enable_first.
+     */
+    (void)u64BadgeMask;
+    if (u32Handle == 0u) {
+        return irq_msix_soft_user_bind_mask(0u, 0ull);
+    }
+    if (!g_fReady) {
+        return -1;
+    }
+
+    /* Rebind: keep the exclusive bit already assigned to this handle. */
+    for (i = 0u; i < IRQ_MSIX_SOFT_USER_SLOTS; i++) {
+        if (g_aSoftUser[i].u32Handle == u32Handle) {
+            return irq_msix_soft_user_bind_mask(u32Handle,
+                                                g_aSoftUser[i].u64Mask);
+        }
+    }
+
+    if (irq_msix_soft_user_alloc_bit(&u32Bit) != 0) {
+        irq_msix_soft_inc(&g_u32SoftUserFull);
+        return -1;
+    }
+    return irq_msix_soft_user_bind_mask(u32Handle, (1ull << u32Bit));
 }
 
 int
@@ -3509,6 +3618,7 @@ irq_msix_soft_user_unbind(u32 u32Handle)
             g_aSoftUser[i].u32Handle = 0u;
             g_aSoftUser[i].u64Mask = 0ull;
             g_aSoftUser[i].u32Hits = 0u;
+            g_aSoftUser[i].u32Bit = 64u;
             fFound = 1;
             break;
         }
@@ -3788,6 +3898,34 @@ irq_msix_soft_path_exercise(void)
         fOk = 0;
     }
 
+    /*
+     * KD-8: two product binds (mask 0 / SOFT) get distinct bits;
+     * the second never silently shares bit 0. No new lamp.
+     */
+    {
+        u64 u64MaskA;
+        u64 u64MaskB;
+        u32 fKd8;
+
+        fKd8 = 0u;
+        if (irq_msix_soft_user_bind(91u, 0ull) == 0 &&
+            irq_msix_soft_user_bind(92u, GJ_MSIX_BADGE_SOFT) == 0) {
+            u64MaskA = irq_msix_soft_user_slot_mask(91u);
+            u64MaskB = irq_msix_soft_user_slot_mask(92u);
+            if (u64MaskA != 0ull && u64MaskB != 0ull &&
+                u64MaskA != u64MaskB &&
+                (u64MaskA & (u64MaskA - 1ull)) == 0ull &&
+                (u64MaskB & (u64MaskB - 1ull)) == 0ull) {
+                fKd8 = 1u;
+            }
+        }
+        (void)irq_msix_soft_user_unbind(91u);
+        (void)irq_msix_soft_user_unbind(92u);
+        if (fKd8 == 0u) {
+            fOk = 0;
+        }
+    }
+
     if (fOk) {
         irq_msix_soft_inc(&g_u32SoftExerciseOk);
         kprintf("irq: MSI-X soft pulse path soft=%u path=%u tbl=%u "
@@ -3817,10 +3955,10 @@ irq_msix_soft_path_exercise(void)
          * Never force IRQ eth poll; never call net_eth_poll from this path.
          * No stamp storms: bind lamps once per slot; notify PASS once-shot.
          */
-        if (irq_msix_soft_user_bind(1u, GJ_MSIX_BADGE_SOFT) == 0) {
-            (void)irq_msix_soft_user_bind(2u, GJ_MSIX_BADGE_SOFT |
+        if (irq_msix_soft_user_bind_mask(1u, GJ_MSIX_BADGE_SOFT) == 0) {
+            (void)irq_msix_soft_user_bind_mask(2u, GJ_MSIX_BADGE_SOFT |
                                               GJ_MSIX_BADGE_HW);
-            (void)irq_msix_soft_user_bind(3u, GJ_MSIX_BADGE_TBL(0));
+            (void)irq_msix_soft_user_bind_mask(3u, GJ_MSIX_BADGE_TBL(0));
             irq_msix_soft_inject(GJ_MSIX_BADGE_SOFT);
             /*
              * If inject path skipped PASS (e.g. race), still confirm pending

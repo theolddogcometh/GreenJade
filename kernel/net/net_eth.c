@@ -3,7 +3,8 @@
  * Copyright (c) 2026 Project GreenJade contributors
  *
  * Tiny L2/L3 over net_l2 (pure C, dual-licensed): ARP reply, ICMP echo,
- * UDP echo (port 7), IPv4 TCP demux -> net_tcp_input + multi-seg rtx tick.
+ * UDP echo (port 7), UDP klog window (port 9), IPv4 TCP demux ->
+ * net_tcp_input + multi-seg rtx tick.
  *
  * Lean residual (Soft!=product; G-AC-1; thrash-stripped; stamp-free):
  *   - T0 product net: virtio-net via net_l2
@@ -51,6 +52,7 @@
  *
  * greppable: net_eth: ARP/UDP/ICMP-echo helpers
  * greppable: net_eth: soft arp|icmp|identity (Soft!=product)
+ * greppable: net_eth: ARP announce PASS | net_eth: ARP announce FAIL
  * greppable: net_eth: who-has PASS|TX FAIL | net_eth: icmp TX FAIL
  * greppable: net: eth soft inventory | net_eth_soft_maybe_cadence no-op
  * greppable: net_eth_poll=run_loop_only | net_eth_irq=0 | owner=scheduler_run
@@ -79,6 +81,7 @@
  */
 #include <gj/fb_console.h>
 #include <gj/klog.h>
+#include <gj/net_door.h>
 #include <gj/net_eth.h>
 #include <gj/net_l2.h>
 #include <gj/net_tcp.h>
@@ -105,12 +108,49 @@ static u32 g_u32IdSyncChgLamp;
 
 /* Max frames drained per net_eth_poll (soft batch). Lean: one pass only. */
 #define NET_ETH_POLL_MAX 32u
+/*
+ * UDP :9 klog / unsolicited ARP TX wait until after net_tcp_poll.
+ * ICMP echo reply and ARP who-has reply are not held (host L3).
+ */
+#define NET_ETH_UDP9_HOLD 32u
+#define NET_ETH_UDP9_HOLD_CB 64u
+#define NET_ETH_ARP_HOLD 32u
+#define NET_ETH_ARP_HOLD_CB 64u
+/* net_tcp FD range (TCP_FD_BASE .. TCP_FD_BASE+TCP_MAX). Dual DoD B OPEN. */
+#define NET_ETH_TCP_FD0 96
+#define NET_ETH_TCP_FDN 112
+/* Linux poll bits (match net_tcp_poll_mask). */
+#define NET_ETH_POLLIN  0x1u
+#define NET_ETH_POLLOUT 0x4u
+#define NET_ETH_POLLHUP 0x10u
+#define NET_ETH_POLL_IOH \
+    (NET_ETH_POLLIN | NET_ETH_POLLOUT | NET_ETH_POLLHUP)
 /* Cap inventory spam (init + cold). Soft!=product. */
 #define NET_ETH_SOFT_LOG_CAP 16u
 /* Short multi-try L2 TX under transient busy. Soft!=product. */
 #define NET_ETH_TX_TRIES 4u
 /* Ethernet min frame excl. FCS (NIC may pad; freestanding is explicit). */
 #define NET_ETH_MIN_FRAME 60u
+/* IPv4 minimum MTU. Ceiling is the shim payload, not jumbo. */
+#define NET_IF_MTU_MIN 68
+#define NET_IF_MTU_MAX 1500
+static u32 g_u32IfMtu = NET_IF_MTU_MAX;
+
+int
+net_if_mtu_get(void)
+{
+    return (int)g_u32IfMtu;
+}
+
+int
+net_if_mtu_set(int nMtu)
+{
+    if (nMtu < NET_IF_MTU_MIN || nMtu > NET_IF_MTU_MAX) {
+        return -22;
+    }
+    g_u32IfMtu = (u32)nMtu;
+    return 0;
+}
 /* Rate-limit who-has / icmp PASS lamps. Soft!=product. */
 #define NET_ETH_ARP_PASS_LOG_CAP 4u
 #define NET_ETH_ICMP_PASS_LOG_CAP 4u
@@ -239,6 +279,16 @@ _Static_assert(NET_ETH_WIRE22_DENSE_DEMUX_SUB == 4u,
                "denser tcp22_demux: 4 sublocks stack|demux|port|dense");
 _Static_assert(NET_ETH_POLL_MAX <= 32u,
                "H1 lean: POLL_MAX must stay thrash-stripped (one soft batch)");
+_Static_assert(NET_ETH_UDP9_HOLD <= NET_ETH_POLL_MAX,
+               "UDP :9 hold cannot exceed one poll batch");
+_Static_assert(NET_ETH_UDP9_HOLD_CB >= 14u + 20u + 8u + 6u,
+               "UDP :9 hold must fit klog offset+want request");
+_Static_assert(NET_ETH_ARP_HOLD <= NET_ETH_POLL_MAX,
+               "ARP hold cannot exceed one poll batch");
+_Static_assert(NET_ETH_ARP_HOLD_CB >= 42u,
+               "ARP hold must fit a who-has frame");
+_Static_assert(NET_ETH_TCP_FDN == NET_ETH_TCP_FD0 + 16,
+               "net_tcp FD walk is 96..111");
 _Static_assert(NET_ETH_TX_TRIES <= 4u,
                "H1 lean: TX tries short (no dense reply thrash)");
 
@@ -332,6 +382,22 @@ net_eth_mac_is_stale_qemu(const u8 *pMac)
         if (pMac[i] != g_aQemuMac[i]) {
             return 0;
         }
+    }
+    return 1;
+}
+
+/**
+ * Lab DUT 02:00:00:47:4a:50 or published IDR (SET_MAC). Zero and stale
+ * QEMU SHA are not. Soft!=product Dual DoD B OPEN.
+ */
+static int
+net_eth_mac_is_lab_or_idr(const u8 *pMac)
+{
+    if (net_eth_mac_is_zero(pMac) != 0) {
+        return 0;
+    }
+    if (net_eth_mac_is_stale_qemu(pMac) != 0) {
+        return 0;
     }
     return 1;
 }
@@ -482,7 +548,7 @@ net_eth_sync_l2(void)
         g_u32IdSyncChg++;
         if (g_u32IdSyncChgLamp < 4u) {
             g_u32IdSyncChgLamp++;
-            kprintf("net_eth: soft identity resync n=%u force_lab=%u "
+            kprintf_inv("net_eth: soft identity resync n=%u force_lab=%u "
                     "ip=%u.%u.%u.%u (Soft!=product; ARP/ICMP demux; "
                     "lab_ip=10.200.125.50; product=UDX)\n",
                     g_u32IdSyncChg, (u32)fForcedLab, g_aOurIp[0], g_aOurIp[1],
@@ -510,10 +576,30 @@ net_eth_pin_udx_identity(void)
     }
 }
 
+/**
+ * UDX wire TX/ARP after ETH_UDX_READY even if virtio is present.
+ * SET_MAC latches net_l2_ready and must not emit. Else virtio uses L2
+ * ready; NONE waits UDX. Soft!=product Dual DoD B OPEN.
+ */
+static int
+net_eth_wire_tx_ok(void)
+{
+    if (net_door_udx_ready() != 0) {
+        return 1;
+    }
+    if (net_l2_backend() == GJ_NET_L2_NONE) {
+        return 0;
+    }
+    return (net_l2_ready() != 0) ? 1 : 0;
+}
+
 /** L2 TX. Product path is net_l2 (virtio T0 or UDX). Soft!=product. */
 static int
 net_eth_l2_tx(const void *pFrame, u32 cbLen)
 {
+    if (net_eth_wire_tx_ok() == 0) {
+        return -1;
+    }
     return net_l2_tx(pFrame, cbLen);
 }
 
@@ -528,9 +614,53 @@ net_eth_tx_pause(void)
     }
 }
 
+/** DIX ethertype at [12:13]. Caller guarantees pL2 and cb>=14. */
+static u16
+net_eth_l2_etype(const u8 *pL2)
+{
+    return (u16)(((u16)pL2[12] << 8) | (u16)pL2[13]);
+}
+
 /**
- * Multi-try reply TX. net_l2 already retries under busy; eth adds a short
- * outer loop only. No dense pre/mid/post settle chains. Soft!=product.
+ * 1 = AcceptQ ESTAB :22 and no TCP payload sent yet (banner last-seg).
+ * Leftover ESTAB :22 or lifetime bytes_tx must not stay armed: that
+ * skipped ARP/ICMP/UDP inject/TX while :22 keepalives still landed.
+ * Soft!=product Dual DoD B OPEN.
+ */
+static int
+net_eth_tcp_flush_needed(void)
+{
+    if (net_tcp_acceptq_estab22() != 0 && net_tcp_bytes_tx() == 0u) {
+        return 1;
+    }
+    return 0;
+}
+
+/**
+ * Tick TCP rtx so a non-zero last-seg (SSH-2.0 banner) enqueues ETH_TX_PULL
+ * with the same short multi-try as ICMP/UDP reply_tx. SYN-ACK is 0-byte
+ * payload (nTx=0); banner is not. Soft!=product Dual DoD B OPEN.
+ */
+static void
+net_eth_tcp_flush(void)
+{
+    u32 iTry;
+
+    for (iTry = 0; iTry < NET_ETH_TX_TRIES; iTry++) {
+        net_tcp_poll();
+        if (iTry + 1u < NET_ETH_TX_TRIES) {
+            net_eth_tx_pause();
+        }
+    }
+}
+
+/**
+ * Multi-try reply TX of the full frame (payload included; not header-only).
+ * net_l2 already retries under busy; eth adds a short outer loop only.
+ * ARP / ICMP / UDP :7/:9 enqueue immediately. Do not tcp_flush first:
+ * leftover ESTAB :22 or bytes_tx must not skip those replies.
+ * Banner last-seg flush is input_frame after TCP only.
+ * Soft!=product Dual DoD B OPEN.
  * @return 0 ok, -1 fail after NET_ETH_TX_TRIES
  */
 static int
@@ -541,6 +671,16 @@ net_eth_reply_tx(const void *pFrame, u32 cbLen, u32 *pRetryOk)
     if (pRetryOk != NULL) {
         *pRetryOk = 0;
     }
+    if (pFrame == NULL || cbLen < 14u) {
+        return -1;
+    }
+    if (net_eth_wire_tx_ok() == 0) {
+        return -1;
+    }
+    /*
+     * Do not clamp cbLen to NET_ETH_MIN_FRAME here — callers pad runts.
+     * Clamping down would strip UDP :9 / ICMP echo / TCP payload.
+     */
     for (iTry = 0; iTry < NET_ETH_TX_TRIES; iTry++) {
         if (net_eth_l2_tx(pFrame, cbLen) == 0) {
             if (pRetryOk != NULL && iTry > 0u) {
@@ -593,6 +733,9 @@ static u32 g_u32ArpTxRetryOk;
 static u32 g_u32WhoHasTxFailLamp;
 static u64 g_u64WhoHasTxFailLastJif;
 static u8  g_fArpApplyAnnOnce;
+static u8  g_fArpApplyAnnTwice;
+/* 1 = first GARP SHA was zero or stale QEMU (READY before SET_MAC/IDR). */
+static u8  g_fArpAnnShaStale;
 static u8  g_fWhoHasReplyOk;
 static u32 g_u32IcmpSeen;
 static u32 g_u32IcmpShort;
@@ -617,6 +760,24 @@ static u32 g_u32TxOk;
 static u32 g_u32TxFail;
 static u32 g_u32BytesRx;
 static u32 g_u32BytesTx;
+/* Isolated TCP copy for net_tcp_input (poll aRx / VLAN peel / inject). */
+static u8 s_aTcpIn[GJ_ETH_FRAME_LEN];
+/*
+ * UDP :9 klog hold (poll + UDX inject). Flushed after net_tcp_poll so a
+ * 1400-byte window cannot sit in front of unique small :22 TX.
+ * Unsolicited ARP TX may wait; ICMP echo / ARP who-has replies do not.
+ * UDX: keep :9 while live :22 unacked / unique small waiting.
+ * After ESTAB dies, flush :9 (klog pull). Do not hold TCP ACK RX.
+ * T0 virtio stays one-shot. Dual DoD B OPEN.
+ */
+static u8 s_aUdp9Hold[NET_ETH_UDP9_HOLD][NET_ETH_UDP9_HOLD_CB];
+static u32 s_aUdp9HoldLen[NET_ETH_UDP9_HOLD];
+static u32 g_cUdp9Hold;
+static u8 s_aArpHold[NET_ETH_ARP_HOLD][NET_ETH_ARP_HOLD_CB];
+static u32 s_aArpHoldLen[NET_ETH_ARP_HOLD];
+static u32 g_cArpHold;
+/* 1 = recent :22 TCP; hold UDP :9 until unique small can enqueue. */
+static u8 g_fUdp9WaitTcp;
 /* Poll handoff residual tallies (Soft!=product; Dual DoD B toward UDX). */
 static u32 g_u32PollsHandoffClosed;
 static u8  g_fHandoffResidualLamp;
@@ -695,7 +856,7 @@ net_eth_soft_log(void)
         szVerdict = "UP";
     }
     net_eth_soft_inc(&g_u32SoftLogN);
-    kprintf("net: eth soft inventory verdict=%s ready=%u frames_rx=%u "
+    kprintf_inv("net: eth soft inventory verdict=%s ready=%u frames_rx=%u "
             "drop=%u ok=%u arp=%u icmp=%u tcp=%u tx_ok=%u vlan_peel=%u "
             "log_n=%u (Soft!=product; lean residual; freestanding_class=SKIP; "
             "product=UDX; thrash-stripped; virtio T0 + UDX L2)\n",
@@ -1009,7 +1170,7 @@ net_eth_soft_residual_lean_thr_once(void)
              * W11 STRONGER denser: multi-arm wire22 + tcp22_demux residual.
              * H2 once-lamp only (no stamp storms).
              */
-            kprintf("net_eth: soft residual lean thr_only=%u net_eth_irq=%u "
+            kprintf_inv("net_eth: soft residual lean thr_only=%u net_eth_irq=%u "
                     "ap_poll=%u irq_path=%u door_thr_ok=%u poll_own=thr_stack "
                     "owner=scheduler_run|door_thr net_eth_poll=run_loop_only "
                     "net_eth_poll=run_loop_or_door fault_class=H1_irq_stack_smash "
@@ -1066,7 +1227,7 @@ net_eth_soft_residual_lean_thr_once(void)
                  * Grep: net_eth: soft residual lean PASS
                  * Soft residual only - never product Dual DoD close. H2 once.
                  */
-                kprintf("net_eth: soft residual lean PASS checks=%u ok=%u "
+                kprintf_inv("net_eth: soft residual lean PASS checks=%u ok=%u "
                         "lean_match=1 thr_only=1 net_eth_irq=0 poll_own=thr_stack "
                         "ap_poll=0 irq_path=0 door_thr_ok=1 handoff_fail_closed=1 "
                         "lab_demux=1 lab_ip=10.200.125.50 "
@@ -1403,7 +1564,7 @@ net_eth_soft_residual_functional_once(void)
          * W11 STRONGER denser freestanding->UDX + multi-arm wire22.
          * H2 once-lamp (no stamp storms). Soft!=product dual_dod OPEN.
          */
-        kprintf("net_eth: soft residual functional Soft!=product "
+        kprintf_inv("net_eth: soft residual functional Soft!=product "
                 "fs_to_udx=%u freestanding_wire_claim=%u "
                 "wire_own=%s owner=product_udx_abi path=rtl8168_udx "
                 "path=userspace_udx_hot_cold_abi backend=%s be=%u drain=%s "
@@ -1463,7 +1624,7 @@ net_eth_soft_residual_functional_once(void)
          * soft_mmio_handoff (eng) != product_udx_wire_handoff (Dual DoD B).
          * W11 denser: wire_step=7 tcp22_demux (eth dport 22 -> net_tcp_input).
          */
-        kprintf("net_eth: soft residual functional handoff steps "
+        kprintf_inv("net_eth: soft residual functional handoff steps "
                 "Soft!=product wire_steps=%u "
                 "wire_step=1 h1_thr_only thr_only=%u net_eth_irq=%u "
                 "irq_path=%u door_thr_ok=%u poll_own=thr_stack H1=1 "
@@ -1504,7 +1665,7 @@ net_eth_soft_residual_functional_once(void)
          * greppable: wire22 denser | denser_ok | denser_arms
          * greppable: denser_h1_sub | denser_demux_sub | thr-only door eth poll
          */
-        kprintf("net_eth: soft residual wire22 Soft!=product "
+        kprintf_inv("net_eth: soft residual wire22 Soft!=product "
                 "wire_handoff+tcp22=1 tcp22_demux=%u tcp22_demux_n=%u "
                 "tcp22_stack=%u tcp22_ok=%u tcp22_seen=%u ssh_port=%u "
                 "denser=%u denser_arms=%u denser_n=%u denser_ok=%u "
@@ -1543,7 +1704,7 @@ net_eth_soft_residual_functional_once(void)
          * Denser H1 thr-only sublocks + denser demux sublocks.
          * greppable: denser_h1_sub | denser_demux_sub | thr-only door eth poll
          */
-        kprintf("net_eth: soft residual wire22 denser Soft!=product "
+        kprintf_inv("net_eth: soft residual wire22 denser Soft!=product "
                 "denser=1 denser_arms=%u denser_n=%u denser_ok=%u denser_min=%u "
                 "denser_h1=%u denser_h1_sub=%u/%u denser_demux=%u "
                 "denser_demux_sub=%u/%u denser_stack=%u denser_dod=%u "
@@ -1573,7 +1734,7 @@ net_eth_soft_residual_functional_once(void)
              * Grep: net_eth: soft residual wire22 PASS
              * Soft residual only - never product Dual DoD close. H2 once.
              */
-            kprintf("net_eth: soft residual wire22 PASS Soft!=product "
+            kprintf_inv("net_eth: soft residual wire22 PASS Soft!=product "
                     "tcp22_demux=1 tcp22_ok=1 tcp22_stack=1 denser=1 "
                     "denser_ok=1 denser_arms=%u denser_min=%u "
                     "wire_handoff+tcp22=1 stack=eth|tcp|door|:22 "
@@ -1596,7 +1757,7 @@ net_eth_soft_residual_functional_once(void)
              * Grep: net_eth: soft residual functional PASS
              * Soft residual only - never product Dual DoD close. H2 once.
              */
-            kprintf("net_eth: soft residual functional PASS "
+            kprintf_inv("net_eth: soft residual functional PASS "
                     "func_ok=1 func_checks=%u/%u "
                     "fs_to_udx=1 freestanding_wire_claim=0 "
                     "wire_own=product_udx_abi product_sshd_tcp22=OPEN "
@@ -1657,6 +1818,8 @@ net_eth_init(void)
     g_u32WhoHasTxFailLamp = 0;
     g_u64WhoHasTxFailLastJif = 0;
     g_fArpApplyAnnOnce = 0;
+    g_fArpApplyAnnTwice = 0;
+    g_fArpAnnShaStale = 0;
     g_fWhoHasReplyOk = 0;
     g_u32IcmpSeen = 0;
     g_u32IcmpShort = 0;
@@ -1686,6 +1849,9 @@ net_eth_init(void)
     g_fUdxWireResidualLamp = 0;
     g_fSoftLeanThr = 0;
     g_fSoftFunctionalOnce = 0;
+    g_cUdp9Hold = 0;
+    g_cArpHold = 0;
+    g_fUdp9WaitTcp = 0;
 
     g_u32LinkReady = net_l2_ready() ? 1u : (virtio_net_ready() ? 1u : 0u);
     if (net_l2_ready() != 0 || net_l2_backend() != GJ_NET_L2_NONE) {
@@ -1721,7 +1887,7 @@ net_eth_init(void)
             (u32)NET_ETH_POLL_MAX, (u32)NET_ETH_TX_TRIES,
             (u32)NET_ETH_WIRE_STEPS, (u32)NET_ETH_FUNC_CHECKS,
             (u32)NET_ETH_WIRE22_DENSE_ARMS);
-    kprintf("net: eth soft init poll_max=%u log_cap=%u "
+    kprintf_inv("net: eth soft init poll_max=%u log_cap=%u "
             "ip=%u.%u.%u.%u mac=%02x:%02x:%02x:%02x:%02x:%02x "
             "(Soft!=product; lean; freestanding_class=SKIP; thr_only=1; "
             "net_eth_irq=0; poll_own=thr_stack; fs_to_udx=1; "
@@ -1738,6 +1904,8 @@ net_eth_init(void)
 /*
  * Broadcast ARP reply (op=2) for our IP - optional neigh learn aid.
  * Soft honesty: does NOT bump g_u32ArpReplies (that is who-has only).
+ * Not-ready returns -1 without FAIL lamp or once-consume (caller).
+ * First TX PASS/FAIL: one kprintf (not inv). Dual DoD B OPEN.
  */
 static int
 net_eth_arp_announce(void)
@@ -1746,8 +1914,12 @@ net_eth_arp_announce(void)
     u32 i;
 
     net_eth_sync_l2();
-    if (net_l2_ready() == 0) {
+    if (net_eth_wire_tx_ok() == 0) {
         return -1;
+    }
+    if (net_eth_mac_is_zero(g_aOurMac) != 0 ||
+        net_eth_mac_is_stale_qemu(g_aOurMac) != 0) {
+        g_fArpAnnShaStale = 1u;
     }
     memset(s_aAnn, 0, sizeof(s_aAnn));
     for (i = 0; i < 6u; i++) {
@@ -1774,10 +1946,26 @@ net_eth_arp_announce(void)
         net_eth_soft_inc(&g_u32ArpAnnounceOk);
         net_eth_soft_inc(&g_u32TxOk);
         net_eth_soft_add(&g_u32BytesTx, NET_ETH_MIN_FRAME);
+        if (g_u32ArpAnnounceOk == 1u) {
+            kprintf("net_eth: ARP announce PASS "
+                    "mac=%02x:%02x:%02x:%02x:%02x:%02x "
+                    "ip=%u.%u.%u.%u (Soft!=product; Dual DoD B OPEN)\n",
+                    g_aOurMac[0], g_aOurMac[1], g_aOurMac[2],
+                    g_aOurMac[3], g_aOurMac[4], g_aOurMac[5],
+                    g_aOurIp[0], g_aOurIp[1], g_aOurIp[2], g_aOurIp[3]);
+        }
         return 0;
     }
     net_eth_soft_inc(&g_u32ArpAnnounceFail);
     net_eth_soft_inc(&g_u32TxFail);
+    if (g_u32ArpAnnounceFail == 1u) {
+        kprintf("net_eth: ARP announce FAIL "
+                "mac=%02x:%02x:%02x:%02x:%02x:%02x "
+                "ip=%u.%u.%u.%u (Soft!=product; Dual DoD B OPEN)\n",
+                g_aOurMac[0], g_aOurMac[1], g_aOurMac[2],
+                g_aOurMac[3], g_aOurMac[4], g_aOurMac[5],
+                g_aOurIp[0], g_aOurIp[1], g_aOurIp[2], g_aOurIp[3]);
+    }
     return -1;
 }
 
@@ -1786,12 +1974,12 @@ net_eth_apply_l2_identity(void)
 {
     net_eth_sync_l2();
     if (net_l2_backend() == GJ_NET_L2_NONE && net_l2_ready() == 0) {
-        kprintf("net_eth: apply_l2 SKIP (no L2 backend)\n");
+        kprintf_inv("net_eth: apply_l2 SKIP (no L2 backend)\n");
         return;
     }
     if (net_eth_want_lab_pin() != 0) {
         if (net_eth_ip_is_lab(g_aOurIp) == 0) {
-            kprintf("net_eth: apply_l2 force lab_ip %u.%u.%u.%u -> "
+            kprintf_inv("net_eth: apply_l2 force lab_ip %u.%u.%u.%u -> "
                     "10.200.125.50 (Soft!=product; who-has demux; "
                     "lab_force; product=UDX)\n",
                     g_aOurIp[0], g_aOurIp[1], g_aOurIp[2], g_aOurIp[3]);
@@ -1801,32 +1989,57 @@ net_eth_apply_l2_identity(void)
             net_eth_mac_is_stale_qemu(g_aOurMac) != 0) {
             net_eth_force_lab_mac();
         }
-        kprintf("net_eth: apply_l2 lab_ip=10.200.125.50 ok "
+        kprintf_inv("net_eth: apply_l2 lab_ip=10.200.125.50 ok "
                 "(Soft!=product; lab_demux=1; dual_dod_b=OPEN_UDX)\n");
     }
-    kprintf("net_eth: apply_l2 ip=%u.%u.%u.%u mac=%02x:%02x:%02x:%02x:%02x:"
+    kprintf_inv("net_eth: apply_l2 ip=%u.%u.%u.%u mac=%02x:%02x:%02x:%02x:%02x:"
             "%02x backend=%s\n",
             g_aOurIp[0], g_aOurIp[1], g_aOurIp[2], g_aOurIp[3], g_aOurMac[0],
             g_aOurMac[1], g_aOurMac[2], g_aOurMac[3], g_aOurMac[4],
             g_aOurMac[5], net_l2_name());
 
     if (g_fWhoHasReplyOk != 0u) {
-        kprintf("net_eth: apply_l2 ann SKIP (who-has reply already ok)\n");
+        kprintf_inv("net_eth: apply_l2 ann SKIP (who-has reply already ok)\n");
         return;
     }
     if (g_fArpApplyAnnOnce != 0u) {
-        kprintf("net_eth: apply_l2 ann SKIP (once already; identity only)\n");
+        int nTx;
+
+        /*
+         * One extra announce: LNK twice, or SHA was zero/QEMU and MAC is
+         * now lab/IDR (READY before SET_MAC). Do not loop. Dual DoD B OPEN.
+         */
+        if (g_fArpApplyAnnTwice != 0u) {
+            kprintf_inv("net_eth: apply_l2 ann SKIP (once already; identity only)\n");
+            return;
+        }
+        if (net_eth_wire_tx_ok() == 0) {
+            return;
+        }
+        if (g_fArpAnnShaStale != 0u &&
+            net_eth_mac_is_lab_or_idr(g_aOurMac) == 0) {
+            return;
+        }
+        g_fArpApplyAnnTwice = 1u;
+        nTx = net_eth_arp_announce();
+        if (nTx != 0 && net_eth_wire_tx_ok() == 0) {
+            g_fArpApplyAnnTwice = 0u;
+        }
         return;
     }
-    if (net_l2_ready() == 0) {
-        kprintf("net_eth: apply_l2 ann SKIP (not ready; identity only)\n");
+    if (net_eth_wire_tx_ok() == 0) {
+        /* Not ready: identity only. Do not consume once. Dual DoD B OPEN. */
+        kprintf_inv("net_eth: apply_l2 ann SKIP (not ready; identity only)\n");
         return;
     }
-    g_fArpApplyAnnOnce = 1u;
-    if (net_eth_arp_announce() == 0) {
-        kprintf("net_eth: ARP announce soft PASS (once)\n");
-    } else {
-        kprintf("net_eth: ARP announce soft FAIL (once; no re-thrash)\n");
+    {
+        int nTx;
+
+        nTx = net_eth_arp_announce();
+        if (nTx != 0 && net_eth_wire_tx_ok() == 0) {
+            return;
+        }
+        g_fArpApplyAnnOnce = 1u;
     }
 }
 
@@ -1835,7 +2048,7 @@ handle_icmp(const u8 *pFrame, u32 cb)
 {
     const u8 *pIp;
     const u8 *pIcmp;
-    static u8 s_aIcmpOut[1518];
+    static u8 s_aIcmpOut[GJ_ETH_FRAME_LEN];
     u16 u16Tot;
     u16 u16Ihl;
     u16 u16NewTot;
@@ -1845,6 +2058,9 @@ handle_icmp(const u8 *pFrame, u32 cb)
 
     net_eth_soft_inc(&g_u32IcmpSeen);
     net_eth_pin_udx_identity();
+    if (net_eth_wire_tx_ok() == 0) {
+        return;
+    }
 
     if (cb < 42) {
         net_eth_soft_inc(&g_u32IcmpShort);
@@ -1878,7 +2094,7 @@ handle_icmp(const u8 *pFrame, u32 cb)
 
                 if (s_u32IcmpResyncLog < 4u) {
                     s_u32IcmpResyncLog++;
-                    kprintf("net_eth: soft icmp id_resync dst=%u.%u.%u.%u "
+                    kprintf_inv("net_eth: soft icmp id_resync dst=%u.%u.%u.%u "
                             "us=%u.%u.%u.%u n=%u lab_force "
                             "(Soft!=product; lab_demux=1; product=UDX)\n",
                             pIp[16], pIp[17], pIp[18], pIp[19], g_aOurIp[0],
@@ -1898,7 +2114,7 @@ handle_icmp(const u8 *pFrame, u32 cb)
                 net_eth_soft_inc(&g_u32IcmpNotUs);
                 if (s_u32IcmpNotUsLog < 4u) {
                     s_u32IcmpNotUsLog++;
-                    kprintf("net_eth: soft icmp not_us dst=%u.%u.%u.%u "
+                    kprintf_inv("net_eth: soft icmp not_us dst=%u.%u.%u.%u "
                             "us=%u.%u.%u.%u (Soft!=product)\n",
                             pIp[16], pIp[17], pIp[18], pIp[19], g_aOurIp[0],
                             g_aOurIp[1], g_aOurIp[2], g_aOurIp[3]);
@@ -1911,7 +2127,7 @@ handle_icmp(const u8 *pFrame, u32 cb)
             net_eth_soft_inc(&g_u32IcmpNotUs);
             if (s_u32IcmpNotUsLog < 4u) {
                 s_u32IcmpNotUsLog++;
-                kprintf("net_eth: soft icmp not_us dst=%u.%u.%u.%u "
+                kprintf_inv("net_eth: soft icmp not_us dst=%u.%u.%u.%u "
                         "us=%u.%u.%u.%u (Soft!=product)\n",
                         pIp[16], pIp[17], pIp[18], pIp[19], g_aOurIp[0],
                         g_aOurIp[1], g_aOurIp[2], g_aOurIp[3]);
@@ -1962,7 +2178,11 @@ handle_icmp(const u8 *pFrame, u32 cb)
     s_aIcmpOut[14 + 9] = 1;
     s_aIcmpOut[14 + 10] = 0;
     s_aIcmpOut[14 + 11] = 0;
-    memcpy(s_aIcmpOut + 14 + 12, g_aOurIp, 4);
+    if (net_eth_ip_is_lab(pIp + 16) != 0) {
+        memcpy(s_aIcmpOut + 14 + 12, g_aLabIp, 4);
+    } else {
+        memcpy(s_aIcmpOut + 14 + 12, g_aOurIp, 4);
+    }
     memcpy(s_aIcmpOut + 14 + 16, pIp + 12, 4);
     {
         u16 u16C = ip_checksum(s_aIcmpOut + 14, 20);
@@ -1991,6 +2211,14 @@ handle_icmp(const u8 *pFrame, u32 cb)
 
         nTx = net_eth_reply_tx(s_aIcmpOut, u32TxLen, &u32RetryOk);
         if (nTx == 0) {
+            /*
+             * Reply is already queued. 0.1.415 sent these
+             * ICMP frames during the :22 gap and seq 3175
+             * stayed off the wire. Tick rtx after the
+             * enqueue so the reply is not dropped to make
+             * room. Dual DoD B OPEN.
+             */
+            net_tcp_poll();
             static u32 s_u32IcmpRepLog;
 
             if (u32RetryOk != 0u) {
@@ -2006,7 +2234,7 @@ handle_icmp(const u8 *pFrame, u32 cb)
                         s_u32IcmpRepLog, u32RetryOk);
             } else if (s_u32IcmpRepLog == NET_ETH_ICMP_PASS_LOG_CAP) {
                 s_u32IcmpRepLog++;
-                kprintf("net_eth: soft icmp PASS log capped at %u "
+                kprintf_inv("net_eth: soft icmp PASS log capped at %u "
                         "(reply TX continues; Soft!=product)\n",
                         (u32)NET_ETH_ICMP_PASS_LOG_CAP);
             }
@@ -2037,14 +2265,21 @@ handle_icmp(const u8 *pFrame, u32 cb)
     }
 }
 
+static int net_eth_udp9_hold_push(const u8 *pL2, u32 cbL2);
+static int net_eth_tcp22_tx_wait(void);
+
 static void
 handle_arp(const u8 *pFrame, u32 cb)
 {
     static u8 s_aArpOut[64];
     const u8 *pArp;
 
+    /* Who-has reply is L3; never defer behind :9 / unique small. */
     net_eth_soft_inc(&g_u32ArpSeen);
     net_eth_pin_udx_identity();
+    if (net_eth_wire_tx_ok() == 0) {
+        return;
+    }
 
     if (cb < 42) {
         net_eth_soft_inc(&g_u32ArpBadOp);
@@ -2073,7 +2308,7 @@ handle_arp(const u8 *pFrame, u32 cb)
 
                 if (s_u32ArpResyncLog < 4u) {
                     s_u32ArpResyncLog++;
-                    kprintf("net_eth: soft arp id_resync tpa=%u.%u.%u.%u "
+                    kprintf_inv("net_eth: soft arp id_resync tpa=%u.%u.%u.%u "
                             "us=%u.%u.%u.%u n=%u (Soft!=product)\n",
                             pArp[24], pArp[25], pArp[26], pArp[27],
                             g_aOurIp[0], g_aOurIp[1], g_aOurIp[2],
@@ -2094,7 +2329,7 @@ handle_arp(const u8 *pFrame, u32 cb)
 
                 if (s_u32ArpResyncLog < 4u) {
                     s_u32ArpResyncLog++;
-                    kprintf("net_eth: soft arp id_resync tpa=%u.%u.%u.%u "
+                    kprintf_inv("net_eth: soft arp id_resync tpa=%u.%u.%u.%u "
                             "us=%u.%u.%u.%u n=%u lab_force "
                             "(Soft!=product; lab_demux=1; product=UDX)\n",
                             pArp[24], pArp[25], pArp[26], pArp[27],
@@ -2113,7 +2348,7 @@ handle_arp(const u8 *pFrame, u32 cb)
                 net_eth_soft_inc(&g_u32ArpNotUs);
                 if (s_u32ArpNotUsLog < 4u) {
                     s_u32ArpNotUsLog++;
-                    kprintf("net_eth: soft arp not_us tpa=%u.%u.%u.%u "
+                    kprintf_inv("net_eth: soft arp not_us tpa=%u.%u.%u.%u "
                             "us=%u.%u.%u.%u (Soft!=product)\n",
                             pArp[24], pArp[25], pArp[26], pArp[27],
                             g_aOurIp[0], g_aOurIp[1], g_aOurIp[2],
@@ -2127,7 +2362,7 @@ handle_arp(const u8 *pFrame, u32 cb)
             net_eth_soft_inc(&g_u32ArpNotUs);
             if (s_u32ArpNotUsLog < 4u) {
                 s_u32ArpNotUsLog++;
-                kprintf("net_eth: soft arp not_us tpa=%u.%u.%u.%u "
+                kprintf_inv("net_eth: soft arp not_us tpa=%u.%u.%u.%u "
                         "us=%u.%u.%u.%u (Soft!=product)\n",
                         pArp[24], pArp[25], pArp[26], pArp[27], g_aOurIp[0],
                         g_aOurIp[1], g_aOurIp[2], g_aOurIp[3]);
@@ -2149,7 +2384,12 @@ handle_arp(const u8 *pFrame, u32 cb)
     s_aArpOut[20] = 0;
     s_aArpOut[21] = 2;
     memcpy(s_aArpOut + 22, g_aOurMac, 6);
-    memcpy(s_aArpOut + 28, g_aOurIp, 4);
+    /* Host arping 10.200.125.50 must see SPA=lab even if L2 identity lagged. */
+    if (net_eth_ip_is_lab(pArp + 24) != 0) {
+        memcpy(s_aArpOut + 28, g_aLabIp, 4);
+    } else {
+        memcpy(s_aArpOut + 28, g_aOurIp, 4);
+    }
     memcpy(s_aArpOut + 32, pArp + 8, 6);
     memcpy(s_aArpOut + 38, pArp + 14, 4);
     {
@@ -2175,7 +2415,7 @@ handle_arp(const u8 *pFrame, u32 cb)
              */
             if (s_fSoftArpReplyLamp == 0u) {
                 s_fSoftArpReplyLamp = 1u;
-                kprintf("net_eth: soft arp reply once "
+                kprintf_inv("net_eth: soft arp reply once "
                         "ip=%u.%u.%u.%u mac=%02x:%02x:%02x:%02x:%02x:%02x "
                         "lab_ip=10.200.125.50 dual_dod_b=OPEN_UDX "
                         "path=rtl8168_udx Soft!=product G-AC-1\n",
@@ -2191,7 +2431,7 @@ handle_arp(const u8 *pFrame, u32 cb)
                         g_aOurIp[2], g_aOurIp[3]);
             } else if (s_u32ArpPassLog == NET_ETH_ARP_PASS_LOG_CAP) {
                 s_u32ArpPassLog++;
-                kprintf("net_eth: soft who-has PASS log capped at %u "
+                kprintf_inv("net_eth: soft who-has PASS log capped at %u "
                         "(reply TX continues; Soft!=product)\n",
                         (u32)NET_ETH_ARP_PASS_LOG_CAP);
             }
@@ -2234,7 +2474,7 @@ handle_udp(const u8 *pFrame, u32 cb)
     u16 u16Sport;
     u16 u16Ulen;
     u32 cbPay;
-    static u8 s_aUdpOut[1518];
+    static u8 s_aUdpOut[GJ_ETH_FRAME_LEN];
     u8 *pOip;
     u8 *pOudp;
     u32 cbOut;
@@ -2259,7 +2499,7 @@ handle_udp(const u8 *pFrame, u32 cb)
     u16Dport = (u16)((pUdp[2] << 8) | pUdp[3]);
     u16Sport = (u16)((pUdp[0] << 8) | pUdp[1]);
     u16Ulen = (u16)((pUdp[4] << 8) | pUdp[5]);
-    if (u16Dport != 7) {
+    if (u16Dport != 7 && u16Dport != 9) {
         net_eth_soft_inc(&g_u32UdpNotEcho);
         return;
     }
@@ -2275,6 +2515,43 @@ handle_udp(const u8 *pFrame, u32 cb)
     s_aUdpOut[13] = 0x00;
     pOip = s_aUdpOut + 14;
     pOip[0] = 0x45;
+    pOudp = pOip + 20;
+    if (u16Dport == 9) {
+        u32 u32Off;
+        u32 u32Want;
+
+        /*
+         * UDP :9 klog window. Request: BE32 offset, optional BE16 want.
+         * Default want 1400; clamp to 1472 (one 1500-byte IPv4 UDP).
+         * 4-byte-only requests (0.1.205) still work.
+         * Tick :22 TX first so a klog window does not fill ETH_TX_PULL
+         * ahead of SSH payload/ACKs. Capture :9 pull is host-side.
+         */
+        if (net_l2_backend() != GJ_NET_L2_VIRTIO &&
+            net_eth_tcp22_tx_wait() != 0) {
+            (void)net_eth_udp9_hold_push(pFrame, cb);
+            net_tcp_poll();
+            return;
+        }
+        net_tcp_poll();
+        u32Off = 0;
+        u32Want = 1400u;
+        if (cbPay >= 4u) {
+            u32Off = ((u32)pUdp[8] << 24) | ((u32)pUdp[9] << 16) |
+                     ((u32)pUdp[10] << 8) | (u32)pUdp[11];
+        }
+        if (cbPay >= 6u) {
+            u32Want = ((u32)pUdp[12] << 8) | (u32)pUdp[13];
+        }
+        if (u32Want < 1u) {
+            u32Want = 1u;
+        }
+        if (u32Want > 1472u) {
+            u32Want = 1472u;
+        }
+        cbPay = klog_copy(u32Off, pOudp + 8, u32Want);
+        u16Ulen = (u16)(8u + cbPay);
+    }
     u16Tot = (u16)(20 + 8 + cbPay);
     pOip[2] = (u8)(u16Tot >> 8);
     pOip[3] = (u8)u16Tot;
@@ -2288,7 +2565,6 @@ handle_udp(const u8 *pFrame, u32 cb)
         pOip[10] = (u8)(u16C >> 8);
         pOip[11] = (u8)u16C;
     }
-    pOudp = pOip + 20;
     pOudp[0] = (u8)(u16Dport >> 8);
     pOudp[1] = (u8)u16Dport;
     pOudp[2] = (u8)(u16Sport >> 8);
@@ -2297,14 +2573,16 @@ handle_udp(const u8 *pFrame, u32 cb)
     pOudp[5] = (u8)u16Ulen;
     pOudp[6] = 0;
     pOudp[7] = 0;
-    if (cbPay) {
+    if (u16Dport != 9 && cbPay) {
         memcpy(pOudp + 8, pUdp + 8, cbPay);
     }
     cbOut = 14u + 20u + 8u + cbPay;
     {
+        int nTx;
         u32 u32TxLen = cbOut < NET_ETH_MIN_FRAME ? NET_ETH_MIN_FRAME : cbOut;
 
-        if (net_eth_l2_tx(s_aUdpOut, u32TxLen) == 0) {
+        nTx = net_eth_reply_tx(s_aUdpOut, u32TxLen, NULL);
+        if (nTx == 0) {
             net_eth_soft_inc(&g_u32UdpEchoes);
             net_eth_soft_inc(&g_u32TxOk);
             net_eth_soft_add(&g_u32BytesTx, u32TxLen);
@@ -2316,61 +2594,513 @@ handle_udp(const u8 *pFrame, u32 cb)
 }
 
 /**
- * Soft demux one L2 frame: ARP / IPv4(ICMP|UDP|TCP) / 802.1Q peel.
- * Returns 1 if recognized path touched, 0 if drop/ignored.
- * Soft!=product. Stack-safe static peel workspace.
+ * 1 = TCP ACK/FIN with no payload, or tot/header overshoots cb (FCS
+ * overstrip / doff<20). Header-only: keep cb so 91's ACK lands.
+ * Soft!=product Dual DoD B OPEN.
+ */
+static int
+net_eth_tcp_hdr_ackfin(const u8 *pL2, u32 cbL2)
+{
+    const u8 *pIp;
+    const u8 *pTcp;
+    u16 u16Ihl;
+    u16 u16Tot;
+    u8 u8Flags;
+    u32 u32Doff;
+    u32 cbHdr;
+    u32 cbWire;
+
+    if (pL2 == NULL || cbL2 < 14u + 20u + 14u) {
+        return 0;
+    }
+    if (net_eth_l2_etype(pL2) != 0x0800u) {
+        return 0;
+    }
+    pIp = pL2 + 14;
+    if ((pIp[0] & 0xf0) != 0x40 || pIp[9] != 6u) {
+        return 0;
+    }
+    u16Ihl = (u16)((pIp[0] & 0x0fu) * 4u);
+    if (u16Ihl < 20u || cbL2 < 14u + (u32)u16Ihl + 14u) {
+        return 0;
+    }
+    pTcp = pIp + u16Ihl;
+    u8Flags = pTcp[13];
+    if ((u8Flags & 0x11u) == 0u) {
+        return 0;
+    }
+    u32Doff = ((u32)(pTcp[12] >> 4) * 4u);
+    if (u32Doff < 20u) {
+        u32Doff = 20u;
+    }
+    cbHdr = 14u + (u32)u16Ihl + u32Doff;
+    u16Tot = (u16)(((u16)pIp[2] << 8) | (u16)pIp[3]);
+    if (cbHdr > cbL2) {
+        return 1;
+    }
+    if (u16Tot < (u16)(u16Ihl + 20u) || u16Tot > 1500u) {
+        return 1;
+    }
+    cbWire = 14u + (u32)u16Tot;
+    if (cbWire > cbL2 || cbWire <= cbHdr) {
+        return 1;
+    }
+    return 0;
+}
+
+/**
+ * IPv4 TCP L2 length: 14+tot_len when header+payload fit. Keeps SSH ident
+ * / data; drops eth pad/FCS so tot_len payload is what net_tcp_input sees.
+ * Header-only ACK/FIN (14+tot>cb, doff<20 FCS-in-header) keeps cb — never
+ * 0 — so 91's ACK is not dropped. Soft!=product Dual DoD B OPEN.
+ */
+static u32
+net_eth_tcp_l2_len(const u8 *pL2, u32 cbL2)
+{
+    const u8 *pIp;
+    u16 u16Ihl;
+    u16 u16Tot;
+    u32 cbWire;
+
+    if (pL2 == NULL) {
+        return cbL2;
+    }
+    if (cbL2 < 14u + 20u + 14u) {
+        return cbL2;
+    }
+    if (net_eth_l2_etype(pL2) != 0x0800u) {
+        return cbL2;
+    }
+    pIp = pL2 + 14;
+    if ((pIp[0] & 0xf0) != 0x40 || pIp[9] != 6u) {
+        return cbL2;
+    }
+    if (net_eth_tcp_hdr_ackfin(pL2, cbL2) != 0) {
+        return cbL2;
+    }
+    u16Ihl = (u16)((pIp[0] & 0x0fu) * 4u);
+    u16Tot = (u16)(((u16)pIp[2] << 8) | (u16)pIp[3]);
+    if (u16Ihl < 20u || u16Tot < (u16)(u16Ihl + 20u) || u16Tot > 1500u) {
+        return cbL2;
+    }
+    cbWire = 14u + (u32)u16Tot;
+    /* tot fits: trim pad/FCS. Else keep cb (never 0). */
+    if (cbWire <= cbL2 && cbWire >= 14u + 20u + 14u) {
+        return cbWire;
+    }
+    return cbL2;
+}
+
+/** 1 = untagged IPv4 UDP dport 9 (klog window request). */
+static int
+net_eth_l2_is_udp9(const u8 *pL2, u32 cbL2)
+{
+    const u8 *pIp;
+    const u8 *pUdp;
+    u16 u16Ihl;
+    u16 u16Dport;
+
+    if (pL2 == NULL || cbL2 < 14u + 20u + 8u) {
+        return 0;
+    }
+    if (net_eth_l2_etype(pL2) != 0x0800u) {
+        return 0;
+    }
+    pIp = pL2 + 14;
+    if ((pIp[0] & 0xf0) != 0x40 || pIp[9] != 17u) {
+        return 0;
+    }
+    u16Ihl = (u16)((pIp[0] & 0x0fu) * 4u);
+    if (u16Ihl < 20u || cbL2 < 14u + (u32)u16Ihl + 8u) {
+        return 0;
+    }
+    pUdp = pIp + u16Ihl;
+    u16Dport = (u16)(((u16)pUdp[2] << 8) | (u16)pUdp[3]);
+    return (u16Dport == 9u) ? 1 : 0;
+}
+
+/** 1 = untagged Ethernet ARP (who-has / reply). */
+static int
+net_eth_l2_is_arp(const u8 *pL2, u32 cbL2)
+{
+    if (pL2 == NULL || cbL2 < 42u) {
+        return 0;
+    }
+    return (net_eth_l2_etype(pL2) == 0x0806u) ? 1 : 0;
+}
+
+/**
+ * 1 = ARP who-has for our/lab IP. Reply TX is L3; do not hold it.
+ * Unsolicited ARP (reply/other TPA) may wait behind :22 TX.
+ */
+static int
+net_eth_l2_is_arp_whohas_us(const u8 *pL2, u32 cbL2)
+{
+    const u8 *pArp;
+
+    if (net_eth_l2_is_arp(pL2, cbL2) == 0) {
+        return 0;
+    }
+    pArp = pL2 + 14;
+    if (pArp[0] != 0 || pArp[1] != 1 || pArp[2] != 0x08 || pArp[3] != 0x00 ||
+        pArp[4] != 6 || pArp[5] != 4) {
+        return 0;
+    }
+    if (pArp[6] != 0 || pArp[7] != 1) {
+        return 0;
+    }
+    if (memcmp(pArp + 24, g_aOurIp, 4) == 0) {
+        return 1;
+    }
+    if (net_eth_ip_is_lab(pArp + 24) != 0) {
+        return 1;
+    }
+    return 0;
+}
+
+/** 1 = untagged IPv4 TCP (any dport). */
+static int
+net_eth_l2_is_tcp(const u8 *pL2, u32 cbL2)
+{
+    const u8 *pIp;
+
+    if (pL2 == NULL || cbL2 < 14u + 20u) {
+        return 0;
+    }
+    if (net_eth_l2_etype(pL2) != 0x0800u) {
+        return 0;
+    }
+    pIp = pL2 + 14;
+    if ((pIp[0] & 0xf0) != 0x40 || pIp[9] != 6u) {
+        return 0;
+    }
+    return 1;
+}
+
+static int
+handle_frame(const u8 *pFrame, u32 cb);
+
+/** 1 = stashed. 0 = hold full (caller must not TX on the inject/RX path). */
+static int
+net_eth_udp9_hold_push(const u8 *pL2, u32 cbL2)
+{
+    u32 cbHold;
+
+    if (pL2 == NULL || g_cUdp9Hold >= NET_ETH_UDP9_HOLD) {
+        return 0;
+    }
+    cbHold = cbL2;
+    if (cbHold > NET_ETH_UDP9_HOLD_CB) {
+        cbHold = NET_ETH_UDP9_HOLD_CB;
+    }
+    memcpy(s_aUdp9Hold[g_cUdp9Hold], pL2, cbHold);
+    s_aUdp9HoldLen[g_cUdp9Hold] = cbHold;
+    g_cUdp9Hold++;
+    return 1;
+}
+
+/** 1 = stashed. 0 = hold full. */
+static int
+net_eth_arp_hold_push(const u8 *pL2, u32 cbL2)
+{
+    u32 cbHold;
+
+    if (pL2 == NULL || g_cArpHold >= NET_ETH_ARP_HOLD) {
+        return 0;
+    }
+    cbHold = cbL2;
+    if (cbHold > NET_ETH_ARP_HOLD_CB) {
+        cbHold = NET_ETH_ARP_HOLD_CB;
+    }
+    memcpy(s_aArpHold[g_cArpHold], pL2, cbHold);
+    s_aArpHoldLen[g_cArpHold] = cbHold;
+    g_cArpHold++;
+    return 1;
+}
+
+/** Drain held ARP (who-has replies now; leftover unsolicited). */
+static void
+net_eth_hold_flush_arp(void)
+{
+    u32 iArp;
+
+    for (iArp = 0u; iArp < g_cArpHold; iArp++) {
+        (void)handle_frame(s_aArpHold[iArp], s_aArpHoldLen[iArp]);
+    }
+    g_cArpHold = 0u;
+}
+
+/**
+ * One klog window after ARP. A full hold dump would fill ETH_TX_PULL
+ * and starve a later :22 SUCCESS send().
+ */
+static void
+net_eth_hold_flush_udp9_one(void)
+{
+    u32 iUdp9;
+
+    if (g_cUdp9Hold == 0u) {
+        return;
+    }
+    (void)handle_frame(s_aUdp9Hold[0], s_aUdp9HoldLen[0]);
+    for (iUdp9 = 1u; iUdp9 < g_cUdp9Hold; iUdp9++) {
+        memcpy(s_aUdp9Hold[iUdp9 - 1u], s_aUdp9Hold[iUdp9],
+               (size_t)s_aUdp9HoldLen[iUdp9]);
+        s_aUdp9HoldLen[iUdp9 - 1u] = s_aUdp9HoldLen[iUdp9];
+    }
+    g_cUdp9Hold--;
+}
+
+/**
+ * 1 = banner last-seg owed, or live :22 with recent TCP so unique small
+ * can enqueue (WINDOW_ADJUST). Hold UDP :9 klog TX only.
+ * HUP / leftover AcceptQ after ESTAB dies must not pin :9.
+ * TCP ACK RX is not deferred. Dual DoD B OPEN.
+ */
+static int
+net_eth_tcp22_tx_wait(void)
+{
+    i64 i64Fd;
+    u32 u32Mask;
+    u32 fLive;
+
+    /* Banner only: leftover AcceptQ ESTAB after bytes_tx must not pin :9. */
+    if (net_tcp_acceptq_estab22() != 0 && net_tcp_bytes_tx() == 0u) {
+        return 1;
+    }
+    fLive = 0u;
+    for (i64Fd = (i64)NET_ETH_TCP_FD0; i64Fd < (i64)NET_ETH_TCP_FDN;
+         i64Fd++) {
+        if (net_tcp_fd_ok(i64Fd) == 0) {
+            continue;
+        }
+        if (net_tcp_is_listen(i64Fd) != 0) {
+            continue;
+        }
+        u32Mask = net_tcp_poll_mask(i64Fd, NET_ETH_POLL_IOH);
+        if ((u32Mask & NET_ETH_POLLHUP) != 0u) {
+            continue;
+        }
+        if ((u32Mask & (NET_ETH_POLLIN | NET_ETH_POLLOUT)) != 0u) {
+            fLive = 1u;
+        }
+    }
+    if (fLive != 0u && g_fUdp9WaitTcp != 0u) {
+        return 1;
+    }
+    return 0;
+}
+
+/**
+ * After net_tcp_poll: T0 virtio one-shot (ARP always, skip one UDP :9).
+ * UDX: ARP who-has / leftover ARP drain every tick (L3). Keep UDP :9
+ * only while tcp22_tx_wait; after ESTAB dies, flush :9 so klog pull
+ * works. g_fUdp9WaitTcp is one-shot so leftover POLLOUT cannot pin :9.
+ */
+static void
+net_eth_hold_flush_after_tcp(u32 fTcpBatch)
+{
+    if (net_l2_backend() == GJ_NET_L2_VIRTIO) {
+        net_eth_hold_flush_arp();
+        if (fTcpBatch != 0u || g_fUdp9WaitTcp != 0u) {
+            g_fUdp9WaitTcp = 0u;
+            return;
+        }
+        net_eth_hold_flush_udp9_one();
+        return;
+    }
+    net_eth_hold_flush_arp();
+    if (net_eth_tcp22_tx_wait() != 0) {
+        g_fUdp9WaitTcp = 0u;
+        return;
+    }
+    g_fUdp9WaitTcp = 0u;
+    net_eth_hold_flush_udp9_one();
+}
+
+static int
+net_eth_etype_is_l3(u16 u16Etype)
+{
+    return (u16Etype == 0x0806u || u16Etype == 0x0800u) ? 1 : 0;
+}
+
+static int
+net_eth_etype_is_vlan(u16 u16Etype)
+{
+    /* 802.1Q + QinQ so inner ARP/IPv4 still classify. */
+    return (u16Etype == 0x8100u || u16Etype == 0x88A8u ||
+            u16Etype == 0x9100u)
+               ? 1
+               : 0;
+}
+
+/**
+ * One UDX pad candidate: etype L3/VLAN, ARP>=42, IPv4 ICMP>=54 with
+ * 14+tot_len<=cbL2. IPv4 TCP: etype 0x0800, ver=4, proto=6, and
+ * cbL2>=14+20+14 (TCP flags readable) even if 14+tot>cbL2 or
+ * cbL2<54 — 50-52B ACK FCS overstrip. Soft!=product Dual DoD B OPEN.
+ */
+static int
+net_eth_udx_l2_pad_ok(const u8 *pL2, u32 cbL2)
+{
+    u16 u16Etype;
+    const u8 *pIp;
+    u16 u16Tot;
+    u16 u16Ihl;
+    u8 u8Proto;
+    u16 u16L4;
+
+    if (pL2 == NULL || cbL2 < 14u) {
+        return 0;
+    }
+    u16Etype = net_eth_l2_etype(pL2);
+    if (net_eth_etype_is_vlan(u16Etype) != 0) {
+        return (cbL2 >= 18u) ? 1 : 0;
+    }
+    if (net_eth_etype_is_l3(u16Etype) == 0) {
+        return 0;
+    }
+    if (u16Etype == 0x0806u) {
+        return (cbL2 >= 42u) ? 1 : 0;
+    }
+    /* IPv4 tot_len at IP[2:3]; readable at 14+4. */
+    if (cbL2 < 18u) {
+        return 0;
+    }
+    pIp = pL2 + 14;
+    u16Tot = (u16)((pIp[2] << 8) | pIp[3]);
+    if (u16Tot > 1500u) {
+        return 0;
+    }
+    if (cbL2 < 14u + 20u || (pIp[0] & 0xf0) != 0x40) {
+        return 0;
+    }
+    u16Ihl = (u16)((pIp[0] & 0x0f) * 4);
+    if (u16Ihl < 20u) {
+        return 0;
+    }
+    u8Proto = pIp[9];
+    if (u8Proto == 6u) {
+        /* Flags at L4[13]; do not require tot in-buffer or 54B. */
+        if (cbL2 < 14u + 20u + 14u) {
+            return 0;
+        }
+        if (u16Tot < (u16)(u16Ihl + 20u)) {
+            return 0;
+        }
+        return 1;
+    }
+    if ((u32)(14 + u16Tot) > cbL2) {
+        return 0;
+    }
+    if (u8Proto == 1u && cbL2 < 54u) {
+        return 0;
+    }
+    u16L4 = 0u;
+    if (u8Proto == 1u) {
+        u16L4 = 8u;
+    }
+    if (u16Tot < (u16)(u16Ihl + u16L4)) {
+        return 0;
+    }
+    return 1;
+}
+
+/**
+ * ETH_INJECT (rtl8168_udx RX) may leave a 2/4/8-byte pad or status
+ * prefix. Locate DIX/VLAN so ARP/IPv4 classify. Not virtio-net_hdr.
+ * DIX IPv4 proto 6 at offset 0 (cb>=48) commits; else smallest pad_ok.
+ */
+static int
+net_eth_udx_l2_locate(const u8 *pFrame, u32 cb, const u8 **ppL2, u32 *pCbL2)
+{
+    static const u32 s_aOff[4] = { 0u, 2u, 4u, 8u };
+    u32 iTry;
+    u32 iOff;
+    u32 cbL2;
+    const u8 *pL2;
+    u16 u16Etype;
+    const u8 *pIp;
+
+    if (pFrame == NULL || ppL2 == NULL || pCbL2 == NULL) {
+        return 0;
+    }
+    /* tot_len/ICMP pad_ok miss must not let 2/4/8 scramble :22. */
+    if (cb >= 14u + 20u + 14u) {
+        u16Etype = net_eth_l2_etype(pFrame);
+        pIp = pFrame + 14;
+        if (u16Etype == 0x0800u && (pIp[0] & 0xf0) == 0x40 &&
+            pIp[9] == 6u) {
+            *ppL2 = pFrame;
+            *pCbL2 = cb;
+            return 1;
+        }
+    }
+    for (iTry = 0u; iTry < 4u; iTry++) {
+        iOff = s_aOff[iTry];
+        if (cb < iOff + 14u) {
+            break;
+        }
+        pL2 = pFrame + iOff;
+        cbL2 = cb - iOff;
+        if (net_eth_udx_l2_pad_ok(pL2, cbL2) != 0) {
+            *ppL2 = pL2;
+            *pCbL2 = cbL2;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/**
+ * Soft demux one L2 frame: ARP / IPv4(ICMP|UDP|TCP) / VLAN peel.
+ * Returns 1 if ARP or IPv4 classified (inject ok), 0 if drop.
+ * Same hook for virtio drain and UDX ETH_INJECT. Soft!=product.
  */
 static int
 handle_frame(const u8 *pFrame, u32 cb)
 {
     u16 u16Etype;
-    static u8 s_fVlanPeelBusy;
+    const u8 *pL2;
+    u32 cbL2;
+    u32 cTag;
+    static u8 s_aVlanPeel[GJ_ETH_FRAME_LEN];
 
     if (pFrame == NULL || cb < 14) {
         net_eth_soft_inc(&g_u32FramesDrop);
         net_eth_soft_inc(&g_u32DropShort);
         return 0;
     }
-    u16Etype = (u16)((pFrame[12] << 8) | pFrame[13]);
-    if (u16Etype == 0x8100u) {
-        if (s_fVlanPeelBusy == 0u && cb >= 18u) {
-            u16 u16Inner;
-            static u8 s_aVlanPeel[1518];
-            u32 cbPeel;
-
-            u16Inner = (u16)((pFrame[16] << 8) | pFrame[17]);
-            if (u16Inner == 0x0806u || u16Inner == 0x0800u) {
-                cbPeel = cb - 4u;
-                if (cbPeel >= 14u && cbPeel <= sizeof(s_aVlanPeel)) {
-                    memcpy(s_aVlanPeel, pFrame, 12u);
-                    memcpy(s_aVlanPeel + 12u, pFrame + 16u, cbPeel - 12u);
-                    net_eth_soft_inc(&g_u32VlanPeel);
-                    s_fVlanPeelBusy = 1u;
-                    {
-                        int nOk = handle_frame(s_aVlanPeel, cbPeel);
-
-                        s_fVlanPeelBusy = 0u;
-                        return nOk;
-                    }
-                }
-            }
+    pL2 = pFrame;
+    cbL2 = cb;
+    cTag = 0u;
+    u16Etype = net_eth_l2_etype(pL2);
+    while (net_eth_etype_is_vlan(u16Etype) != 0) {
+        if (cbL2 < 18u || cTag >= 2u || (cbL2 - 4u) > sizeof(s_aVlanPeel)) {
+            net_eth_soft_inc(&g_u32FramesRx);
+            net_eth_soft_add(&g_u32BytesRx, cb);
+            net_eth_soft_inc(&g_u32VlanSkip);
+            return 0;
         }
-        net_eth_soft_inc(&g_u32FramesRx);
-        net_eth_soft_add(&g_u32BytesRx, cb);
-        net_eth_soft_inc(&g_u32VlanSkip);
-        return 0;
+        memcpy(s_aVlanPeel, pL2, 12u);
+        memmove(s_aVlanPeel + 12u, pL2 + 16u, (size_t)(cbL2 - 16u));
+        cbL2 -= 4u;
+        pL2 = s_aVlanPeel;
+        cTag++;
+        net_eth_soft_inc(&g_u32VlanPeel);
+        u16Etype = net_eth_l2_etype(pL2);
     }
     net_eth_soft_inc(&g_u32FramesRx);
     net_eth_soft_add(&g_u32BytesRx, cb);
     if (u16Etype == 0x0806u) {
-        handle_arp(pFrame, cb);
+        handle_arp(pL2, cbL2);
         net_eth_soft_inc(&g_u32FramesOk);
         return 1;
     }
     if (u16Etype == 0x0800u) {
-        const u8 *pIp = pFrame + 14;
+        const u8 *pIp = pL2 + 14;
 
-        if (cb < 14 + 20) {
+        if (cbL2 < 14 + 20) {
             net_eth_soft_inc(&g_u32FramesDrop);
             net_eth_soft_inc(&g_u32DropIpv4Short);
             return 0;
@@ -2381,12 +3111,12 @@ handle_frame(const u8 *pFrame, u32 cb)
             return 0;
         }
         if (pIp[9] == 1) {
-            handle_icmp(pFrame, cb);
+            handle_icmp(pL2, cbL2);
             net_eth_soft_inc(&g_u32FramesOk);
             return 1;
         }
         if (pIp[9] == 17) {
-            handle_udp(pFrame, cb);
+            handle_udp(pL2, cbL2);
             net_eth_soft_inc(&g_u32FramesOk);
             return 1;
         }
@@ -2394,6 +3124,7 @@ handle_frame(const u8 *pFrame, u32 cb)
             u16 u16IhlTcp;
             u16 u16Dport;
             u32 u32IsTcp22;
+            u32 cbUse;
 
             net_eth_soft_inc(&g_u32TcpSeen);
             /*
@@ -2406,10 +3137,22 @@ handle_frame(const u8 *pFrame, u32 cb)
              * greppable: tcp22_seen | tcp22_demux | stack=eth|tcp|door|:22
              */
             u32IsTcp22 = 0u;
-            u16IhlTcp = (u16)((pIp[0] & 0x0fu) * 4u);
-            if (u16IhlTcp >= 20u && cb >= 14u + (u32)u16IhlTcp + 4u &&
+            cbUse = net_eth_tcp_l2_len(pL2, cbL2);
+            /* Header-only ACK/FIN keep cb (never 0) so 91's ACK lands. */
+            if (cbUse == 0u || net_eth_tcp_hdr_ackfin(pL2, cbL2) != 0) {
+                cbUse = cbL2;
+            }
+            if (cbUse > cbL2) {
+                cbUse = cbL2;
+            }
+            if (cbUse > sizeof(s_aTcpIn)) {
+                cbUse = (u32)sizeof(s_aTcpIn);
+            }
+            memcpy(s_aTcpIn, pL2, cbUse);
+            u16IhlTcp = (u16)((s_aTcpIn[14] & 0x0fu) * 4u);
+            if (u16IhlTcp >= 20u && cbUse >= 14u + (u32)u16IhlTcp + 4u &&
                 NET_ETH_TCP22_STACK != 0u && NET_ETH_TCP22_DEMUX != 0u) {
-                const u8 *pTcp = pIp + u16IhlTcp;
+                const u8 *pTcp = s_aTcpIn + 14u + u16IhlTcp;
 
                 u16Dport = (u16)(((u16)pTcp[2] << 8) | (u16)pTcp[3]);
                 if (u16Dport == (u16)NET_ETH_SSH_PORT) {
@@ -2417,7 +3160,7 @@ handle_frame(const u8 *pFrame, u32 cb)
                     u32IsTcp22 = 1u;
                 }
             }
-            if (net_tcp_input(pFrame, cb)) {
+            if (net_tcp_input(s_aTcpIn, cbUse)) {
                 net_eth_soft_inc(&g_u32TcpDemux);
                 if (u32IsTcp22 != 0u) {
                     /* greppable: tcp22_demux (dport 22 consume honesty) */
@@ -2429,9 +3172,9 @@ handle_frame(const u8 *pFrame, u32 cb)
             net_eth_soft_inc(&g_u32FramesOk);
             return 1;
         }
-        net_eth_soft_inc(&g_u32FramesDrop);
+        /* IPv4 classified; no ICMP/UDP/TCP hook. ETH_INJECT still ok. */
         net_eth_soft_inc(&g_u32DropProto);
-        return 0;
+        return 1;
     }
     net_eth_soft_inc(&g_u32FramesDrop);
     net_eth_soft_inc(&g_u32DropEtype);
@@ -2443,47 +3186,111 @@ handle_frame(const u8 *pFrame, u32 cb)
  * Dual DoD B path=rtl8168_udx product_udx_abi. Soft!=product.
  * TCP SYN is not virtio-only: handle_frame -> net_tcp_input -> :22
  * listen (ensure after ETH_UDX_READY); SYN-ACK via net_l2_tx ->
- * ETH_TX_PULL (same enqueue as ICMP echo reply). Soft!=product.
+ * ETH_TX_PULL (same enqueue as ICMP echo reply). Banner last-seg flush
+ * runs only while AcceptQ ESTAB :22 and no TCP payload has been sent;
+ * leftover ESTAB / lifetime bytes_tx must not skip ARP/ICMP/UDP inject
+ * (return so ETH_TX_PULL can DMA the reply). UDP :7 still TX. ICMP
+ * echo and ARP who-has replies TX now. UDP :9 klog / unsolicited ARP
+ * inject TX wait for net_tcp_poll + live :22 unique small.
+ * Soft!=product.
  * greppable: net_eth: soft udx inject
  */
 int
 net_eth_input_frame(const void *pFrame, u32 cb)
 {
     static u8 s_fUdxInjLamp;
+    const u8 *pL2;
+    u32 cbL2;
+    int nOk;
 
-    if (pFrame == NULL || cb < 14u || cb > 1518u) {
+    if (pFrame == NULL || cb < 14u || cb > GJ_ETH_FRAME_LEN) {
         return 0;
     }
     /*
      * Lab pin + L2 UDX identity before demux so ARP/ICMP/TCP:22 match
      * 10.200.125.50 and ARP SHA is the lab DUT MAC (not stale QEMU).
-     * Soft!=product Dual DoD B OPEN.
+     * Hold7 IP pin is not L3. Soft!=product Dual DoD B OPEN.
      */
     if (net_l2_backend() == GJ_NET_L2_NONE) {
         net_l2_udx_ready_identity();
     }
     net_eth_pin_udx_identity();
+    if (net_eth_wire_tx_ok() == 0) {
+        return 0;
+    }
     if (s_fUdxInjLamp == 0u) {
         s_fUdxInjLamp = 1u;
-        kprintf("net_eth: soft udx inject first len=%u "
+        kprintf_inv("net_eth: soft udx inject first len=%u "
                 "path=rtl8168_udx owner=product_udx_abi "
                 "lab_ip=10.200.125.50 dual_dod_b=OPEN_UDX "
                 "tcp22_demux=1 freestanding_class=SKIP "
                 "Soft!=product G-AC-1\n",
                 (unsigned)cb);
     }
+    pL2 = (const u8 *)pFrame;
+    cbL2 = cb;
     {
-        int nOk;
+        const u8 *pFound;
+        u32 cbFound;
 
-        nOk = handle_frame((const u8 *)pFrame, cb);
-        /*
-         * Tick TCP rtx/ensure on the inject path (not virtio RX drain).
-         * SYN-ACK / banner last-seg retry land before ETH_TX_PULL in
-         * the same rtl8168_udx l2_poll. Soft!=product Dual DoD B.
-         */
+        if (net_eth_udx_l2_locate(pL2, cbL2, &pFound, &cbFound) != 0) {
+            pL2 = pFound;
+            cbL2 = cbFound;
+        }
+    }
+    {
+        u32 cbTcp;
+
+        cbTcp = net_eth_tcp_l2_len(pL2, cbL2);
+        if (cbTcp == 0u || net_eth_tcp_hdr_ackfin(pL2, cbL2) != 0) {
+            cbTcp = cbL2;
+        }
+        if (cbTcp != 0u && cbTcp <= cbL2) {
+            cbL2 = cbTcp;
+        }
+    }
+    /*
+     * Hold UDP :9 klog inject TX. Unsolicited ARP (not who-has-for-us)
+     * may wait. ICMP echo and ARP who-has replies are not held (L3).
+     * Flush :9 after net_tcp_poll when no live :22 unique small is
+     * waiting. TCP ACK RX is not held. Soft!=product Dual DoD B OPEN.
+     */
+    if (net_eth_l2_is_udp9(pL2, cbL2) != 0) {
+        (void)net_eth_udp9_hold_push(pL2, cbL2);
+        net_tcp_poll();
+        return 1;
+    }
+    if (net_eth_l2_is_arp(pL2, cbL2) != 0) {
+        if (net_eth_l2_is_arp_whohas_us(pL2, cbL2) == 0) {
+            (void)net_eth_arp_hold_push(pL2, cbL2);
+            net_tcp_poll();
+            return 1;
+        }
+        nOk = handle_frame(pL2, cbL2);
         net_tcp_poll();
         return nOk;
     }
+    /* inject ok (ARP/IPv4 classify) is not net_tcp_input consume. */
+    nOk = handle_frame(pL2, cbL2);
+    /*
+     * TCP: banner last-seg uses the same multi-try as reply_tx so
+     * ETH_TX_PULL in this rtl8168_udx l2_poll can DMA the payload.
+     * After ident, one net_tcp_poll so :22 ACKs/data enqueue before the
+     * next UDP :9 klog. Held UDP :9 / unsolicited ARP wait for
+     * net_eth_poll; ARP who-has and ICMP already TX.
+     * SYN-ACK is 0-byte (nTx=0) from net_tcp_input.
+     * Soft!=product Dual DoD B OPEN.
+     */
+    if (cbL2 >= 14u + 20u && net_eth_l2_etype(pL2) == 0x0800u &&
+        (pL2[14] & 0xf0) == 0x40 && pL2[14 + 9] == 6u) {
+        g_fUdp9WaitTcp = 1u;
+        if (net_eth_tcp_flush_needed() != 0) {
+            net_eth_tcp_flush();
+        } else {
+            net_tcp_poll();
+        }
+    }
+    return nOk;
 }
 
 static u32
@@ -2523,7 +3330,7 @@ net_eth_soft_link_sample(void)
 void
 net_eth_poll(void)
 {
-    static u8 aRx[1518];
+    static u8 aRx[GJ_ETH_FRAME_LEN];
     static u8 s_fFirstRxLamp;
     i32 i32N;
     u32 u32Batch;
@@ -2602,7 +3409,7 @@ net_eth_poll(void)
      */
     if (g_fUdxWireResidualLamp == 0u) {
         g_fUdxWireResidualLamp = 1u;
-        kprintf("net_eth: soft udx wire residual backend=%s be=%u "
+        kprintf_inv("net_eth: soft udx wire residual backend=%s be=%u "
                 "owner=product_udx_abi path=rtl8168_udx "
                 "path=userspace_udx_hot_cold_abi dual_dod_b=OPEN_UDX "
                 "need=UDX_OPEN freestanding_class=SKIP freestanding_close=0 "
@@ -2637,7 +3444,7 @@ net_eth_poll(void)
         if (g_fHandoffResidualLamp == 0u) {
             g_fHandoffResidualLamp = 1u;
             /* Grep: net_eth: soft poll handoff residual */
-            kprintf("net_eth: soft poll handoff residual "
+            kprintf_inv("net_eth: soft poll handoff residual "
                     "handoff_fail_closed=1 drain=skip "
                     "soft_mmio_handoff=1 product_udx_wire_handoff=1 "
                     "fs_to_udx=1 freestanding_wire_claim=0 "
@@ -2655,6 +3462,7 @@ net_eth_poll(void)
         }
         /* Fail-closed: no freestanding RX drain; still tick TCP residual. */
         net_tcp_poll();
+        net_eth_hold_flush_after_tcp(0u);
         net_eth_soft_maybe_cadence();
         return;
     }
@@ -2671,54 +3479,81 @@ net_eth_poll(void)
             }
         }
         net_tcp_poll();
+        net_eth_hold_flush_after_tcp(0u);
         net_eth_soft_maybe_cadence();
         return;
     }
 
     /* Soft multi-frame drain: up to NET_ETH_POLL_MAX frames per call. Lean. */
-    for (u32Batch = 0; u32Batch < NET_ETH_POLL_MAX; u32Batch++) {
-        i32N = net_l2_rx(aRx, sizeof(aRx));
-        if (i32N < 14 || (u32)i32N > sizeof(aRx)) {
-            break;
-        }
-        (void)handle_frame(aRx, (u32)i32N);
-        if (s_fFirstRxLamp == 0u) {
-            s_fFirstRxLamp = 1u;
-            kprintf("net_eth: soft rx demux first len=%u "
-                    "(Soft!=product; lean residual; lab_demux=%u; "
-                    "product=UDX)\n",
-                    (u32)i32N, (u32)NET_ETH_LAB_DEMUX);
-        }
-    }
+    {
+        u32 fTcpBatch;
 
-    g_u32LastBatch = u32Batch;
-    if (u32Batch != 0u) {
-        net_eth_soft_inc(&g_u32PollsDrain);
-        net_eth_soft_add(&g_u32BatchSum, u32Batch);
-        if (u32Batch > g_u32BatchMax) {
-            g_u32BatchMax = u32Batch;
+        fTcpBatch = 0u;
+        for (u32Batch = 0; u32Batch < NET_ETH_POLL_MAX; u32Batch++) {
+            i32N = net_l2_rx(aRx, sizeof(aRx));
+            if (i32N < 14 || (u32)i32N > sizeof(aRx)) {
+                break;
+            }
+            /*
+             * TCP/ICMP/UDP :7 / ARP who-has first (ACK RX not deferred;
+             * L3 ping/ARP reply still leave). Hold UDP :9 klog and
+             * unsolicited ARP (T0: all ARP) until after net_tcp_poll.
+             */
+            if (net_eth_l2_is_udp9(aRx, (u32)i32N) != 0) {
+                (void)net_eth_udp9_hold_push(aRx, (u32)i32N);
+            } else if (net_eth_l2_is_arp(aRx, (u32)i32N) != 0 &&
+                       (net_l2_backend() == GJ_NET_L2_VIRTIO ||
+                        net_eth_l2_is_arp_whohas_us(aRx, (u32)i32N) ==
+                            0)) {
+                (void)net_eth_arp_hold_push(aRx, (u32)i32N);
+            } else {
+                if (net_eth_l2_is_tcp(aRx, (u32)i32N) != 0) {
+                    fTcpBatch = 1u;
+                    if (net_l2_backend() != GJ_NET_L2_VIRTIO) {
+                        g_fUdp9WaitTcp = 1u;
+                    }
+                }
+                (void)handle_frame(aRx, (u32)i32N);
+            }
+            if (s_fFirstRxLamp == 0u) {
+                s_fFirstRxLamp = 1u;
+                kprintf_inv("net_eth: soft rx demux first len=%u "
+                        "(Soft!=product; lean residual; lab_demux=%u; "
+                        "product=UDX)\n",
+                        (u32)i32N, (u32)NET_ETH_LAB_DEMUX);
+            }
         }
-    } else {
-        net_eth_soft_inc(&g_u32PollsEmpty);
-    }
 
-    if (s_fFirstRxLamp != 0u) {
-        static u8 s_fAfterFirstBatch;
-
-        if (s_fAfterFirstBatch == 0u) {
-            s_fAfterFirstBatch = 1u;
-            kprintf("net_eth: soft rx batch after_first n=%u\n",
-                    (unsigned)u32Batch);
+        g_u32LastBatch = u32Batch;
+        if (u32Batch != 0u) {
+            net_eth_soft_inc(&g_u32PollsDrain);
+            net_eth_soft_add(&g_u32BatchSum, u32Batch);
+            if (u32Batch > g_u32BatchMax) {
+                g_u32BatchMax = u32Batch;
+            }
+        } else {
+            net_eth_soft_inc(&g_u32PollsEmpty);
         }
-    }
-    net_tcp_poll();
-    if (s_fFirstRxLamp != 0u) {
-        static u8 s_fAfterFirstTcpPoll;
 
-        if (s_fAfterFirstTcpPoll == 0u) {
-            s_fAfterFirstTcpPoll = 1u;
-            kprintf("net_eth: soft tcp_poll after_first\n");
+        if (s_fFirstRxLamp != 0u) {
+            static u8 s_fAfterFirstBatch;
+
+            if (s_fAfterFirstBatch == 0u) {
+                s_fAfterFirstBatch = 1u;
+                kprintf_inv("net_eth: soft rx batch after_first n=%u\n",
+                        (unsigned)u32Batch);
+            }
         }
+        net_tcp_poll();
+        if (s_fFirstRxLamp != 0u) {
+            static u8 s_fAfterFirstTcpPoll;
+
+            if (s_fAfterFirstTcpPoll == 0u) {
+                s_fAfterFirstTcpPoll = 1u;
+                kprintf_inv("net_eth: soft tcp_poll after_first\n");
+            }
+        }
+        net_eth_hold_flush_after_tcp(fTcpBatch);
     }
     net_eth_soft_maybe_cadence();
 }

@@ -6,20 +6,4 @@
  */
 #pragma once
 
-#ifdef GJ_ARCH_AARCH64
-
-#define GJ_ARCH_NAME "aarch64"
-
-static inline void
-gj_arch_cpu_relax(void)
-{
-    __asm__ volatile("yield" ::: "memory");
-}
-
-static inline void
-gj_arch_mfence(void)
-{
-    __asm__ volatile("dmb ish" ::: "memory");
-}
-
-#endif /* GJ_ARCH_AARCH64 */
+#include <gj/arch.h>

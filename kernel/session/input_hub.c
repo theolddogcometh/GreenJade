@@ -272,7 +272,7 @@ soft_inventory_log(void)
      * Grep: input_hub: soft inventory
      * One-line rollup (capacity + fan-in + poll/push/pop). Soft residual only.
      */
-    kprintf("input_hub: soft inventory ring=%u poll_max=%u src_max=%u "
+    kprintf_inv("input_hub: soft inventory ring=%u poll_max=%u src_max=%u "
             "ready=%u pending=%u free=%u peak=%u pushed=%u dropped=%u "
             "occ_pct=%u drop_bp=%u hit_bp=%u poll_enter=%u bursts=%u "
             "push_ok=%u pop_hit=%u enqueue=%u log_n=%u "
@@ -288,7 +288,7 @@ soft_inventory_log(void)
      * Lean residual honesty - Soft!=product · G-AC-1; no version stamp.
      * desktop_product=OPEN remains open product surface. stamp_storm=0.
      */
-    kprintf("input_hub: soft residual lean "
+    kprintf_inv("input_hub: soft residual lean "
             "fanin=virtio+soft_inject irq=0 drop_oldest=1 lazy_fanin=1 "
             "virtio=%u soft=%u virt_pct=%u poll_drain=%u idle=%u "
             "lazy_hit=%u lazy_miss=%u enq_full=%u drop_old=%u "
@@ -308,7 +308,7 @@ soft_inventory_log(void)
             g_u32SoftResidualLeanOk, u32Surf);
 
     /* Grep: input_hub: soft PASS|PARTIAL|INIT */
-    kprintf("input_hub: soft %s ready=%u pushed=%u pop_hit=%u "
+    kprintf_inv("input_hub: soft %s ready=%u pushed=%u pop_hit=%u "
             "enqueue=%u lean_ok=%u soft=1 product=0 Soft!=product G-AC-1\n",
             szVerdict, u32Ready, u32Pushed, g_u32SoftPopHit,
             g_u32SoftEnqueue, g_u32SoftResidualLeanOk);
@@ -318,7 +318,7 @@ soft_inventory_log(void)
      * Lean only - no multi-line twin dump / no stamp storm.
      */
     /* Grep: input: soft inventory */
-    kprintf("input: soft inventory ring=%u poll_max=%u src_max=%u "
+    kprintf_inv("input: soft inventory ring=%u poll_max=%u src_max=%u "
             "ready=%u pending=%u free=%u peak=%u pushed=%u dropped=%u "
             "occ_pct=%u drop_bp=%u hit_bp=%u poll_enter=%u bursts=%u "
             "push_ok=%u pop_hit=%u enqueue=%u log_n=%u "
@@ -330,7 +330,7 @@ soft_inventory_log(void)
             g_u32SoftLogN);
 
     /* Grep: input: soft residual lean */
-    kprintf("input: soft residual lean "
+    kprintf_inv("input: soft residual lean "
             "fanin=virtio+soft_inject irq=0 drop_oldest=1 lazy_fanin=1 "
             "virtio=%u soft=%u virt_pct=%u poll_drain=%u idle=%u "
             "lazy_hit=%u lazy_miss=%u enq_full=%u drop_old=%u "
@@ -350,7 +350,7 @@ soft_inventory_log(void)
             g_u32SoftResidualLeanOk, u32Surf);
 
     /* Grep: input: soft PASS|PARTIAL|INIT */
-    kprintf("input: soft %s ready=%u pushed=%u pop_hit=%u "
+    kprintf_inv("input: soft %s ready=%u pushed=%u pop_hit=%u "
             "enqueue=%u lean_ok=%u soft=1 product=0 Soft!=product G-AC-1\n",
             szVerdict, u32Ready, u32Pushed, g_u32SoftPopHit,
             g_u32SoftEnqueue, g_u32SoftResidualLeanOk);
@@ -442,7 +442,7 @@ soft_residual_lean_once(void)
     }
 
     /* Grep: input_hub: soft residual lean PASS|PARTIAL|FAIL */
-    kprintf("input_hub: soft residual lean %s "
+    kprintf_inv("input_hub: soft residual lean %s "
             "push=%d pop=%d type=%u code=%u val=%d "
             "null_rej=%d bad_src=%d pop_null=%d rej_clean=%d "
             "pending_after=%d empty_after=%d field=%d "
@@ -456,7 +456,7 @@ soft_residual_lean_once(void)
             fPendingAfter, fEmptyAfter, fFieldMatch,
             g_u32SoftResidualLeanOk);
     /* Grep: input: soft residual lean PASS|PARTIAL|FAIL */
-    kprintf("input: soft residual lean %s "
+    kprintf_inv("input: soft residual lean %s "
             "push=%d pop=%d type=%u code=%u val=%d "
             "null_rej=%d bad_src=%d pop_null=%d rej_clean=%d "
             "pending_after=%d empty_after=%d field=%d "

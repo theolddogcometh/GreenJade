@@ -61,7 +61,7 @@ mkdir -p "$out/bin" "$out/sbin" "$out/etc" "$out/tmp" "$out/var/tmp" \
 # /var/empty: privsep chroot — root-owned, not group/world-writable.
 # /var/run: pid dir. /etc/ssh: config dir. /usr/libexec: sshd-session / sshd-auth.
 # HostKey: host-libc ssh-keygen into /etc/ssh when present (not DUT keygen).
-# sshd_config + /etc/group staged when missing (packed != Dual DoD B close).
+# sshd_config IPv4 listen ensured; /etc/group when missing (packed != Dual DoD B).
 # Dual DoD B remains OPEN (host keys != interactive SSH login).
 chmod 0755 "$out/var/empty" "$out/var/run" "$out/etc/ssh" "$out/usr/libexec"
 # Staging host may not be root; DUT must still see uid 0 on /var/empty.
@@ -72,6 +72,9 @@ cp -f build/user/init.elf "$out/sbin/init"
 if [ ! -f build/user/dash.elf ]; then
 	echo "stage-rootfs: FAIL need build/user/dash.elf (make dash)" >&2
 	exit 1
+fi
+if [ -f build/user/ifconfig.elf ]; then
+	cp -f build/user/ifconfig.elf "$out/sbin/ifconfig"
 fi
 cp -f build/user/dash.elf "$out/bin/sh"
 cp -f build/user/dash.elf "$out/bin/dash"
@@ -133,11 +136,14 @@ if [ -x build/openssh/ssh-keygen ] && \
 fi
 # Packed sshd_config != interactive SSH login; Dual DoD B remains OPEN.
 # PrivilegeSeparation stays default — do not invent sandbox.
-# No Subsystem sftp unless a sftp-server binary is staged.
+# internal-sftp: sshd-session already links sftp-server.o (no extra ELF).
+# IPv4-only listen: AddressFamily inet + ListenAddress 0.0.0.0 (not [::]:22).
 if [ ! -f "$out/etc/ssh/sshd_config" ]; then
 	cat >"$out/etc/ssh/sshd_config" <<'EOF'
 # OpenSSH-portable 10.5 DUT (packed config != Dual DoD B close)
 Port 22
+AddressFamily inet
+ListenAddress 0.0.0.0
 HostKey /etc/ssh/ssh_host_ed25519_key
 PidFile none
 PermitRootLogin yes
@@ -147,11 +153,26 @@ KbdInteractiveAuthentication no
 AuthorizedKeysFile .ssh/authorized_keys
 PrintMotd no
 UseDNS no
-# OpenSSH 10.5 trio on DUT
-# do not set sftp subsystem unless the binary is staged
+Ciphers chacha20-poly1305@openssh.com,aes256-ctr,aes128-ctr
+Subsystem sftp internal-sftp
 EOF
-	chmod 644 "$out/etc/ssh/sshd_config"
 fi
+# Idempotent: rewrite known DUT listen keys so a stale staged file
+# still gets IPv4-only listen (packed config != interactive login).
+ensure_sshd_kv() {
+	_cfg="$out/etc/ssh/sshd_config"
+	_tmp="${_cfg}.tmp"
+	_key="$1"
+	_val="$2"
+	grep -vi "^[[:space:]]*${_key}[[:space:]]" "$_cfg" >"$_tmp" || true
+	printf '%s %s\n' "$_key" "$_val" >>"$_tmp"
+	mv "$_tmp" "$_cfg"
+}
+ensure_sshd_kv Port 22
+ensure_sshd_kv AddressFamily inet
+ensure_sshd_kv ListenAddress 0.0.0.0
+ensure_sshd_kv Ciphers 'chacha20-poly1305@openssh.com,aes256-ctr,aes128-ctr'
+chmod 644 "$out/etc/ssh/sshd_config"
 # Root authorized_keys from lab hwtest pubkey when present; skip if missing.
 mkdir -p "$out/root/.ssh"
 chmod 700 "$out/root/.ssh"
@@ -281,7 +302,7 @@ usr/bin/vfsd           — block-backed VFS server (store door + named cache)
 usr/sbin/scsi_mid      — freestanding SCSI mid (also kernel-embedded live spawn)
 usr/bin/hda_client     — freestanding HDA client (kernel multi-stream != Steam audio)
 etc/ssh                — OpenSSH config dir (ssh_host_ed25519_key via host-libc ssh-keygen)
-etc/ssh/sshd_config    — OpenSSH-portable 10.5 DUT (Port 22; packed != interactive login)
+etc/ssh/sshd_config    — OpenSSH-portable 10.5 DUT (Port 22 AddressFamily inet ListenAddress 0.0.0.0; packed != interactive login)
 etc/passwd             — root + sshd uid 74 (libcgj pwd_grp)
 etc/group              — root:x:0: sshd:x:74: jay:x:1000:
 usr/sbin/nologin       — privsep non-shell (#!/bin/sh; exit 1; not sshd_gj)

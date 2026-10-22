@@ -15,7 +15,9 @@ UDX_SRC := \
 	src/irq.c \
 	src/dma.c \
 	src/mmio.c \
-	src/work.c
+	src/work.c \
+	src/netdev.c \
+	src/linux_host.c
 
 UDX_OBJS := $(patsubst %.c,$(BUILD)/%.o,$(UDX_SRC))
 UDX_LIB  := $(BUILD)/libudx.a

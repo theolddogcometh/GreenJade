@@ -93,6 +93,7 @@
 #include <udx/ddi.h>
 #include <udx/device.h>
 #include <udx/host.h>
+#include <udx/mmio.h>
 #include <udx/pci.h>
 #include <udx/udx.h>
 
@@ -189,6 +190,7 @@ struct udx_pci_bound {
     u8                     u8Regions;   /* any region claim active */
     u8                     u8Bound;
     u8                     u8EnableMemOnly;  /* first enable via enable_mem */
+    u8                     u8IrqVecs;        /* table-only irq vector count (0 or 1) */
     u8                     u8BarPresentMask; /* bit N: BAR N len != 0 */
     u8                     u8BarClaimMask;   /* bit N: claimed by request_* */
     u8                     u8BarSizeMask;    /* bit N: BAR sizing residual live */
@@ -320,6 +322,14 @@ static u32 g_u32PciIdMatchRtl;    /* id_match hit rtl8168_udx seed */
 static u32 g_u32PciIdMatchXhci;   /* id_match hit xhci_udx seed */
 static u32 g_u32PciIdMatchAny;    /* ANY_ID class/wild residual hit */
 static u32 g_u32PciIdMatchResidualN; /* id_match residual lamp emissions */
+/* 1 = probe not called. Set from pci_try_bind. */
+static int g_nPciLastProbeSt = 1;
+
+int
+udx_pci_last_probe_st(void)
+{
+    return g_nPciLastProbeSt;
+}
 /* Grant residual (DDI install_granted → product UDX bind). */
 static u32 g_u32PciGrant;         /* install_granted enter */
 static u32 g_u32PciGrantOk;       /* install_granted success */
@@ -410,6 +420,9 @@ static void pci_soft_note_product_host(u16 u16Vendor, u16 u16Device,
 static int  pci_soft_is_product_host_id(u16 u16Vendor, u16 u16Device);
 static void pci_cfg_bar_encode_all(struct udx_pci_bound *pBound);
 static void pci_cfg_bar_sync_phys(struct udx_pci_bound *pBound, int iBar);
+static u64  pci_bar_phys_store(struct udx_pci_dev *pPdev, int nBar, u64 u64Raw);
+static u64  pci_bar_len_strip(const struct udx_pci_dev *pPdev, int nBar,
+                              u64 u64Len);
 
 static void
 pci_soft_inc(u32 *pu32)
@@ -1554,6 +1567,27 @@ pci_bound_of(const struct udx_pci_dev *pPdev)
     return (struct udx_pci_bound *)pPdev->pDev->pBackend;
 }
 
+int
+udx_pci_stream_grant(struct udx_device *pDev, udx_dma_addr_t dma, size_t cb)
+{
+    struct udx_pci_bound *pBound;
+    struct udx_pci_dev *pPdev;
+    u32 u32Bdf;
+
+    if (pDev == NULL || pDev->pBackend == NULL || dma == 0 || cb == 0) {
+        return -1;
+    }
+    pBound = (struct udx_pci_bound *)pDev->pBackend;
+    pPdev = pBound->pPdev;
+    if (pPdev == NULL || pPdev->pDev != pDev) {
+        return -1;
+    }
+    u32Bdf = ((u32)pPdev->u8Bus << 16) |
+             ((u32)udx_pci_slot(pPdev) << 8) |
+             (u32)udx_pci_func(pPdev);
+    return udx_dma_iommu_grant(u32Bdf, dma, cb);
+}
+
 static void
 pci_cfg_put_word(u8 *pCfg, int nWhere, u16 u16Val)
 {
@@ -1931,7 +1965,7 @@ pci_cfg_bar_sync_phys(struct udx_pci_bound *pBound, int iBar)
     } else {
         u64Phys = (u64)(u32Lo & UDX_PCI_BAR_IO_MASK);
     }
-    pPdev->aBarPhys[iOwner] = u64Phys;
+    pPdev->aBarPhys[iOwner] = pci_bar_phys_store(pPdev, iOwner, u64Phys);
     pci_soft_inc(&g_u32PciCfgBarSync);
     pci_soft_bar_residual_maybe();
 }
@@ -2180,25 +2214,25 @@ pci_id_match(const struct udx_pci_device_id *pId, const struct udx_pci_dev *pPde
     }
     fHit = 1;
     fAny = 0;
-    if (pId->u32Vendor != UDX_PCI_ANY_ID &&
-        (u16)pId->u32Vendor != pPdev->u16Vendor) {
+    if (pId->vendor != UDX_PCI_ANY_ID &&
+        (u16)pId->vendor != pPdev->u16Vendor) {
         fHit = 0;
     }
-    if (fHit != 0 && pId->u32Device != UDX_PCI_ANY_ID &&
-        (u16)pId->u32Device != pPdev->u16Device) {
+    if (fHit != 0 && pId->device != UDX_PCI_ANY_ID &&
+        (u16)pId->device != pPdev->u16Device) {
         fHit = 0;
     }
-    if (fHit != 0 && pId->u32SubVendor != UDX_PCI_ANY_ID &&
-        (u16)pId->u32SubVendor != pPdev->u16SubVendor) {
+    if (fHit != 0 && pId->subvendor != UDX_PCI_ANY_ID &&
+        (u16)pId->subvendor != pPdev->u16SubVendor) {
         fHit = 0;
     }
-    if (fHit != 0 && pId->u32SubDevice != UDX_PCI_ANY_ID &&
-        (u16)pId->u32SubDevice != pPdev->u16SubDevice) {
+    if (fHit != 0 && pId->subdevice != UDX_PCI_ANY_ID &&
+        (u16)pId->subdevice != pPdev->u16SubDevice) {
         fHit = 0;
     }
-    if (fHit != 0 && pId->u32ClassMask != 0) {
-        if ((pPdev->u32Class & pId->u32ClassMask) !=
-            (pId->u32Class & pId->u32ClassMask)) {
+    if (fHit != 0 && pId->class_mask != 0) {
+        if ((pPdev->u32Class & pId->class_mask) !=
+            (pId->class & pId->class_mask)) {
             fHit = 0;
         }
     }
@@ -2209,9 +2243,9 @@ pci_id_match(const struct udx_pci_device_id *pId, const struct udx_pci_dev *pPde
     }
     /* Hit residual densify (STRONGER; Soft!=product; prefer_real). */
     pci_soft_inc(&g_u32PciIdMatchHit);
-    if (pId->u32Vendor == UDX_PCI_ANY_ID ||
-        pId->u32Device == UDX_PCI_ANY_ID ||
-        pId->u32ClassMask != 0) {
+    if (pId->vendor == UDX_PCI_ANY_ID ||
+        pId->device == UDX_PCI_ANY_ID ||
+        pId->class_mask != 0) {
         fAny = 1;
         pci_soft_inc(&g_u32PciIdMatchAny);
     }
@@ -2246,8 +2280,8 @@ pci_find_id(struct udx_pci_driver *pDrv, struct udx_pci_dev *pPdev)
         return NULL;
     }
     for (pId = pDrv->pIdTable;
-         pId->u32Vendor != 0 || pId->u32Device != 0 ||
-         pId->u32ClassMask != 0;
+         pId->vendor != 0 || pId->device != 0 ||
+         pId->class_mask != 0;
          pId++) {
         if (pci_id_match(pId, pPdev)) {
             return pId;
@@ -2274,10 +2308,12 @@ pci_try_bind(struct udx_pci_bound *pBound)
         }
         pBound->pDrv = pDrv;
         pBound->pPdev->pDev = &pBound->dev;
+        udx_pci_linux_alias_sync(pBound->pPdev);
         pBound->dev.szName = pDrv->szName;
         pBound->dev.pDriverData = NULL;
         pBound->dev.pBackend = pBound;
         if (pDrv->pfnProbe == NULL) {
+            g_nPciLastProbeSt = 1;
             pBound->u8Bound = 1;
             pci_soft_inc(&g_u32PciBindNoProbe);
             pci_soft_inc(&g_u32PciC2Bind);
@@ -2292,6 +2328,7 @@ pci_try_bind(struct udx_pci_bound *pBound)
             return;
         }
         nSt = pDrv->pfnProbe(pBound->pPdev, pId);
+        g_nPciLastProbeSt = nSt;
         if (nSt == 0) {
             pBound->u8Bound = 1;
             pci_soft_inc(&g_u32PciBindProbeOk);
@@ -2313,6 +2350,7 @@ pci_try_bind(struct udx_pci_bound *pBound)
         udx_printk("udx: pci %s probe fail %d\n", pDrv->szName, nSt);
         pBound->pDrv = NULL;
         pBound->pPdev->pDev = NULL;
+        pBound->pPdev->dev.udx = NULL;
         pBound->dev.pBackend = NULL;
     }
 }
@@ -2502,6 +2540,47 @@ pci_fs_bound_clear(struct udx_pci_bound *pBound)
 }
 #endif
 
+/**
+ * Strip PCI decode bits from a BAR length (MEM 3:0, I/O 1:0).
+ * rtl8168 BAR2 is MEM even if grant flags vs aBarIsMem disagree.
+ */
+static u64
+pci_bar_len_strip(const struct udx_pci_dev *pPdev, int nBar, u64 u64Len)
+{
+    if (pPdev == NULL || u64Len == 0 || nBar < 0 ||
+        nBar >= (int)UDX_PCI_BAR_MAX) {
+        return 0;
+    }
+    if (udx_pci_bar_is_mem_n(pPdev, nBar)) {
+        return u64Len & UDX_PCI_BAR_PHYS_MEM_MASK;
+    }
+    return u64Len & UDX_PCI_BAR_PHYS_IO_MASK;
+}
+
+/**
+ * Strip decode bits once into aBarPhys / aBarLen (ioremap / window key).
+ * MEM (aBarIsMem or rtl BAR2): bits 3:0. I/O: bits 1:0.
+ * Already-clean I/O (bit0 clear) is not run through the MEM mask.
+ */
+static u64
+pci_bar_phys_store(struct udx_pci_dev *pPdev, int nBar, u64 u64Raw)
+{
+    u64 u64Phys;
+
+    if (u64Raw == 0 || pPdev == NULL || nBar < 0 ||
+        nBar >= (int)UDX_PCI_BAR_MAX || pPdev->aBarLen[nBar] == 0) {
+        return 0;
+    }
+    if (udx_pci_bar_is_mem_n(pPdev, nBar)) {
+        u64Phys = u64Raw & UDX_PCI_BAR_PHYS_MEM_MASK;
+    } else {
+        u64Phys = u64Raw & UDX_PCI_BAR_PHYS_IO_MASK;
+    }
+    pPdev->aBarPhys[nBar] = u64Phys;
+    pPdev->aBarLen[nBar] = pci_bar_len_strip(pPdev, nBar, pPdev->aBarLen[nBar]);
+    return u64Phys;
+}
+
 #if !defined(UDX_HOST_LIBC) || defined(GJ_FREESTANDING)
 /**
  * Window-register remaining BAR VAs before probe.
@@ -2530,8 +2609,19 @@ pci_grant_window_other_bars(struct udx_pci_bound *pBound)
         long ret;
         void *pVa;
 
-        if (pPdev->aBarPhys[iBar] == 0 || pPdev->aBarLen[iBar] == 0) {
-            continue;
+        {
+            int fRtlBar2;
+
+            fRtlBar2 = (pPdev->u16Vendor ==
+                            (u16)UDX_PCI_G752_RTL8168_VEND &&
+                        pPdev->u16Device ==
+                            (u16)UDX_PCI_G752_RTL8168_DEV &&
+                        iBar == (int)UDX_PCI_RTL_PREF_BAR2) ? 1 : 0;
+            if (fRtlBar2 == 0 &&
+                (pPdev->aBarPhys[iBar] == 0 ||
+                 pPdev->aBarLen[iBar] == 0)) {
+                continue;
+            }
         }
         if (pBound->apBarHost[iBar] != NULL) {
             continue;
@@ -2545,16 +2635,23 @@ pci_grant_window_other_bars(struct udx_pci_bound *pBound)
         pVa = NULL;
         if (ret >= 0 && note.u8Ok != 0 && note.u64Va != 0) {
             pVa = (void *)(uintptr_t)note.u64Va;
-            if (note.u64Pa != 0) {
-                pPdev->aBarPhys[iBar] = note.u64Pa;
-            }
             if (note.u64Cb != 0) {
                 pPdev->aBarLen[iBar] = note.u64Cb;
+            }
+            if (note.u64Pa != 0) {
+                pPdev->aBarPhys[iBar] =
+                    pci_bar_phys_store(pPdev, iBar, note.u64Pa);
+            } else if (note.u64Cb != 0) {
+                pPdev->aBarLen[iBar] =
+                    pci_bar_len_strip(pPdev, iBar, pPdev->aBarLen[iBar]);
             }
         } else if (ret > 0) {
             pVa = (void *)(uintptr_t)(u64)ret;
         }
         if (pVa == NULL) {
+            continue;
+        }
+        if (pPdev->aBarPhys[iBar] == 0 || pPdev->aBarLen[iBar] == 0) {
             continue;
         }
         udx_host_window_register(pPdev->aBarPhys[iBar], pVa,
@@ -2664,7 +2761,9 @@ udx_host_install_granted_pci(u16 u16Vendor, u16 u16Device,
 
         pPdev->aBarIsMem[iBar] = u8Mem ? 1u : 0u;
         pPdev->aBarLen[iBar] = u64Len;
-        pPdev->aBarPhys[iBar] = (u64Len != 0) ? aBarPhys[iBar] : 0;
+        pPdev->aBarPhys[iBar] =
+            (u64Len != 0) ? pci_bar_phys_store(pPdev, iBar, aBarPhys[iBar])
+                          : 0;
         pBound->apBarHost[iBar] = NULL;
     }
 
@@ -2807,7 +2906,7 @@ udx_host_inject_pci_ex(u16 u16Vendor, u16 u16Device,
             pci_soft_inc(&g_u32PciInjectNomem);
             return UDX_ERR_NOMEM;
         }
-        pPdev->aBarPhys[iBar] = g_u64NextPhys;
+        pPdev->aBarPhys[iBar] = pci_bar_phys_store(pPdev, iBar, g_u64NextPhys);
         g_u64NextPhys += u64Aligned;
         pBound->apBarHost[iBar] = calloc(1, (size_t)u64Len);
         if (pBound->apBarHost[iBar] == NULL) {
@@ -3074,6 +3173,23 @@ udx_pci_set_master(struct udx_pci_dev *pPdev)
     }
     pBound->u8Master = 1;
     pci_cfg_set_command_bits(pBound, UDX_PCI_COMMAND_MASTER, 0);
+#if !defined(UDX_HOST_LIBC)
+    /* Door poke: CFG_WRITE op 16 at command offset 4, MASTER set. */
+    {
+        long i64H;
+        u32 u32Cmd;
+
+        i64H = udx_host_ddi_handle();
+        u32Cmd = (u32)UDX_PCI_COMMAND_MASTER;
+        if (pBound->u8CfgLive != 0) {
+            u32Cmd |= (u32)pci_cfg_get_word(pBound->aCfg,
+                                            UDX_PCI_CFG_COMMAND);
+        }
+        (void)udx_gj_ddi_syscall4((long)UDX_DDI_OP_CFG_WRITE, i64H,
+                                  (long)UDX_PCI_CFG_COMMAND,
+                                  (long)u32Cmd);
+    }
+#endif
     pci_soft_inc(&g_u32PciSetMaster);
     pci_soft_inc(&g_u32PciC2Master);
     /* Product hosts (rtl/xhci): enable → set_master → regions residual. */
@@ -3312,7 +3428,7 @@ udx_pci_resource_start(struct udx_pci_dev *pPdev, int nBar)
         pci_soft_resource_residual_maybe();
         return 0;
     }
-    u64Start = pPdev->aBarPhys[nBar];
+    u64Start = udx_pci_resource_phys(pPdev, nBar);
     if (u64Start != 0) {
         pci_soft_inc(&g_u32PciResStartHit);
     } else if (pPdev->aBarLen[nBar] == 0) {
@@ -3335,7 +3451,7 @@ udx_pci_resource_len(struct udx_pci_dev *pPdev, int nBar)
         pci_soft_resource_residual_maybe();
         return 0;
     }
-    u64Len = pPdev->aBarLen[nBar];
+    u64Len = pci_bar_len_strip(pPdev, nBar, pPdev->aBarLen[nBar]);
     if (u64Len != 0) {
         pci_soft_inc(&g_u32PciResLenHit);
     } else {
@@ -3362,6 +3478,39 @@ udx_pci_resource_is_mem(const struct udx_pci_dev *pPdev, int nBar)
     pci_soft_resource_residual_maybe();
     pci_soft_c2_residual_maybe();
     return pPdev->aBarIsMem[nBar] != 0;
+}
+
+struct udx_iomem *
+udx_pci_iomap(struct udx_pci_dev *pPdev, int nBar, u64 cbMax)
+{
+    u64 u64Start;
+    u64 u64Len;
+    u64 u64Map;
+
+    if (pPdev == NULL || nBar < 0 || nBar >= (int)UDX_PCI_BAR_MAX) {
+        return NULL;
+    }
+    if (udx_pci_bar_is_mem_n(pPdev, nBar) == 0) {
+        return NULL;
+    }
+    u64Start = udx_pci_resource_start(pPdev, nBar);
+    u64Len = udx_pci_resource_len(pPdev, nBar);
+    if (u64Start == 0 || u64Len == 0) {
+        return NULL;
+    }
+    u64Map = u64Len;
+    if (cbMax != 0 && cbMax < u64Map) {
+        u64Map = cbMax;
+    }
+    /* ioremap fails closed if MAP_BAR never granted that BAR. */
+    return udx_ioremap(u64Start, u64Map);
+}
+
+void
+udx_pci_iounmap(struct udx_pci_dev *pPdev, struct udx_iomem *pIomem)
+{
+    (void)pPdev;
+    udx_iounmap(pIomem);
 }
 
 const char *
@@ -3430,6 +3579,46 @@ udx_pci_get_device(u8 u8Bus, u8 u8Devfn)
     pci_soft_inc(&g_u32PciGetDevMiss);
     pci_soft_get_residual_maybe();
     return NULL;
+}
+
+int
+udx_pci_alloc_irq_vectors(struct udx_pci_dev *pPdev, int nMin, int nMax,
+                          u32 u32Flags)
+{
+    struct udx_pci_bound *pBound;
+
+    (void)u32Flags;
+    /*
+     * Table-only one-vector class. Do not call pci_msix_program_first /
+     * pci_msix_enable_first (those OR Command on every MSI-X device
+     * including xHCI; Dual DoD A RS-off). Hardware MSI-X program is
+     * later, keyed by DDI OPEN BDF, never 8086:a12f.
+     */
+    if (pPdev == NULL || nMin < 0 || nMax < nMin) {
+        return -1;
+    }
+    if (nMin > 1) {
+        return -1;
+    }
+    if (nMax < 1) {
+        return -1;
+    }
+    pBound = pci_bound_of(pPdev);
+    if (pBound != NULL) {
+        pBound->u8IrqVecs = 1u;
+    }
+    return 1;
+}
+
+void
+udx_pci_free_irq_vectors(struct udx_pci_dev *pPdev)
+{
+    struct udx_pci_bound *pBound;
+
+    pBound = pci_bound_of(pPdev);
+    if (pBound != NULL) {
+        pBound->u8IrqVecs = 0u;
+    }
 }
 
 udx_status_t

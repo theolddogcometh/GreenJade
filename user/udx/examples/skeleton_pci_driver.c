@@ -5,6 +5,8 @@
  * Example skeleton — clean-room pattern for Linux porters (PCI soft path).
  *
  * WHAT THIS FILE IS
+ *   KD-11 compile-time linux-named UDX header adapter demo
+ *   (not an 8168 ChipCmd writer).
  *   A minimal PCI driver host that exercises the full UDX path:
  *     register → inject (host lab) / DDI grant (GJ freestanding) →
  *     probe → MMIO/DMA/IRQ → work → quiesce → remove.
@@ -32,7 +34,7 @@
  *
  * FREESTANDING DRIVER-HOST SHAPE (on GreenJade; product attach)
  *   Same probe / remove / quiesce / mmio / dma / request_irq path.
- *   Product bind residual (host.c; not inject) walks GJ_SYS_DDI (103):
+ *   Product bind residual (host.c; not inject) walks GJ_SYS_DDI (483):
  *     SCAN  → device count
  *     GET   → gj_ddi_dev_info (vend/dev/BARs; no CF8/CFC in UDX)
  *     OPEN  → soft handle id
@@ -76,6 +78,10 @@
  */
 
 #include <udx/udx.h>
+#include <linux/pci.h>
+#include <linux/interrupt.h>
+#include <linux/io.h>
+#include <linux/netdevice.h> /* KD-11 adapter over udx/netdev.h */
 
 /* ------------------------------------------------------------------ */
 /* Demo PCI IDs — swap for real vendor:device from your device manual. */
@@ -94,6 +100,34 @@
 #define MY_RING_BYTES  4096u
 
 /*
+ * ETH_UDX_READY exists; this skeleton never invokes it (no 8168 class wire).
+ */
+static long
+my_netdev_ready_dead(int fArm)
+{
+    return udx_netdev_ready(fArm);
+}
+
+/* Probe/bind net lab: SET_MAC zeros. ready() is address-taken only. */
+static void
+my_netdev_lab(void)
+{
+    u8 aMac[ETH_ALEN];
+    long (*pfnReady)(int);
+    int (*pfnRx)(const void *, size_t);
+    long (*pfnPull)(void *, size_t);
+
+    eth_zero_addr(aMac);
+    (void)udx_netdev_set_mac(aMac);
+    pfnReady = my_netdev_ready_dead;
+    pfnRx = gj_netif_rx_frame;
+    pfnPull = netdev_tx_pull;
+    (void)pfnReady;
+    (void)pfnRx;
+    (void)pfnPull;
+}
+
+/*
  * Per-device soft state (Linux: "struct my_priv" / dev_get_drvdata).
  * Hung off pPdev->pDev via udx_set_drvdata in probe.
  *
@@ -107,7 +141,7 @@
  *   u8SoftStage 1=open 2=map 3=dma 4=irq 5=work (porter progress only)
  */
 struct my_soft {
-    struct udx_pci_dev *pPdev;   /* owning PCI function */
+    struct pci_dev *pPdev;   /* owning PCI function */
     struct udx_iomem   *pRegs;   /* BAR0 mapping (ioremap) */
     struct udx_work     workIsr; /* bottom half from ISR */
     struct udx_spinlock lockSoft;
@@ -154,7 +188,7 @@ my_work_fn(struct udx_work *pWork)
 
 /*
  * Threaded IRQ handler — Linux request_threaded_irq second half mental model.
- * Return UDX_IRQ_HANDLED if claimed, UDX_IRQ_NONE if not ours / spurious.
+ * Return IRQ_HANDLED if claimed, IRQ_NONE if not ours / spurious.
  *
  * Soft path step 4 (irq soft path):
  *   1. Read device status from MMIO (fake: MY_REG_STATUS).
@@ -164,7 +198,7 @@ my_work_fn(struct udx_work *pWork)
  * Do NOT assume non-preemptible hard-IRQ / BH-only patterns from old
  * Linux drivers; UDX always runs this in host process context.
  */
-static int
+static irqreturn_t
 my_isr(int nIrq, void *pDevId)
 {
     struct my_soft *pSoft = (struct my_soft *)pDevId;
@@ -172,15 +206,15 @@ my_isr(int nIrq, void *pDevId)
 
     (void)nIrq;
     if (pSoft == NULL || pSoft->pRegs == NULL) {
-        return UDX_IRQ_NONE;
+        return IRQ_NONE;
     }
     if (pSoft->u32FQuiesced) {
-        return UDX_IRQ_NONE;
+        return IRQ_NONE;
     }
 
     u32Status = udx_readl(pSoft->pRegs, MY_REG_STATUS);
     if ((u32Status & MY_STATUS_IRQ) == 0) {
-        return UDX_IRQ_NONE; /* not ours / already cleared */
+        return IRQ_NONE; /* not ours / already cleared */
     }
 
     /* Ack device first, then defer heavy work. */
@@ -196,7 +230,7 @@ my_isr(int nIrq, void *pDevId)
 
     pSoft->workIsr.pPriv = pSoft;
     (void)udx_schedule_work(&pSoft->workIsr);
-    return UDX_IRQ_HANDLED;
+    return IRQ_HANDLED;
 }
 
 /*
@@ -210,14 +244,13 @@ my_isr(int nIrq, void *pDevId)
  * pId is the matching row from the id table (may carry u64DriverData).
  */
 static int
-my_probe(struct udx_pci_dev *pPdev, const struct udx_pci_device_id *pId)
+my_probe(struct pci_dev *pPdev, const struct pci_device_id *pId)
 {
     struct my_soft *pSoft;
     u64 u64Bar;
     u64 u64Len;
     void *pRing;
     udx_dma_addr_t dmaHandle;
-    u32 u32Bdf;
 
     (void)pId;
     if (pPdev == NULL || pPdev->pDev == NULL) {
@@ -225,25 +258,25 @@ my_probe(struct udx_pci_dev *pPdev, const struct udx_pci_device_id *pId)
     }
 
     /* ---- phase A: PCI enable + regions -------------------------------- */
-    if (udx_pci_enable(pPdev) != UDX_OK) {
+    if (pci_enable_device(pPdev) != UDX_OK) {
         return UDX_ERR_IO;
     }
-    if (udx_pci_set_master(pPdev) != UDX_OK) {
-        udx_pci_disable(pPdev);
+    if (pci_set_master(pPdev) != UDX_OK) {
+        pci_disable_device(pPdev);
         return UDX_ERR_IO;
     }
-    if (udx_pci_request_regions(pPdev, "my_drv") != UDX_OK) {
-        udx_pci_clear_master(pPdev);
-        udx_pci_disable(pPdev);
+    if (pci_request_regions(pPdev, "my_drv") != UDX_OK) {
+        pci_clear_master(pPdev);
+        pci_disable_device(pPdev);
         return UDX_ERR_BUSY;
     }
 
     u64Bar = udx_pci_resource_start(pPdev, 0);
     u64Len = udx_pci_resource_len(pPdev, 0);
     if (u64Bar == 0 || u64Len == 0) {
-        udx_pci_release_regions(pPdev);
-        udx_pci_clear_master(pPdev);
-        udx_pci_disable(pPdev);
+        pci_release_regions(pPdev);
+        pci_clear_master(pPdev);
+        pci_disable_device(pPdev);
         return UDX_ERR_IO;
     }
 
@@ -267,11 +300,11 @@ my_probe(struct udx_pci_dev *pPdev, const struct udx_pci_device_id *pId)
     udx_spin_lock_init(&pSoft->lockSoft);
 
     /* ---- phase B: MMIO map -------------------------------------------- */
-    pSoft->pRegs = udx_ioremap(u64Bar, u64Len);
+    pSoft->pRegs = ioremap(u64Bar, u64Len);
     if (pSoft->pRegs == NULL) {
-        udx_pci_release_regions(pPdev);
-        udx_pci_clear_master(pPdev);
-        udx_pci_disable(pPdev);
+        pci_release_regions(pPdev);
+        pci_clear_master(pPdev);
+        pci_disable_device(pPdev);
         return UDX_ERR_NOMEM;
     }
     pSoft->u8SoftStage = 2u; /* soft stage: map */
@@ -282,41 +315,39 @@ my_probe(struct udx_pci_dev *pPdev, const struct udx_pci_device_id *pId)
     /* ---- phase C: coherent ring (DMA) --------------------------------- */
     pRing = udx_dma_alloc_coherent(pPdev->pDev, MY_RING_BYTES, &dmaHandle, 0);
     if (pRing == NULL) {
-        udx_iounmap(pSoft->pRegs);
+        iounmap(pSoft->pRegs);
         pSoft->pRegs = NULL;
-        udx_pci_release_regions(pPdev);
-        udx_pci_clear_master(pPdev);
-        udx_pci_disable(pPdev);
+        pci_release_regions(pPdev);
+        pci_clear_master(pPdev);
+        pci_disable_device(pPdev);
         return UDX_ERR_NODMA;
     }
     pSoft->pRing = pRing;
     pSoft->dmaRing = dmaHandle;
     pSoft->u8SoftStage = 3u; /* soft stage: dma cookie (identity lab) */
 
-    /* Optional IOMMU grant (host no-op; freestanding PLATFORM_INFO op5). */
-    u32Bdf = udx_dma_bdf(pPdev->u8Bus, udx_pci_slot(pPdev), udx_pci_func(pPdev));
-    (void)udx_dma_iommu_grant(u32Bdf, dmaHandle, MY_RING_BYTES);
     udx_dma_sync_single_for_device(pPdev->pDev, dmaHandle, MY_RING_BYTES,
                                    UDX_DMA_BIDIRECTIONAL);
 
     /* ---- phase D: IRQ bind (table only; no wait) ---------------------- */
-    if (udx_request_irq(pPdev->nIrq, my_isr, 0, "my_drv", pSoft) != UDX_OK) {
+    if (request_irq(pPdev->nIrq, my_isr, 0, "my_drv", pSoft) != UDX_OK) {
         udx_dma_free_coherent(pPdev->pDev, MY_RING_BYTES, pRing, dmaHandle);
         pSoft->pRing = NULL;
-        udx_iounmap(pSoft->pRegs);
+        iounmap(pSoft->pRegs);
         pSoft->pRegs = NULL;
-        udx_pci_release_regions(pPdev);
-        udx_pci_clear_master(pPdev);
-        udx_pci_disable(pPdev);
+        pci_release_regions(pPdev);
+        pci_clear_master(pPdev);
+        pci_disable_device(pPdev);
         return UDX_ERR_NODEVIRQ;
     }
-    udx_enable_irq(pPdev->nIrq);
+    enable_irq(pPdev->nIrq);
 
     /* Fake device: allow IRQ status generation (ctrl bit). */
     udx_writel(pSoft->pRegs, MY_REG_CTRL, MY_CTRL_IRQEN);
     udx_mmio_flush(pSoft->pRegs);
 
     udx_set_drvdata(pPdev->pDev, pSoft);
+    my_netdev_lab();
     udx_printk("my_drv: probe ok bar0=%llx dma=%llx dev=%s stage=%u\n",
                (unsigned long long)u64Bar,
                (unsigned long long)dmaHandle,
@@ -330,7 +361,7 @@ my_probe(struct udx_pci_dev *pPdev, const struct udx_pci_device_id *pId)
  * Soft path: mask IRQ line + clear device status/ctrl before remove/crash.
  */
 static void
-my_quiesce(struct udx_pci_dev *pPdev)
+my_quiesce(struct pci_dev *pPdev)
 {
     struct my_soft *pSoft;
 
@@ -346,7 +377,7 @@ my_quiesce(struct udx_pci_dev *pPdev)
     pSoft->u32FQuiesced = 1;
     udx_spin_unlock(&pSoft->lockSoft);
 
-    udx_disable_irq(pPdev->nIrq);
+    disable_irq(pPdev->nIrq);
     (void)udx_cancel_work(&pSoft->workIsr);
 
     if (pSoft->pRegs) {
@@ -354,7 +385,7 @@ my_quiesce(struct udx_pci_dev *pPdev)
         udx_writel(pSoft->pRegs, MY_REG_STATUS, 0);
         udx_mmio_flush(pSoft->pRegs);
     }
-    udx_pci_clear_master(pPdev);
+    pci_clear_master(pPdev);
 }
 
 /*
@@ -362,7 +393,7 @@ my_quiesce(struct udx_pci_dev *pPdev)
  * Undo probe in reverse: free_irq → DMA free → iounmap → release → disable.
  */
 static void
-my_remove(struct udx_pci_dev *pPdev)
+my_remove(struct pci_dev *pPdev)
 {
     struct my_soft *pSoft;
 
@@ -371,7 +402,7 @@ my_remove(struct udx_pci_dev *pPdev)
     }
     pSoft = (struct my_soft *)udx_get_drvdata(pPdev->pDev);
     if (pSoft) {
-        udx_free_irq(pPdev->nIrq, pSoft);
+        free_irq(pPdev->nIrq, pSoft);
         if (udx_work_pending(&pSoft->workIsr)) {
             (void)udx_cancel_work(&pSoft->workIsr);
         }
@@ -381,20 +412,20 @@ my_remove(struct udx_pci_dev *pPdev)
             pSoft->pRing = NULL;
         }
         if (pSoft->pRegs) {
-            udx_iounmap(pSoft->pRegs);
+            iounmap(pSoft->pRegs);
             pSoft->pRegs = NULL;
         }
         udx_set_drvdata(pPdev->pDev, NULL);
     }
-    udx_pci_release_regions(pPdev);
-    udx_pci_clear_master(pPdev);
-    udx_pci_disable(pPdev);
+    pci_release_regions(pPdev);
+    pci_clear_master(pPdev);
+    pci_disable_device(pPdev);
     udx_printk("my_drv: removed\n");
 }
 
 /* ID table — Linux MODULE_DEVICE_TABLE(pci, ...) mental model. */
-static const struct udx_pci_device_id my_ids[] = {
-    UDX_PCI_DEVICE(MY_VEND, MY_DEV),
+static const struct pci_device_id my_ids[] = {
+    { PCI_DEVICE(MY_VEND, MY_DEV) },
     { 0, } /* sentinel */
 };
 
@@ -402,7 +433,7 @@ static const struct udx_pci_device_id my_ids[] = {
  * Driver object — Linux struct pci_driver.
  * pfnQuiesce is the GreenJade/DDI addition (not in stock Linux pci_driver).
  */
-static struct udx_pci_driver my_driver = {
+static struct pci_driver my_driver = {
     .szName = "my_drv",
     .pIdTable = my_ids,
     .pfnProbe = my_probe,
@@ -439,7 +470,7 @@ static struct udx_pci_driver my_driver = {
 int
 main(int argc, char **argv)
 {
-    struct udx_pci_dev *pPdev;
+    struct pci_dev *pPdev;
     u64 aBarLen[6];
     u8 aBarMem[6];
     int iBar;
@@ -469,7 +500,7 @@ main(int argc, char **argv)
     udx_host_soft_note_ddi();
     udx_host_soft_lifecycle_note();
 
-    if (udx_pci_register_driver(&my_driver) != UDX_OK) {
+    if (pci_register_driver(&my_driver) != UDX_OK) {
         udx_exit();
         return 1;
     }
@@ -477,7 +508,7 @@ main(int argc, char **argv)
     /*
      * Soft DDI bind probe (host-linux): expected SKIP — freestanding
      * product residual is SCAN→GET→OPEN→MAP preferred BARs (+ side
-     * CFG_READ→MAP_REMAP→DMA_NOTE→IRQ_BIND) via GJ_SYS_DDI (103)
+     * CFG_READ→MAP_REMAP→DMA_NOTE→IRQ_BIND) via GJ_SYS_DDI (483)
      * then install_granted + window-register. Soft fallback keeps inject
      * below for lab tests (Soft!=product).
      * greppable: udx: soft ddi bind SKIP
@@ -501,7 +532,7 @@ main(int argc, char **argv)
                              aBarLen, aBarMem, &pPdev);
     if (st != UDX_OK) {
         udx_printk("my_drv: inject FAIL %d\n", st);
-        udx_pci_unregister_driver(&my_driver);
+        pci_unregister_driver(&my_driver);
         udx_exit();
         return 1;
     }
@@ -509,7 +540,7 @@ main(int argc, char **argv)
     if (pPdev == NULL || pPdev->pDev == NULL ||
         !udx_dev_has_drvdata(pPdev->pDev)) {
         udx_printk("my_drv: probe soft FAIL (no drvdata)\n");
-        udx_pci_unregister_driver(&my_driver);
+        pci_unregister_driver(&my_driver);
         udx_exit();
         return 1;
     }
@@ -603,7 +634,7 @@ main(int argc, char **argv)
     st = udx_host_bar_writel(pPdev, 0, MY_REG_STATUS, MY_STATUS_IRQ);
     if (st != UDX_OK) {
         udx_printk("my_drv: bar poke FAIL %d\n", st);
-        udx_pci_unregister_driver(&my_driver);
+        pci_unregister_driver(&my_driver);
         udx_exit();
         return 1;
     }
@@ -625,7 +656,7 @@ main(int argc, char **argv)
         }
     }
 
-    udx_pci_unregister_driver(&my_driver);
+    pci_unregister_driver(&my_driver);
     udx_exit();
 
     if (fPass) {
@@ -680,6 +711,16 @@ main(int argc, char **argv)
                    (unsigned)UDX_HOST_SOFT_HANDLE_RETAIN,
                    (unsigned)UDX_HOST_SOFT_CLOSE_ON_BIND);
         udx_printk("udx: skeleton PASS\n");
+        {
+            u8 aFake[64];
+            u32 iByte;
+
+            for (iByte = 0; iByte < 64u; iByte++) {
+                aFake[iByte] = 0;
+            }
+            (void)gj_netif_rx_frame(aFake, sizeof(aFake));
+            (void)netdev_tx_pull(aFake, sizeof(aFake));
+        }
         return 0;
     }
     (void)u32SoftInv;
@@ -721,7 +762,7 @@ udx_skeleton_freestanding_register(void)
     if (udx_init() != UDX_OK) {
         return UDX_ERR_IO;
     }
-    return udx_pci_register_driver(&my_driver);
+    return pci_register_driver(&my_driver);
 }
 
 /**
@@ -739,7 +780,7 @@ int
 udx_skeleton_freestanding_bind_g752(void)
 {
     udx_status_t st;
-    struct udx_pci_dev *pPdev;
+    struct pci_dev *pPdev;
 
     st = udx_skeleton_freestanding_register();
     if (st != UDX_OK) {

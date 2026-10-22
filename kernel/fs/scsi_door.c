@@ -369,7 +369,7 @@ soft_residual_lean_once(const char *szVia)
      * greppable: product_mid=userspace_scsi_mid | freestanding_msc=SKIP
      * greppable: dual_dod_a=OPEN | dual_dod_b=OPEN
      */
-    kprintf("scsi_door: soft residual lean via=%s "
+    kprintf_inv("scsi_door: soft residual lean via=%s "
             "ops=%u cdb=%u geom=%u deny=%u log_cap_ok=%u "
             "wire=%u surface=%u lic=%u dod=%u "
             "checks=%u ok=%u enter=%u door_ok=%u door_fail=%u "
@@ -395,7 +395,7 @@ soft_residual_lean_once(const char *szVia)
 
     if (u32Ok == u32Checks) {
         /* Grep: scsi_door: soft residual lean PASS */
-        kprintf("scsi_door: soft residual lean PASS via=%s "
+        kprintf_inv("scsi_door: soft residual lean PASS via=%s "
                 "checks=%u ok=%u ops=%u cdb=%u geom=%u deny=%u log_cap_ok=%u "
                 "wire=%u surface=%u lic=%u dod=%u "
                 "product_mid=userspace_scsi_mid freestanding_msc=SKIP "
@@ -407,7 +407,7 @@ soft_residual_lean_once(const char *szVia)
                 u32Cap, u32Wire, u32Surface, u32Lic, u32Dod);
     } else {
         /* Grep: scsi_door: soft residual lean FAIL */
-        kprintf("scsi_door: soft residual lean FAIL via=%s "
+        kprintf_inv("scsi_door: soft residual lean FAIL via=%s "
                 "checks=%u ok=%u ops=%u cdb=%u geom=%u deny=%u log_cap_ok=%u "
                 "wire=%u surface=%u lic=%u dod=%u "
                 "(soft residual only; not product gate; Soft!=product; "
@@ -481,7 +481,7 @@ soft_inventory_log(const char *szVia)
     soft_residual_lean_once(szViaSafe);
 
     /* Grep: scsi_door: soft inventory */
-    kprintf("scsi_door: soft inventory via=%s enter=%u ok=%u fail=%u "
+    kprintf_inv("scsi_door: soft inventory via=%s enter=%u ok=%u fail=%u "
             "ios=%u fails=%u mid_ready=%u soft_lun=%u "
             "stats=%u inits=%u logs=%u "
             "ops=inq,readcap,read10,write10,raw,tur,sync,sense "
@@ -491,21 +491,21 @@ soft_inventory_log(const char *szVia)
             g_u32SoftStatsCalls, g_u32SoftInitCalls, g_u32SoftInvSamples);
 
     /* Grep: scsi_door: soft op */
-    kprintf("scsi_door: soft op inq=%u readcap=%u read10=%u write10=%u "
+    kprintf_inv("scsi_door: soft op inq=%u readcap=%u read10=%u write10=%u "
             "raw=%u tur=%u sync=%u sense=%u unknown=%u\n",
             g_u32SoftOpInq, g_u32SoftOpReadCap, g_u32SoftOpRead10,
             g_u32SoftOpWrite10, g_u32SoftOpRaw, g_u32SoftOpTur,
             g_u32SoftOpSync, g_u32SoftOpSense, g_u32SoftOpUnknown);
 
     /* Grep: scsi_door: soft att */
-    kprintf("scsi_door: soft att inq=%u readcap=%u read10=%u write10=%u "
+    kprintf_inv("scsi_door: soft att inq=%u readcap=%u read10=%u write10=%u "
             "raw=%u tur=%u sync=%u sense=%u unknown=%u\n",
             g_u32SoftAttInq, g_u32SoftAttReadCap, g_u32SoftAttRead10,
             g_u32SoftAttWrite10, g_u32SoftAttRaw, g_u32SoftAttTur,
             g_u32SoftAttSync, g_u32SoftAttSense, g_u32SoftOpUnknown);
 
     /* Grep: scsi_door: soft deny */
-    kprintf("scsi_door: soft deny null_req=%u null_data=%u mid_nrdy=%u "
+    kprintf_inv("scsi_door: soft deny null_req=%u null_data=%u mid_nrdy=%u "
             "blocks=%u empty=%u bad_raw=%u mid_sub=%u unknown_op=%u "
             "fail_total=%u codes=0none,1null_req,2null_data,3mid_nrdy,"
             "4blocks,5empty,6bad_raw,7mid_sub,8unknown\n",
@@ -514,14 +514,14 @@ soft_inventory_log(const char *szVia)
             g_u32SoftDenyMidSub, g_u32SoftOpUnknown, g_u32SoftFail);
 
     /* Grep: scsi_door: soft blocks */
-    kprintf("scsi_door: soft blocks ok=%u trunc=%u def1=%u multi=%u "
+    kprintf_inv("scsi_door: soft blocks ok=%u trunc=%u def1=%u multi=%u "
             "sec_size=%u soft_sectors=%u\n",
             g_u32SoftBlocksOk, g_u32SoftBlocksTrunc, g_u32SoftBlocksDef1,
             g_u32SoftMultiBlk, (unsigned)GJ_SCSI_SOFT_SEC_SIZE,
             (unsigned)GJ_SCSI_SOFT_SECTORS);
 
     /* Grep: scsi_door: soft xfer */
-    kprintf("scsi_door: soft xfer data_in=%u data_out=%u multi_blk=%u "
+    kprintf_inv("scsi_door: soft xfer data_in=%u data_out=%u multi_blk=%u "
             "bytes_in=%lu bytes_out=%lu sec_size=%u\n",
             g_u32SoftDataInOk, g_u32SoftDataOutOk, g_u32SoftMultiBlk,
             (unsigned long)g_u64SoftBytesIn,
@@ -529,26 +529,26 @@ soft_inventory_log(const char *szVia)
             (unsigned)GJ_SCSI_SOFT_SEC_SIZE);
 
     /* Grep: scsi_door: soft last */
-    kprintf("scsi_door: soft last op=%u deny=%u lba=0x%x blocks=%u "
+    kprintf_inv("scsi_door: soft last op=%u deny=%u lba=0x%x blocks=%u "
             "cb=%u ret=%u via=%s\n",
             g_u32SoftLastOp, g_u32SoftLastDeny, g_u32SoftLastLba,
             g_u32SoftLastBlocks, g_u32SoftLastCb, g_u32SoftLastRet,
             szViaSafe);
 
     /* Grep: scsi_door: soft peak */
-    kprintf("scsi_door: soft peak cb=%u blocks=%u raw_cdb=%u "
+    kprintf_inv("scsi_door: soft peak cb=%u blocks=%u raw_cdb=%u "
             "raw_cdb_sum=%u lba=0x%x\n",
             g_u32SoftPeakCb, g_u32SoftPeakBlocks, g_u32SoftPeakRawCdb,
             g_u32SoftRawCdbSum, g_u32SoftPeakLba);
 
     /* Grep: scsi_door: soft mid */
-    kprintf("scsi_door: soft mid ready=%u soft_lun=%u soft_ok=%u "
+    kprintf_inv("scsi_door: soft mid ready=%u soft_lun=%u soft_ok=%u "
             "virt_ok=%u mid_io=%u mid_fail=%u door_ios=%u door_fails=%u\n",
             u32Ready, u32Soft, g_u32SoftMidSoftOk, g_u32SoftMidVirtOk,
             u32MidIo, u32MidFail, g_u32DoorIos, g_u32DoorFails);
 
     /* Grep: scsi_door: soft catalog */
-    kprintf("scsi_door: soft catalog "
+    kprintf_inv("scsi_door: soft catalog "
             "0=inq 1=readcap 2=read10 3=write10 4=raw "
             "5=tur 6=sync 7=sense raw_max=%u soft_secs=%u soft_sec_sz=%u "
             "timeout_ms=5000 lun=0 wave=116\n",
@@ -559,32 +559,32 @@ soft_inventory_log(const char *szVia)
      * Wave 35 exclusive deepen (complementary; never reshapes primary lines).
      */
     /* Grep: scsi_door: soft total */
-    kprintf("scsi_door: soft total ok=%u fail=%u enter=%u ok_bp=%u "
+    kprintf_inv("scsi_door: soft total ok=%u fail=%u enter=%u ok_bp=%u "
             "soft_mid_ok=%u virt_mid_ok=%u logs=%u wave=116\n",
             g_u32SoftOk, g_u32SoftFail, g_u32SoftEnter, u32OkBp,
             g_u32SoftMidSoftOk, g_u32SoftMidVirtOk, g_u32SoftInvSamples);
 
     /* Grep: scsi_door: soft rate */
-    kprintf("scsi_door: soft rate ok_bp=%u enter=%u ios=%u fails=%u "
+    kprintf_inv("scsi_door: soft rate ok_bp=%u enter=%u ios=%u fails=%u "
             "multi=%u zero_cb=%u short_inq=%u\n",
             u32OkBp, g_u32SoftEnter, g_u32DoorIos, g_u32DoorFails,
             g_u32SoftMultiBlk, g_u32SoftZeroCb, g_u32SoftShortInq);
 
     /* Grep: scsi_door: soft raw */
-    kprintf("scsi_door: soft raw ok=%u att=%u data_in=%u data_out=%u "
+    kprintf_inv("scsi_door: soft raw ok=%u att=%u data_in=%u data_out=%u "
             "peak_cdb=%u cdb_sum=%u bad=%u\n",
             g_u32SoftOpRaw, g_u32SoftAttRaw, g_u32SoftRawDataIn,
             g_u32SoftRawDataOut, g_u32SoftPeakRawCdb, g_u32SoftRawCdbSum,
             g_u32SoftDenyBadRaw);
 
     /* Grep: scsi_door: soft shape */
-    kprintf("scsi_door: soft shape zero_cb=%u short_inq=%u sync_whole=%u "
+    kprintf_inv("scsi_door: soft shape zero_cb=%u short_inq=%u sync_whole=%u "
             "lun0=%u timeout_fix=%u peak_lba=0x%x wave=116\n",
             g_u32SoftZeroCb, g_u32SoftShortInq, g_u32SoftSyncWhole,
             g_u32SoftLunZero, g_u32SoftTimeoutFixed, g_u32SoftPeakLba);
 
     /* Grep: scsi_door: soft honesty  (soft LUN remains soft) */
-    kprintf("scsi_door: soft honesty soft_lun=soft soft_ne_product=1 "
+    kprintf_inv("scsi_door: soft honesty soft_lun=soft soft_ne_product=1 "
             "kernel_mid_shim=1 full_door_endpoint=0 "
             "store_cap_fallback=1 freestanding_msc=SKIP "
             "dual_dod_a=OPEN dual_dod_b=OPEN "
@@ -593,14 +593,14 @@ soft_inventory_log(const char *szVia)
             "G-AC-1\n");
 
     /* Grep: scsi_door: soft capacity - Wave 19 design-constant lamps. */
-    kprintf("scsi_door: soft capacity timeout_ms=5000 lun=0 "
+    kprintf_inv("scsi_door: soft capacity timeout_ms=5000 lun=0 "
             "cdb_max=%u soft_secs=%u soft_sec_sz=%u mid_shim=1 "
             "store_cap_fallback=1 freestanding_msc=SKIP\n",
             (unsigned)GJ_SCSI_CDB_MAX, (unsigned)GJ_SCSI_SOFT_SECTORS,
             (unsigned)GJ_SCSI_SOFT_SEC_SIZE);
 
     /* Grep: scsi_door: soft headroom - Wave 19 live path lamps. */
-    kprintf("scsi_door: soft headroom mid_ready=%u soft_lun=%u "
+    kprintf_inv("scsi_door: soft headroom mid_ready=%u soft_lun=%u "
             "enter=%u ok=%u fail=%u logs=%u lean_ok=%u lean_n=%u "
             "wire_ok=%u lic_ok=%u dod_ok=%u\n",
             u32Ready, u32Soft, g_u32SoftEnter, g_u32SoftOk, g_u32SoftFail,
@@ -609,7 +609,7 @@ soft_inventory_log(const char *szVia)
             g_u32SoftLeanDodOk);
 
     /* Grep: scsi_door: soft surface - Wave 19 surface bit lamps. */
-    kprintf("scsi_door: soft surface ready=%u soft_lun=%u raw_ok=%u "
+    kprintf_inv("scsi_door: soft surface ready=%u soft_lun=%u raw_ok=%u "
             "enter=%u ok=%u fail=%u lean=%u surf=0x%x\n",
             u32Ready, u32Soft, g_u32SoftOpRaw != 0u ? 1u : 0u,
             g_u32SoftEnter != 0u ? 1u : 0u, g_u32SoftOk != 0u ? 1u : 0u,
@@ -632,7 +632,7 @@ soft_inventory_log(const char *szVia)
             u32OkBpR = (g_u32SoftOk * 10000u) / u32Tot;
             u32FailBp = (g_u32SoftFail * 10000u) / u32Tot;
         }
-        kprintf("scsi_door: soft ratio ok_bp=%u fail_bp=%u ok=%u fail=%u "
+        kprintf_inv("scsi_door: soft ratio ok_bp=%u fail_bp=%u ok=%u fail=%u "
                 "enter=%u lean_ok=%u\n",
                 u32OkBpR, u32FailBp, g_u32SoftOk, g_u32SoftFail,
                 g_u32SoftEnter, g_u32SoftResidualLeanOk);
@@ -643,7 +643,7 @@ soft_inventory_log(const char *szVia)
      * honesty only. No retclass/retlane stamp cascade. No version stamp.
      * Grep: scsi_door: soft return
      */
-    kprintf("scsi_door: soft return ok=%u fail=%u last_ret=%u last_deny=%u "
+    kprintf_inv("scsi_door: soft return ok=%u fail=%u last_ret=%u last_deny=%u "
             "last_op=%u mid_sub=%u enter=%u soft_ne_product=1 "
             "freestanding_msc=SKIP dual_dod_a=OPEN dual_dod_b=OPEN "
             "lean_ok=%u wire_ok=%u lic_ok=%u dod_ok=%u\n",
@@ -653,7 +653,7 @@ soft_inventory_log(const char *szVia)
             g_u32SoftLeanDodOk);
 
     /* Grep: scsi_door: soft residual */
-    kprintf("scsi_door: soft residual soft_ne_product=1 "
+    kprintf_inv("scsi_door: soft residual soft_ne_product=1 "
             "kernel_mid_shim=1 product_userspace_scsi_mid=1 "
             "product_mid=userspace_scsi_mid full_door_endpoint=0 "
             "store_cap_fallback=1 freestanding_msc=SKIP "
@@ -669,7 +669,7 @@ soft_inventory_log(const char *szVia)
             szViaSafe);
 
     /* Grep: scsi_door: soft deepen */
-    kprintf("scsi_door: soft deepen areas=total,rate,raw,shape,honesty,"
+    kprintf_inv("scsi_door: soft deepen areas=total,rate,raw,shape,honesty,"
             "capacity,headroom,surface,ratio,return,residual,"
             "residual_lean,peak_lba,path,wire,lic,dod "
             "logs=%u log_cap=%u lean_ok=%u lean_n=%u soft_ne_product=1 "
@@ -687,7 +687,7 @@ soft_inventory_log(const char *szVia)
      * Honesty line: kernel door is interim shim only.
      * Grep: scsi_door: soft path
      */
-    kprintf("scsi_door: soft path claim=kernel_mid_shim "
+    kprintf_inv("scsi_door: soft path claim=kernel_mid_shim "
             "product_userspace_scsi_mid=1 product_mid=userspace_scsi_mid "
             "full_door_endpoint=0 virtio_preferred=1 soft_lun_fallback=1 "
             "store_cap_fallback=1 soft_lun_honesty=soft "
@@ -704,7 +704,7 @@ soft_inventory_log(const char *szVia)
      */
     fSoftPass = (u32Ready != 0) ? 1 : 0;
     if (fSoftPass != 0) {
-        kprintf("scsi_door: soft inventory PASS via=%s logs=%u "
+        kprintf_inv("scsi_door: soft inventory PASS via=%s logs=%u "
                 "mid_ready=%u soft_lun=%u log_cap=%u lean_ok=%u "
                 "wire_ok=%u lic_ok=%u dod_ok=%u "
                 "soft_ne_product=1 freestanding_msc=SKIP "
@@ -712,12 +712,12 @@ soft_inventory_log(const char *szVia)
                 szViaSafe, g_u32SoftInvSamples, u32Ready, u32Soft,
                 (unsigned)SCSI_DOOR_SOFT_LOG_CAP, g_u32SoftResidualLeanOk,
                 g_u32SoftLeanWireOk, g_u32SoftLeanLicOk, g_u32SoftLeanDodOk);
-        kprintf("scsi_door: soft PASS via=%s soft_ne_product=1 "
+        kprintf_inv("scsi_door: soft PASS via=%s soft_ne_product=1 "
                 "freestanding_msc=SKIP product_mid=userspace_scsi_mid "
                 "dual_dod_a=OPEN dual_dod_b=OPEN\n",
                 szViaSafe);
     } else {
-        kprintf("scsi_door: soft FAIL via=%s mid_ready=0 "
+        kprintf_inv("scsi_door: soft FAIL via=%s mid_ready=0 "
                 "(soft inventory only; not product gate; soft_ne_product=1; "
                 "freestanding_msc=SKIP; dual_dod_a=OPEN dual_dod_b=OPEN)\n",
                 szViaSafe);

@@ -16,6 +16,8 @@ CC       ?= gcc
 LD       ?= ld
 
 LIBGJ_INC  := $(ROOT)/user/libgj/include
+LIBGJ_SYSCALLS_H := $(LIBGJ_INC)/gj/syscalls.h
+LIBGJ_ARCH_H := $(LIBGJ_INC)/gj/arch.h
 USER_LD    := $(ROOT)/user/init/user.ld
 LIBGJ_A    := $(ROOT)/build/user/libgj.a
 LIBGJ_OBJS := \
@@ -49,11 +51,12 @@ $(ROOT)/build/user/libgj/src/syscall.o: $(ROOT)/user/libgj/src/syscall.S
 	@mkdir -p $(dir $@)
 	$(CC) $(USER_CFLAGS) -c -o $@ $<
 
-$(ROOT)/build/user/libgj/src/string_u.o: $(ROOT)/user/libgj/src/string_u.c
+$(ROOT)/build/user/libgj/src/string_u.o: $(ROOT)/user/libgj/src/string_u.c \
+		$(LIBGJ_SYSCALLS_H) $(LIBGJ_ARCH_H)
 	@mkdir -p $(dir $@)
 	$(CC) $(USER_CFLAGS) -c -o $@ $<
 
-$(OBJ): ddi_host_gj.c $(USER_LD)
+$(OBJ): ddi_host_gj.c $(USER_LD) $(LIBGJ_SYSCALLS_H) $(LIBGJ_ARCH_H)
 	@mkdir -p $(dir $@)
 	$(CC) $(USER_CFLAGS) -c -o $@ ddi_host_gj.c
 

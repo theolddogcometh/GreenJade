@@ -46,6 +46,7 @@
  * greppable: trap: string-as-code
  * greppable: trap: wild-rip
  * greppable: trap: #PF I=1
+ * greppable: trap: user #PF once
  *
  * Lab G752 #PF I=1 class lamp (one-shot; no multi-line storm; no stamp storms):
  *   string-as-code - I=1 + RIP in kernel image window (soft-deepen /.rodata;
@@ -56,26 +57,23 @@
  * Lean residual - #PF I=1 wild-rip / user kill / FAULT pin honesty
  * -----------------------------------------------------------------
  * Kernel #PF: STATUS pin first (fb_console_trap -> KERNEL FAULT - HALTED), then
- * one-shot I=1 class lamp (hold2 I=1 class), then cli;hlt. Product halt path
- * unchanged - never weaken KERNEL FAULT pin path.
+ * one-shot I=1 class lamp (serial; never hold2 TE), then cli;hlt. Product halt
+ * path unchanged - never weaken KERNEL FAULT pin path.
  * User kill: thr EXITED + schedule - never fb_console_trap (that hard-labels
- * KERNEL FAULT - HALTED and freezes LOG). Soft!=product; never upgrades kill
- * -> hard-halt.
+ * KERNEL FAULT - HALTED and freezes LOG). If schedule returns, idle-yield
+ * (never cli;hlt). Soft!=product; never upgrades kill -> hard-halt.
  *
- * C3 no-COM1 user-kill panel (G752 photo-only diagnose; Soft!=product):
- *   hold1: "user kill <name>" [I=1]
- *   hold2: rip= thr= tag= [u32]   - fault RIP + thr soft tag (always tag=)
- *   hold3: cr2= err= [P/W/U/I] [entry=] - fault CR2 + err bits for #PF
- * I=1 class lamp (string-as-code / wild-rip) stays serial + kernel hold2 only;
- * must never clobber user-kill hold2 rip/thr/tag (panel residual deepen).
- * STRONGER thr kill panel tags residual (Soft!=product):
+ * User RING3 kill (#GP/#UD and other except/kill): never paint STATUS holds.
+ * Keep hold0 title, hold1 isolate, hold2 TE, hold3-6 UDX op11, hold7 IP,
+ * hold8 DoD. Honesty is serial/LOG only (trap: user kill ...). Soft!=product.
+ * I=1 class lamp (string-as-code / wild-rip) stays serial; never hold2 (TE).
+ * STRONGER thr kill tags residual (serial/LOG; Soft!=product):
  *   Soft tag sticky from thread unit; if empty, derive from entry/RIP VA class
- *   (pe32_wow @ 0x52000000 / pe32_u32 / ring3 / user_elf). Always paint tag=
- *   on hold2 (tag=- only when no class). Named-class pe32_wow|sshd|init|ring3
- *   panel honesty for C0 pe32_wow thr kill residual. Soft!=product.
+ *   (pe32_wow @ 0x52000000 / pe32_u32 / ring3 / user_elf). tag=- if no class.
+ *   Named-class pe32_wow|sshd|init|ring3. Soft!=product.
  *
- * FAULT pin honesty: pin is kernel-halt only. User kill paints hold1/2/3
- * and rate-capped detail; never sticky KERNEL FAULT pin. Soft!=product.
+ * FAULT pin honesty: pin is kernel-halt only (identity HIGH #PF). User kill
+ * never sticky KERNEL FAULT pin. Soft!=product.
  * G-AC-1: residual lamps never claim in-kernel .ko product AC / wire owner.
  * No freestanding net thrash in this unit (diagnose only; no NIC product path).
  *
@@ -322,6 +320,22 @@ static u64 g_u64PfI1WildSkip;      /* wild-rip class skips (post one-shot) */
 /* Lean residual once-lamp (Soft!=product; no stamp storms; no version stamp). */
 static u32 g_u32SoftResidualLeanLogged;
 /*
+ * Catalog UDX keep_live: recoverable user #PF calls
+ * gj_process_handle_fault, then at most one resume (one-shot).
+ * Unresolved parks the thr (DUT stay-up). Never FAULT pin.
+ * Dash is not keep_live (isolate / USER KILL stays).
+ * User #PF (CPL=3): one serial lamp per PCB (keep_live may resume/park
+ * with no TRAP banner). Never FAULT pin. keep_live stays on.
+ * greppable: trap: user #PF once
+ */
+#define TRAP_KEEP_LIVE_PF_ONCE_MAX 4u
+static struct gj_process *g_apKeepLivePfOnce[TRAP_KEEP_LIVE_PF_ONCE_MAX];
+static u32 g_cKeepLivePfOnce;
+#define TRAP_USER_PF_ONCE_MAX 16u
+static struct gj_process *g_apUserPfOnce[TRAP_USER_PF_ONCE_MAX];
+static u32 g_cUserPfOnce;
+static u32 g_u32UserPfNoProcLogged;
+/*
  * STRONGER thr kill panel tag residual tallies (Soft!=product; C3 no-COM1).
  * Soft tag sticky preferred; entry/RIP VA class fallback when empty.
  * Named-class: pe32_wow|sshd|init|ring3. Never product identity.
@@ -353,6 +367,15 @@ static int  trap_rip_in_known_rodata_soft(u64 u64Rip, u64 *pu64Lo,
 static int  trap_rip_canonical_soft(u64 u64Rip);
 static void trap_string_as_code_lamp(u64 u64Err, u64 u64Rip, u64 u64Cr2,
                                     int fUser);
+static int  trap_name_catalog_udx_p(const char *sz);
+static int  trap_name_dash_isolate_p(const char *sz);
+static int  trap_pcb_keep_live_udx_p(const struct gj_process *pProc,
+                                    u32 u32Thr);
+static int  trap_user_pf_recoverable_p(u64 u64Err, u64 u64Rip, u64 u64Cr2);
+static int  trap_keep_live_pf_resume_once_p(struct gj_process *pProc);
+static int  trap_user_pf_once_p(struct gj_process *pProc);
+static const char *trap_user_pf_exec_tag(const struct gj_process *pProc,
+                                         u32 u32Thr);
 
 static u64
 read_cr2(void)
@@ -408,6 +431,213 @@ trap_rip_canonical_soft(u64 u64Rip)
     return (u64Top == 0ull || u64Top == 0x1ffffull) ? 1 : 0;
 }
 
+/** Catalog UDX host names (rtl8168_udx / xhci_udx / ddi_host). Not dash. */
+static int
+trap_name_catalog_udx_p(const char *sz)
+{
+    if (sz == NULL || sz[0] == '\0') {
+        return 0;
+    }
+    if (strstr(sz, "rtl8168_udx") != NULL) {
+        return 1;
+    }
+    if (strstr(sz, "xhci_udx") != NULL) {
+        return 1;
+    }
+    if (strstr(sz, "ddi_host") != NULL) {
+        return 1;
+    }
+    return 0;
+}
+
+/** Dash isolate names: never keep_live (USER KILL stays). */
+static int
+trap_name_dash_isolate_p(const char *sz)
+{
+    if (sz == NULL || sz[0] == '\0') {
+        return 0;
+    }
+    if (strstr(sz, "dash") != NULL) {
+        return 1;
+    }
+    if (strstr(sz, "/bin/sh") != NULL) {
+        return 1;
+    }
+    if (sz[0] == 's' && sz[1] == 'h' && sz[2] == '\0') {
+        return 1;
+    }
+    return 0;
+}
+
+/**
+ * PCB keep_live: catalog UDX host via szExecPath, thr tag, or native
+ * DRIVER qos (ELF host workers may lack a tag). Dash isolate is never
+ * keep_live (USER KILL stays).
+ */
+static int
+trap_pcb_keep_live_udx_p(const struct gj_process *pProc, u32 u32Thr)
+{
+    const char *szTag;
+
+    if (pProc == NULL) {
+        return 0;
+    }
+    if (trap_name_dash_isolate_p(pProc->szExecPath) != 0) {
+        return 0;
+    }
+    if (u32Thr != 0u) {
+        szTag = thread_soft_tag_get(u32Thr);
+        if (trap_name_dash_isolate_p(szTag) != 0) {
+            return 0;
+        }
+    }
+    if (trap_name_catalog_udx_p(pProc->szExecPath) != 0) {
+        return 1;
+    }
+    if (u32Thr != 0u &&
+        trap_name_catalog_udx_p(thread_soft_tag_get(u32Thr)) != 0) {
+        return 1;
+    }
+    if (pProc->u32StartThr != 0u) {
+        szTag = thread_soft_tag_get(pProc->u32StartThr);
+        if (trap_name_dash_isolate_p(szTag) != 0) {
+            return 0;
+        }
+        if (trap_name_catalog_udx_p(szTag) != 0) {
+            return 1;
+        }
+    }
+    if (pProc->pUserThr != NULL && pProc->pUserThr->pProc == pProc) {
+        szTag = thread_soft_tag_get(pProc->pUserThr->u32Id);
+        if (trap_name_dash_isolate_p(szTag) != 0) {
+            return 0;
+        }
+        if (trap_name_catalog_udx_p(szTag) != 0) {
+            return 1;
+        }
+    }
+    /* Native DRIVER qos: catalog ELF thr / IRQ worker sharing the PCB. */
+    if (pProc->u32Personality == 0u) {
+        if (u32Thr != 0u && thread_get_qos(u32Thr) == GJ_QOS_DRIVER) {
+            return 1;
+        }
+        if (pProc->u32StartThr != 0u &&
+            thread_get_qos(pProc->u32StartThr) == GJ_QOS_DRIVER) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/**
+ * Recoverable user #PF: canonical RIP in the user band.
+ * string-as-code (I=1 into kernel image), wild-rip, and null-ish RIP
+ * are not recoverable (USER KILL).
+ */
+static int
+trap_user_pf_recoverable_p(u64 u64Err, u64 u64Rip, u64 u64Cr2)
+{
+    u32 u32I;
+    u64 u64Lo;
+    u64 u64Hi;
+
+    (void)u64Cr2;
+    if (u64Rip < 0x1000ull) {
+        return 0;
+    }
+    if (trap_rip_canonical_soft(u64Rip) == 0) {
+        return 0;
+    }
+    u32I = (u32)((u64Err >> 4) & 1ull);
+    if (u32I != 0u &&
+        trap_rip_in_known_rodata_soft(u64Rip, &u64Lo, &u64Hi) != 0) {
+        return 0;
+    }
+    if (u64Rip >= GJ_USER_VA_BASE && u64Rip < GJ_USER_VA_END) {
+        return 1;
+    }
+    return 0;
+}
+
+/**
+ * Claim this PCB's keep_live one-resume token. 1 = first time (may resume).
+ * Already claimed or table full -> 0 (do not skip-forever).
+ */
+static int
+trap_keep_live_pf_resume_once_p(struct gj_process *pProc)
+{
+    u32 i;
+
+    if (pProc == NULL) {
+        return 0;
+    }
+    for (i = 0u;
+         i < g_cKeepLivePfOnce && i < TRAP_KEEP_LIVE_PF_ONCE_MAX;
+         i++) {
+        if (g_apKeepLivePfOnce[i] == pProc) {
+            return 0;
+        }
+    }
+    if (g_cKeepLivePfOnce >= TRAP_KEEP_LIVE_PF_ONCE_MAX) {
+        return 0;
+    }
+    g_apKeepLivePfOnce[g_cKeepLivePfOnce] = pProc;
+    g_cKeepLivePfOnce++;
+    return 1;
+}
+
+/**
+ * First USER #PF for this PCB (or one no-proc slot). 1 = emit the lamp.
+ * Table full or already claimed -> 0 (no flood). Serial only.
+ */
+static int
+trap_user_pf_once_p(struct gj_process *pProc)
+{
+    u32 i;
+
+    if (pProc == NULL) {
+        if (g_u32UserPfNoProcLogged != 0u) {
+            return 0;
+        }
+        g_u32UserPfNoProcLogged = 1u;
+        return 1;
+    }
+    for (i = 0u; i < g_cUserPfOnce && i < TRAP_USER_PF_ONCE_MAX; i++) {
+        if (g_apUserPfOnce[i] == pProc) {
+            return 0;
+        }
+    }
+    if (g_cUserPfOnce >= TRAP_USER_PF_ONCE_MAX) {
+        return 0;
+    }
+    g_apUserPfOnce[g_cUserPfOnce] = pProc;
+    g_cUserPfOnce++;
+    return 1;
+}
+
+/** Basename of szExecPath, else thr soft tag, else "-". */
+static const char *
+trap_user_pf_exec_tag(const struct gj_process *pProc, u32 u32Thr)
+{
+    const char *szPath;
+    const char *szBase;
+    const char *szTag;
+
+    if (pProc != NULL && pProc->szExecPath[0] != '\0') {
+        szPath = pProc->szExecPath;
+        szBase = strrchr(szPath, '/');
+        if (szBase != NULL && szBase[1] != '\0') {
+            return szBase + 1;
+        }
+        return szPath;
+    }
+    szTag = thread_soft_tag_get(u32Thr);
+    if (szTag != NULL && szTag[0] != '\0') {
+        return szTag;
+    }
+    return "-";
+}
+
 /**
  * Soft ASCII-ish peek at kernel-image RIP (identity-mapped). Confirms
  * string-as-code without dumping bytes (no multi-line storm). Returns
@@ -452,7 +682,7 @@ trap_soft_residual_lean(void)
     g_u32SoftResidualLeanLogged = 1u;
 
     /* Grep: trap: soft residual lean | trap: user kill panel | thr tag= */
-    kprintf("trap: soft residual lean "
+    kprintf_inv("trap: soft residual lean "
             "pf_i1=%lu sac=%lu wild=%lu i1_log=%u "
             "i1_skip=%lu sac_skip=%lu wild_skip=%lu "
             "kill=%lu kill_log=%u kill_skip=%lu "
@@ -461,7 +691,7 @@ trap_soft_residual_lean(void)
             "tag_soft=%lu tag_fb=%lu tag_empty=%lu "
             "tag_pe32_wow=%lu tag_named=%lu "
             "fault_pin=kernel_only user_kill_ne_KERNEL_FAULT=1 "
-            "hold1=user_kill hold2=rip_thr_tag hold3=cr2_err "
+            "status_hold=none keep_hold0_1_2_7_8=1 udx_hold3_6=1 "
             "no_com1_panel=1 i1_hold2=kernel_only "
             "tag_always=1 tag_fallback_va=1 "
             "policy_kern=halt policy_user=kill "
@@ -471,7 +701,7 @@ trap_soft_residual_lean(void)
             "dual=MIT_OR_Apache-2.0 unit=trap.c "
             "(Soft!=product; dual MIT OR Apache-2.0; G-AC-1; no version stamp; "
             "FAULT pin honesty; #PF I=1 wild-rip residual; H2 rate caps; "
-            "user-kill panel rip/cr2/tag no-COM1; thr kill panel tags)\n",
+            "user kill status_hold=none; thr kill tags)\n",
             (unsigned long)g_u64PfI1Hit,
             (unsigned long)g_u64PfI1StringAsCode,
             (unsigned long)g_u64PfI1WildRip,
@@ -503,11 +733,9 @@ trap_soft_residual_lean(void)
  *   wild-rip       - RIP outside image, non-canonical, or null-ish
  *                    (lab exemplar RIP~0x58240013).
  *
- * Kernel path: caller STATUS-pins first (product halt); this paints hold2
- * with short I=1 class (writable after pin; never claims product fields).
- * User path: serial class lamp only - never paint hold2. User-kill honesty
- * owns STATUS hold1/2/3 (rip/thr/tag + cr2) for no-COM1 photo diagnose;
- * I=1 class must not clobber that panel residual. Soft!=product.
+ * Kernel path: caller STATUS-pins first (product halt); I=1 class is serial.
+ * Never paint hold2 (TE persist). User path: serial only; user-kill honesty
+ * does not paint STATUS (keep title/isolate/TE/UDX/IP/DoD). Soft!=product.
  * One-shot single greppable line; never multi-line storm; never hard-gates
  * halt vs kill. No stamp storms.
  *
@@ -655,30 +883,6 @@ trap_string_as_code_lamp(u64 u64Err, u64 u64Rip, u64 u64Cr2, int fUser)
     }
 }
 
-/*
- * Hex digits into STATUS hold text (no snprintf; freestanding pure C).
- * G752-class DUT has no COM1 - panel must carry FAULT detail without serial.
- */
-static void
-trap_hold_append_hex(char **pq, char *szEnd, u64 u64Val, u32 u32Digits)
-{
-    static const char szHex[] = "0123456789abcdef";
-    char *q;
-    u32 i;
-
-    q = *pq;
-    if (u32Digits == 0u || u32Digits > 16u) {
-        u32Digits = 16u;
-    }
-    for (i = u32Digits; i > 0u; i--) {
-        if (q + 1 >= szEnd) {
-            break;
-        }
-        *q++ = szHex[(u64Val >> ((i - 1u) * 4u)) & 0xfull];
-    }
-    *pq = q;
-}
-
 /**
  * STRONGER thr kill panel tag resolve (Soft!=product; C3 no-COM1).
  * Prefer sticky soft tag from thread unit. If empty, derive class from
@@ -803,14 +1007,11 @@ trap_kill_panel_tag_note(const char *szTag)
  * User policy is thr EXITED + schedule, not hard-halt of the product path.
  * Never weaken KERNEL FAULT pin path (separate kernel halt only).
  *
- * C3 G752 / no-COM1: STATUS must carry kill detail (photo-only diagnose).
- *   hold1: "user kill <name>" [I=1]
- *   hold2: rip= thr= tag= [u32]     - fault RIP + thr soft tag (always tag=)
- *   hold3: cr2= err= [P/W/U/I] [entry=] - fault CR2 first (photo priority)
- * I=1 class lamp does not own hold2 on user path (see trap_string_as_code_lamp).
- * LOG kprintf still emitted when rate budget allows.
- * STRONGER thr kill panel tags: soft tag sticky; VA class fallback; always
- * paint tag= (tag=- only if no class). Soft!=product; not product identity.
+ * RING3 #GP/#UD (sessiond hlt class) and other user kill: do not paint
+ * STATUS. Keep hold0 title, hold1 isolate, hold2 TE, hold3-6 UDX op11,
+ * hold7 IP, hold8 DoD. Honesty is serial/LOG when rate budget allows.
+ * STRONGER thr kill tags: soft tag sticky; VA class fallback; tag=- if
+ * no class. Soft!=product; not product identity.
  *
  * greppable: trap: user kill honesty
  * greppable: trap: killing user thread
@@ -827,11 +1028,6 @@ trap_user_kill_honesty_soft(u32 u32Vec, u64 u64Err, u64 u64Rip, u64 u64Cr2,
     u64 u64Entry;
     u32 u32Fl;
     int fTagFb;
-    /* Full hold width - panel is FB_HOLD_CHARS; no-COM1 photo needs headroom. */
-    char sz[FB_HOLD_CHARS];
-    char *q;
-    char *szEnd;
-    const char *p;
     u32 u32I;
     u32 u32P;
     u32 u32W;
@@ -857,72 +1053,8 @@ trap_user_kill_honesty_soft(u32 u32Vec, u64 u64Err, u64 u64Rip, u64 u64Cr2,
     szTagLamp = (szTag[0] != '\0') ? szTag : "-";
     trap_kill_panel_tag_note(szTag);
 
-    /* hold1: short user-kill honesty for panel (no KERNEL FAULT pin). */
-    q = sz;
-    szEnd = sz + (FB_HOLD_CHARS - 1u);
-    p = "user kill ";
-    while (*p != '\0' && q < szEnd) {
-        *q++ = *p++;
-    }
-    p = szName;
-    while (*p != '\0' && q < szEnd) {
-        *q++ = *p++;
-    }
-    if (u32Vec == 14u) {
-        u32I = (u32)((u64Err >> 4) & 1ull);
-        if (u32I != 0u) {
-            p = " I=1";
-            while (*p != '\0' && q < szEnd) {
-                *q++ = *p++;
-            }
-        }
-    }
-    *q = '\0';
-    fb_console_hold(0, sz);
-
-    /*
-     * hold1: rip+cr2+thr. Do not steal TE (2) or UDX xhci (3).
-     */
-    q = sz;
-    szEnd = sz + (FB_HOLD_CHARS - 1u);
-    p = "rip=0x";
-    while (*p != '\0' && q < szEnd) {
-        *q++ = *p++;
-    }
-    trap_hold_append_hex(&q, szEnd, u64Rip, 16u);
-    p = " cr2=0x";
-    while (*p != '\0' && q < szEnd) {
-        *q++ = *p++;
-    }
-    trap_hold_append_hex(&q, szEnd, u64Cr2, 16u);
-    p = " thr=";
-    while (*p != '\0' && q < szEnd) {
-        *q++ = *p++;
-    }
-    if (u32Thr >= 100u && q < szEnd) {
-        *q++ = (char)('0' + (u32Thr / 100u) % 10u);
-    }
-    if (u32Thr >= 10u && q < szEnd) {
-        *q++ = (char)('0' + (u32Thr / 10u) % 10u);
-    }
-    if (q < szEnd) {
-        *q++ = (char)('0' + (u32Thr % 10u));
-    }
-    p = " tag=";
-    while (*p != '\0' && q < szEnd) {
-        *q++ = *p++;
-    }
-    p = szTagLamp;
-    while (*p != '\0' && q < szEnd) {
-        *q++ = *p++;
-    }
-    *q = '\0';
-    fb_console_hold(1, sz);
-    (void)u64Entry;
-    (void)u32Fl;
-    (void)fTagFb;
-
-    /* Compact FAULT detail - LOG when budget allows; never sticky halt pin. */
+    /* Compact FAULT detail - LOG when budget allows; never sticky halt pin.
+     * No STATUS hold writes (title / isolate / TE / UDX / IP / DoD stay). */
     if (g_u32FaultDetailLogged >= TRAP_FAULT_DETAIL_LOG_MAX) {
         g_u64FaultDetailSkip++;
         return;
@@ -940,7 +1072,7 @@ trap_user_kill_honesty_soft(u32 u32Vec, u64 u64Err, u64 u64Rip, u64 u64Cr2,
                 "thr=%u tag=%s entry=0x%lx tag_fb=%d "
                 "trap: user kill honesty policy=kill not halt "
                 "trap: user kill panel no_com1=1 "
-                "hold2=rip_thr_tag hold3=cr2_err "
+                "status_hold=none "
                 "(Soft!=product; no KERNEL FAULT pin; thr kill panel tags)\n",
                 u32Vec, szName,
                 (unsigned long)u64Err,
@@ -955,7 +1087,7 @@ trap_user_kill_honesty_soft(u32 u32Vec, u64 u64Err, u64 u64Rip, u64 u64Cr2,
                 "rip=0x%lx cr2=0x%lx thr=%u tag=%s entry=0x%lx tag_fb=%d "
                 "trap: user kill honesty policy=kill not halt "
                 "trap: user kill panel no_com1=1 "
-                "hold2=rip_thr_tag hold3=cr2_err "
+                "status_hold=none "
                 "(Soft!=product; no KERNEL FAULT pin; thr kill panel tags)\n",
                 u32Vec, szName,
                 (unsigned long)u64Err,
@@ -1123,7 +1255,7 @@ trap_soft_inventory_log(void)
      * greppable: trap: soft last
      */
     if (serial_thre_dead() != 0u) {
-        kprintf("trap: soft last vec=%u user=%u err=0x%lx rip=0x%lx "
+        kprintf_inv("trap: soft last vec=%u user=%u err=0x%lx rip=0x%lx "
                 "cr2=0x%lx cs=0x%lx logs=%u "
                 "(compact; Soft!=product; no COM1)\n",
                 g_u32SoftLastVec,
@@ -1163,7 +1295,7 @@ trap_soft_inventory_log(void)
     }
 
     /* Grep: trap: soft inventory */
-    kprintf("trap: soft inventory total=%lu user=%lu kern=%lu null=%lu "
+    kprintf_inv("trap: soft inventory total=%lu user=%lu kern=%lu null=%lu "
             "logs=%u skip=%lu quiet=%lu force=%lu max=%u "
             "last_vec=%u last_user=%u wave=%u\n",
             (unsigned long)g_trapStats.u64Total,
@@ -1180,7 +1312,7 @@ trap_soft_inventory_log(void)
             (unsigned)TRAP_SOFT_WAVE);
 
     /* Grep: trap: soft class */
-    kprintf("trap: soft class vec32=%lu vec_hi=%lu user=%lu kern=%lu "
+    kprintf_inv("trap: soft class vec32=%lu vec_hi=%lu user=%lu kern=%lu "
             "null=%lu last_vec=%u last_user=%u\n",
             (unsigned long)g_trapStats.u64VecLt32,
             (unsigned long)g_trapStats.u64VecGe32,
@@ -1191,7 +1323,7 @@ trap_soft_inventory_log(void)
             g_u32SoftLastUser);
 
     /* Grep: trap: soft pf */
-    kprintf("trap: soft pf user=%lu cow_cand=%lu cow_cr3=%lu cow_ok=%lu "
+    kprintf_inv("trap: soft pf user=%lu cow_cand=%lu cow_cr3=%lu cow_ok=%lu "
             "cow_miss=%lu cow_skip=%lu last_cr2=0x%lx "
             "pf_logs=%u pf_soft_skip=%lu "
             "pipe=pf_user>cow_cand>(cr3)>ok|miss skip=non_p_w\n",
@@ -1206,7 +1338,7 @@ trap_soft_inventory_log(void)
             (unsigned long)g_u64PfSoftSkip);
 
     /* Grep: trap: soft pe32 */
-    kprintf("trap: soft pe32 bp=%lu int80=%lu resume=%lu death=%lu "
+    kprintf_inv("trap: soft pe32 bp=%lu int80=%lu resume=%lu death=%lu "
             "hw_hits=%u int80_calls=%u last_nr=%u "
             "cs32=GJ_GDT_USER_CS32 paths=int3,int80\n",
             (unsigned long)g_trapStats.u64Pe32Bp,
@@ -1218,7 +1350,7 @@ trap_soft_inventory_log(void)
             g_u32Pe32Int80LastNr);
 
     /* Grep: trap: soft outcome */
-    kprintf("trap: soft outcome except_ok=%lu except_miss=%lu kill=%lu "
+    kprintf_inv("trap: soft outcome except_ok=%lu except_miss=%lu kill=%lu "
             "null_halt=%lu kern_halt=%lu "
             "resume=cow_ok|pe32_int80 death=pe32_bp|exit\n",
             (unsigned long)g_trapStats.u64ExceptDeliver,
@@ -1228,7 +1360,7 @@ trap_soft_inventory_log(void)
             (unsigned long)g_u64SoftHaltKern);
 
     /* Grep: trap: soft stats */
-    kprintf("trap: soft stats total=%lu user=%lu kern=%lu null=%lu "
+    kprintf_inv("trap: soft stats total=%lu user=%lu kern=%lu null=%lu "
             "vec32=%lu vec_hi=%lu pe32_bp=%lu pe32_int80=%lu "
             "pf_user=%lu cow_cand=%lu cow_cr3=%lu cow_ok=%lu cow_miss=%lu "
             "cow_skip=%lu except_ok=%lu except_miss=%lu kill=%lu "
@@ -1257,7 +1389,7 @@ trap_soft_inventory_log(void)
             (unsigned)TRAP_SOFT_WAVE);
 
     /* Grep: trap: soft limit */
-    kprintf("trap: soft limit max=%u logs=%u room=%u at_cap=%u "
+    kprintf_inv("trap: soft limit max=%u logs=%u room=%u at_cap=%u "
             "policy=pow2_milestone+hard_cap skip=%lu quiet=%lu "
             "force=%lu wave=%u\n",
             (unsigned)TRAP_SOFT_LOG_MAX,
@@ -1270,7 +1402,7 @@ trap_soft_inventory_log(void)
             (unsigned)TRAP_SOFT_WAVE);
 
     /* Grep: trap: soft last */
-    kprintf("trap: soft last vec=%u user=%u err=0x%lx rip=0x%lx "
+    kprintf_inv("trap: soft last vec=%u user=%u err=0x%lx rip=0x%lx "
             "cr2=0x%lx cs=0x%lx mile=%lu\n",
             g_u32SoftLastVec,
             g_u32SoftLastUser,
@@ -1281,7 +1413,7 @@ trap_soft_inventory_log(void)
             (unsigned long)g_u64SoftMileLast);
 
     /* Grep: trap: soft resume */
-    kprintf("trap: soft resume cow_ok=%lu pe32_int80=%lu "
+    kprintf_inv("trap: soft resume cow_ok=%lu pe32_int80=%lu "
             "pe32_death=%lu except_block=%lu "
             "paths=cow_break|int80_ret|except_port\n",
             (unsigned long)g_trapStats.u64PfCowOk,
@@ -1290,13 +1422,13 @@ trap_soft_inventory_log(void)
             (unsigned long)g_trapStats.u64ExceptDeliver);
 
     /* Grep: trap: soft halt */
-    kprintf("trap: soft halt kern=%lu null=%lu "
+    kprintf_inv("trap: soft halt kern=%lu null=%lu "
             "policy=cli_hlt kernel_fault_or_null_frame=1\n",
             (unsigned long)g_u64SoftHaltKern,
             (unsigned long)g_u64SoftHaltNull);
 
     /* Grep: trap: soft rate - residual flood honesty (arping / R90+#PF / H2). */
-    kprintf("trap: soft rate total=%lu mile_last=%lu logs=%u "
+    kprintf_inv("trap: soft rate total=%lu mile_last=%lu logs=%u "
             "skip=%lu quiet=%lu force=%lu max=%u "
             "pf_soft_skip=%lu banner_skip=%lu detail_skip=%lu "
             "kill_skip=%lu except_skip=%lu "
@@ -1327,14 +1459,14 @@ trap_soft_inventory_log(void)
             (unsigned)TRAP_SOFT_LOG_MAX);
 
     /* Grep: trap: soft path */
-    kprintf("trap: soft path classify=user|kern|vec "
+    kprintf_inv("trap: soft path classify=user|kern|vec "
             "pe32=cs32_bp|int80 pf=cow_p_w except=port|kill "
             "rate=pow2+cap wave=%u (soft inventory)\n",
             (unsigned)TRAP_SOFT_WAVE);
 
 
     /* Grep: trap: soft honesty */
-    kprintf("trap: soft honesty claim=classify+pe32+cow+except+user_kill "
+    kprintf_inv("trap: soft honesty claim=classify+pe32+cow+except+user_kill "
             "hard_gate=0 soft_only=1 rate_limited=1 no_stamp_storm=1 "
             "user_kill!=KERNEL_FAULT_pin kernel_halt_unchanged=1 "
             "pf_i1_wild_rip=1 residual_lean=1 h2_sac_rate_cap=1 "
@@ -1344,7 +1476,7 @@ trap_soft_inventory_log(void)
             (unsigned)TRAP_SOFT_WAVE);
 
     /* Grep: trap: soft api - trap_stats_* call tallies */
-    kprintf("trap: soft api get=%lu reset=%lu soft=%lu "
+    kprintf_inv("trap: soft api get=%lu reset=%lu soft=%lu "
             "force=%lu logs=%u inv_path=dispatch|null|soft\n",
             (unsigned long)g_u64SoftApiGet,
             (unsigned long)g_u64SoftApiReset,
@@ -1353,7 +1485,7 @@ trap_soft_inventory_log(void)
             g_u32SoftLogged);
 
     /* Grep: trap: soft frame - last full frame lamps */
-    kprintf("trap: soft frame vec=%u user=%u rpl=%u err=0x%lx "
+    kprintf_inv("trap: soft frame vec=%u user=%u rpl=%u err=0x%lx "
             "rip=0x%lx cs=0x%lx rsp=0x%lx ss=0x%lx rflags=0x%lx "
             "cr2=0x%lx\n",
             g_u32SoftLastVec,
@@ -1368,7 +1500,7 @@ trap_soft_inventory_log(void)
             (unsigned long)g_u64SoftLastCr2);
 
     /* Grep: trap: soft vec - last vector class + name lamp */
-    kprintf("trap: soft vec last=%u name=%s exc=%u hi=%u pf=%u "
+    kprintf_inv("trap: soft vec last=%u name=%s exc=%u hi=%u pf=%u "
             "pe32=%u user=%u name_table=g_aszExc\n",
             g_u32SoftLastVec,
             szLastName,
@@ -1379,7 +1511,7 @@ trap_soft_inventory_log(void)
             g_u32SoftLastUser);
 
     /* Grep: trap: soft mile - milestone / quiet / skip rollup */
-    kprintf("trap: soft mile hit=%lu last=%lu quiet=%lu skip=%lu "
+    kprintf_inv("trap: soft mile hit=%lu last=%lu quiet=%lu skip=%lu "
             "force=%lu logs=%u max=%u at_cap=%u "
             "policy=pow2(1,2,4,...) \n",
             (unsigned long)g_u64SoftMileHit,
@@ -1393,13 +1525,13 @@ trap_soft_inventory_log(void)
 
 
     /* Grep: trap: soft exclusive */
-    kprintf("trap: soft exclusive wave=%u exclusive=1 soft=1 "
+    kprintf_inv("trap: soft exclusive wave=%u exclusive=1 soft=1 "
             "unit=trap.c hard_gate=0 soft_only=1 "
             "rate_limited=1 product_complete=0\n",
             (unsigned)TRAP_SOFT_WAVE);
 
     /* Grep: trap: soft claim - product claim bounds (Soft!=product; G-AC-1) */
-    kprintf("trap: soft claim classify=1 pe32=1 cow=1 except=1 "
+    kprintf_inv("trap: soft claim classify=1 pe32=1 cow=1 except=1 "
             "kill_fallthrough=1 user_kill_honesty=1 "
             "pf_i1_wild_rip=1 h2_sac_rate_cap=1 rate=pow2+cap "
             "hard_gate=0 soft_only=1 kernel_halt_unchanged=1 "
@@ -1407,7 +1539,7 @@ trap_soft_inventory_log(void)
             (unsigned)TRAP_SOFT_WAVE);
 
     /* Grep: trap: soft ratio - class/outcome/resume/halt path ratios */
-    kprintf("trap: soft ratio total=%lu user=%lu kern=%lu "
+    kprintf_inv("trap: soft ratio total=%lu user=%lu kern=%lu "
             "vec32=%lu vec_hi=%lu pf_user=%lu cow_ok=%lu cow_miss=%lu "
             "pe32_bp=%lu pe32_int80=%lu except_ok=%lu kill=%lu "
             "halt_kern=%lu halt_null=%lu logs=%u wave=%u\n",
@@ -1436,7 +1568,7 @@ trap_soft_inventory_log(void)
     trap_soft_residual_lean();
 
     /* Grep: trap: soft deepen - lean area catalog (FAULT / wild-rip / H2 / C3 panel). */
-    kprintf("trap: soft deepen wave=%u areas="
+    kprintf_inv("trap: soft deepen wave=%u areas="
             "inventory,class,pf,pe32,outcome,stats,"
             "limit,last,resume,halt,rate,path,"
             "honesty,api,frame,vec,mile,"
@@ -1447,7 +1579,7 @@ trap_soft_inventory_log(void)
             "lab_class=0x58240013 unit=trap.c only rate_limited=1 "
             "hard_gate=0 soft_ne_product=1 g_ac1=1 no_fs_net_thrash=1 "
             "(#PF I=1 wild-rip / user kill residual; FAULT pin honesty; "
-            "C3 no-COM1 user-kill panel rip/cr2/tag; "
+            "user kill status_hold=none; "
             "H2 string-as-code rate caps; "
             "Soft!=product; G-AC-1; no stamp storms; no version stamp)\n",
             (unsigned)TRAP_SOFT_WAVE);
@@ -1527,6 +1659,7 @@ trap_dispatch(struct gj_trap_frame *pFrame)
 {
     u32 u32Vec;
     int fUser;
+    int fKeepLivePf = 0;
     struct gj_thread *pThr;
     u64 u64Cr2;
     u32 u32ThrId;
@@ -1625,7 +1758,7 @@ trap_dispatch(struct gj_trap_frame *pFrame)
             if (s_u32HostishFaultLogged == 0u) {
                 s_u32HostishFaultLogged = 1u;
                 /* Grep: linux_pci_soft: soft hostish probe FAULT */
-                kprintf("linux_pci_soft: soft hostish probe FAULT "
+                kprintf_inv("linux_pci_soft: soft hostish probe FAULT "
                         "cr2=0x%lx rip=0x%lx\n",
                         (unsigned long)u64Cr2,
                         (unsigned long)pFrame->u64Rip);
@@ -1646,13 +1779,27 @@ trap_dispatch(struct gj_trap_frame *pFrame)
     trap_soft_maybe_log();
 
     /*
+     * Catalog UDX recoverable user #PF: quiet (no TRAP banner). One-shot
+     * resume / park below. Never FAULT pin. Kernel identity HIGH #PF is
+     * the !fUser halt above (186 class — pmm/vmm, not this path).
+     */
+    fKeepLivePf = 0;
+    if (fUser != 0 && u32Vec == 14u && pThr != NULL && pThr->pProc != NULL &&
+        trap_pcb_keep_live_udx_p(pThr->pProc, u32ThrId) != 0 &&
+        trap_user_pf_recoverable_p(pFrame->u64Error, pFrame->u64Rip,
+                                  u64Cr2) != 0) {
+        fKeepLivePf = 1;
+    }
+
+    /*
      * Multi-line *** TRAP *** banner - rate-limited (panel LOG + serial).
      * Compact trap: FAULT detail already covers kernel; user kill may need
      * a short banner for the first few faults only.
-     * Suppress expected PE32 paths (int3 / int 0x80).
+     * Suppress expected PE32 paths (int3 / int 0x80) and UDX keep_live #PF.
      */
     if (!(fUser && (u32Vec == 3 || u32Vec == 128) &&
-          (pFrame->u64Cs & 0xffull) == (u64)GJ_GDT_USER_CS32)) {
+          (pFrame->u64Cs & 0xffull) == (u64)GJ_GDT_USER_CS32) &&
+        fKeepLivePf == 0) {
         if (g_u32TrapBannerLogged < TRAP_BANNER_LOG_MAX) {
             g_u32TrapBannerLogged++;
             kprintf("\n*** TRAP %s (%u) %s ***\n",
@@ -3722,6 +3869,27 @@ trap_dispatch(struct gj_trap_frame *pFrame)
 
         g_trapStats.u64PfUser++;
         /*
+         * One serial lamp per PCB. keep_live suppresses the TRAP banner
+         * then resume/park, so a first-entry #PF looked like "never loaded".
+         * No FAULT pin. keep_live unchanged.
+         * greppable: trap: user #PF once
+         */
+        if (trap_user_pf_once_p(pThr != NULL ? pThr->pProc : NULL) != 0) {
+            const char *szExec;
+
+            szExec = trap_user_pf_exec_tag(
+                (pThr != NULL) ? pThr->pProc : NULL, u32ThrId);
+            /* Grep: trap: user #PF once */
+            kprintf("trap: user #PF once vec=%u err=0x%lx rip=0x%lx "
+                    "cr2=0x%lx exec=%s keep_live=%u\n",
+                    u32Vec,
+                    (unsigned long)u64Err,
+                    (unsigned long)pFrame->u64Rip,
+                    (unsigned long)u64PfCr2,
+                    szExec,
+                    (fKeepLivePf != 0) ? 1u : 0u);
+        }
+        /*
          * Rate-limit #PF soft lines - first N only (panel / arping anti-spam).
          * Skip tallies + pow2 skip lamp keep flood greppable (never silent mask).
          * greppable: trap: #PF soft rate
@@ -3801,6 +3969,33 @@ trap_dispatch(struct gj_trap_frame *pFrame)
                         u32P, u32W, u32ThrId);
             }
         }
+
+        /*
+         * Catalog UDX keep_live (rtl8168_udx / xhci_udx / ddi_host):
+         * gj_process_handle_fault (pager/cookie), then at most one resume.
+         * Unresolved parks the thr — never USER KILL, never FAULT pin
+         * (187 stay-up). Not IRET skip-forever. Dash isolate still kills.
+         */
+        if (fKeepLivePf != 0 && pThr != NULL && pThr->pProc != NULL) {
+            int fWrite;
+            int fExec;
+            gj_status_t stFault;
+
+            fWrite = (u32W != 0u) ? 1 : 0;
+            fExec = ((u64Err >> 4) & 1ull) ? 1 : 0;
+            if (pThr->pProc->u64Cr3 != 0ull) {
+                cpu_load_cr3(pThr->pProc->u64Cr3);
+            }
+            stFault = gj_process_handle_fault(pThr->pProc, u64PfCr2, fWrite,
+                                              fExec);
+            if (stFault != GJ_ERR_PERM &&
+                trap_keep_live_pf_resume_once_p(pThr->pProc) != 0) {
+                return;
+            }
+            thread_block(pThr->pProc, 1u);
+            schedule();
+            return;
+        }
     }
 
     /* User: SEH-shaped exception port if registered; otherwise kill */
@@ -3830,8 +4025,8 @@ trap_dispatch(struct gj_trap_frame *pFrame)
      *   "KERNEL FAULT - HALTED" and freezes LOG - product halt path only.
      *   User policy is thr EXITED + schedule; I=1 wild-rip / sac lamps are
      *   diagnostic only and never upgrade kill -> hard-halt.
-     * C3 no-COM1 panel: honesty paints hold1/2/3 (rip/cr2/tag) first;
-     *   I=1 class lamp (serial only on user path) must not clobber hold2.
+     * RING3 #GP/#UD kill does not paint STATUS (keep title/isolate/TE/
+     *   UDX op11 3-6/IP/DoD). Honesty is serial/LOG only.
      * greppable: trap: user kill honesty
      * greppable: trap: user kill panel
      * greppable: trap: wild-rip
@@ -3840,7 +4035,7 @@ trap_dispatch(struct gj_trap_frame *pFrame)
     trap_user_kill_honesty_soft(u32Vec, pFrame->u64Error, pFrame->u64Rip,
                                 u64Cr2, u32ThrId);
     if (u32Vec == 14u) {
-        /* I=1 class (sac / wild-rip) one-shot serial; user hold2 stays rip/tag. */
+        /* I=1 class (sac / wild-rip) one-shot serial; never STATUS holds. */
         trap_string_as_code_lamp(pFrame->u64Error, pFrame->u64Rip, u64Cr2, 1);
     }
     /*
@@ -3870,7 +4065,7 @@ trap_dispatch(struct gj_trap_frame *pFrame)
         g_u64KillLogSkip++;
         /* First + pow2 kill skips stay greppable (never silent mask). */
         if ((g_u64KillLogSkip & (g_u64KillLogSkip - 1ull)) == 0ull) {
-            kprintf("trap: soft rate kill_skip=%lu kill_total=%lu "
+            kprintf_inv("trap: soft rate kill_skip=%lu kill_total=%lu "
                     "pf_soft_skip=%lu pf_i1=%lu wild=%lu "
                     "(rate-limited under flood; Soft!=product; "
                     "policy=kill not halt)\n",
@@ -3888,11 +4083,19 @@ trap_dispatch(struct gj_trap_frame *pFrame)
         schedule();
     }
     /*
-     * Safety net only: if schedule returns with no runnable thr, idle HLT.
-     * Not a product hard-halt of a live user process (thr already EXITED).
-     * Kernel fault path above remains the only intentional hard-halt.
+     * Safety net: schedule() should switch off the killed current thr
+     * (boot/main/idle) and not return. If it does (no RUNNABLE / coop
+     * bug), do not cli;hlt a live DUT — other procs (netstackd / UDX)
+     * may still exist or wake via IRQ. Loop schedule + idle yield
+     * (sti so interrupt-gate IF=0 can still take timer/NIC). Kernel
+     * fault path above remains the only intentional hard-halt.
      */
     for (;;) {
-        __asm__ volatile ("cli; hlt");
+        schedule();
+        if (timer_ready()) {
+            __asm__ volatile ("sti; hlt" ::: "memory");
+        } else {
+            __asm__ volatile ("sti; pause" ::: "memory");
+        }
     }
 }

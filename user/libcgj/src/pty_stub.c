@@ -16,6 +16,7 @@
 #include <sys/types.h>
 #include <termios.h>
 #include <unistd.h>
+#include <pty.h>
 
 #ifndef O_CLOEXEC
 #define O_CLOEXEC 0
@@ -49,12 +50,6 @@ struct pts_ent {
 static int g_nPtsSerial;
 static struct pts_ent g_aPts[PTS_TAB];
 
-int openpty(int *pAmaster, int *pAslave, char *szName, const void *pTermp,
-	    const void *pWinp);
-int forkpty(int *pAmaster, char *szName, const void *pTermp,
-	    const void *pWinp);
-int login_tty(int nFd);
-char *ptsname(int nFd);
 int __gj_pts_known(int nFd);
 int __gj_pts_name(int nFd, char *szBuf, size_t cb);
 
@@ -221,13 +216,13 @@ pts_resolve(int nFd, char *szBuf, size_t cb)
 }
 
 static void
-pty_apply(int nSlave, const void *pTermp, const void *pWinp)
+pty_apply(int nSlave, const struct termios *pTermp, const struct winsize *pWinp)
 {
 	if (nSlave < 0) {
 		return;
 	}
 	if (pTermp != NULL) {
-		(void)tcsetattr(nSlave, TCSANOW, (const struct termios *)pTermp);
+		(void)tcsetattr(nSlave, TCSANOW, pTermp);
 	}
 	if (pWinp != NULL) {
 		(void)ioctl(nSlave, TIOCSWINSZ, pWinp);
@@ -235,8 +230,8 @@ pty_apply(int nSlave, const void *pTermp, const void *pWinp)
 }
 
 int
-openpty(int *pAmaster, int *pAslave, char *szName, const void *pTermp,
-	const void *pWinp)
+openpty(int *pAmaster, int *pAslave, char *szName,
+	const struct termios *pTermp, const struct winsize *pWinp)
 {
 	int aFd[2];
 	int n;
@@ -304,7 +299,8 @@ openpty(int *pAmaster, int *pAslave, char *szName, const void *pTermp,
 }
 
 int
-forkpty(int *pAmaster, char *szName, const void *pTermp, const void *pWinp)
+forkpty(int *pAmaster, char *szName, const struct termios *pTermp,
+	    const struct winsize *pWinp)
 {
 	int master = -1;
 	int slave = -1;
@@ -428,16 +424,27 @@ int
 grantpt(int nFd)
 {
 	char *szNm;
+	int nSaved;
+	uid_t uidOwner;
+	gid_t gidOwner;
 
 	if (nFd < 0) {
 		errno = EBADF;
 		return -1;
 	}
 	szNm = ptsname(nFd);
-	if (szNm != NULL) {
-		(void)chmod(szNm, 0620);
+	if (szNm == NULL) {
+		errno = 0;
+		return 0;
 	}
-	errno = 0;
+	uidOwner = getuid();
+	gidOwner = getgid();
+	nSaved = errno;
+	(void)chmod(szNm, 0620);
+	if (chown(szNm, uidOwner, gidOwner) != 0 && errno != ENOSYS) {
+		return -1;
+	}
+	errno = nSaved;
 	return 0;
 }
 

@@ -298,7 +298,8 @@ gj_status_t vmm_map_device_uc(gj_paddr_t pa, u64 cb, gj_vaddr_t *pVaOut);
  *   - u32Prot may request READ and/or WRITE; empty rights default to READ
  *
  * Does not allocate frames (PA is device/MMIO). Does not free on unmap -
- * caller unmaps via vmm_unmap_page / process teardown. Soft greppable once:
+ * caller unmaps via vmm_unmap_user_device / vmm_unmap_page / teardown.
+ * Soft greppable once:
  *   `vmm: soft user mmio map PASS`
  * Residual (once; Soft!=product dual MIT OR Apache-2.0; no stamp storms):
  *   `vmm: soft residual map_bar` / `device_uc` / `user_dma` / `lean`
@@ -308,3 +309,18 @@ gj_status_t vmm_map_device_uc(gj_paddr_t pa, u64 cb, gj_vaddr_t *pVaOut);
  */
 gj_status_t vmm_map_user_device(struct gj_process *pProc, u64 u64UserVa,
                                 gj_paddr_t pa, u64 cb, u32 u32Prot);
+
+/**
+ * Unmap user-AS UC BAR pages previously installed by vmm_map_user_device.
+ *
+ * Activates pProc CR3 (or fails closed if no private AS), clears present
+ * leaves in [u64UserVa, u64UserVa+cb) (page-rounded), restores caller CR3,
+ * TLB shootdown per leaf. Does not free MMIO PA (device memory is not a
+ * PMM frame). Fail-closed on NULL pProc, cb==0, unaligned VA, overflow,
+ * or VA span outside [GJ_USER_VA_BASE, GJ_USER_VA_END). Missing leaves
+ * are not an error (idempotent unmap).
+ *
+ * Returns GJ_OK, or GJ_ERR_INVAL / GJ_ERR_PERM / GJ_ERR_FAULT.
+ */
+gj_status_t vmm_unmap_user_device(struct gj_process *pProc, u64 u64UserVa,
+                                  u64 cb);

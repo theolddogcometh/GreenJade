@@ -81,7 +81,9 @@
 #include <gj/klog.h>
 #include <gj/memobj.h>
 #include <gj/platform_power.h>
+#include <gj/net_door.h>
 #include <gj/net_eth.h>
+#include <gj/net_tcp.h>
 #include <gj/process.h>
 #include <gj/session_input.h>
 #include <gj/smp.h>
@@ -104,9 +106,17 @@ static u8 g_aThrCpu[GJ_MAX_THREADS]; /* 0=BSP default; 0xFF=any */
 static u8 g_aThrQos[GJ_MAX_THREADS]; /* GJ_QOS_* base class */
 /* Soft PI residual boost ticks (capped); decayed on schedule leave. */
 static u8 g_aThrBoost[GJ_MAX_THREADS];
+/* Pipe-read wake only. One pick, then clear. Not poll_kick. */
+static u8 g_aThrPipeWoke[GJ_MAX_THREADS];
+/* Block object that set the flag. A later large write can raise it. */
+static void *g_aThrPipeObj[GJ_MAX_THREADS];
+/* thread_wake_inner must not schedule twice on one stack. */
+static int g_fPipeSched;
 /* Soft wait-age: last pick gen for equal-rank fairness. */
 static u32 g_aThrLastPick[GJ_MAX_THREADS];
 static u32 g_u32PickGen;
+/* Lifetime TCP RX bytes at last USER pick (inject → waiter). */
+static u32 g_u32PickRxSnap;
 
 /* Soft preemption flag (BSP idle path; not per-CPU). */
 static volatile int g_fYieldReq;
@@ -178,6 +188,9 @@ static u64 g_u64SoftBlockN;        /* thread_block entries */
 static u64 g_u64SoftWakeCalls;     /* thread_wake entries */
 static u64 g_u64SoftWakeThr;       /* thr transitioned BLOCKED->RUNNABLE */
 static u64 g_u64SoftWakeNone;      /* wake scanned, zero thr transitioned */
+/* One-slot lost-wake: kick before park. Exact obj+tag; tag 0 is not wildcard. */
+static void *g_pWakePendObj;
+static u32 g_u32WakePendTag;
 static u64 g_u64SoftYieldN;        /* thread_yield entries */
 static u64 g_u64SoftYieldReq;      /* thread_yield_request */
 static u64 g_u64SoftYieldPendHit;  /* yield_pending returned true */
@@ -594,7 +607,7 @@ sched_soft_inventory_print(void)
     sched_soft_inventory_scan();
 
     /* Grep: sched: soft inventory */
-    kprintf("sched: soft inventory ready=%u run=%u blocked=%u exited=%u "
+    kprintf_inv("sched: soft inventory ready=%u run=%u blocked=%u exited=%u "
             "live=%u unused=%u user=%u boost=%u samples=%lu "
             "slots=%u log_n=%u log_cap=%u wave=%u\n",
             g_u32SoftReadySnap, g_u32SoftRunSnap, g_u32SoftBlockedSnap,
@@ -604,7 +617,7 @@ sched_soft_inventory_print(void)
             g_u32SoftLogN, (unsigned)THREAD_SOFT_LOG_CAP,
             (unsigned)THREAD_SOFT_DEEPEN_WAVE);
     /* Grep: sched: soft ready */
-    kprintf("sched: soft ready snap=%u hwm=%u trans=%lu "
+    kprintf_inv("sched: soft ready snap=%u hwm=%u trans=%lu "
             "qos_n=%u qos_i=%u qos_b=%u qos_u=%u qos_d=%u\n",
             g_u32SoftReadySnap, g_u32SoftReadyHwm,
             (unsigned long)g_u64SoftReadyTrans,
@@ -614,7 +627,7 @@ sched_soft_inventory_print(void)
             g_aSoftReadyQos[GJ_QOS_UTILITY],
             g_aSoftReadyQos[GJ_QOS_DRIVER]);
     /* Grep: sched: soft run */
-    kprintf("sched: soft run snap=%u hwm=%u trans=%lu "
+    kprintf_inv("sched: soft run snap=%u hwm=%u trans=%lu "
             "qos_n=%u qos_i=%u qos_b=%u qos_u=%u qos_d=%u\n",
             g_u32SoftRunSnap, g_u32SoftRunHwm,
             (unsigned long)g_u64SoftRunTrans,
@@ -624,7 +637,7 @@ sched_soft_inventory_print(void)
             g_aSoftRunQos[GJ_QOS_UTILITY],
             g_aSoftRunQos[GJ_QOS_DRIVER]);
     /* Grep: sched: soft create */
-    kprintf("sched: soft create ok=%lu full=%lu user=%lu user32=%lu "
+    kprintf_inv("sched: soft create ok=%lu full=%lu user=%lu user32=%lu "
             "reuse=%lu ap_idle=%lu on_cpu=%lu set_cpu=%lu\n",
             (unsigned long)g_u64SoftCreateOk,
             (unsigned long)g_u64SoftCreateFull,
@@ -635,24 +648,24 @@ sched_soft_inventory_print(void)
             (unsigned long)g_u64SoftCreateOnCpu,
             (unsigned long)g_u64SoftSetCpuN);
     /* Grep: sched: soft block */
-    kprintf("sched: soft block n=%lu trans=%lu blocked_snap=%u "
+    kprintf_inv("sched: soft block n=%lu trans=%lu blocked_snap=%u "
             "blocked_hwm=%u block_obj=%u\n",
             (unsigned long)g_u64SoftBlockN,
             (unsigned long)g_u64SoftBlockTrans, g_u32SoftBlockedSnap,
             g_u32SoftBlockedHwm, g_u32SoftBlockObjSnap);
     /* Grep: sched: soft wake */
-    kprintf("sched: soft wake calls=%lu thr=%lu none=%lu ready_trans=%lu\n",
+    kprintf_inv("sched: soft wake calls=%lu thr=%lu none=%lu ready_trans=%lu\n",
             (unsigned long)g_u64SoftWakeCalls,
             (unsigned long)g_u64SoftWakeThr,
             (unsigned long)g_u64SoftWakeNone,
             (unsigned long)g_u64SoftReadyTrans);
     /* Grep: sched: soft yield */
-    kprintf("sched: soft yield n=%lu req=%lu pend_hit=%lu\n",
+    kprintf_inv("sched: soft yield n=%lu req=%lu pend_hit=%lu\n",
             (unsigned long)g_u64SoftYieldN,
             (unsigned long)g_u64SoftYieldReq,
             (unsigned long)g_u64SoftYieldPendHit);
     /* Grep: sched: soft switch */
-    kprintf("sched: soft switch enter=%lu self=%lu switch=%lu spin=%lu "
+    kprintf_inv("sched: soft switch enter=%lu self=%lu switch=%lu spin=%lu "
             "exit=%lu exit_trans=%lu as_act=%lu cr3_own=%lu\n",
             (unsigned long)g_u64SoftSchedEnter,
             (unsigned long)g_u64SoftSchedSelf,
@@ -663,12 +676,12 @@ sched_soft_inventory_print(void)
             (unsigned long)g_u64SoftSchedAsAct,
             (unsigned long)g_u64SoftSchedCr3Own);
     /* Grep: sched: soft aff */
-    kprintf("sched: soft aff any=%u pin=%u proc=%u sys_user=%u "
+    kprintf_inv("sched: soft aff any=%u pin=%u proc=%u sys_user=%u "
             "pick_gen=%u\n",
             g_u32SoftAffAnySnap, g_u32SoftAffPinSnap, g_u32SoftProcSnap,
             g_u32SoftSysUserSnap, g_u32PickGen);
     /* Grep: sched: soft path - coop pick; not product RR/preempt complete */
-    kprintf("sched: soft path claim=create+block+wake+yield+switch+pick "
+    kprintf_inv("sched: soft path claim=create+block+wake+yield+switch+pick "
             "qos=0..4 boost_cap=%u coop=1 rr_complete=0 preempt_complete=0 "
             "wave=%u (soft inventory)\n",
             GJ_QOS_BOOST_CAP, (unsigned)THREAD_SOFT_DEEPEN_WAVE);
@@ -678,7 +691,7 @@ sched_soft_inventory_print(void)
      * Each area greppable on its own for continuum / smoke.
      */
     /* Grep: thread: soft inventory */
-    kprintf("thread: soft inventory ready=%u run=%u blocked=%u exited=%u "
+    kprintf_inv("thread: soft inventory ready=%u run=%u blocked=%u exited=%u "
             "live=%u unused=%u user=%u user64=%u user32=%u boost=%u "
             "samples=%lu slots=%u log_n=%u idle=%u cr3=%u block_obj=%u "
             "wave=%u areas=%u\n",
@@ -691,7 +704,7 @@ sched_soft_inventory_print(void)
             (unsigned)THREAD_SOFT_DEEPEN_WAVE,
             (unsigned)THREAD_SOFT_DEEPEN_AREAS);
     /* Grep: thread: soft table */
-    kprintf("thread: soft table live=%u unused=%u exited=%u blocked=%u "
+    kprintf_inv("thread: soft table live=%u unused=%u exited=%u blocked=%u "
             "live_hwm=%u user=%u boost=%u max=%u ready=%u run=%u "
             "wave=%u\n",
             g_u32SoftLiveSnap, g_u32SoftUnusedSnap, g_u32SoftExitedSnap,
@@ -699,7 +712,7 @@ sched_soft_inventory_print(void)
             g_u32SoftBoostSnap, GJ_MAX_THREADS, g_u32SoftReadySnap,
             g_u32SoftRunSnap, (unsigned)THREAD_SOFT_DEEPEN_WAVE);
     /* Grep: thread: soft ready */
-    kprintf("thread: soft ready snap=%u hwm=%u trans=%lu "
+    kprintf_inv("thread: soft ready snap=%u hwm=%u trans=%lu "
             "qos_n=%u qos_i=%u qos_b=%u qos_u=%u qos_d=%u wave=%u\n",
             g_u32SoftReadySnap, g_u32SoftReadyHwm,
             (unsigned long)g_u64SoftReadyTrans,
@@ -710,7 +723,7 @@ sched_soft_inventory_print(void)
             g_aSoftReadyQos[GJ_QOS_DRIVER],
             (unsigned)THREAD_SOFT_DEEPEN_WAVE);
     /* Grep: thread: soft run */
-    kprintf("thread: soft run snap=%u hwm=%u trans=%lu "
+    kprintf_inv("thread: soft run snap=%u hwm=%u trans=%lu "
             "qos_n=%u qos_i=%u qos_b=%u qos_u=%u qos_d=%u wave=%u\n",
             g_u32SoftRunSnap, g_u32SoftRunHwm,
             (unsigned long)g_u64SoftRunTrans,
@@ -721,7 +734,7 @@ sched_soft_inventory_print(void)
             g_aSoftRunQos[GJ_QOS_DRIVER],
             (unsigned)THREAD_SOFT_DEEPEN_WAVE);
     /* Grep: thread: soft create */
-    kprintf("thread: soft create ok=%lu full=%lu user=%lu user32=%lu "
+    kprintf_inv("thread: soft create ok=%lu full=%lu user=%lu user32=%lu "
             "reuse=%lu ap_idle=%lu on_cpu=%lu set_cpu=%lu wave=%u\n",
             (unsigned long)g_u64SoftCreateOk,
             (unsigned long)g_u64SoftCreateFull,
@@ -733,14 +746,14 @@ sched_soft_inventory_print(void)
             (unsigned long)g_u64SoftSetCpuN,
             (unsigned)THREAD_SOFT_DEEPEN_WAVE);
     /* Grep: thread: soft block */
-    kprintf("thread: soft block n=%lu trans=%lu snap=%u hwm=%u "
+    kprintf_inv("thread: soft block n=%lu trans=%lu snap=%u hwm=%u "
             "block_obj=%u wave=%u\n",
             (unsigned long)g_u64SoftBlockN,
             (unsigned long)g_u64SoftBlockTrans, g_u32SoftBlockedSnap,
             g_u32SoftBlockedHwm, g_u32SoftBlockObjSnap,
             (unsigned)THREAD_SOFT_DEEPEN_WAVE);
     /* Grep: thread: soft wake */
-    kprintf("thread: soft wake calls=%lu thr=%lu none=%lu "
+    kprintf_inv("thread: soft wake calls=%lu thr=%lu none=%lu "
             "ready_trans=%lu wave=%u\n",
             (unsigned long)g_u64SoftWakeCalls,
             (unsigned long)g_u64SoftWakeThr,
@@ -748,14 +761,14 @@ sched_soft_inventory_print(void)
             (unsigned long)g_u64SoftReadyTrans,
             (unsigned)THREAD_SOFT_DEEPEN_WAVE);
     /* Grep: thread: soft yield */
-    kprintf("thread: soft yield n=%lu req=%lu pend_hit=%lu "
+    kprintf_inv("thread: soft yield n=%lu req=%lu pend_hit=%lu "
             "soft_preempt_flag=1 product_preempt_complete=0 wave=%u\n",
             (unsigned long)g_u64SoftYieldN,
             (unsigned long)g_u64SoftYieldReq,
             (unsigned long)g_u64SoftYieldPendHit,
             (unsigned)THREAD_SOFT_DEEPEN_WAVE);
     /* Grep: thread: soft switch */
-    kprintf("thread: soft switch enter=%lu self=%lu switch=%lu spin=%lu "
+    kprintf_inv("thread: soft switch enter=%lu self=%lu switch=%lu spin=%lu "
             "exit=%lu exit_trans=%lu as_act=%lu cr3_own=%lu wave=%u\n",
             (unsigned long)g_u64SoftSchedEnter,
             (unsigned long)g_u64SoftSchedSelf,
@@ -767,7 +780,7 @@ sched_soft_inventory_print(void)
             (unsigned long)g_u64SoftSchedCr3Own,
             (unsigned)THREAD_SOFT_DEEPEN_WAVE);
     /* Grep: thread: soft exit */
-    kprintf("thread: soft exit n=%lu trans=%lu exited_snap=%u "
+    kprintf_inv("thread: soft exit n=%lu trans=%lu exited_snap=%u "
             "exit_proc_calls=%lu exit_proc_n=%lu exit_multi=%lu "
             "dead_as_skip=%lu scrub_user=%lu scrub_cr3=%lu wave=%u\n",
             (unsigned long)g_u64SoftExitN,
@@ -780,7 +793,7 @@ sched_soft_inventory_print(void)
             (unsigned long)g_u64SoftThrExitCr3,
             (unsigned)THREAD_SOFT_DEEPEN_WAVE);
     /* Grep: thread: soft pick - soft QoS pick; not product RR complete */
-    kprintf("thread: soft pick total=%lu idle=%lu int=%lu norm=%lu "
+    kprintf_inv("thread: soft pick total=%lu idle=%lu int=%lu norm=%lu "
             "bg=%lu util=%lu drv=%lu aff_skip=%lu eq_fair=%lu self=%lu "
             "gen=%u coop=1 rr_complete=0 wave=%u\n",
             (unsigned long)g_soft.u64PickTotal,
@@ -795,7 +808,7 @@ sched_soft_inventory_print(void)
             (unsigned long)g_soft.u64PickSelf, g_u32PickGen,
             (unsigned)THREAD_SOFT_DEEPEN_WAVE);
     /* Grep: thread: soft qos */
-    kprintf("thread: soft qos set=%lu clamp=%lu boost=%lu decay=%lu "
+    kprintf_inv("thread: soft qos set=%lu clamp=%lu boost=%lu decay=%lu "
             "boost_live=%u gen=%u cap=%u classes=0..4 wave=%u\n",
             (unsigned long)g_soft.u64QosSet,
             (unsigned long)g_soft.u64QosClamp,
@@ -804,7 +817,7 @@ sched_soft_inventory_print(void)
             g_u32PickGen, GJ_QOS_BOOST_CAP,
             (unsigned)THREAD_SOFT_DEEPEN_WAVE);
     /* Grep: thread: soft canary */
-    kprintf("thread: soft canary plant=%lu chk=%lu ok=%lu mid=%lu "
+    kprintf_inv("thread: soft canary plant=%lu chk=%lu ok=%lu mid=%lu "
             "fail=%lu hwm_max=%lu hwm_n=%lu wave=%u\n",
             (unsigned long)g_soft.u64CanaryPlant,
             (unsigned long)g_soft.u64CanaryCheck,
@@ -819,7 +832,7 @@ sched_soft_inventory_print(void)
      * 32 KiB aKstack stands (8 KiB overflowed door/net). No 32->48 bump without
      * HWM/canary evidence. Soft!=product.
      */
-    kprintf("thread: soft stack astack=%u kstack=%u mid_off=%u "
+    kprintf_inv("thread: soft stack astack=%u kstack=%u mid_off=%u "
             "poison=0x%x canary=base+mid hwm_max=%lu hwm_n=%lu "
             "bump_pending=0 wave=%u\n",
             (unsigned)GJ_THR_STACK_SIZE, (unsigned)GJ_THR_KSTACK_SIZE,
@@ -828,27 +841,27 @@ sched_soft_inventory_print(void)
             (unsigned long)g_soft.u64StackHwmSamples,
             (unsigned)THREAD_SOFT_DEEPEN_WAVE);
     /* Grep: thread: soft aff */
-    kprintf("thread: soft aff any=%u pin=%u proc=%u sys_user=%u "
+    kprintf_inv("thread: soft aff any=%u pin=%u proc=%u sys_user=%u "
             "blocked_hwm=%u cr3=%u wave=%u\n",
             g_u32SoftAffAnySnap, g_u32SoftAffPinSnap, g_u32SoftProcSnap,
             g_u32SoftSysUserSnap, g_u32SoftBlockedHwm, g_u32SoftCr3Snap,
             (unsigned)THREAD_SOFT_DEEPEN_WAVE);
     /* Grep: thread: soft idle */
-    kprintf("thread: soft idle planted=%u bsp=%u ap_create=%lu "
+    kprintf_inv("thread: soft idle planted=%u bsp=%u ap_create=%lu "
             "pick_idle=%lu cpu_max=%u wave=%u\n",
             g_u32SoftIdleSnap, (g_pIdle != NULL) ? 1u : 0u,
             (unsigned long)g_u64SoftCreateApIdle,
             (unsigned long)g_soft.u64PickIdle, (unsigned)GJ_CPU_STATIC_MAX,
             (unsigned)THREAD_SOFT_DEEPEN_WAVE);
     /* Grep: thread: soft caps - compile-time capacity lamps */
-    kprintf("thread: soft caps max_thr=%u qos_max=%u boost_cap=%u "
+    kprintf_inv("thread: soft caps max_thr=%u qos_max=%u boost_cap=%u "
             "astack=%u kstack=%u cpu_static=%u wave=%u\n",
             (unsigned)GJ_MAX_THREADS, (unsigned)GJ_QOS_CLASS_MAX,
             (unsigned)GJ_QOS_BOOST_CAP, (unsigned)GJ_THR_STACK_SIZE,
             (unsigned)GJ_THR_KSTACK_SIZE, (unsigned)GJ_CPU_STATIC_MAX,
             (unsigned)THREAD_SOFT_DEEPEN_WAVE);
     /* Grep: thread: soft stats */
-    kprintf("thread: soft stats pick=%lu idle=%lu int=%lu norm=%lu "
+    kprintf_inv("thread: soft stats pick=%lu idle=%lu int=%lu norm=%lu "
             "bg=%lu util=%lu drv=%lu aff_skip=%lu eq_fair=%lu self=%lu "
             "qos_set=%lu clamp=%lu boost=%lu decay=%lu "
             "can_plant=%lu can_ok=%lu hwm_max=%lu log_n=%u wave=%u\n",
@@ -874,7 +887,7 @@ sched_soft_inventory_print(void)
      * Grep: thread: soft path
      * Honesty: cooperative pick + soft yield flag != product RR/preempt done.
      */
-    kprintf("thread: soft path claim=create+block+wake+yield+switch+pick "
+    kprintf_inv("thread: soft path claim=create+block+wake+yield+switch+pick "
             "coop=1 soft_yield_flag=1 rr_complete=0 preempt_complete=0 "
             "block=%lu wake_thr=%lu yield=%lu switch=%lu exit=%lu "
             "wave=%u (soft inventory)\n",
@@ -885,7 +898,7 @@ sched_soft_inventory_print(void)
             (unsigned long)g_u64SoftExitN,
             (unsigned)THREAD_SOFT_DEEPEN_WAVE);
     /* Grep: thread: soft hwm - Wave 15 HWM rollup */
-    kprintf("thread: soft hwm ready=%u run=%u live=%u blocked=%u "
+    kprintf_inv("thread: soft hwm ready=%u run=%u live=%u blocked=%u "
             "exited=%u sys_user=%u kstack_max=%lu samples=%lu wave=%u\n",
             g_u32SoftReadyHwm, g_u32SoftRunHwm, g_u32SoftLiveHwm,
             g_u32SoftBlockedHwm, g_u32SoftExitedHwm, g_u32SoftSysUserHwm,
@@ -893,7 +906,7 @@ sched_soft_inventory_print(void)
             (unsigned long)g_u64SoftInvSamples,
             (unsigned)THREAD_SOFT_DEEPEN_WAVE);
     /* Grep: thread: soft sysuser - mid-SYSCALL USER_* save/restore */
-    kprintf("thread: soft sysuser snap=%u hwm=%u save=%lu restore=%lu "
+    kprintf_inv("thread: soft sysuser snap=%u hwm=%u save=%lu restore=%lu "
             "install_kstk=%lu residual_ud_guard=1 wave=%u\n",
             g_u32SoftSysUserSnap, g_u32SoftSysUserHwm,
             (unsigned long)g_u64SoftSysUserSave,
@@ -901,14 +914,14 @@ sched_soft_inventory_print(void)
             (unsigned long)g_u64SoftInstallKstk,
             (unsigned)THREAD_SOFT_DEEPEN_WAVE);
     /* Grep: thread: soft user - user64 / user32 entry split */
-    kprintf("thread: soft user total=%u user64=%u user32=%u "
+    kprintf_inv("thread: soft user total=%u user64=%u user32=%u "
             "create_user=%lu create_user32=%lu wave=%u\n",
             g_u32SoftUserSnap, g_u32SoftUser64Snap, g_u32SoftUser32Snap,
             (unsigned long)g_u64SoftCreateUser,
             (unsigned long)g_u64SoftCreateUser32,
             (unsigned)THREAD_SOFT_DEEPEN_WAVE);
     /* Grep: thread: soft boost - residual soft PI ticks */
-    kprintf("thread: soft boost live=%u ticks=%u set=%lu soft=%lu "
+    kprintf_inv("thread: soft boost live=%u ticks=%u set=%lu soft=%lu "
             "decay=%lu cap=%u wave=%u\n",
             g_u32SoftBoostSnap, g_u32SoftBoostTicks,
             (unsigned long)g_soft.u64QosSet,
@@ -916,7 +929,7 @@ sched_soft_inventory_print(void)
             (unsigned long)g_soft.u64QosBoostDecay, GJ_QOS_BOOST_CAP,
             (unsigned)THREAD_SOFT_DEEPEN_WAVE);
     /* Grep: thread: soft exec - exec_replace surface */
-    kprintf("thread: soft exec calls=%lu thr_updated=%lu wave=%u\n",
+    kprintf_inv("thread: soft exec calls=%lu thr_updated=%lu wave=%u\n",
             (unsigned long)g_u64SoftExecCalls,
             (unsigned long)g_u64SoftExecReplace,
             (unsigned)THREAD_SOFT_DEEPEN_WAVE);
@@ -932,7 +945,7 @@ sched_soft_inventory_print(void)
      *            freestanding_class=SKIP * product=UDX
      *            thr_exit_before_as_destroy=1 * udx_host_teardown=1
      */
-    kprintf("thread: soft invariant dual_stack=1 astack=%u kstack=%u "
+    kprintf_inv("thread: soft invariant dual_stack=1 astack=%u kstack=%u "
             "rsp0=irq_dedicated sysuser_save_restore=1 "
             "install_kstk_after_switch=1 net_eth_poll=run_loop_only "
             "net_eth_irq=0 owner=scheduler_run stack=thr "
@@ -949,7 +962,7 @@ sched_soft_inventory_print(void)
      * freestanding class SKIP; product UDX; poll still thr-stack for
      * virtio/UDX later. No kprintf in hot scheduler_run (silent tally).
      */
-    kprintf("thread: soft eth net_eth_poll=run_loop_only net_eth_irq=0 "
+    kprintf_inv("thread: soft eth net_eth_poll=run_loop_only net_eth_irq=0 "
             "owner=scheduler_run stack=thr ap_poll=0 irq_path=0 "
             "freestanding_class=SKIP product=UDX poll_own=thr_stack "
             "virtio_udx_later=1 eth_poll_n=%lu "
@@ -957,7 +970,7 @@ sched_soft_inventory_print(void)
             "G-AC-1 wave=%u\n",
             (unsigned long)g_u64SoftEthPollN,
             (unsigned)THREAD_SOFT_DEEPEN_WAVE);
-    kprintf("sched: soft eth net_eth_poll=run_loop_only net_eth_irq=0 "
+    kprintf_inv("sched: soft eth net_eth_poll=run_loop_only net_eth_irq=0 "
             "owner=scheduler_run stack=thr freestanding_class=SKIP "
             "product=UDX poll_own=thr_stack virtio_udx_later=1 "
             "eth_poll_n=%lu soft_ne_product=1 G-AC-1\n",
@@ -970,7 +983,7 @@ sched_soft_inventory_print(void)
      * Silent tallies on exit_process / dead-AS skip (no hot-path kprintf).
      * greppable: hosts=rtl8168_udx|xhci_udx|ddi_host
      */
-    kprintf("thread: soft thr_exit thr_exit_before_as_destroy=1 "
+    kprintf_inv("thread: soft thr_exit thr_exit_before_as_destroy=1 "
             "H3=death_residual udx_host_teardown=1 "
             "exit_proc_calls=%lu exit_proc_n=%lu exit_null=%lu exit_zero=%lu "
             "exit_multi=%lu exit_detach=%lu runnable=%lu running=%lu "
@@ -1002,7 +1015,7 @@ sched_soft_inventory_print(void)
             (unsigned long)g_u64SoftDeadAsSkipCr3,
             (unsigned long)g_u64SoftDeadAsSkipResume,
             (unsigned)THREAD_SOFT_DEEPEN_WAVE);
-    kprintf("sched: soft thr_exit thr_exit_before_as_destroy=1 "
+    kprintf_inv("sched: soft thr_exit thr_exit_before_as_destroy=1 "
             "H3=death_residual udx_host_teardown=1 "
             "exit_proc_calls=%lu exit_proc_n=%lu exit_multi=%lu "
             "exit_detach=%lu dead_as_skip=%lu dead_resume=%lu "
@@ -1021,7 +1034,7 @@ sched_soft_inventory_print(void)
      */
     if (g_fThrExitResLeanOnce == 0) {
         g_fThrExitResLeanOnce = 1;
-        kprintf("thread: soft thr_exit residual lean H3 "
+        kprintf_inv("thread: soft thr_exit residual lean H3 "
                 "thr_exit_before_as_destroy=1 early+barrier=1 "
                 "udx_host_teardown=1 multi_thr_host=1 "
                 "hosts=rtl8168_udx|xhci_udx|ddi_host "
@@ -1031,7 +1044,7 @@ sched_soft_inventory_print(void)
                 "product_multi_cpu_kill=0 product_udx_close=0 "
                 "Soft!=product dual=MIT/Apache wave=%u\n",
                 (unsigned)THREAD_SOFT_DEEPEN_WAVE);
-        kprintf("thread: soft residual lean H3 "
+        kprintf_inv("thread: soft residual lean H3 "
                 "order=alive0,thr_exit,barrier,as_destroy "
                 "pe32_clone_vm=1 udx_host=1 "
                 "skip_user=trampoline|schedule_resume "
@@ -1046,7 +1059,7 @@ sched_soft_inventory_print(void)
      */
     if (g_fUdxHostResLeanOnce == 0) {
         g_fUdxHostResLeanOnce = 1;
-        kprintf("thread: soft residual lean udx "
+        kprintf_inv("thread: soft residual lean udx "
                 "H1=net_eth_poll_run_loop_only H3=thr_exit_before_as_destroy "
                 "net_eth_irq=0 poll_own=thr_stack freestanding_class=SKIP "
                 "product=UDX thr_exit_before_as_destroy=1 "
@@ -1065,7 +1078,7 @@ sched_soft_inventory_print(void)
                 (unsigned long)g_u64SoftThrExitMulti,
                 (unsigned long)g_u64SoftDeadAsSkip,
                 (unsigned)THREAD_SOFT_DEEPEN_WAVE);
-        kprintf("thread: soft udx host residual PASS "
+        kprintf_inv("thread: soft udx host residual PASS "
                 "H1=1 H3=1 dual_dod=OPEN "
                 "hosts=rtl8168_udx|xhci_udx|ddi_host "
                 "Soft!=product G-AC-1 wave=%u\n",
@@ -1079,7 +1092,7 @@ sched_soft_inventory_print(void)
      * H3 thr_exit order stands (siblings before as_destroy; no tag scrub).
      * greppable: pe32_wow|sshd|init|ring3 * thr_exit_before_as_destroy=1
      */
-    kprintf("thread: soft tag pe32_wow=%u sshd=%u init=%u ring3=%u "
+    kprintf_inv("thread: soft tag pe32_wow=%u sshd=%u init=%u ring3=%u "
             "pe32_u32=%u idle=%u other=%u empty=%u named=%u "
             "set_n=%lu set_pe32_wow=%lu set_sshd=%lu set_init=%lu "
             "set_ring3=%lu set_pe32_u32=%lu set_idle=%lu set_other=%lu "
@@ -1103,7 +1116,7 @@ sched_soft_inventory_print(void)
             (unsigned long)g_u64SoftTagH3Restamp,
             (unsigned long)g_u64SoftTagH3Pe32Wow,
             (unsigned)THREAD_SOFT_DEEPEN_WAVE);
-    kprintf("sched: soft tag pe32_wow=%u sshd=%u init=%u ring3=%u "
+    kprintf_inv("sched: soft tag pe32_wow=%u sshd=%u init=%u ring3=%u "
             "named=%u set_n=%lu h3_sticky=%lu h3_restamp=%lu "
             "soft_ne_product=1\n",
             g_u32SoftTagPe32WowSnap, g_u32SoftTagSshdSnap,
@@ -1119,7 +1132,7 @@ sched_soft_inventory_print(void)
      */
     if (g_fSoftTagResLeanOnce == 0) {
         g_fSoftTagResLeanOnce = 1;
-        kprintf("thread: soft tag residual lean C3 "
+        kprintf_inv("thread: soft tag residual lean C3 "
                 "tags=pe32_wow|sshd|init|ring3 "
                 "panel=no_COM1_STATUS sticky_until_reuse=1 "
                 "h3_sticky_keep=1 h3_entry_restamp=1 "
@@ -1129,7 +1142,7 @@ sched_soft_inventory_print(void)
                 "Soft!=product dual=MIT/Apache G-AC-1 wave=%u\n",
                 (unsigned)THREAD_SOFT_DEEPEN_WAVE);
         /* Grep: thread: soft tag residual lean H3 */
-        kprintf("thread: soft tag residual lean H3 "
+        kprintf_inv("thread: soft tag residual lean H3 "
                 "sticky_keep=%lu restamp=%lu pe32_wow_drain=%lu "
                 "thr_exit_before_as_destroy=1 "
                 "order=alive0,thr_exit,barrier,as_destroy "
@@ -1145,7 +1158,7 @@ sched_soft_inventory_print(void)
      * Soft != product RR / preemption complete. product_kernel=OPEN.
      * Compact one-liner only (no complementary stamp cascade).
      */
-    kprintf("thread: soft return create_ok=%lu create_full=%lu "
+    kprintf_inv("thread: soft return create_ok=%lu create_full=%lu "
             "wake_thr=%lu wake_none=%lu sched_self=%lu sched_switch=%lu "
             "sched_spin=%lu yield_pend=%lu canary_fail=%lu "
             "canary_ok=%lu block=%lu exit=%lu exec=%lu "
@@ -1165,7 +1178,7 @@ sched_soft_inventory_print(void)
             (unsigned long)g_u64SoftExecCalls,
             (unsigned)THREAD_SOFT_DEEPEN_WAVE);
     /* Grep: thread: soft ret_surface - terminal return classes (one line) */
-    kprintf("thread: soft ret_surface create=ok|full wake=thr|none "
+    kprintf_inv("thread: soft ret_surface create=ok|full wake=thr|none "
             "sched=self|switch|spin yield=pend canary=ok|fail "
             "block=n exit=n exec=n product_kernel=OPEN areas=%u wave=%u\n",
             (unsigned)THREAD_SOFT_DEEPEN_AREAS,
@@ -1200,19 +1213,19 @@ sched_soft_inventory_print(void)
         } else {
             u32SwitchBp = 0;
         }
-        kprintf("thread: soft ratio create_ok_bp=%u wake_hit_bp=%u "
+        kprintf_inv("thread: soft ratio create_ok_bp=%u wake_hit_bp=%u "
                 "switch_bp=%u ready_snap=%u live_snap=%u wave=%u\n",
                 u32CreateOkBp, u32WakeHitBp, u32SwitchBp, g_u32SoftReadySnap,
                 g_u32SoftLiveSnap, (unsigned)THREAD_SOFT_DEEPEN_WAVE);
     }
     /* Grep: thread: soft headroom - table free slots */
-    kprintf("thread: soft headroom unused=%u max=%u live=%u live_hwm=%u "
+    kprintf_inv("thread: soft headroom unused=%u max=%u live=%u live_hwm=%u "
             "ready_hwm=%u blocked_hwm=%u wave=%u\n",
             g_u32SoftUnusedSnap, (unsigned)GJ_MAX_THREADS, g_u32SoftLiveSnap,
             g_u32SoftLiveHwm, g_u32SoftReadyHwm, g_u32SoftBlockedHwm,
             (unsigned)THREAD_SOFT_DEEPEN_WAVE);
     /* Grep: thread: soft surface - Wave 19 (+eth H1 + thr_exit H3 + tag C3) */
-    kprintf("thread: soft surface inventory,table,ready,run,create,block,"
+    kprintf_inv("thread: soft surface inventory,table,ready,run,create,block,"
             "wake,yield,switch,path,qos,canary,aff,pick,stack,idle,caps,"
             "stats,exit,deepen,hwm,sysuser,user,boost,exec,invariant,eth,"
             "thr_exit,thr_exit_lean,return,ret_surface,ratio,surface,headroom,"
@@ -1225,7 +1238,7 @@ sched_soft_inventory_print(void)
      * Grep: thread: soft deepen
      * Wave stamp + log_cap honesty. Soft!=product; no stamp storms.
      */
-    kprintf("thread: soft deepen wave=%u areas=%u live=%u ready=%u "
+    kprintf_inv("thread: soft deepen wave=%u areas=%u live=%u ready=%u "
             "run=%u blocked=%u pick=%lu log_n=%u log_cap=%u ok=1 skip=0\n",
             (unsigned)THREAD_SOFT_DEEPEN_WAVE,
             (unsigned)THREAD_SOFT_DEEPEN_AREAS, g_u32SoftLiveSnap,
@@ -1233,12 +1246,12 @@ sched_soft_inventory_print(void)
             (unsigned long)g_soft.u64PickTotal, g_u32SoftLogN,
             (unsigned)THREAD_SOFT_LOG_CAP);
     /* Grep: thread: soft inventory PASS / thread: soft PASS */
-    kprintf("thread: soft inventory PASS log_n=%u log_cap=%u wave=%u "
+    kprintf_inv("thread: soft inventory PASS log_n=%u log_cap=%u wave=%u "
             "areas=%u\n",
             g_u32SoftLogN, (unsigned)THREAD_SOFT_LOG_CAP,
             (unsigned)THREAD_SOFT_DEEPEN_WAVE,
             (unsigned)THREAD_SOFT_DEEPEN_AREAS);
-    kprintf("thread: soft PASS wave=%u log_cap=%u\n",
+    kprintf_inv("thread: soft PASS wave=%u log_cap=%u\n",
             (unsigned)THREAD_SOFT_DEEPEN_WAVE,
             (unsigned)THREAD_SOFT_LOG_CAP);
 }
@@ -1396,6 +1409,143 @@ thr_find_by_id(u32 u32Id)
     return NULL;
 }
 
+static int
+thr_is_userish(const struct gj_thread *pThr)
+{
+    if (pThr == NULL) {
+        return 0;
+    }
+    if ((pThr->u32Flags & (GJ_THR_F_USER_ENTRY | GJ_THR_F_USER32_ENTRY)) !=
+        0) {
+        return 1;
+    }
+    if (pThr->u32SysUserValid != 0) {
+        return 1;
+    }
+    /* Trampoline clears USER*_ENTRY before sysretq; RIP remains. */
+    if (pThr->pfnEntry == NULL && pThr->u64UserRip != 0) {
+        return 1;
+    }
+    return 0;
+}
+
+/*
+ * User enter / yield-resume is dead only if the PCB is gone or death-marked.
+ * Native kthreads may have PCB cr3==0 (G-AS-1 kernel-identity inherit) and
+ * are still runnable. UDX/LINUX user thr with a published process AS are
+ * not dead — schedule must switch them to that child CR3. LINUX still
+ * refuses cr3==0 (H3 clone_vm / sshd private AS). Dual DoD B OPEN.
+ */
+static int
+thr_user_as_dead(const struct gj_thread *pThr)
+{
+    const struct gj_process *pProc;
+
+    if (pThr == NULL || pThr->pProc == NULL) {
+        return 1;
+    }
+    pProc = pThr->pProc;
+    if (pProc->u32Alive == 0) {
+        return 1;
+    }
+    /* Native: alive host is runnable (kthread cr3==0 = inherit, not dead). */
+    if (pProc->u32Personality == 0u) {
+        return 0;
+    }
+    /* LINUX/UDX private AS: cr3_pub 0 is refuse (H3 clone_vm / sshd). */
+    if (pProc->u64Cr3 == 0) {
+        return 1;
+    }
+    return 0;
+}
+
+/*
+ * Ring-3 / mid-syscall user, and LINUX/UDX kthreads that walk mapped user
+ * VA (winesrv), use the process CR3. Native kthreads inherit.
+ */
+static int
+thr_wants_process_cr3(const struct gj_thread *pThr)
+{
+    if (pThr == NULL) {
+        return 0;
+    }
+    if (thr_is_userish(pThr) != 0) {
+        return 1;
+    }
+    if (pThr->pProc != NULL && pThr->pProc->u32Personality != 0u) {
+        return 1;
+    }
+    return 0;
+}
+
+static void
+thr_load_own_cr3(struct gj_thread *pThr)
+{
+    if (pThr == NULL || pThr->u64Cr3 == 0) {
+        return;
+    }
+    cpu_load_cr3(pThr->u64Cr3);
+    if (pThr->pProc != NULL) {
+        vmm_set_anon_cursor(&pThr->pProc->u64AnonNext);
+    } else {
+        vmm_set_anon_cursor(NULL);
+    }
+}
+
+static void
+thr_load_kernel_cr3(struct gj_thread *pThr)
+{
+    u64 u64Ker;
+
+    if (pThr != NULL && thr_wants_process_cr3(pThr) == 0) {
+        pThr->u64Cr3 = 0;
+    }
+    u64Ker = vmm_kernel_cr3();
+    if (u64Ker == 0) {
+        u64Ker = cpu_read_cr3();
+    }
+    cpu_load_cr3(u64Ker);
+    vmm_set_anon_cursor(NULL);
+}
+
+/*
+ * After switch_context the CPU is on kernel CR3 (thr stacks). UDX/LINUX
+ * user threads (and LINUX kthreads that use mapped user VA) go onto the
+ * child process CR3. Native kthreads inherit kernel identity (G-AS-1).
+ * Dual DoD B OPEN.
+ */
+static void
+thr_user_as_activate(struct gj_thread *pThr)
+{
+    u64 u64Child;
+
+    if (pThr == NULL) {
+        return;
+    }
+    u64Child = (pThr->pProc != NULL) ? pThr->pProc->u64Cr3 : 0ull;
+
+    if (thr_wants_process_cr3(pThr) != 0) {
+        if (u64Child != 0) {
+            pThr->u64Cr3 = u64Child;
+            process_as_activate(pThr->pProc);
+            return;
+        }
+        if (pThr->u64Cr3 != 0) {
+            thr_load_own_cr3(pThr);
+            return;
+        }
+        if (pThr->pProc != NULL) {
+            process_as_activate(pThr->pProc);
+            return;
+        }
+        thr_load_kernel_cr3(pThr);
+        return;
+    }
+
+    /* Native kthread / idle: never keep a user-CR3 snapshot. */
+    thr_load_kernel_cr3(pThr);
+}
+
 static void
 thread_trampoline(void)
 {
@@ -1408,18 +1558,11 @@ thread_trampoline(void)
 
         pThr->u32Flags &= ~(GJ_THR_F_USER_ENTRY | GJ_THR_F_USER32_ENTRY);
         /*
-         * H3 residual lean belt: refuse ring-3 entry when the process AS is
-         * already dead/destroyed. CLONE_VM / UDX multi-thr sibling can still
-         * be RUNNABLE after parent process_death if thr_exit missed a race
-         * (lab: thr enter user32 rip=0x58240013 -> #PF I=1 wild-rip class).
-         * UDX host teardown: same refuse for work/IRQ thr on shared AS.
-         * Companion: schedule() resume skip-user if !alive (mid-syscall).
-         * Soft!=product. Grep: sched: thr skip user dead AS
-         *   | thr_exit_before_as_destroy=1 | H3=death_residual
-         *   | udx_host_teardown=1 | skip_user_if_not_alive=1
+         * H3: refuse ring-3 when PCB is gone or death-marked. Native
+         * kthreads may inherit cr3==0; UDX user with a process AS is
+         * activated onto child CR3 below. LINUX still refuses cr3==0.
          */
-        if (pThr->pProc == NULL || pThr->pProc->u32Alive == 0 ||
-            pThr->pProc->u64Cr3 == 0) {
+        if (thr_user_as_dead(pThr) != 0) {
             const char *pszClass;
 
             g_u64SoftDeadAsSkip++;
@@ -1456,12 +1599,12 @@ thread_trampoline(void)
             pThr->pProc = NULL;
             thread_exit();
         }
-        process_as_activate(pThr->pProc);
+        thr_user_as_activate(pThr);
         /* First ring-3 entry: SYSCALL kstack ready; RSP0 stays IRQ stack. */
         thread_install_kstack(pThr);
         /* USER*_ENTRY never returns to schedule()'s cpu_set_fs_base. */
         cpu_set_fs_base(pThr->u64FsBase);
-        kprintf("sched: thr %u enter user%s rip=0x%lx rsp=0x%lx\n",
+        kprintf_inv("sched: thr %u enter user%s rip=0x%lx rsp=0x%lx\n",
                 pThr->u32Id, fUser32 ? "32" : "",
                 (unsigned long)pThr->u64UserRip,
                 (unsigned long)pThr->u64UserRsp);
@@ -1472,6 +1615,8 @@ thread_trampoline(void)
         }
         /* not reached on success */
     }
+    /* First kthread run: LINUX/UDX process CR3; native inherit. */
+    thr_user_as_activate(pThr);
     if (pThr != NULL && pThr->pfnEntry != NULL) {
         pThr->pfnEntry(pThr->pArg);
     }
@@ -1504,6 +1649,8 @@ thread_init(void)
     memset(g_aThrCpu, 0, sizeof(g_aThrCpu)); /* all BSP-affine by default */
     memset(g_aThrQos, 0, sizeof(g_aThrQos));
     memset(g_aThrBoost, 0, sizeof(g_aThrBoost));
+    memset(g_aThrPipeWoke, 0, sizeof(g_aThrPipeWoke));
+    memset(g_aThrPipeObj, 0, sizeof(g_aThrPipeObj));
     memset(g_aThrLastPick, 0, sizeof(g_aThrLastPick));
     memset(&g_soft, 0, sizeof(g_soft));
     g_u32PickGen = 1;
@@ -1637,7 +1784,7 @@ thread_init(void)
         g_aThrSoftTag[0][4] = '\0';
         thr_soft_tag_note_set("idle");
     }
-    g_pIdle->u64Cr3 = cpu_read_cr3();
+    g_pIdle->u64Cr3 = 0; /* native kthread inherit */
     g_pIdle->u64Rsp = 0;
     g_pIdle->u64KstackTop = thr_kstack_top(g_pIdle);
     thr_plant_kstack_canary(g_pIdle);
@@ -1655,12 +1802,12 @@ thread_init(void)
     for (iThr = 1; iThr < GJ_CPU_STATIC_MAX; iThr++) {
         g_apIdle[iThr] = NULL;
     }
-    kprintf("sched: thread_init idle id=%u kstack=0x%lx\n", g_pIdle->u32Id,
+    kprintf_inv("sched: thread_init idle id=%u kstack=0x%lx\n", g_pIdle->u32Id,
             (unsigned long)g_pIdle->u64KstackTop);
     /* Soft product markers (greppable; prefix-stable). */
-    kprintf("sched: soft qos classes=0..4 (norm/int/bg/util/drv) boost_cap=%u\n",
+    kprintf_inv("sched: soft qos classes=0..4 (norm/int/bg/util/drv) boost_cap=%u\n",
             GJ_QOS_BOOST_CAP);
-    kprintf("sched: soft kstack canary base+mid hwm poison=0x%x mid_off=%u\n",
+    kprintf_inv("sched: soft kstack canary base+mid hwm poison=0x%x mid_off=%u\n",
             (unsigned)GJ_THR_KSTACK_POISON, (unsigned)GJ_THR_KSTACK_MID);
     /* Baseline ready/run inventory after idle plant. */
     sched_soft_inventory_print();
@@ -1698,7 +1845,7 @@ thread_init_ap_idle(u32 u32Cpu)
     pThr->u32State = GJ_THR_RUNNABLE;
     sched_soft_note_ready();
     pThr->pProc = NULL;
-    pThr->u64Cr3 = cpu_read_cr3();
+    pThr->u64Cr3 = 0; /* native kthread inherit */
     pThr->pfnEntry = NULL;
     pThr->u64KstackTop = thr_kstack_top(pThr);
     thr_plant_kstack_canary(pThr);
@@ -1706,7 +1853,7 @@ thread_init_ap_idle(u32 u32Cpu)
     g_apIdle[u32Cpu] = pThr;
     g_u64SoftCreateApIdle++;
     g_u64SoftCreateOk++;
-    kprintf("sched: AP idle cpu=%u thr=%u\n", u32Cpu, pThr->u32Id);
+    kprintf_inv("sched: AP idle cpu=%u thr=%u\n", u32Cpu, pThr->u32Id);
     return 0;
 }
 
@@ -1748,7 +1895,15 @@ thread_create(struct gj_process *pProc, void (*pfn)(void *), void *pArg)
     pThr->u32State = GJ_THR_RUNNABLE;
     sched_soft_note_ready();
     pThr->pProc = pProc;
-    pThr->u64Cr3 = pProc ? 0 : cpu_read_cr3(); /* 0 = inherit from process later */
+    /*
+     * pfn==NULL user threads (UDX/LINUX/native USER) and LINUX kthreads
+     * snapshot the published process CR3. Native kthreads inherit (0).
+     */
+    if (pProc != NULL && (pfn == NULL || pProc->u32Personality != 0u)) {
+        pThr->u64Cr3 = pProc->u64Cr3;
+    } else {
+        pThr->u64Cr3 = 0;
+    }
     pThr->pfnEntry = pfn;
     pThr->pArg = pArg;
     pThr->u64KstackTop = thr_kstack_top(pThr);
@@ -1756,7 +1911,7 @@ thread_create(struct gj_process *pProc, void (*pfn)(void *), void *pArg)
     /* u32SysUserValid left 0 - no mid-syscall state until first SYSCALL */
     thr_build_initial_rsp(pThr);
     g_u64SoftCreateOk++;
-    kprintf("sched: create thr %u kstack=0x%lx sz=%u\n", pThr->u32Id,
+    kprintf_inv("sched: create thr %u kstack=0x%lx sz=%u\n", pThr->u32Id,
             (unsigned long)pThr->u64KstackTop, GJ_THR_KSTACK_SIZE);
     return pThr->u32Id;
 }
@@ -1864,7 +2019,7 @@ thread_soft_tag_set(u32 u32ThrId, const char *szTag)
             p[i] = '\0';
             /* C3 soft tag residual: named-class set tallies (Soft!=product). */
             thr_soft_tag_note_set(p);
-            kprintf("thread: soft tag thr=%u tag=%s "
+            kprintf_inv("thread: soft tag thr=%u tag=%s "
                     "named=pe32_wow|sshd|init|ring3 soft_ne_product=1\n",
                     u32ThrId, p);
             return;
@@ -2003,8 +2158,20 @@ thread_create_user(struct gj_process *pProc, u64 u64Entry, u64 u64Stack)
     pThr->u64UserRsp = u64Stack;
     pThr->pfnEntry = NULL;
     thr_soft_tag_from_entry(u32Id, u64Entry, 0);
+    /*
+     * Inherit QoS from the caller. OpenSSH daemon() double-forks; without
+     * this the listener is NORMAL while rtl8168_udx is DRIVER and even-gen
+     * pick never runs ppoll to see AcceptQ ESTABLISHED.
+     */
+    {
+        struct gj_thread *pCur = thread_current();
+
+        if (pCur != NULL) {
+            thread_set_qos(u32Id, thread_get_qos(pCur->u32Id));
+        }
+    }
     g_u64SoftCreateUser++;
-    kprintf("sched: create user thr %u entry=0x%lx\n", u32Id,
+    kprintf_inv("sched: create user thr %u entry=0x%lx\n", u32Id,
             (unsigned long)u64Entry);
     return u32Id;
 }
@@ -2031,8 +2198,15 @@ thread_create_user32(struct gj_process *pProc, u64 u64Entry, u64 u64Stack)
     pThr->u64UserRsp = u64Stack;
     pThr->pfnEntry = NULL;
     thr_soft_tag_from_entry(u32Id, u64Entry, 1);
+    {
+        struct gj_thread *pCur = thread_current();
+
+        if (pCur != NULL) {
+            thread_set_qos(u32Id, thread_get_qos(pCur->u32Id));
+        }
+    }
     g_u64SoftCreateUser32++;
-    kprintf("sched: create user32 thr %u entry=0x%lx\n", u32Id,
+    kprintf_inv("sched: create user32 thr %u entry=0x%lx\n", u32Id,
             (unsigned long)u64Entry);
     return u32Id;
 }
@@ -2042,31 +2216,63 @@ thread_exec_replace(struct gj_process *pProc, u64 u64Entry, u64 u64Stack)
 {
     u32 iThr;
     u32 cUpdated = 0;
+    struct gj_thread *pNamed;
 
     g_u64SoftExecCalls++;
     if (pProc == NULL || u64Entry == 0 || u64Stack == 0) {
         return 0;
     }
+    pNamed = pProc->pUserThr;
+    if (pNamed != NULL &&
+        (pNamed->u32State == GJ_THR_UNUSED ||
+         pNamed->u32State == GJ_THR_EXITED)) {
+        pNamed = NULL;
+    }
     for (iThr = 0; iThr < GJ_MAX_THREADS; iThr++) {
         struct gj_thread *pThr = &g_aThreads[iThr];
+        int fNamed;
 
         if (pThr->u32State == GJ_THR_UNUSED || pThr->u32State == GJ_THR_EXITED) {
             continue;
         }
-        if (pThr->pProc != pProc) {
-            continue;
+        fNamed = 0;
+        if (pThr == pNamed ||
+            (pProc->u32UserSysThr != 0 &&
+             pThr->u32Id == pProc->u32UserSysThr)) {
+            fNamed = 1;
         }
+        if (pThr->pProc != pProc) {
+            /* Second sshd-auth: named TCB after trampoline, pProc unset. */
+            if (fNamed == 0 || pThr->pProc != NULL) {
+                continue;
+            }
+            pThr->pProc = pProc;
+        }
+        /* Post-trampoline USER has USER_ENTRY clear and pfnEntry NULL. */
         if ((pThr->u32Flags & (GJ_THR_F_USER_ENTRY | GJ_THR_F_USER32_ENTRY)) ==
-            0) {
+                0 &&
+            pThr->pfnEntry != NULL &&
+            fNamed == 0) {
             continue;
         }
         pThr->u64UserRip = u64Entry;
         pThr->u64UserRsp = u64Stack;
+        pThr->u64SysUserRip = u64Entry;
+        pThr->u64SysUserRsp = u64Stack;
+        pThr->u32SysUserValid = 1;
+        if (pThr == thread_current()) {
+            struct gj_cpu *pCpu = cpu_current();
+
+            if (pCpu != NULL) {
+                pCpu->u64UserRip = u64Entry;
+                pCpu->u64UserRsp = u64Stack;
+            }
+        }
         cUpdated++;
     }
     if (cUpdated > 0) {
         g_u64SoftExecReplace += (u64)cUpdated;
-        kprintf("sched: exec_replace n=%u entry=0x%lx sp=0x%lx\n", cUpdated,
+        kprintf_inv("sched: exec_replace n=%u entry=0x%lx sp=0x%lx\n", cUpdated,
                 (unsigned long)u64Entry, (unsigned long)u64Stack);
     }
     return cUpdated;
@@ -2103,6 +2309,16 @@ thread_exit_process(struct gj_process *pProc)
             continue;
         }
         if (pThr->pProc != pProc) {
+            continue;
+        }
+        /*
+         * Native-persona USER (rtl8168_udx park) stays live while the PCB
+         * is alive. Death sets u32Alive=0 first, then this drain (H3).
+         * Park-stub kernel thr (pfnEntry set) still exit. LINUX siblings
+         * still drain. pfnEntry==NULL after trampoline is product USER.
+         */
+        if (pProc->u32Alive != 0 && pProc->u32Personality == 0u &&
+            (thr_is_userish(pThr) != 0 || pThr->pfnEntry == NULL)) {
             continue;
         }
         /*
@@ -2173,6 +2389,7 @@ thread_exit_process(struct gj_process *pProc)
         pThr->pfnEntry = NULL;
         if (u32Idx < GJ_MAX_THREADS) {
             g_aThrBoost[u32Idx] = 0;
+            g_aThrPipeWoke[u32Idx] = 0;
             /* Soft tag intentionally NOT cleared - sticky_until_reuse. */
         }
         door_on_thread_exit(pThr);
@@ -2196,14 +2413,14 @@ thread_exit_process(struct gj_process *pProc)
          * Grep: thr_exit_before_as_destroy=1 | udx_host_teardown=1
          * Grep: hosts=rtl8168_udx|xhci_udx|ddi_host
          */
-        kprintf("thread: exit_process n=%u runnable=%u running=%u blocked=%u "
+        kprintf_inv("thread: exit_process n=%u runnable=%u running=%u blocked=%u "
                 "user=%u user32=%u driver=%u "
                 "(siblings; H3 death residual; "
                 "thr_exit_before_as_destroy=1 udx_host_teardown=1; "
                 "hosts=rtl8168_udx|xhci_udx|ddi_host; Soft!=product)\n",
                 cExited, cRunnable, cRunning, cBlocked, cUser, cUser32,
                 cDriver);
-        kprintf("sched: exit_process n=%u H3=death_residual "
+        kprintf_inv("sched: exit_process n=%u H3=death_residual "
                 "thr_exit_before_as_destroy=1 udx_host_teardown=1 "
                 "multi_thr=%u soft_ne_product=1\n",
                 cExited, (cExited >= 2u) ? 1u : 0u);
@@ -2214,7 +2431,7 @@ thread_exit_process(struct gj_process *pProc)
          */
         if (g_fThrExitResLeanOnce == 0) {
             g_fThrExitResLeanOnce = 1;
-            kprintf("thread: soft thr_exit residual lean H3 "
+            kprintf_inv("thread: soft thr_exit residual lean H3 "
                     "thr_exit_before_as_destroy=1 udx_host_teardown=1 "
                     "n=%u multi_thr=%u "
                     "scrub=user|user32|sysuser|cr3|block|detach "
@@ -2248,6 +2465,11 @@ thread_block(void *pBlockObj, u32 u32Tag)
     if (pThr == NULL) {
         return;
     }
+    if (g_pWakePendObj == pBlockObj && g_u32WakePendTag == u32Tag) {
+        g_pWakePendObj = NULL;
+        g_u32WakePendTag = 0;
+        return;
+    }
     pThr->pBlockObj = pBlockObj;
     pThr->u32BlockTag = u32Tag;
     pThr->u32State = GJ_THR_BLOCKED;
@@ -2255,11 +2477,12 @@ thread_block(void *pBlockObj, u32 u32Tag)
     sched_soft_note_block();
 }
 
-u32
-thread_wake(void *pBlockObj, u32 u32Tag, u32 u32Max)
+static u32
+thread_wake_inner(void *pBlockObj, u32 u32Tag, u32 u32Max, int fPipeNote)
 {
     u32 iThr;
     u32 u32N = 0;
+    u32 u32Up = 0;
 
     g_u64SoftWakeCalls++;
     for (iThr = 0; iThr < GJ_MAX_THREADS && u32N < u32Max; iThr++) {
@@ -2277,14 +2500,195 @@ thread_wake(void *pBlockObj, u32 u32Tag, u32 u32Max)
         pThr->pBlockObj = NULL;
         pThr->u32BlockTag = 0;
         pThr->u32State = GJ_THR_RUNNABLE;
+        if (fPipeNote == 2) {
+            /* NIC must run before this waiter is preferred. */
+            g_aThrPipeWoke[iThr] = 2u;
+            g_aThrPipeObj[iThr] = pBlockObj;
+        } else if (fPipeNote >= 3) {
+            /* Pipe data is waiting. Beats the listen walker. */
+            g_aThrPipeWoke[iThr] = 3u;
+            g_aThrPipeObj[iThr] = pBlockObj;
+        } else if (fPipeNote != 0) {
+            g_aThrPipeWoke[iThr] = 1u;
+            g_aThrPipeObj[iThr] = pBlockObj;
+        }
         sched_soft_note_ready();
         g_u64SoftWakeThr++;
         u32N++;
     }
+    /*
+     * The 5-byte monitor header wakes the poller first.
+     * It is already RUNNABLE, so the 256-byte tail does
+     * not see a blocked thread. Flag 1 loses to the
+     * listen walker and the signature is never read.
+     * Raise that same waiter. Door-pending stays NIC.
+     * Dual DoD B OPEN.
+     */
+    if (fPipeNote >= 3) {
+        for (iThr = 0; iThr < GJ_MAX_THREADS; iThr++) {
+            struct gj_thread *pThr = &g_aThreads[iThr];
+
+            if (pThr->u32State != GJ_THR_RUNNABLE) {
+                continue;
+            }
+            if (g_aThrPipeObj[iThr] != pBlockObj) {
+                continue;
+            }
+            if (g_aThrPipeWoke[iThr] != 1u) {
+                continue;
+            }
+            g_aThrPipeWoke[iThr] = 3u;
+            u32N++;
+            u32Up++;
+        }
+    }
     if (u32N == 0) {
+        g_pWakePendObj = pBlockObj;
+        g_u32WakePendTag = u32Tag;
         g_u64SoftWakeNone++;
+    } else if (g_pWakePendObj == pBlockObj && g_u32WakePendTag == u32Tag) {
+        g_pWakePendObj = NULL;
+        g_u32WakePendTag = 0;
+    }
+    /*
+     * Only a poller the 5-byte header already woke.
+     * A blocked KEX reader is not this path. Door-
+     * pending still picks the NIC inside schedule.
+     * Dual DoD B OPEN.
+     */
+    if (fPipeNote == 4 && u32Up != 0u && g_fPipeSched == 0 &&
+        thread_current() != NULL) {
+        static u8 s_u8PipeRun;
+
+        if (s_u8PipeRun < 4u) {
+            s_u8PipeRun++;
+            kprintf("sched: pipe run n=%u\n", u32Up);
+        }
+        g_fPipeSched = 1;
+        schedule();
+        g_fPipeSched = 0;
     }
     return u32N;
+}
+
+u32
+thread_wake(void *pBlockObj, u32 u32Tag, u32 u32Max)
+{
+    return thread_wake_inner(pBlockObj, u32Tag, u32Max, 0);
+}
+
+u32
+thread_wake_pipe(void *pBlockObj, u32 u32Tag, u32 u32Max)
+{
+    return thread_wake_inner(pBlockObj, u32Tag, u32Max, 1);
+}
+
+u32
+thread_wake_pipe_after_nic(void *pBlockObj, u32 u32Tag, u32 u32Max)
+{
+    return thread_wake_inner(pBlockObj, u32Tag, u32Max, 2);
+}
+
+u32
+thread_wake_pipe_data(void *pBlockObj, u32 u32Tag, u32 u32Max)
+{
+    return thread_wake_inner(pBlockObj, u32Tag, u32Max, 3);
+}
+
+u32
+thread_wake_pipe_data_run(void *pBlockObj, u32 u32Tag, u32 u32Max)
+{
+    /* Poller only. A blocked KEX reader must not take this. */
+    return thread_wake_inner(pBlockObj, u32Tag, u32Max, 4);
+}
+
+u32
+thread_boost_yield_to_data(void)
+{
+    u32 iThr;
+    u32 n;
+
+    n = 0u;
+    for (iThr = 0; iThr < GJ_MAX_THREADS; iThr++) {
+        if (g_aThreads[iThr].u32State != GJ_THR_RUNNABLE) {
+            continue;
+        }
+        if (g_aThrPipeWoke[iThr] != 2u) {
+            continue;
+        }
+        g_aThrPipeWoke[iThr] = 3u;
+        n++;
+    }
+    return n;
+}
+
+void
+thread_note_pipe_woke_self(void)
+{
+    struct gj_thread *pThr;
+    u32 iThr;
+
+    pThr = thread_current();
+    if (pThr == NULL) {
+        return;
+    }
+    for (iThr = 0; iThr < GJ_MAX_THREADS; iThr++) {
+        if (&g_aThreads[iThr] == pThr) {
+            /* 2 = NIC must run before this thread is preferred. */
+            g_aThrPipeWoke[iThr] = 2u;
+            g_aThrPipeObj[iThr] = NULL;
+            return;
+        }
+    }
+}
+
+void
+thread_note_pipe_data_self(void)
+{
+    struct gj_thread *pThr;
+    u32 iThr;
+
+    pThr = thread_current();
+    if (pThr == NULL) {
+        return;
+    }
+    for (iThr = 0; iThr < GJ_MAX_THREADS; iThr++) {
+        if (&g_aThreads[iThr] == pThr) {
+            /*
+             * 3 = beats the listen walker. The channel
+             * confirm ppoll lost the vCPU after one empty
+             * walk. Door-pending stays NIC.
+             * Dual DoD B OPEN.
+             */
+            g_aThrPipeWoke[iThr] = 3u;
+            g_aThrPipeObj[iThr] = NULL;
+            return;
+        }
+    }
+}
+
+void
+thread_note_sleep_self(void)
+{
+    struct gj_thread *pThr;
+    u32 iThr;
+
+    pThr = thread_current();
+    if (pThr == NULL) {
+        return;
+    }
+    for (iThr = 0; iThr < GJ_MAX_THREADS; iThr++) {
+        if (&g_aThreads[iThr] == pThr) {
+            /*
+             * 1 = eligible now. Established :22 prefers this
+             * user over the NIC, so a flag that waits for a
+             * NIC pick never becomes eligible. Dual DoD B OPEN.
+             */
+            g_aThrPipeWoke[iThr] = 1u;
+            g_aThrPipeObj[iThr] = NULL;
+            return;
+        }
+    }
 }
 
 static int
@@ -2393,6 +2797,274 @@ pick_soft_maybe_dump(void)
     }
 }
 
+/*
+ * AcceptQ ESTAB :22 pick class: sshd walker + session child, not UDX.
+ * USER*_ENTRY / USER32, trampoline user RIP, or sysuser-valid with no kfn.
+ * rtl8168_udx / xhci_udx are user-entry ELFs (DRIVER inherit) but not this
+ * walker. Kthreads keep pfnEntry; schedule-leave sysuser save does not
+ * make them USER. Dual DoD B OPEN. H1: no net_eth_poll here.
+ */
+static int
+pick_thr_pref_user(const struct gj_thread *pThr, u32 u32Idx)
+{
+    const char *szTag;
+
+    if (pThr == NULL) {
+        return 0;
+    }
+    if ((pThr->u32Flags & (GJ_THR_F_USER_ENTRY | GJ_THR_F_USER32_ENTRY)) ==
+            0 &&
+        pThr->u64UserRip == 0 &&
+        (pThr->u32SysUserValid == 0 || pThr->pfnEntry != NULL)) {
+        return 0;
+    }
+    if (u32Idx >= GJ_MAX_THREADS) {
+        return 1;
+    }
+    szTag = g_aThrSoftTag[u32Idx];
+    if (thr_soft_tag_eq(szTag, "rtl8168_udx") != 0 ||
+        thr_soft_tag_eq(szTag, "xhci_udx") != 0) {
+        return 0;
+    }
+    return 1;
+}
+
+static int
+pick_thr_is_sshd_tag(u32 u32Idx)
+{
+    if (u32Idx >= GJ_MAX_THREADS) {
+        return 0;
+    }
+    return thr_soft_tag_eq(g_aThrSoftTag[u32Idx], "sshd");
+}
+
+static int
+pick_thr_is_rtl_udx(u32 u32Idx)
+{
+    if (u32Idx >= GJ_MAX_THREADS) {
+        return 0;
+    }
+    return thr_soft_tag_eq(g_aThrSoftTag[u32Idx], "rtl8168_udx");
+}
+
+/*
+ * Live USER child thread of pProc (sshd-auth / `true` via pParent).
+ * Dual DoD B OPEN.
+ */
+static int
+pick_thr_has_live_user_child(const struct gj_process *pProc)
+{
+    u32 iThr;
+
+    if (pProc == NULL) {
+        return 0;
+    }
+    for (iThr = 0; iThr < GJ_MAX_THREADS; iThr++) {
+        const struct gj_thread *pCh = &g_aThreads[iThr];
+
+        if (pCh->u32State == GJ_THR_UNUSED || pCh->u32State == GJ_THR_EXITED) {
+            continue;
+        }
+        if (pCh->pProc == NULL || pCh->pProc->u32Alive == 0) {
+            continue;
+        }
+        if (pCh->pProc->pParent == pProc) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/*
+ * Wait-registered LINUX USER with a live wait-child (sshd-auth / `true`).
+ * Tagged sshd is not this class. EXITED / !alive / leftover 161 after a
+ * completed true (no live children) is not live session work.
+ * Dual DoD B OPEN.
+ */
+static int
+pick_thr_is_session_child(const struct gj_thread *pThr, u32 u32Idx)
+{
+    u32 u32Pid;
+
+    if (pThr == NULL || pThr->pProc == NULL) {
+        return 0;
+    }
+    if (pThr->u32State == GJ_THR_UNUSED || pThr->u32State == GJ_THR_EXITED) {
+        return 0;
+    }
+    if (pThr->pProc->u32Alive == 0) {
+        return 0;
+    }
+    if (pick_thr_pref_user(pThr, u32Idx) == 0) {
+        return 0;
+    }
+    if (pick_thr_is_sshd_tag(u32Idx) != 0) {
+        return 0;
+    }
+    if (pThr->pProc->u32Personality != 1u) {
+        return 0;
+    }
+    u32Pid = process_wait_pid_of(pThr->pProc);
+    if (u32Pid == 0) {
+        return 0;
+    }
+    /* Completed true: zombie or reaped leftover 161 is not live session. */
+    if (process_wait_live_count(u32Pid) == 0 &&
+        pick_thr_has_live_user_child(pThr->pProc) == 0) {
+        return 0;
+    }
+    return 1;
+}
+
+/*
+ * Wait-registered LINUX USER with no live children (sshd-session after
+ * `true` / leftover 161). Fork children tag ring3, not sshd.
+ * Dual DoD B OPEN.
+ */
+static int
+pick_thr_is_parent_wait(const struct gj_thread *pThr, u32 u32Idx)
+{
+    u32 u32Pid;
+
+    if (pThr == NULL || pThr->pProc == NULL) {
+        return 0;
+    }
+    if (pThr->u32State == GJ_THR_UNUSED || pThr->u32State == GJ_THR_EXITED) {
+        return 0;
+    }
+    if (pThr->pProc->u32Alive == 0 || pThr->pProc->u32Personality != 1u) {
+        return 0;
+    }
+    if (pick_thr_pref_user(pThr, u32Idx) == 0) {
+        return 0;
+    }
+    if (pick_thr_is_sshd_tag(u32Idx) != 0) {
+        return 0;
+    }
+    if (pick_thr_is_session_child(pThr, u32Idx) != 0) {
+        return 0;
+    }
+    u32Pid = process_wait_pid_of(pThr->pProc);
+    if (u32Pid == 0) {
+        return 0;
+    }
+    if (process_wait_live_count(u32Pid) != 0) {
+        return 0;
+    }
+    return 1;
+}
+
+/*
+ * Newest wait-registered parent pid (live sshd-session after auth, or
+ * sshd-auth KEX leaf). Older parent_wait is leftover 161. Dual DoD B OPEN.
+ */
+static u32
+pick_parent_wait_newest_pid(void)
+{
+    u32 iThr;
+    u32 u32Best = 0;
+
+    for (iThr = 0; iThr < GJ_MAX_THREADS; iThr++) {
+        u32 u32Pid;
+
+        if (pick_thr_is_parent_wait(&g_aThreads[iThr], iThr) == 0) {
+            continue;
+        }
+        u32Pid = process_wait_pid_of(g_aThreads[iThr].pProc);
+        if (u32Pid > u32Best) {
+            u32Best = u32Pid;
+        }
+    }
+    return u32Best;
+}
+
+/*
+ * Leftover 161: older parent_wait (not newest pid). Newest wait is the
+ * live monitor / sshd-session after auth. sshd-auth KEX leaf is not 161
+ * (session_child parent). Dual DoD B OPEN.
+ */
+static int
+pick_sshd_estab_leftover(u32 u32WaitNew)
+{
+    u32 iThr;
+    int fLeftover = 0;
+
+    for (iThr = 0; iThr < GJ_MAX_THREADS; iThr++) {
+        u32 u32Pid;
+
+        if (pick_thr_is_session_child(&g_aThreads[iThr], iThr) != 0) {
+            return 0;
+        }
+        if (pick_thr_is_parent_wait(&g_aThreads[iThr], iThr) == 0) {
+            continue;
+        }
+        u32Pid = process_wait_pid_of(g_aThreads[iThr].pProc);
+        if (u32Pid != 0 && u32Pid != u32WaitNew) {
+            fLeftover = 1;
+        }
+    }
+    return fLeftover;
+}
+
+/*
+ * Live tagged sshd (RUNNABLE/RUNNING/BLOCKED). g_u32SoftTagSshdSnap lags
+ * mint and counts EXITED sticky slots - do not gate on snap alone.
+ */
+static int
+pick_sshd_live(void)
+{
+    u32 iThr;
+
+    for (iThr = 0; iThr < GJ_MAX_THREADS; iThr++) {
+        u32 u32St = g_aThreads[iThr].u32State;
+
+        if (u32St == GJ_THR_UNUSED || u32St == GJ_THR_EXITED) {
+            continue;
+        }
+        if (thr_soft_tag_eq(g_aThrSoftTag[iThr], "sshd") != 0) {
+            return 1;
+        }
+    }
+    /* g_u32SoftTagSshdSnap lags mint and counts EXITED; live miss is 0. */
+    return 0;
+}
+
+/*
+ * Boot/kmain kthread: pfnEntry set, not USER*_ENTRY. BSP idle is kmain
+ * (never entered the trampoline, pfnEntry stays NULL).
+ */
+static int
+pick_thr_is_boot_kthread(const struct gj_thread *pThr)
+{
+    if (pThr == NULL) {
+        return 0;
+    }
+    if ((pThr->u32Flags & (GJ_THR_F_USER_ENTRY | GJ_THR_F_USER32_ENTRY)) !=
+        0) {
+        return 0;
+    }
+    if (pThr->pfnEntry != NULL) {
+        return 1;
+    }
+    if (pThr == g_pIdle) {
+        return 1;
+    }
+    return 0;
+}
+
+static int
+pick_thr_is_driver_user(const struct gj_thread *pThr, u32 u32Idx)
+{
+    if (pThr == NULL || u32Idx >= GJ_MAX_THREADS) {
+        return 0;
+    }
+    if ((pThr->u32Flags & (GJ_THR_F_USER_ENTRY | GJ_THR_F_USER32_ENTRY)) ==
+        0) {
+        return 0;
+    }
+    return (g_aThrQos[u32Idx] == GJ_QOS_DRIVER) ? 1 : 0;
+}
+
 static struct gj_thread *
 pick_next(void)
 {
@@ -2406,24 +3078,104 @@ pick_next(void)
     u32 u32BestIdx = 0;
     u8 u8BestRank = 0;
     u32 u32BestWait = 0;
+    int fEstab22;
+    int fSshdLive;
+    int fLeftoverWait;
+    int fDoorPend;
+    int fUserRx;
+    int fIdentOwed;
+    int fIdentWait;
+    u32 u32WaitNew;
+    int fBestBoot = 0;
+    int fBestDrvUser = 0;
+    int fBestSess = 0;
+    int fBestSshdTag = 0;
+    int fBestRtl = 0;
+    int fBestWait = 0;
+    int fBestLeftover = 0;
+    int fBestPrefUser = 0;
+    int fBestPipeWoke = 0;
+    int fBestPipeData = 0;
+    int fBestSigChld = 0;
+    static u8 s_u8SigPick;
+    static u32 s_u32SigPid;
 
     if (u32Cpu >= GJ_CPU_STATIC_MAX) {
         u32Cpu = 0;
     }
     u32Start = g_aRobin[u32Cpu];
+    /*
+     * Bias only. Older leftover 161 clears AcceptQ USER>rtl.
+     * rtl vs pref USER: door → UDX; AcceptQ → USER; ident owed →
+     * USER; ident waiting never-enq → USER; after ident enqueue
+     * door-empty (no RX) → wait-age; RX → USER; empty → UDX.
+     * USER vs USER (ident not owed): session/auth child over tagged
+     * sshd 271 listen walker. Dual DoD B OPEN.
+     */
+    u32WaitNew = pick_parent_wait_newest_pid();
+    fLeftoverWait = pick_sshd_estab_leftover(u32WaitNew);
+    fEstab22 = net_tcp_acceptq_estab22();
+    fSshdLive = pick_sshd_live();
+    if (fEstab22 != 0 && fLeftoverWait != 0) {
+        fEstab22 = 0;
+    }
+    /* Leftover 161 may be BLOCKED; ident may already sit in ETH_TX_PULL. */
+    fDoorPend = (net_door_udx_tx_pending() != 0);
+    fUserRx = (net_tcp_bytes_rx() != g_u32PickRxSnap) ? 1 : 0;
+    /*
+     * bytes_rx is an edge. After a non-reader snaps it, unread :22
+     * still sits and the NIC keeps the vCPU. Prefer USER on every
+     * other pick only, and only when the door is empty. Always-USER
+     * (0.1.334) stopped ICMP. Door-pending stays NIC. Dual DoD B OPEN.
+     */
+    if (fUserRx == 0 && fDoorPend == 0 &&
+        net_tcp_estab22_rx_pending() != 0) {
+        static u32 s_u32Rx22Alt;
+        static u8 s_u8Rx22User;
+
+        s_u32Rx22Alt++;
+        if ((s_u32Rx22Alt & 1u) != 0u) {
+            fUserRx = 1;
+        }
+        if (s_u8Rx22User == 0u) {
+            s_u8Rx22User = 1u;
+            kprintf("sched: rx22 alt\n");
+        }
+    }
+    /* Live :22 ESTAB whose ident is not enqueued. Dual DoD B OPEN. */
+    fIdentOwed = (fSshdLive != 0 && net_tcp_ident22_owed() != 0) ? 1 : 0;
+    fIdentWait = (fSshdLive != 0 && net_tcp_ident22_waiting_any() != 0) ? 1 : 0;
 
     for (iThr = 0; iThr < GJ_MAX_THREADS; iThr++) {
         u32 u32Idx = (u32Start + iThr) % GJ_MAX_THREADS;
         struct gj_thread *pThr = &g_aThreads[u32Idx];
         u8 u8R;
         u32 u32Wait;
+        int fBoot;
+        int fDrvUser;
+        int fSess;
+        int fSshdTag;
+        int fRtl;
+        int fWaitAny;
+        int fWait;
+        int fLeftover;
+        int fPrefUser;
+        int fPipeWoke;
+        int fPipeData;
+        int fSigChld;
+        int fTake;
 
         if (!thr_ok_on_cpu(u32Idx, u32Cpu)) {
             g_soft.u64PickAffSkip++;
             continue;
         }
-        /* Idle threads only when nothing else is runnable */
-        if (pThr == cpu_idle(u32Cpu)) {
+        /*
+         * Idle only when nothing else is runnable. BSP idle is kmain:
+         * until a live sshd tag exists, keep it eligible or DRIVER USER
+         * hosts never return from kmain's thread_yield (sshd never mint).
+         */
+        if (pThr == cpu_idle(u32Cpu) &&
+            (fSshdLive != 0 || u32Cpu != 0)) {
             continue;
         }
         /*
@@ -2436,29 +3188,194 @@ pick_next(void)
         u8R = qos_rank_eff(u32Idx);
         /* Soft wait-age: gen delta since last pick (equal-rank fairness). */
         u32Wait = g_u32PickGen - g_aThrLastPick[u32Idx];
-        /*
-         * Odd pick gen: longest wait, ignore QoS. Two GJ_QOS_DRIVER hosts
-         * (rtl8168_udx + xhci_udx) otherwise ping-pong on yield and starve
-         * sshd (NORMAL). 0.1.154: 3WHS Connected, 0-byte ident — Gap C had
-         * written the banner from the UDX syscall. Soft!=product.
-         */
-        if ((g_u32PickGen & 1u) != 0u) {
-            if (pBest == NULL || u32Wait > u32BestWait) {
-                pBest = pThr;
-                u32BestIdx = u32Idx;
-                u8BestRank = u8R;
-                u32BestWait = u32Wait;
+        fSess = pick_thr_is_session_child(pThr, u32Idx);
+        fSshdTag = pick_thr_is_sshd_tag(u32Idx);
+        fRtl = pick_thr_is_rtl_udx(u32Idx);
+        fWaitAny = pick_thr_is_parent_wait(pThr, u32Idx);
+        fWait = 0;
+        fLeftover = 0;
+        if (fWaitAny != 0) {
+            u32 u32PidW = process_wait_pid_of(pThr->pProc);
+
+            if (u32WaitNew != 0 && u32PidW == u32WaitNew) {
+                fWait = 1;
+            } else {
+                fLeftover = 1;
             }
-        } else if (pBest == NULL || u8R > u8BestRank ||
+        }
+        fPrefUser = pick_thr_pref_user(pThr, u32Idx);
+        /* 1 = NIC already ran. 2 waits. 3 = large pipe write. */
+        fPipeWoke = (g_aThrPipeWoke[u32Idx] == 1u && fPrefUser != 0) ? 1 : 0;
+        fPipeData = (g_aThrPipeWoke[u32Idx] == 3u && fPrefUser != 0) ? 1 : 0;
+        /*
+         * sshd-session is soft-tagged sshd, so it is
+         * not fWait. /bin/true still exited inside
+         * its ppoll. A user SIGCHLD plus a zombie is
+         * enough. A new parent pid gets a fresh cap
+         * so auth's child does not use up the eight.
+         * Door-pending does not hide it. Dual DoD B OPEN.
+         */
+        fSigChld = 0;
+        if (fPrefUser != 0 && pThr->pProc != NULL &&
+            pThr->pProc->u32Alive != 0u) {
+            u64 u64H = pThr->pProc->aSigHandler[GJ_SIGCHLD];
+            u32 u32Self;
+            int fAllow;
+
+            u32Self = process_wait_pid_of(pThr->pProc);
+            fAllow = (u32Self != s_u32SigPid || s_u8SigPick < 8u) ? 1 : 0;
+            if (fAllow != 0 && u32Self != 0u &&
+                u64H >= GJ_USER_VA_BASE && u64H < GJ_USER_VA_END &&
+                process_wait_zombie_count(u32Self) != 0u) {
+                fSigChld = 1;
+            }
+        }
+        fBoot = pick_thr_is_boot_kthread(pThr);
+        fDrvUser = pick_thr_is_driver_user(pThr, u32Idx);
+        fTake = 0;
+        if (pBest == NULL) {
+            fTake = 1;
+        } else if (fDoorPend == 0 &&
+                   (fSigChld != fBestSigChld ||
+                    (fSigChld != 0 && fBestSigChld != 0 &&
+                     pBest->pProc != NULL &&
+                     process_wait_pid_of(pThr->pProc) >
+                     process_wait_pid_of(pBest->pProc)))) {
+            /*
+             * Reap while the door is empty. A queued
+             * :22 frame stays with the NIC; 0.1.410
+             * held that frame until the client FIN.
+             * The higher pid is the session.
+             * Dual DoD B OPEN.
+             */
+            fTake = (fSigChld != 0);
+        } else if (fDoorPend == 0 && fSshdLive != 0 &&
+                   fPipeData != fBestPipeData) {
+            /*
+             * A >=160 byte pipe write sets this, including
+             * a poller the 5-byte header already woke. It
+             * beats the listen walker. Small KEX writes do
+             * not. Door-pending stays NIC. Dual DoD B OPEN.
+             */
+            fTake = (fPipeData != 0);
+        } else if (fDoorPend == 0 && fSshdLive != 0 &&
+                   fPipeWoke != fBestPipeWoke &&
+                   (fRtl != 0 || fBestRtl != 0)) {
+            /*
+             * Flag 1 beats the NIC only. Beating every other
+             * sshd let the listen ppoll hide the monitor, so
+             * the signature check never ran. Door-pending
+             * stays NIC. Dual DoD B OPEN.
+             */
+            fTake = (fPipeWoke != 0 && fRtl == 0);
+        } else if (fSshdLive != 0 &&
+                   fRtl != fBestRtl &&
+                   (fPrefUser != 0 || fBestPrefUser != 0) &&
+                   (fIdentWait == 0 || fIdentOwed != 0 ||
+                    fDoorPend != 0 || fEstab22 != 0 ||
+                    fUserRx != 0)) {
+            /*
+             * Door pending: UDX. Else AcceptQ: USER. Else ident owed:
+             * USER. Else new TCP RX: USER. Else empty waiter: UDX.
+             * After ident enqueue, door-empty no-RX is wait-age.
+             * Dual DoD B OPEN.
+             */
+            if (fDoorPend != 0) {
+                fTake = fRtl;
+            } else if (fEstab22 != 0) {
+                fTake = (fRtl == 0);
+            } else if (fIdentOwed != 0) {
+                fTake = (fRtl == 0);
+            } else if (fUserRx != 0) {
+                fTake = (fRtl == 0);
+            } else {
+                fTake = fRtl;
+            }
+        } else if (fLeftover != fBestLeftover &&
+                   (fSess != 0 || fBestSess != 0 ||
+                    fWait != 0 || fBestWait != 0 ||
+                    fSshdTag != 0 || fBestSshdTag != 0 ||
+                    (fPrefUser != 0 && fLeftover == 0 && fSshdTag == 0) ||
+                    (fBestPrefUser != 0 && fBestLeftover == 0 &&
+                     fBestSshdTag == 0))) {
+            /* Live sshd-session / newest wait beats leftover 161. */
+            fTake = (fLeftover == 0);
+        } else if (fSess != fBestSess &&
+                   (fWait != 0 || fBestWait != 0 ||
+                    fLeftover != 0 || fBestLeftover != 0)) {
+            /* Live session (internal-sftp) beats leftover wait 161. */
+            fTake = fSess;
+        } else if ((fSess != fBestSess || fWait != fBestWait) &&
+                   (fSshdTag != 0 || fBestSshdTag != 0) &&
+                   fRtl == fBestRtl) {
+            /*
+             * AcceptQ ESTAB is 0 after accept. Tagged sshd DRIVER 271-loop
+             * must not starve sshd-session CHANNEL_SUCCESS. Dual DoD B OPEN.
+             */
+            fTake = (fSess != 0 || fWait != 0);
+        } else if (fSshdLive != 0 && fIdentOwed == 0 &&
+                   fPrefUser != 0 && fBestPrefUser != 0 &&
+                   fSshdTag != fBestSshdTag &&
+                   fLeftover == 0 && fBestLeftover == 0 &&
+                   fRtl == fBestRtl) {
+            /*
+             * Ident enqueued: session/auth child over tagged sshd 271
+             * walker. Leftover 161 is not this class. Dual DoD B OPEN.
+             */
+            fTake = (fSess != 0 || fWait != 0 || fSshdTag == 0);
+        } else if (fSshdLive == 0 && fRtl != fBestRtl &&
+                   (fBoot != 0 || fBestBoot != 0)) {
+            /*
+             * Pre-sshd: rtl UDX over boot/kmain so 8 yields reach the NIC.
+             * Wait-age returns kmain after rtl's quantum (sshd mint).
+             * Dual DoD B OPEN.
+             */
+            fTake = fRtl;
+            if (u32Wait != u32BestWait) {
+                fTake = (u32Wait > u32BestWait);
+            }
+        } else if (fSshdLive == 0 && fBoot != fBestBoot &&
+                   (fDrvUser != 0 || fBestDrvUser != 0) &&
+                   fRtl == 0 && fBestRtl == 0) {
+            /* Pre-sshd: boot/kmain beats xhci / other DRIVER USER. */
+            fTake = fBoot;
+        } else if (u8R > u8BestRank ||
                    (u8R == u8BestRank && u32Wait > u32BestWait)) {
-            if (pBest != NULL && u8R == u8BestRank &&
-                u32Wait > u32BestWait) {
+            if (u8R == u8BestRank && u32Wait > u32BestWait) {
                 g_soft.u64PickEqualFair++;
             }
+            fTake = 1;
+        }
+        if (fTake != 0) {
             pBest = pThr;
             u32BestIdx = u32Idx;
             u8BestRank = u8R;
             u32BestWait = u32Wait;
+            fBestBoot = fBoot;
+            fBestDrvUser = fDrvUser;
+            fBestSess = fSess;
+            fBestSshdTag = fSshdTag;
+            fBestRtl = fRtl;
+            fBestWait = fWait;
+            fBestLeftover = fLeftover;
+            fBestPrefUser = fPrefUser;
+            fBestPipeWoke = fPipeWoke;
+            fBestPipeData = fPipeData;
+            fBestSigChld = fSigChld;
+        }
+    }
+    if (fBestSigChld != 0 && pBest != NULL && pBest->pProc != NULL) {
+        u32 u32P = process_wait_pid_of(pBest->pProc);
+
+        if (u32P != s_u32SigPid) {
+            s_u32SigPid = u32P;
+            s_u8SigPick = 0u;
+        }
+        if (s_u8SigPick < 8u) {
+            s_u8SigPick++;
+            if (s_u8SigPick == 1u) {
+                kprintf("sched: sigchld pick pid=%u\n", u32P);
+            }
         }
     }
     if (pBest != NULL) {
@@ -2467,6 +3384,36 @@ pick_next(void)
         g_u32PickGen++;
         g_soft.u64PickTotal++;
         pick_note_class(g_aThrQos[u32BestIdx]);
+        if (pick_thr_is_rtl_udx(u32BestIdx) != 0) {
+            u32 iProm;
+            static u8 s_u8TxResumeOnce;
+
+            for (iProm = 0; iProm < GJ_MAX_THREADS; iProm++) {
+                if (g_aThrPipeWoke[iProm] != 2u) {
+                    continue;
+                }
+                g_aThrPipeWoke[iProm] = 1u;
+                if (s_u8TxResumeOnce == 0u) {
+                    s_u8TxResumeOnce = 1u;
+                    kprintf("sched: tx resume\n");
+                }
+            }
+        }
+        if (g_aThrPipeWoke[u32BestIdx] != 0u) {
+            static u8 s_u8PipeWokeOnce;
+
+            if (s_u8PipeWokeOnce == 0u) {
+                s_u8PipeWokeOnce = 1u;
+                kprintf("sched: pipe woke\n");
+            }
+            g_aThrPipeWoke[u32BestIdx] = 0u;
+            g_aThrPipeObj[u32BestIdx] = NULL;
+        }
+        /* Tagged 271 must not eat TCP RX snap (ECDH_INIT). Dual DoD B OPEN. */
+        if (pick_thr_is_rtl_udx(u32BestIdx) == 0 &&
+            pick_thr_is_sshd_tag(u32BestIdx) == 0) {
+            g_u32PickRxSnap = net_tcp_bytes_rx();
+        }
         pick_soft_maybe_dump();
         return pBest;
     }
@@ -2582,7 +3529,7 @@ u64
 thread_sched_soft_stats_print(void)
 {
     /* Grep: sched: soft stats */
-    kprintf("sched: soft stats pick=%lu idle=%lu int=%lu norm=%lu bg=%lu "
+    kprintf_inv("sched: soft stats pick=%lu idle=%lu int=%lu norm=%lu bg=%lu "
             "util=%lu drv=%lu aff_skip=%lu eq_fair=%lu self=%lu "
             "qos_set=%lu qos_clamp=%lu boost=%lu decay=%lu "
             "can_plant=%lu can_chk=%lu can_ok=%lu can_mid=%lu can_fail=%lu "
@@ -2736,11 +3683,51 @@ schedule(void)
                 return;
             }
         } else {
-            if (pCur != NULL && pCur->u32State == GJ_THR_RUNNABLE) {
-                pCur->u32State = GJ_THR_RUNNING;
+            int fRunRtl = 0;
+
+            /*
+             * A queued :22 frame was still in the door
+             * until the client FIN. Self-continue slept
+             * here until that interrupt. Poll instead.
+             * Dual DoD B OPEN.
+             */
+            if (pCur != NULL && net_door_udx_tx_pending() != 0u) {
+                u32 iRtl;
+
+                for (iRtl = 0; iRtl < GJ_MAX_THREADS; iRtl++) {
+                    if (pick_thr_is_rtl_udx(iRtl) == 0) {
+                        continue;
+                    }
+                    if (&g_aThreads[iRtl] == pCur) {
+                        if (pCur->u32State == GJ_THR_RUNNABLE) {
+                            pCur->u32State = GJ_THR_RUNNING;
+                        }
+                        g_u64SoftSchedSelf++;
+                        return;
+                    }
+                    if (g_aThreads[iRtl].u32State == GJ_THR_RUNNABLE) {
+                        pNext = &g_aThreads[iRtl];
+                        fRunRtl = 1;
+                        break;
+                    }
+                }
             }
-            g_u64SoftSchedSelf++;
-            return;
+            if (fRunRtl == 0) {
+                if (pCur != NULL && pCur->u32State == GJ_THR_RUNNABLE) {
+                    pCur->u32State = GJ_THR_RUNNING;
+                }
+                /*
+                 * keep_live yield never enters scheduler_run's idle HLT.
+                 * Wait timer/IRQ; stay RUNNING so l2_poll resumes after wake.
+                 */
+                if (timer_ready()) {
+                    __asm__ volatile ("sti; hlt" ::: "memory");
+                } else {
+                    __asm__ volatile ("pause");
+                }
+                g_u64SoftSchedSelf++;
+                return;
+            }
         }
     }
 
@@ -2797,24 +3784,13 @@ schedule(void)
     thread_check_kstack(pNow);
     cpu_set_fs_base(pNow->u64FsBase);
     /*
-     * H3 residual belt (Soft!=product; thr_exit / skip user if !alive):
-     * Trampoline covers first USER*_ENTRY. Mid-syscall resume must also
-     * refuse sysuser restore + process_as_activate when the bound process
-     * is already dead (u32Alive==0) or maps torn (u64Cr3==0). Else a
-     * sibling that missed thr_exit scrub could sysret into AS about to be
-     * / already freed (clone_vm / UDX multi-thr host class).
-     * Kernel thr finishing process_death (no userish state) stay on ker
-     * CR3 without force-exit. Soft residual != product multi-CPU thr-kill.
-     * greppable: sched: thr skip user resume dead AS
-     *            thr_exit_before_as_destroy=1 | H3=death_residual
-     *            skip_user_if_not_alive=1 | udx_host_teardown=1
+     * H3: first USER*_ENTRY is trampoline. Yield/syscall resume must not
+     * sysret into a death-marked PCB. Native kthread cr3==0 is inherit,
+     * not dead. UDX user with a process AS switches to child CR3 below.
+     * LINUX still refuses cr3==0. Dual DoD B OPEN.
      */
-    if (pNow->pProc != NULL &&
-        (pNow->pProc->u32Alive == 0 || pNow->pProc->u64Cr3 == 0)) {
-        int fUserish =
-            (pNow->u32SysUserValid != 0) ||
-            ((pNow->u32Flags &
-              (GJ_THR_F_USER_ENTRY | GJ_THR_F_USER32_ENTRY)) != 0);
+    if (pNow->pProc != NULL && thr_user_as_dead(pNow) != 0) {
+        int fUserish = thr_is_userish(pNow);
         const char *pszClass;
 
         g_u64SoftDeadAsSkip++;
@@ -2850,17 +3826,13 @@ schedule(void)
         /* Kernel thr on dead PCB (e.g. death path) - no user return. */
         return;
     }
-    if (pNow->pProc != NULL && pNow->pProc->u64Cr3 != 0) {
-        process_as_activate(pNow->pProc);
+    if (thr_wants_process_cr3(pNow) != 0 && pNow->pProc != NULL &&
+        pNow->pProc->u64Cr3 != 0) {
         g_u64SoftSchedAsAct++;
-    } else if (pNow->u64Cr3 != 0) {
-        cpu_load_cr3(pNow->u64Cr3);
-        vmm_set_anon_cursor(NULL);
+    } else if (thr_wants_process_cr3(pNow) != 0 && pNow->u64Cr3 != 0) {
         g_u64SoftSchedCr3Own++;
-    } else {
-        cpu_load_cr3(u64KerCr3);
-        vmm_set_anon_cursor(NULL);
     }
+    thr_user_as_activate(pNow);
     /* Restore this thr's SYSCALL return target, then its SYSCALL kstack. */
     thread_restore_sys_user(pNow);
     thread_install_kstack(pNow);
@@ -2949,7 +3921,7 @@ scheduler_run(void)
      *   | freestanding_class=SKIP | product=UDX | poll_own=thr_stack
      *   | virtio_udx_later=1
      */
-    kprintf("sched: run loop (idle HLT when idle; net_eth_poll every pass "
+    kprintf_inv("sched: run loop (idle HLT when idle; net_eth_poll every pass "
             "on thr stack only; H1 residual lean; "
             "net_eth_poll=run_loop_only net_eth_irq=0 "
             "owner=scheduler_run stack=thr freestanding_class=SKIP "
@@ -2997,7 +3969,7 @@ scheduler_run_ap(void)
      * freestanding class SKIP; product UDX; virtio/UDX later still thr-stack.
      * Grep: sched: AP run loop
      */
-    kprintf("sched: AP run loop cpu=%u idle=%u (no net_eth_poll; "
+    kprintf_inv("sched: AP run loop cpu=%u idle=%u (no net_eth_poll; "
             "H1 poll=BSP scheduler_run thr only; freestanding_class=SKIP "
             "product=UDX poll_own=thr_stack virtio_udx_later=1; "
             "Soft!=product; G-AC-1)\n",

@@ -211,7 +211,7 @@ hda_try_map_bar0(u8 bus, u8 slot, u8 func)
         }
     }
     g_pMmio = (volatile u32 *)(gj_vaddr_t)bar;
-    kprintf("hda: BAR0=0x%lx mmio=%p\n", (unsigned long)bar, (void *)g_pMmio);
+    kprintf_inv("hda: BAR0=0x%lx mmio=%p\n", (unsigned long)bar, (void *)g_pMmio);
 }
 
 void
@@ -246,7 +246,7 @@ hda_stub_probe(void)
                     g_u32Bus = bus;
                     g_u32Slot = slot;
                     g_u32Func = func;
-                    kprintf("hda: found PCI %u:%u.%u class=0x%x\n", bus, slot,
+                    kprintf_inv("hda: found PCI %u:%u.%u class=0x%x\n", bus, slot,
                             func, (unsigned)(cls >> 16));
                     hda_try_map_bar0(bus, slot, func);
                     /* CRST: set GCTL bit0 */
@@ -256,7 +256,7 @@ hda_stub_probe(void)
             }
         }
     }
-    kprintf("hda: no controller (software stream + shadow CORB available)\n");
+    kprintf_inv("hda: no controller (software stream + shadow CORB available)\n");
     hda_reg_write(HDA_REG_GCTL, 0x1u);
 done:
     (void)g_u32Bus;
@@ -291,7 +291,7 @@ hda_stream_open(u32 u32Channels, u32 u32RateHz, u32 u32Bits)
     g_u32Played = 0;
     g_u32Underruns = 0;
     memset(g_aRing, 0, sizeof(g_aRing));
-    kprintf("hda: stream open ch=%u rate=%u bits=%u ring=%u\n", u32Channels,
+    kprintf_inv("hda: stream open ch=%u rate=%u bits=%u ring=%u\n", u32Channels,
             u32RateHz, u32Bits, HDA_RING_SIZE);
     return 0;
 }
@@ -358,10 +358,10 @@ hda_stream_start(void)
         /* SDCTL: stream tag 1, RUN bit1, stripe 0 */
         hda_reg_write(HDA_SD0_BASE + HDA_SD_CTL, (1u << 20) | 0x02u);
         g_u32StreamDmaStarts++;
-        kprintf("hda: stream start SD0 DMA runs=%u queued=%u\n",
+        kprintf_inv("hda: stream start SD0 DMA runs=%u queued=%u\n",
                 g_u32StreamDmaStarts, g_u32Len);
     } else {
-        kprintf("hda: stream start (software) queued=%u\n", g_u32Len);
+        kprintf_inv("hda: stream start (software) queued=%u\n", g_u32Len);
     }
     return 0;
 }
@@ -448,7 +448,7 @@ hda_stream_smoke(void)
     }
     /* ~64 frames * 4 bytes = 256 bytes at stereo 16-bit */
     played = hda_stream_tick(64);
-    kprintf("hda: stream write=%u play=%u left=%u underrun=%u\n", n, played,
+    kprintf_inv("hda: stream write=%u play=%u left=%u underrun=%u\n", n, played,
             hda_stream_bytes_queued(), hda_stream_underruns());
     if (played != sizeof(aTone) || hda_stream_bytes_queued() != 0) {
         return -1;
@@ -460,7 +460,7 @@ hda_stream_smoke(void)
     }
     hda_stream_stop();
     hda_stream_close();
-    kprintf("hda: stream path PASS\n");
+    kprintf_inv("hda: stream path PASS\n");
     g_u32SoftSmokeLogs++;
     hda_soft_inventory_log("stream_smoke");
     return 0;
@@ -510,11 +510,32 @@ static void hda_soft_sd_advance(u32 u32Id, u32 cb);
 static u32  hda_soft_fmt_from_params(u32 u32Channels, u32 u32RateHz,
                                      u32 u32Bits);
 
+/**
+ * CPU VA for a PMM frame: HHDM when ready, else identity for PA < 4 GiB.
+ * Refuse HIGH identity walk (186: HIGH PA as VA #PF).
+ */
+static void *
+hda_pmm_virt(gj_paddr_t pa)
+{
+    if (pa == 0) {
+        return NULL;
+    }
+    if (hhdm_ready()) {
+        return (void *)hhdm_to_virt(pa);
+    }
+    if (pa >= (gj_paddr_t)(1ull << 32)) {
+        return NULL;
+    }
+    return (void *)(gj_vaddr_t)pa;
+}
+
 static int
 hda_hw_corb_setup(void)
 {
     gj_paddr_t paC;
     gj_paddr_t paR;
+    void *pVaC;
+    void *pVaR;
     u32 gctl;
     u32 spins;
 
@@ -533,7 +554,9 @@ hda_hw_corb_setup(void)
     }
     paC = pmm_alloc();
     paR = pmm_alloc();
-    if (paC == 0 || paR == 0) {
+    pVaC = hda_pmm_virt(paC);
+    pVaR = hda_pmm_virt(paR);
+    if (paC == 0 || paR == 0 || pVaC == NULL || pVaR == NULL) {
         if (paC) {
             pmm_free(paC);
         }
@@ -542,12 +565,12 @@ hda_hw_corb_setup(void)
         }
         return -1;
     }
-    memset((void *)hhdm_to_virt(paC), 0, GJ_PAGE_SIZE);
-    memset((void *)hhdm_to_virt(paR), 0, GJ_PAGE_SIZE);
+    memset(pVaC, 0, GJ_PAGE_SIZE);
+    memset(pVaR, 0, GJ_PAGE_SIZE);
     g_paCorbHw = paC;
     g_paRirbHw = paR;
-    g_pCorbHw = (volatile u32 *)hhdm_to_virt(paC);
-    g_pRirbHw = (volatile u32 *)hhdm_to_virt(paR);
+    g_pCorbHw = (volatile u32 *)pVaC;
+    g_pRirbHw = (volatile u32 *)pVaR;
 
     /* Stop CORB/RIRB DMA before reprogramming bases */
     hda_reg_write(HDA_REG_CORBCTL, 0);
@@ -575,7 +598,7 @@ hda_hw_corb_setup(void)
     hda_reg_write(HDA_REG_CORBCTL, 0x02u);
     g_fHwCorb = 1;
     g_u32HwCorbProgrammed = 1;
-    kprintf("hda: HW CORB pa=0x%lx RIRB pa=0x%lx GCAP=0x%x VMAJ=%u\n",
+    kprintf_inv("hda: HW CORB pa=0x%lx RIRB pa=0x%lx GCAP=0x%x VMAJ=%u\n",
             (unsigned long)paC, (unsigned long)paR,
             (unsigned)hda_reg_read(HDA_REG_GCAP),
             (unsigned)(hda_reg_read(HDA_REG_VMAJ) & 0xffu));
@@ -603,7 +626,7 @@ hda_corb_init(void)
     if (g_pMmio != NULL && hda_hw_corb_setup() == 0) {
         /* Mirror software ring state for API compatibility */
         hda_reg_write(HDA_REG_CORBWP, 0);
-        kprintf("hda: CORB/RIRB rings %u entries BDL max %u GCTL=0x%x BAR0=hw\n",
+        kprintf_inv("hda: CORB/RIRB rings %u entries BDL max %u GCTL=0x%x BAR0=hw\n",
                 GJ_HDA_CORB_ENTRIES, GJ_HDA_BDL_ENTRIES,
                 (unsigned)hda_reg_read(HDA_REG_GCTL));
         return 0;
@@ -616,7 +639,7 @@ hda_corb_init(void)
     hda_reg_write(HDA_REG_CORBRP, 0x8000u);
     hda_reg_write(HDA_REG_CORBRP, 0);
     hda_reg_write(HDA_REG_CORBCTL, 0x02u);
-    kprintf("hda: CORB/RIRB rings %u entries BDL max %u GCTL=0x%x BAR0=%s\n",
+    kprintf_inv("hda: CORB/RIRB rings %u entries BDL max %u GCTL=0x%x BAR0=%s\n",
             GJ_HDA_CORB_ENTRIES, GJ_HDA_BDL_ENTRIES,
             (unsigned)hda_reg_read(HDA_REG_GCTL),
             g_u64Bar0 ? "yes" : "shadow");
@@ -985,7 +1008,7 @@ hda_bdl_n_kick(u32 u32Id)
         }
     }
     pSd->u32Kicks++;
-    kprintf("hda: soft BDL kick stream=%u segs=%u cbl=%u tag=%u fmt=0x%x\n",
+    kprintf_inv("hda: soft BDL kick stream=%u segs=%u cbl=%u tag=%u fmt=0x%x\n",
             u32Id, pSd->u32N, pSd->u32Cbl, pSd->u32Tag, pSd->u32Fmt);
     return 0;
 }
@@ -1093,6 +1116,8 @@ hda_stream_dma_program(void)
 {
     gj_paddr_t paBdl;
     gj_paddr_t paPcm;
+    void *pVaBdl;
+    void *pVaPcm;
     u32 fmt;
     u32 i;
 
@@ -1104,7 +1129,9 @@ hda_stream_dma_program(void)
     }
     paBdl = pmm_alloc();
     paPcm = pmm_alloc();
-    if (paBdl == 0 || paPcm == 0) {
+    pVaBdl = hda_pmm_virt(paBdl);
+    pVaPcm = hda_pmm_virt(paPcm);
+    if (paBdl == 0 || paPcm == 0 || pVaBdl == NULL || pVaPcm == NULL) {
         if (paBdl) {
             pmm_free(paBdl);
         }
@@ -1113,12 +1140,12 @@ hda_stream_dma_program(void)
         }
         return -1;
     }
-    memset((void *)hhdm_to_virt(paBdl), 0, GJ_PAGE_SIZE);
-    memset((void *)hhdm_to_virt(paPcm), 0, GJ_PAGE_SIZE);
+    memset(pVaBdl, 0, GJ_PAGE_SIZE);
+    memset(pVaPcm, 0, GJ_PAGE_SIZE);
     g_paStreamBdl = paBdl;
     g_paStreamPcm = paPcm;
-    g_pStreamBdl = (volatile struct hda_bdl_hw *)hhdm_to_virt(paBdl);
-    g_pStreamPcm = (volatile u8 *)hhdm_to_virt(paPcm);
+    g_pStreamBdl = (volatile struct hda_bdl_hw *)pVaBdl;
+    g_pStreamPcm = (volatile u8 *)pVaPcm;
     /* Single-segment BDL covering the PCM page */
     g_pStreamBdl[0].u32AddrLo = (u32)(paPcm & 0xffffffffu);
     g_pStreamBdl[0].u32AddrHi = (u32)(paPcm >> 32);
@@ -1141,7 +1168,7 @@ hda_stream_dma_program(void)
     fmt = (1u << 14) | (1u << 4) | 1u; /* BASE=48k, CHAN=2-1, BITS=16 */
     hda_reg_write(HDA_SD0_BASE + HDA_SD_FMT, fmt);
     g_fStreamDma = 1;
-    kprintf("hda: SD0 stream DMA BDL pa=0x%lx PCM pa=0x%lx\n",
+    kprintf_inv("hda: SD0 stream DMA BDL pa=0x%lx PCM pa=0x%lx\n",
             (unsigned long)paBdl, (unsigned long)paPcm);
     return 0;
 }
@@ -1202,7 +1229,7 @@ hda_corb_bdl_smoke(void)
     (void)hda_stream_tick(32);
     hda_stream_stop();
     hda_stream_close();
-    kprintf("hda: CORB sent=%u RIRB=%u BDL=%u CORBCTL=0x%x dma_runs=%u kicks=%u\n",
+    kprintf_inv("hda: CORB sent=%u RIRB=%u BDL=%u CORBCTL=0x%x dma_runs=%u kicks=%u\n",
             hda_corb_sent(), hda_rirb_count(), hda_bdl_entries(),
             (unsigned)hda_reg_read(HDA_REG_CORBCTL), hda_corb_dma_runs(),
             hda_bdl_kicks());
@@ -1216,17 +1243,17 @@ hda_corb_bdl_smoke(void)
     if (hda_corb_dma_runs() < 1 || hda_bdl_kicks() < 1) {
         return -1;
     }
-    kprintf("hda: CORB/BDL path PASS\n");
-    kprintf("hda: MMIO CORB path PASS\n");
-    kprintf("hda: CORB DMA engine PASS\n");
-    kprintf("hda: BDL kick PASS\n");
+    kprintf_inv("hda: CORB/BDL path PASS\n");
+    kprintf_inv("hda: MMIO CORB path PASS\n");
+    kprintf_inv("hda: CORB DMA engine PASS\n");
+    kprintf_inv("hda: BDL kick PASS\n");
     if (g_fHwCorb && g_u32HwCorbProgrammed) {
-        kprintf("hda: HW CORB path PASS\n");
+        kprintf_inv("hda: HW CORB path PASS\n");
     }
     if (g_fStreamDma && g_u32StreamDmaStarts > 0) {
-        kprintf("hda: SD0 stream DMA PASS starts=%u\n", g_u32StreamDmaStarts);
+        kprintf_inv("hda: SD0 stream DMA PASS starts=%u\n", g_u32StreamDmaStarts);
     } else {
-        kprintf("hda: SD0 stream DMA soft (no BAR0 or not started)\n");
+        kprintf_inv("hda: SD0 stream DMA soft (no BAR0 or not started)\n");
     }
     g_u32SoftSmokeLogs++;
     hda_soft_inventory_log("corb_bdl_smoke");
@@ -2146,7 +2173,7 @@ hda_soft_inventory_log(const char *szVia)
      * Grep: hda: soft inventory
      * One-line rollup (capacity + dual-path lamps). Soft residual only.
      */
-    kprintf("hda: soft inventory via=%s streams_max=%u ring=%u corb=%u "
+    kprintf_inv("hda: soft inventory via=%s streams_max=%u ring=%u corb=%u "
             "bdl=%u mix=%u present=%u mmio=%u hw_corb=%u stream_dma=%u "
             "codec_prog=%u open=%u run=%u soft_run=%u logs=%u skip=%u "
             "path_mode=%s product_audio=OPEN dual_dod=OPEN\n",
@@ -2164,7 +2191,7 @@ hda_soft_inventory_log(const char *szVia)
      * Dual-path residual surface - lean, no per-area stamp storm.
      * Soft residual != product audio; Dual DoD A/B remain OPEN.
      */
-    kprintf("hda: soft residual dual=soft+hw_when_bar0 mode=%s "
+    kprintf_inv("hda: soft residual dual=soft+hw_when_bar0 mode=%s "
             "pci=%u:%u.%u bar0=0x%lx gcap=0x%x gctl=0x%x "
             "corb_sent=%u rirb=%u corb_dma=%u mix_bytes=%u mix_underrun=%u "
             "bdl_kicks=%u bdl_ioc=%u bdl_segs=%u sd0_starts=%u "
@@ -2190,7 +2217,7 @@ hda_soft_inventory_log(const char *szVia)
      * Contract self-check + dual-path honesty. Soft!=product; no version stamp.
      * Dual DoD A/B OPEN; product_audio=OPEN (kernel soft != Steam/PipeWire).
      */
-    kprintf("hda: soft residual lean ok=%u/%u pass=%u "
+    kprintf_inv("hda: soft residual lean ok=%u/%u pass=%u "
             "streams=%u ring=%u corb=%u bdl=%u mix=%u "
             "nid=root|afg|dac|pin dual=soft+hw_when_bar0 mode=%s "
             "via=%s lean_ok=%u lean_fail=%u log_n=%u log_cap=%u skip=%u "
@@ -2215,7 +2242,7 @@ hda_soft_inventory_log(const char *szVia)
      */
     if (g_fSoftResidualDeepenOnce == 0u) {
         g_fSoftResidualDeepenOnce = 1u;
-        kprintf("hda: soft residual deepen class=04:03 via=%s "
+        kprintf_inv("hda: soft residual deepen class=04:03 via=%s "
                 "present=%u mmio=%u hw_corb=%u stream_dma=%u codec_prog=%u "
                 "mode=%s path=pci_0403->bar0_or_shadow->corb_bdl_mixer "
                 "corb_sent=%u rirb=%u corb_dma=%u mix_bytes=%u mix_underrun=%u "
@@ -2250,19 +2277,19 @@ hda_soft_inventory_log(const char *szVia)
      * Grep: hda: soft path | hda: soft honesty
      * Kernel soft multi-stream != Steam/PipeWire/game PCM claim.
      */
-    kprintf("hda: soft path claim=kernel_soft steam_audio=0 pipewire=0 "
+    kprintf_inv("hda: soft path claim=kernel_soft steam_audio=0 pipewire=0 "
             "game_pcm=0 product_audio=OPEN dual_dod_A=OPEN dual_dod_B=OPEN "
             "dual=soft+hw_when_bar0 mode=%s via=%s "
             "(soft residual; Soft!=product; Dual DoD remain OPEN)\n",
             szPathMode, szViaSafe);
-    kprintf("hda: soft honesty steam_audio=0 pipewire=0 game_pcm=0 "
+    kprintf_inv("hda: soft honesty steam_audio=0 pipewire=0 game_pcm=0 "
             "product_codec=0 product_audio=OPEN claim=kernel_soft "
             "soft=1 product=0 dual_dod_A=OPEN dual_dod_B=OPEN "
             "Soft!=product soft PASS\n");
 
     /* Grep: hda: soft residual lean PASS | FAIL (contract self-check). */
     if (u32LeanPass != 0u) {
-        kprintf("hda: soft residual lean PASS via=%s ok=%u/%u logs=%u "
+        kprintf_inv("hda: soft residual lean PASS via=%s ok=%u/%u logs=%u "
                 "product_audio=OPEN dual_dod_A=OPEN dual_dod_B=OPEN "
                 "soft_ne_product=1 Soft!=product\n",
                 szViaSafe, (unsigned)u32LeanOk, (unsigned)HDA_LEAN_OK_EXPECT,
@@ -2275,12 +2302,12 @@ hda_soft_inventory_log(const char *szVia)
     }
 
     /* Grep: hda: soft inventory PASS / hda: soft PASS */
-    kprintf("hda: soft inventory PASS via=%s logs=%u skip=%u lean=%u/%u "
+    kprintf_inv("hda: soft inventory PASS via=%s logs=%u skip=%u lean=%u/%u "
             "product_audio=OPEN dual_dod=OPEN\n",
             szViaSafe, (unsigned)g_u32SoftInventoryLogs,
             (unsigned)g_u32SoftLogSkip, (unsigned)u32LeanOk,
             (unsigned)HDA_LEAN_OK_EXPECT);
-    kprintf("hda: soft PASS via=%s\n", szViaSafe);
+    kprintf_inv("hda: soft PASS via=%s\n", szViaSafe);
 }
 
 int
@@ -2297,7 +2324,7 @@ hda_codec_program(void)
         return -1;
     }
     if (vendor != g_u32CodecVendor) {
-        kprintf("hda: soft codec vendor mismatch 0x%x\n", (unsigned)vendor);
+        kprintf_inv("hda: soft codec vendor mismatch 0x%x\n", (unsigned)vendor);
         return -1;
     }
     if (hda_codec_get_param(GJ_HDA_NID_AFG, 0x04, &nodes) != 0) {
@@ -2326,7 +2353,7 @@ hda_codec_program(void)
         return -1;
     }
     if (hda_codec_stream_id() != 1u) {
-        kprintf("hda: soft codec stream-id bind fail id=%u\n",
+        kprintf_inv("hda: soft codec stream-id bind fail id=%u\n",
                 hda_codec_stream_id());
         return -1;
     }
@@ -2334,7 +2361,7 @@ hda_codec_program(void)
         return -1;
     }
     if (conn != GJ_HDA_NID_PIN) {
-        kprintf("hda: soft codec connect list unexpected 0x%x\n",
+        kprintf_inv("hda: soft codec connect list unexpected 0x%x\n",
                 (unsigned)conn);
         return -1;
     }
@@ -2342,13 +2369,13 @@ hda_codec_program(void)
         return -1;
     }
     g_u32CodecProg = 1;
-    kprintf("hda: codec program vendor=0x%x nodes=0x%x fg=0x%x pcm=0x%x\n",
+    kprintf_inv("hda: codec program vendor=0x%x nodes=0x%x fg=0x%x pcm=0x%x\n",
             (unsigned)vendor, (unsigned)nodes, (unsigned)fg, (unsigned)pcm);
-    kprintf("hda: soft codec PASS pin=0x%x pwr=0x%x hits=%u sid=%u\n",
+    kprintf_inv("hda: soft codec PASS pin=0x%x pwr=0x%x hits=%u sid=%u\n",
             (unsigned)g_u32PinCtrl, (unsigned)g_u32PowerState,
             (unsigned)g_u32SoftCodecHits, hda_codec_stream_id());
-    kprintf("hda: CORB codec program PASS\n");
-    kprintf("hda: CORB stream-id bind PASS tag=%u ch=%u\n",
+    kprintf_inv("hda: CORB codec program PASS\n");
+    kprintf_inv("hda: CORB stream-id bind PASS tag=%u ch=%u\n",
             hda_codec_stream_id(), hda_codec_stream_channel());
     return 0;
 }
@@ -2412,24 +2439,24 @@ hda_multi_stream_smoke(void)
     memset(aMix, 0, sizeof(aMix));
     cbMix = hda_mixer_mix_tick(16, aMix, sizeof(aMix));
     if (cbMix != 64u) {
-        kprintf("hda: soft mixdown short %u (want 64)\n", cbMix);
+        kprintf_inv("hda: soft mixdown short %u (want 64)\n", cbMix);
         return -1;
     }
     for (i = 0; i < cbMix; i++) {
         uEnergy += aMix[i];
     }
     if (uEnergy == 0) {
-        kprintf("hda: soft mixdown silent\n");
+        kprintf_inv("hda: soft mixdown silent\n");
         return -1;
     }
     uPlayed0 = hda_stream_n_bytes_played(0);
     uPlayed1 = hda_stream_n_bytes_played(1);
     if (uPlayed0 != 64u || uPlayed1 != 64u) {
-        kprintf("hda: soft mixdown play mismatch p0=%u p1=%u\n", uPlayed0,
+        kprintf_inv("hda: soft mixdown play mismatch p0=%u p1=%u\n", uPlayed0,
                 uPlayed1);
         return -1;
     }
-    kprintf("hda: soft mixdown PASS bytes=%u energy=%u mix_total=%u\n", cbMix,
+    kprintf_inv("hda: soft mixdown PASS bytes=%u energy=%u mix_total=%u\n", cbMix,
             uEnergy, hda_mixer_mix_bytes());
 
     /* Per-stream tick still works on remaining queued PCM + LPIB advance. */
@@ -2438,7 +2465,7 @@ hda_multi_stream_smoke(void)
         u32 u32Lpib1 = hda_stream_n_lpib(1);
 
         if (u32Lpib0 < 64u || u32Lpib1 < 64u) {
-            kprintf("hda: soft LPIB after mix low p0=%u p1=%u\n", u32Lpib0,
+            kprintf_inv("hda: soft LPIB after mix low p0=%u p1=%u\n", u32Lpib0,
                     u32Lpib1);
             return -1;
         }
@@ -2446,11 +2473,11 @@ hda_multi_stream_smoke(void)
         (void)hda_stream_n_tick(1, 8);
         if (hda_stream_n_lpib(0) <= u32Lpib0 ||
             hda_stream_n_lpib(1) <= u32Lpib1) {
-            kprintf("hda: soft LPIB tick stall p0=%u->%u p1=%u->%u\n", u32Lpib0,
+            kprintf_inv("hda: soft LPIB tick stall p0=%u->%u p1=%u->%u\n", u32Lpib0,
                     hda_stream_n_lpib(0), u32Lpib1, hda_stream_n_lpib(1));
             return -1;
         }
-        kprintf("hda: soft LPIB PASS lpib0=%u lpib1=%u\n", hda_stream_n_lpib(0),
+        kprintf_inv("hda: soft LPIB PASS lpib0=%u lpib1=%u\n", hda_stream_n_lpib(0),
                 hda_stream_n_lpib(1));
     }
 
@@ -2504,7 +2531,7 @@ hda_multi_stream_smoke(void)
             return -1;
         }
         if (hda_stream_n_cbl(0) != 64u || hda_stream_n_cbl(1) != 64u) {
-            kprintf("hda: soft BDL CBL mismatch c0=%u c1=%u\n",
+            kprintf_inv("hda: soft BDL CBL mismatch c0=%u c1=%u\n",
                     hda_stream_n_cbl(0), hda_stream_n_cbl(1));
             return -1;
         }
@@ -2516,7 +2543,7 @@ hda_multi_stream_smoke(void)
         }
         if (hda_stream_n_fmt(0) == 0 || hda_stream_n_tag(0) != 1u ||
             hda_stream_n_tag(1) != 2u) {
-            kprintf("hda: soft SD tag/fmt fail fmt0=0x%x t0=%u t1=%u\n",
+            kprintf_inv("hda: soft SD tag/fmt fail fmt0=0x%x t0=%u t1=%u\n",
                     hda_stream_n_fmt(0), hda_stream_n_tag(0),
                     hda_stream_n_tag(1));
             return -1;
@@ -2524,11 +2551,11 @@ hda_multi_stream_smoke(void)
         memset(aMix, 0, sizeof(aMix));
         cbMix2 = hda_mixer_mix_tick(8, aMix, sizeof(aMix)); /* 32 bytes */
         if (cbMix2 != 32u) {
-            kprintf("hda: soft BDL mix short %u\n", cbMix2);
+            kprintf_inv("hda: soft BDL mix short %u\n", cbMix2);
             return -1;
         }
         if (hda_stream_n_lpib(0) < 32u || hda_stream_n_lpib(1) < 32u) {
-            kprintf("hda: soft BDL LPIB low after mix %u %u\n",
+            kprintf_inv("hda: soft BDL LPIB low after mix %u %u\n",
                     hda_stream_n_lpib(0), hda_stream_n_lpib(1));
             return -1;
         }
@@ -2538,13 +2565,13 @@ hda_multi_stream_smoke(void)
         u32Ioc0 = hda_bdl_n_ioc(0);
         /* Full 64-byte CBL consume should complete IOC on last segment. */
         if (u32Ioc0 == 0) {
-            kprintf("hda: soft BDL IOC missing ioc0=%u played0=%u lpib=%u "
+            kprintf_inv("hda: soft BDL IOC missing ioc0=%u played0=%u lpib=%u "
                     "seg=%u off=%u\n",
                     u32Ioc0, hda_stream_n_bytes_played(0), hda_stream_n_lpib(0),
                     hda_bdl_n_seg(0), hda_bdl_n_seg_off(0));
             return -1;
         }
-        kprintf(
+        kprintf_inv(
             "hda: soft BDL multi-stream PASS kicks=%u/%u cbl=%u/%u ioc=%u/%u "
             "lpib=%u/%u\n",
             hda_bdl_n_kicks(0), hda_bdl_n_kicks(1), hda_stream_n_cbl(0),
@@ -2566,7 +2593,7 @@ hda_multi_stream_smoke(void)
     }
     (void)hda_mixer_set_master(256);
     (void)hda_codec_set_amp(GJ_HDA_NID_DAC, 0x7f, 0);
-    kprintf("hda: multi-stream mixer PASS streams=%u master=%u\n",
+    kprintf_inv("hda: multi-stream mixer PASS streams=%u master=%u\n",
             GJ_HDA_STREAMS_MAX, hda_mixer_master());
     /* Lean soft residual inventory after multi-stream smoke (no wave stamp). */
     g_u32SoftSmokeLogs++;

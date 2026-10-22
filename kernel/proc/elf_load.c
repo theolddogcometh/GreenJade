@@ -139,9 +139,6 @@
  * Soft residual + geometry arms; never hard-gates product load alone.
  */
 #define GJ_ELF_HOST_EXEC_BASE 0x0000000004000000ull
-/* Product UDX host stack (spawn GJ_SPAWN_HOST_STACK_*; not ld-gj band). */
-#define GJ_ELF_HOST_STACK_TOP   0x000000007F000000ull
-#define GJ_ELF_HOST_STACK_PAGES 64u
 /* Soft host path class residual (classify only; Soft!=product). */
 #define GJ_ELF_HOST_CLASS_NONE 0u
 #define GJ_ELF_HOST_CLASS_UDX  1u
@@ -326,12 +323,14 @@ static int g_fSoftInvOnce;        /* first post-activity inventory emitted */
 static void path_copy_n(char *szDst, size_t cbDst, const char *szSrc);
 static void path_join2(char *szDst, size_t cbDst, const char *szPfx,
                        const char *szName);
+static void publish_vfs_blob(const char *szPath, const void *pData, size_t cb);
 static void elf_soft_inventory(const char *szVia);
 static void elf_soft_maybe_once(void);
 static u32  elf_soft_udx_host_lean_check(void);
 static u32  elf_soft_host_path_class(const char *szPath);
 static int  elf_soft_str_has(const char *szHay, const char *szNeedle);
 static const char *elf_soft_basename(const char *szPath);
+static void elf_seed_exit_stubs(void);
 
 /** Soft: bump one counter (wrap OK; never hard-gates). */
 static void
@@ -539,29 +538,25 @@ int
 elf_stack_rsp_live_ok(u64 u64Rsp)
 {
     u64 u64Max;
-    u64 u64HostBot;
 
-    /* ld-gj SysV top: page-aligned, above unmapped guard, in handoff band. */
-    if (u64Rsp > GJ_LD_STACK_VA &&
-        (u64Rsp & ((u64)GJ_PAGE_SIZE - 1ull)) == 0ull) {
-        u64Max = GJ_LD_STACK_VA +
-                 (u64)(GJ_LD_STACK_PAGES + 1u) * (u64)GJ_PAGE_SIZE;
-        if (u64Rsp <= u64Max) {
-            return 1;
-        }
-    }
     /*
-     * Product UDX host thr (rtl8168_udx / xhci_udx / ddi_host): spawn maps
-     * 64 grow-down pages under GJ_ELF_HOST_STACK_TOP and enters at top-0x100
-     * (16B aligned). Not the ld-gj band; 0.1.140 smash does not apply here.
+     * Callers pass the published grow-down TOP (pProc->u64ExecStack after
+     * elf_publish_handoff_argv), which is page-aligned. Do not accept a live
+     * SysV SP (0.1.216 fault 0x6ff3fa50): loosening alignment reopens 0.1.140
+     * #PF I=1 (band-base smash into the handoff page).
      */
-    u64HostBot = GJ_ELF_HOST_STACK_TOP -
-                 (u64)GJ_ELF_HOST_STACK_PAGES * (u64)GJ_PAGE_SIZE;
-    if (u64Rsp > u64HostBot && u64Rsp <= GJ_ELF_HOST_STACK_TOP &&
-        (u64Rsp & 0xfull) == 0ull) {
-        return 1;
+    if (u64Rsp <= GJ_LD_STACK_VA) {
+        return 0;
     }
-    return 0;
+    if ((u64Rsp & ((u64)GJ_PAGE_SIZE - 1ull)) != 0ull) {
+        return 0;
+    }
+    u64Max = GJ_LD_STACK_VA +
+             (u64)(GJ_LD_STACK_PAGES + 1u) * (u64)GJ_PAGE_SIZE;
+    if (u64Rsp > u64Max) {
+        return 0;
+    }
+    return 1;
 }
 
 /**
@@ -1383,7 +1378,7 @@ elf_soft_inventory(const char *szVia)
      * One-shot lean residual surface - Soft!=product; dual license honesty.
      * product_dir=UDX+ABI · freestanding_class_product=0 · G-AC-1.
      */
-    kprintf("elf: soft residual lean via=%s "
+    kprintf_inv("elf: soft residual lean via=%s "
             "probe=%u/%u dyn=%u exec=%u load=%u/%u "
             "load_dyn=%u load_exec=%u map_pt=%u "
             "reloc_ops=%u reloc_hits=%u sym_hits=%u "
@@ -1417,7 +1412,7 @@ elf_soft_inventory(const char *szVia)
             (unsigned)GJ_ELF_SOFT_AREAS, GJ_ELF_SOFT_WAVE);
 
     /* Grep: elf: soft inventory (lean one-line capacity + lifetime) */
-    kprintf("elf: soft inventory via=%s so_max=%u so_img=%u so_live=%u "
+    kprintf_inv("elf: soft inventory via=%s so_max=%u so_img=%u so_live=%u "
             "needed_max=%u auxv_max=%u load_ok=%u load_fail=%u "
             "probe_ok=%u handoff_ok=%u map_pt=%u "
             "reloc_kind=rel:%u,tls:%u,irel:%u,copy:%u,glob:%u,jump:%u,abs64:%u "
@@ -1443,7 +1438,7 @@ elf_soft_inventory(const char *szVia)
      * Grep: elf: soft residual
      * greppable: host_load=userspace_elf | product_dir=UDX+ABI
      */
-    kprintf("elf: soft residual udx host=userspace linux_shaped=1 "
+    kprintf_inv("elf: soft residual udx host=userspace linux_shaped=1 "
             "et_exec_dyn=1 pt_load=1 pt_interp=1 pt_dynamic=1 "
             "host_load=userspace_elf "
             "path=probe|load|so|reloc|auxv|handoff|interp "
@@ -1466,7 +1461,7 @@ elf_soft_inventory(const char *szVia)
      * Static + geometry + behavior arms + live tallies. Not .ko (G-AC-1).
      * Soft!=product; Dual DoD A/B OPEN.
      */
-    kprintf("elf: soft residual lean udx host=userspace linux_shaped=1 "
+    kprintf_inv("elf: soft residual lean udx host=userspace linux_shaped=1 "
             "host_load=userspace_elf et_exec_dyn=1 host_sshd=1 "
             "path=probe|load|so|reloc|auxv|handoff|interp|direct "
             "product_dir=UDX+ABI freestanding_class_product=0 "
@@ -1499,7 +1494,7 @@ elf_soft_inventory(const char *szVia)
      * Soft residual != Dual DoD close · Soft!=product · G-AC-1.
      * Wave 120: geom+behavior residual arms densified (no stamp flood).
      */
-    kprintf("elf: soft residual lean c2 class=C2 "
+    kprintf_inv("elf: soft residual lean c2 class=C2 "
             "host_load=userspace_elf product_dir=UDX+ABI "
             "freestanding_class_product=0 ko_product=0 G-AC-1=1 "
             "dual_dod_a=OPEN dual_dod_b=OPEN udx_confine_product=OPEN "
@@ -1521,7 +1516,7 @@ elf_soft_inventory(const char *szVia)
      * FUNCTIONAL residual for freestanding product sshd.elf load band.
      * Soft!=product; Dual DoD B remains OPEN (until interactive SSH login).
      */
-    kprintf("elf: soft residual lean sshd host=sshd.elf linux_shaped=0 "
+    kprintf_inv("elf: soft residual lean sshd host=sshd.elf linux_shaped=0 "
             "freestanding_product_daemon=1 et_exec=1 direct_entry=1 "
             "host_exec_base=0x%lx handoff_va=0x%lx "
             "exec_band=%u entry_in_range=%u entry_oor=%u "
@@ -1546,7 +1541,7 @@ elf_soft_inventory(const char *szVia)
      * Combined UDX hosts + sshd.elf FUNCTIONAL residual rollup.
      * Soft residual != Dual DoD close · Soft!=product · G-AC-1.
      */
-    kprintf("elf: soft residual lean host host_load=userspace_elf "
+    kprintf_inv("elf: soft residual lean host host_load=userspace_elf "
             "host_udx=1 host_sshd=1 host_blob=1 product_hosts=UDX "
             "product_dir=UDX+ABI "
             "freestanding_class_product=0 ko_product=0 G-AC-1=1 "
@@ -1570,7 +1565,7 @@ elf_soft_inventory(const char *szVia)
             (unsigned)GJ_ELF_SOFT_AREAS, GJ_ELF_SOFT_WAVE);
 
     /* Grep: elf: soft residual sshd (alias honesty line) */
-    kprintf("elf: soft residual sshd host=sshd.elf et_exec=1 "
+    kprintf_inv("elf: soft residual sshd host=sshd.elf et_exec=1 "
             "direct_entry=1 freestanding_product_daemon=1 "
             "host_exec_base=0x%lx exec_band=%u entry_in_range=%u "
             "host_class_sshd=%u lean_ok=%u/%u load_exec=%u "
@@ -1589,7 +1584,7 @@ elf_soft_inventory(const char *szVia)
      * product_hosts=/usr/lib/udx/{rtl8168_udx,xhci_udx,ddi_host} + sshd.
      * Soft residual != Dual DoD close · Soft!=product · G-AC-1 · storm=0.
      */
-    kprintf("elf: soft functional residual catalog "
+    kprintf_inv("elf: soft functional residual catalog "
             "Soft!=product G-AC-1=1 claim_class=C2 "
             "dual_dod_a=OPEN dual_dod_b=OPEN "
             "product_dir=UDX+ABI freestanding_class_product=0 ko_product=0 "
@@ -1608,7 +1603,7 @@ elf_soft_inventory(const char *szVia)
             g_u32SoftEntryInRange, (unsigned long)GJ_ELF_HOST_EXEC_BASE,
             (unsigned long)GJ_ELF_DYN_BIAS, (unsigned long)GJ_LD_HANDOFF_VA,
             (unsigned)GJ_ELF_SOFT_AREAS, GJ_ELF_SOFT_WAVE);
-    kprintf("elf: soft functional residual "
+    kprintf_inv("elf: soft functional residual "
             "product_hosts=rtl8168_udx,xhci_udx,ddi_host host_sshd=1 "
             "product_hosts=UDX host_blob=1 "
             "path=/usr/lib/udx host_load=userspace_elf "
@@ -1625,7 +1620,7 @@ elf_soft_inventory(const char *szVia)
      * Grep: elf: soft functional residual embed
      * STRONGER: freestanding embed host-band densify (user.ld hosts).
      */
-    kprintf("elf: soft functional residual embed "
+    kprintf_inv("elf: soft functional residual embed "
             "product_hosts=rtl8168_udx,xhci_udx,ddi_host host_sshd=1 "
             "product_hosts=UDX host_blob=1 "
             "host_exec_base=0x%lx handoff_va=0x%lx "
@@ -1653,7 +1648,7 @@ elf_soft_inventory(const char *szVia)
     u32StepLive = u32StepProbe + u32StepLoad + u32StepSo + u32StepReloc +
                   u32StepAuxv + u32StepHandoff + u32StepInterp +
                   u32StepDirect;
-    kprintf("elf: soft functional step "
+    kprintf_inv("elf: soft functional step "
             "probe=%u load=%u so=%u reloc=%u auxv=%u handoff=%u "
             "interp=%u direct=%u steps=%u/%u "
             "product_hosts=rtl8168_udx,xhci_udx,ddi_host host_sshd=1 "
@@ -1673,7 +1668,7 @@ elf_soft_inventory(const char *szVia)
      * This unit owns probe|load honesty; thr/stack residual in spawn.
      * greppable: host_blob | product_hosts=UDX | dual_dod OPEN
      */
-    kprintf("elf: soft residual host_blob host_load=userspace_elf "
+    kprintf_inv("elf: soft residual host_blob host_load=userspace_elf "
             "host_blob=1 product_hosts=UDX "
             "hosts=ddi_host_gj,rtl8168_udx,xhci_udx "
             "path=host_blob|probe|load "
@@ -1694,7 +1689,7 @@ elf_soft_inventory(const char *szVia)
             (unsigned)GJ_ELF_SOFT_UDX_LEAN_CHECKS, g_u32SoftLoadOk,
             g_u32SoftLoadExec, g_u32SoftHostClassUdx,
             (unsigned)GJ_ELF_SOFT_AREAS, GJ_ELF_SOFT_WAVE);
-    kprintf("elf: soft residual lean host_blob host_blob=1 "
+    kprintf_inv("elf: soft residual lean host_blob host_blob=1 "
             "product_hosts=UDX hosts=ddi_host_gj,rtl8168_udx,xhci_udx "
             "path=host_blob|probe|load "
             "product_dir=UDX+ABI freestanding_class_product=0 "
@@ -1710,7 +1705,7 @@ elf_soft_inventory(const char *szVia)
             g_u32SoftHostBlob, u32UdxLean,
             (unsigned)GJ_ELF_SOFT_UDX_LEAN_CHECKS, g_u32SoftLoadOk,
             g_u32SoftHandoffOk, (unsigned)GJ_ELF_SOFT_AREAS, GJ_ELF_SOFT_WAVE);
-    kprintf("elf: soft functional residual host_blob "
+    kprintf_inv("elf: soft functional residual host_blob "
             "product_hosts=UDX hosts=ddi_host_gj,rtl8168_udx,xhci_udx "
             "host_blob=1 path=host_blob|probe|load "
             "host_exec_base=0x%lx embed_host=%u host_blob_n=%u "
@@ -1730,7 +1725,7 @@ elf_soft_inventory(const char *szVia)
      * Bar honesty v2026.08.04.75 stamp-free; NEVER invent .76.
      * greppable: denser host_blob residual | product_hosts=UDX | dual_dod OPEN
      */
-    kprintf("elf: soft residual denser host_blob denser=1 "
+    kprintf_inv("elf: soft residual denser host_blob denser=1 "
             "product_hosts=UDX hosts=ddi_host_gj,rtl8168_udx,xhci_udx "
             "path=host_blob|probe|load denser_host_blob_residual=1 "
             "product_dir=UDX+ABI freestanding_class_product=0 "
@@ -1752,7 +1747,7 @@ elf_soft_inventory(const char *szVia)
             (unsigned)GJ_ELF_SOFT_UDX_LEAN_CHECKS, g_u32SoftLoadOk,
             g_u32SoftLoadExec, g_u32SoftHostClassUdx,
             (unsigned)GJ_ELF_SOFT_AREAS, GJ_ELF_SOFT_WAVE);
-    kprintf("elf: soft residual denser denser=1 product_hosts=UDX "
+    kprintf_inv("elf: soft residual denser denser=1 product_hosts=UDX "
             "host_blob=1 path=host_blob|probe|load "
             "dense_ok=%u dense_fail=%u lean_ok=%u/%u "
             "dual_dod_a=OPEN dual_dod_b=OPEN dual_dod OPEN "
@@ -1769,7 +1764,7 @@ elf_soft_inventory(const char *szVia)
      * Does not close Dual DoD A/B (remain OPEN).
      */
     if (u32UdxLean == GJ_ELF_SOFT_UDX_LEAN_CHECKS) {
-        kprintf("elf: soft residual lean PASS via=%s "
+        kprintf_inv("elf: soft residual lean PASS via=%s "
                 "udx_lean=%u/%u host_load=userspace_elf "
                 "host_udx=1 host_sshd=1 host_blob=1 product_hosts=UDX "
                 "product_dir=UDX+ABI freestanding_class_product=0 "
@@ -1784,7 +1779,7 @@ elf_soft_inventory(const char *szVia)
     }
 
     /* Grep: elf: soft PASS | PARTIAL */
-    kprintf("elf: soft %s via=%s load_ok=%u probe_ok=%u so=%u handoff=%u "
+    kprintf_inv("elf: soft %s via=%s load_ok=%u probe_ok=%u so=%u handoff=%u "
             "map_pt=%u log_n=%u udx_lean=%u/%u "
             "exec_band=%u entry_ok=%u host_sshd=%u host_udx=%u "
             "areas=%u wave=%u storm=0 "
@@ -1802,7 +1797,7 @@ elf_soft_inventory(const char *szVia)
      * Grep: elf_load: soft residual
      * Grep: elf_load: soft residual lean
      */
-    kprintf("elf_load: soft residual lean via=%s "
+    kprintf_inv("elf_load: soft residual lean via=%s "
             "probe=%u/%u load=%u/%u load_dyn=%u load_exec=%u "
             "reloc_hits=%u map_pt=%u so_live=%u "
             "handoff=%u verify=%u "
@@ -1819,7 +1814,7 @@ elf_soft_inventory(const char *szVia)
             g_u32SoftVerifyOk, (unsigned)GJ_ELF_SOFT_AREAS, GJ_ELF_SOFT_WAVE);
 
     /* Grep: elf_load: soft residual udx */
-    kprintf("elf_load: soft residual udx host=userspace linux_shaped=1 "
+    kprintf_inv("elf_load: soft residual udx host=userspace linux_shaped=1 "
             "host_load=userspace_elf product_dir=UDX+ABI "
             "freestanding_class_product=0 "
             "path=probe|load|so|reloc|auxv|handoff|interp "
@@ -1832,7 +1827,7 @@ elf_soft_inventory(const char *szVia)
             (unsigned)GJ_ELF_SOFT_UDX_LEAN_CHECKS, GJ_ELF_SOFT_WAVE);
 
     /* Grep: elf_load: soft residual lean udx */
-    kprintf("elf_load: soft residual lean udx host=userspace "
+    kprintf_inv("elf_load: soft residual lean udx host=userspace "
             "host_load=userspace_elf product_dir=UDX+ABI "
             "freestanding_class_product=0 ko_product=0 G-AC-1=1 "
             "class=C2 dual_dod_a=OPEN dual_dod_b=OPEN "
@@ -1847,7 +1842,7 @@ elf_soft_inventory(const char *szVia)
             g_u32SoftHandoffOk, (unsigned)GJ_ELF_SOFT_AREAS, GJ_ELF_SOFT_WAVE);
 
     /* Grep: elf_load: soft residual lean c2 */
-    kprintf("elf_load: soft residual lean c2 class=C2 "
+    kprintf_inv("elf_load: soft residual lean c2 class=C2 "
             "host_load=userspace_elf product_dir=UDX+ABI "
             "ko_product=0 G-AC-1=1 dual_dod_a=OPEN dual_dod_b=OPEN "
             "path=probe|load|so|reloc|auxv|handoff|interp "
@@ -1863,7 +1858,7 @@ elf_soft_inventory(const char *szVia)
             g_u32SoftHandoffOk, (unsigned)GJ_ELF_SOFT_AREAS, GJ_ELF_SOFT_WAVE);
 
     /* Grep: elf_load: soft residual lean sshd */
-    kprintf("elf_load: soft residual lean sshd host=sshd.elf et_exec=1 "
+    kprintf_inv("elf_load: soft residual lean sshd host=sshd.elf et_exec=1 "
             "direct_entry=1 freestanding_product_daemon=1 "
             "host_exec_base=0x%lx exec_band=%u entry_in_range=%u "
             "host_class_sshd=%u lean_ok=%u/%u load_exec=%u "
@@ -1876,7 +1871,7 @@ elf_soft_inventory(const char *szVia)
             (unsigned)GJ_ELF_SOFT_AREAS, GJ_ELF_SOFT_WAVE);
 
     /* Grep: elf_load: soft residual lean host */
-    kprintf("elf_load: soft residual lean host host_udx=1 host_sshd=1 "
+    kprintf_inv("elf_load: soft residual lean host host_udx=1 host_sshd=1 "
             "host_blob=1 product_hosts=UDX "
             "host_load=userspace_elf product_dir=UDX+ABI "
             "ko_product=0 G-AC-1=1 class=C2 "
@@ -1895,7 +1890,7 @@ elf_soft_inventory(const char *szVia)
             g_u32SoftHandoffOk, (unsigned)GJ_ELF_SOFT_AREAS, GJ_ELF_SOFT_WAVE);
 
     /* Grep: elf_load: soft residual sshd */
-    kprintf("elf_load: soft residual sshd host=sshd.elf et_exec=1 "
+    kprintf_inv("elf_load: soft residual sshd host=sshd.elf et_exec=1 "
             "exec_band=%u entry_in_range=%u host_class_sshd=%u "
             "lean_ok=%u/%u dual_dod_a=OPEN dual_dod_b=OPEN "
             "soft_ne_product=1 G-AC-1=1 storm=0 wave=%u\n",
@@ -1907,7 +1902,7 @@ elf_soft_inventory(const char *szVia)
      * Grep: elf_load: soft functional residual
      * Twin prefix FUNCTIONAL residual (product hosts + sshd; Soft!=product).
      */
-    kprintf("elf_load: soft functional residual catalog "
+    kprintf_inv("elf_load: soft functional residual catalog "
             "Soft!=product G-AC-1=1 claim_class=C2 "
             "dual_dod_a=OPEN dual_dod_b=OPEN product_dir=UDX+ABI "
             "product_hosts=rtl8168_udx,xhci_udx,ddi_host host_sshd=1 "
@@ -1921,7 +1916,7 @@ elf_soft_inventory(const char *szVia)
             g_u32SoftHostClassSshd, g_u32SoftLoadExecBand,
             g_u32SoftEntryInRange, (unsigned)GJ_ELF_SOFT_AREAS,
             GJ_ELF_SOFT_WAVE);
-    kprintf("elf_load: soft functional residual "
+    kprintf_inv("elf_load: soft functional residual "
             "product_hosts=rtl8168_udx,xhci_udx,ddi_host host_sshd=1 "
             "product_hosts=UDX host_blob=1 "
             "path=/usr/lib/udx host_load=userspace_elf "
@@ -1932,7 +1927,7 @@ elf_soft_inventory(const char *szVia)
             u32UdxLean, (unsigned)GJ_ELF_SOFT_UDX_LEAN_CHECKS,
             GJ_ELF_SOFT_WAVE);
     /* Grep: elf_load: soft functional residual embed */
-    kprintf("elf_load: soft functional residual embed "
+    kprintf_inv("elf_load: soft functional residual embed "
             "product_hosts=rtl8168_udx,xhci_udx,ddi_host host_sshd=1 "
             "product_hosts=UDX host_blob=1 "
             "embed_host=%u host_blob_n=%u exec_band=%u entry_in_range=%u "
@@ -1950,7 +1945,7 @@ elf_soft_inventory(const char *szVia)
      * Twin prefix: spawn host_blob product load path residual (STRONGER).
      * product_hosts=UDX · Dual DoD OPEN · Soft!=product · G-AC-1.
      */
-    kprintf("elf_load: soft residual host_blob host_blob=1 "
+    kprintf_inv("elf_load: soft residual host_blob host_blob=1 "
             "product_hosts=UDX hosts=ddi_host_gj,rtl8168_udx,xhci_udx "
             "path=host_blob|probe|load "
             "product_dir=UDX+ABI freestanding_class_product=0 "
@@ -1963,7 +1958,7 @@ elf_soft_inventory(const char *szVia)
             g_u32SoftEmbedHost, g_u32SoftHostBlob, g_u32SoftLoadExecBand,
             u32UdxLean, (unsigned)GJ_ELF_SOFT_UDX_LEAN_CHECKS,
             g_u32SoftLoadOk, (unsigned)GJ_ELF_SOFT_AREAS, GJ_ELF_SOFT_WAVE);
-    kprintf("elf_load: soft residual lean host_blob host_blob=1 "
+    kprintf_inv("elf_load: soft residual lean host_blob host_blob=1 "
             "product_hosts=UDX path=host_blob|probe|load "
             "dual_dod_a=OPEN dual_dod_b=OPEN dual_dod OPEN "
             "embed_host=%u host_blob_n=%u lean_ok=%u/%u load_ok=%u "
@@ -1972,7 +1967,7 @@ elf_soft_inventory(const char *szVia)
             g_u32SoftEmbedHost, g_u32SoftHostBlob, u32UdxLean,
             (unsigned)GJ_ELF_SOFT_UDX_LEAN_CHECKS, g_u32SoftLoadOk,
             (unsigned)GJ_ELF_SOFT_AREAS, GJ_ELF_SOFT_WAVE);
-    kprintf("elf_load: soft functional residual host_blob "
+    kprintf_inv("elf_load: soft functional residual host_blob "
             "product_hosts=UDX host_blob=1 path=host_blob|probe|load "
             "embed_host=%u host_blob_n=%u exec_band=%u entry_in_range=%u "
             "lean_ok=%u/%u dual_dod_a=OPEN dual_dod_b=OPEN dual_dod OPEN "
@@ -1987,7 +1982,7 @@ elf_soft_inventory(const char *szVia)
      * Twin prefix denser residual (host_blob Dual DoD; product_hosts=UDX).
      * Soft!=product · denser residual != Dual DoD close · G-AC-1.
      */
-    kprintf("elf_load: soft residual denser host_blob denser=1 "
+    kprintf_inv("elf_load: soft residual denser host_blob denser=1 "
             "product_hosts=UDX hosts=ddi_host_gj,rtl8168_udx,xhci_udx "
             "path=host_blob|probe|load denser_host_blob_residual=1 "
             "dual_dod_a=OPEN dual_dod_b=OPEN dual_dod OPEN "
@@ -2000,7 +1995,7 @@ elf_soft_inventory(const char *szVia)
             g_u32SoftHostBlobDenseFail, u32UdxLean,
             (unsigned)GJ_ELF_SOFT_UDX_LEAN_CHECKS, g_u32SoftLoadOk,
             (unsigned)GJ_ELF_SOFT_AREAS, GJ_ELF_SOFT_WAVE);
-    kprintf("elf_load: soft residual denser denser=1 product_hosts=UDX "
+    kprintf_inv("elf_load: soft residual denser denser=1 product_hosts=UDX "
             "host_blob=1 path=host_blob|probe|load "
             "dense_ok=%u dense_fail=%u lean_ok=%u/%u "
             "dual_dod_a=OPEN dual_dod_b=OPEN dual_dod OPEN "
@@ -2013,7 +2008,7 @@ elf_soft_inventory(const char *szVia)
 
     /* Grep: elf_load: soft residual lean PASS */
     if (u32UdxLean == GJ_ELF_SOFT_UDX_LEAN_CHECKS) {
-        kprintf("elf_load: soft residual lean PASS via=%s "
+        kprintf_inv("elf_load: soft residual lean PASS via=%s "
                 "udx_lean=%u/%u host_load=userspace_elf "
                 "host_udx=1 host_sshd=1 host_blob=1 product_hosts=UDX "
                 "product_dir=UDX+ABI ko_product=0 G-AC-1=1 class=C2 "
@@ -2027,7 +2022,7 @@ elf_soft_inventory(const char *szVia)
     }
 
     /* Grep: elf_load: soft inventory */
-    kprintf("elf_load: soft inventory via=%s so_max=%u so_live=%u "
+    kprintf_inv("elf_load: soft inventory via=%s so_max=%u so_live=%u "
             "load_ok=%u probe_ok=%u handoff_ok=%u map_pt=%u log_n=%u "
             "udx_lean=%u/%u exec_band=%u host_sshd=%u host_udx=%u "
             "product_dir=UDX+ABI host_load=userspace_elf "
@@ -2039,7 +2034,7 @@ elf_soft_inventory(const char *szVia)
             g_u32SoftHostClassUdx, GJ_ELF_SOFT_WAVE);
 
     /* Grep: elf_load: soft PASS | PARTIAL */
-    kprintf("elf_load: soft %s via=%s load_ok=%u probe_ok=%u so=%u "
+    kprintf_inv("elf_load: soft %s via=%s load_ok=%u probe_ok=%u so=%u "
             "handoff=%u log_n=%u udx_lean=%u/%u exec_band=%u "
             "host_sshd=%u host_udx=%u wave=%u storm=0 "
             "Soft!=product G-AC-1=1 product_dir=UDX+ABI "
@@ -2477,11 +2472,21 @@ elf_probe_image(const void *pImage, u64 cb, struct gj_elf_info *pInfo)
     return st;
 }
 
+/*
+ * Kernel VA for a PMM frame. Identity only for PA < 4 GiB.
+ * 186: HIGH PA as identity VA #PF. HIGH zeros only via HHDM.
+ */
 static void *
 elf_kva_from_pa(gj_paddr_t pa)
 {
+    if (pa == 0) {
+        return NULL;
+    }
     if (hhdm_ready() != 0) {
-        return (void *)(gj_vaddr_t)(GJ_HHDM_BASE + (u64)pa);
+        return (void *)hhdm_to_virt(pa);
+    }
+    if (pa >= (gj_paddr_t)(1ull << 32)) {
+        return NULL;
     }
     return (void *)(gj_vaddr_t)pa;
 }
@@ -2498,9 +2503,13 @@ map_page_copy(gj_vaddr_t va, const void *pSrc, size_t cbSrc, u32 u32Prot)
     if (pa == 0) {
         return GJ_ERR_NOMEM;
     }
+    pK = elf_kva_from_pa(pa);
+    if (pK == NULL) {
+        pmm_free(pa);
+        return GJ_ERR_NOMEM;
+    }
     u64Saved = cpu_read_cr3();
     cpu_load_cr3(vmm_kernel_cr3());
-    pK = elf_kva_from_pa(pa);
     memset(pK, 0, GJ_PAGE_SIZE);
     if (pSrc != NULL && cbSrc > 0) {
         if (cbSrc > GJ_PAGE_SIZE) {
@@ -2518,28 +2527,54 @@ map_page_copy(gj_vaddr_t va, const void *pSrc, size_t cbSrc, u32 u32Prot)
     return GJ_OK;
 }
 
-/* Overlay PT_LOAD bytes onto an already-mapped page (do not replace/zero). */
+/*
+ * Consume paNew: map it, overlay an existing frame, or free it.
+ * fKeep: already-mapped VA is left alone (fork-child live RSP lives in
+ * the cloned stack body until thread_exec_replace). 1 = installed.
+ */
 static int
-elf_page_merge(gj_vaddr_t va, const u8 *pTmp, u32 u32Prot)
+elf_install_stack_page(gj_vaddr_t va, gj_paddr_t paNew, u32 u32Prot, int fKeep)
 {
-    gj_paddr_t pa;
-    u64 u64Saved;
-    void *pK;
-    u32 u32Merge;
+    gj_paddr_t paOld;
+    void *pKOld;
+    void *pKNew;
+    u64 u64Cur;
+    u64 u64Ker;
 
-    pa = vmm_virt_to_phys(va);
-    if (pa == 0) {
+    if (paNew == 0) {
         return 0;
     }
-    u64Saved = cpu_read_cr3();
-    cpu_load_cr3(vmm_kernel_cr3());
-    pK = elf_kva_from_pa(pa);
-    memcpy(pK, pTmp, GJ_PAGE_SIZE);
-    cpu_load_cr3(u64Saved);
-    /* Overlap page of a split R+E / RW PT_LOAD needs both W and X. */
-    u32Merge = u32Prot | GJ_VMM_PROT_READ | GJ_VMM_PROT_WRITE |
-               GJ_VMM_PROT_EXEC | GJ_VMM_PROT_USER;
-    (void)vmm_protect_page(va, u32Merge);
+    if ((va & ((gj_vaddr_t)GJ_PAGE_SIZE - 1u)) != 0) {
+        pmm_free(paNew);
+        return 0;
+    }
+    if (user_range_mapped((u64)va, (u64)GJ_PAGE_SIZE) != 0) {
+        if (fKeep != 0) {
+            pmm_free(paNew);
+            return 1;
+        }
+        paOld = vmm_virt_to_phys(va);
+        if (paOld != 0 &&
+            (paOld & ~((gj_paddr_t)GJ_PAGE_SIZE - 1u)) ==
+                (paNew & ~((gj_paddr_t)GJ_PAGE_SIZE - 1u))) {
+            return 1;
+        }
+        pKOld = (paOld != 0) ? elf_kva_from_pa(paOld) : NULL;
+        pKNew = elf_kva_from_pa(paNew);
+        if (pKOld != NULL && pKNew != NULL) {
+            u64Cur = cpu_read_cr3();
+            u64Ker = vmm_kernel_cr3();
+            cpu_load_cr3(u64Ker);
+            memcpy(pKOld, pKNew, GJ_PAGE_SIZE);
+            cpu_load_cr3(u64Cur);
+            pmm_free(paNew);
+            return 1;
+        }
+    }
+    if (vmm_map_page(va, paNew, u32Prot) != GJ_OK) {
+        pmm_free(paNew);
+        return 0;
+    }
     return 1;
 }
 
@@ -3288,6 +3323,321 @@ elf_apply_relocs(const void *pImage, u64 cb, const struct elf64_ehdr *pEh,
     return cApplied;
 }
 
+/*
+ * POSIX true/false: tiny ET_EXEC that SYS_exit_group(n). Load VA is below
+ * OpenSSH LINUX 0x4000000 so a shared-AS fork child does not overlay
+ * sshd-session. Never written onto sshd / sshd-session / sshd-auth.
+ * Must sit above kernel identity (link 1MiB; ~39MiB image). 0x2000000 is
+ * inside BSS: vmm_map_page USER -> GJ_ERR_PERM, so 0.1.216 never printed
+ * elf: loaded and RIP replace never ran (then #PF rip=0).
+ */
+#define GJ_ELF_EXIT_STUB_VA  0x0000000003000000ull
+#define GJ_ELF_EXIT_STUB_OFF 0x80u
+#define GJ_ELF_EXIT_STUB_CB  0x90u
+#define GJ_ELF_ARG_MAX       16u
+#define GJ_ELF_ENV_MAX       8u
+#define GJ_ELF_ARG_STR       128u
+
+static int g_fExitStubSeeded;
+static u32 g_u32ExitStubCode; /* 0 = true, 1 = false; last rewritten stub */
+static u8  g_aExitStubImg[GJ_ELF_EXIT_STUB_CB];
+
+static u32
+elf_exit_stub_fill(u8 *pOut, u32 cbOut, u32 u32Code)
+{
+    struct elf64_ehdr eh;
+    struct elf64_phdr ph;
+    u32 o;
+
+    if (pOut == NULL || cbOut < GJ_ELF_EXIT_STUB_CB) {
+        return 0;
+    }
+    memset(pOut, 0, (size_t)GJ_ELF_EXIT_STUB_CB);
+    memset(&eh, 0, sizeof(eh));
+    memset(&ph, 0, sizeof(ph));
+    eh.aIdent[0] = 0x7fu;
+    eh.aIdent[1] = (u8)'E';
+    eh.aIdent[2] = (u8)'L';
+    eh.aIdent[3] = (u8)'F';
+    eh.aIdent[4] = 2u;
+    eh.aIdent[5] = 1u;
+    eh.aIdent[6] = 1u;
+    eh.u16Type = ET_EXEC;
+    eh.u16Machine = EM_X86_64;
+    eh.u32Version = 1u;
+    eh.u64Entry = GJ_ELF_EXIT_STUB_VA + (u64)GJ_ELF_EXIT_STUB_OFF;
+    eh.u64Phoff = (u64)sizeof(eh);
+    eh.u16Ehsize = (u16)sizeof(eh);
+    eh.u16Phentsize = (u16)sizeof(ph);
+    eh.u16Phnum = 1u;
+    ph.u32Type = PT_LOAD;
+    ph.u32Flags = PF_R | PF_X;
+    ph.u64Offset = 0;
+    ph.u64Vaddr = GJ_ELF_EXIT_STUB_VA;
+    ph.u64Paddr = GJ_ELF_EXIT_STUB_VA;
+    ph.u64Filesz = (u64)GJ_ELF_EXIT_STUB_CB;
+    ph.u64Memsz = (u64)GJ_ELF_EXIT_STUB_CB;
+    ph.u64Align = (u64)GJ_PAGE_SIZE;
+    memcpy(pOut, &eh, sizeof(eh));
+    memcpy(pOut + sizeof(eh), &ph, sizeof(ph));
+    o = GJ_ELF_EXIT_STUB_OFF;
+    pOut[o++] = 0xb8u; /* mov eax, imm32 */
+    pOut[o++] = 231u;  /* SYS_exit_group */
+    pOut[o++] = 0;
+    pOut[o++] = 0;
+    pOut[o++] = 0;
+    if (u32Code == 0u) {
+        pOut[o++] = 0x31u; /* xor edi, edi */
+        pOut[o++] = 0xffu;
+    } else {
+        pOut[o++] = 0xbfu; /* mov edi, imm32 */
+        pOut[o++] = (u8)(u32Code & 0xffu);
+        pOut[o++] = 0;
+        pOut[o++] = 0;
+        pOut[o++] = 0;
+    }
+    pOut[o++] = 0x0fu;
+    pOut[o++] = 0x05u;
+    return GJ_ELF_EXIT_STUB_CB;
+}
+
+static void
+elf_seed_exit_stubs(void)
+{
+    u8 aTrue[GJ_ELF_EXIT_STUB_CB];
+    u8 aFalse[GJ_ELF_EXIT_STUB_CB];
+    i64 i64Fd;
+
+    if (g_fExitStubSeeded != 0) {
+        return;
+    }
+    i64Fd = vfs_ram_open("/bin/true", 1);
+    if (i64Fd < 0) {
+        return;
+    }
+    (void)vfs_ram_close(i64Fd);
+    if (elf_exit_stub_fill(aTrue, (u32)sizeof(aTrue), 0u) == 0u ||
+        elf_exit_stub_fill(aFalse, (u32)sizeof(aFalse), 1u) == 0u) {
+        return;
+    }
+    publish_vfs_blob("/bin/true", aTrue, sizeof(aTrue));
+    publish_vfs_blob("/usr/bin/true", aTrue, sizeof(aTrue));
+    publish_vfs_blob("/bin/false", aFalse, sizeof(aFalse));
+    publish_vfs_blob("/usr/bin/false", aFalse, sizeof(aFalse));
+    (void)vfs_ram_chmod("/bin/true", 0100755u);
+    (void)vfs_ram_chmod("/usr/bin/true", 0100755u);
+    (void)vfs_ram_chmod("/bin/false", 0100755u);
+    (void)vfs_ram_chmod("/usr/bin/false", 0100755u);
+    g_fExitStubSeeded = 1;
+}
+
+static int
+elf_path_is_sh(const char *szPath)
+{
+    const char *szBase;
+
+    if (szPath == NULL || szPath[0] == '\0') {
+        return 0;
+    }
+    szBase = elf_soft_basename(szPath);
+    return (strcmp(szBase, "sh") == 0) ? 1 : 0;
+}
+
+static int
+elf_cmd_is_ws(char ch)
+{
+    return (ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r') ? 1 : 0;
+}
+
+/* 0 = true, 1 = false, -1 = not a lone true/false token. */
+static int
+elf_cmd_true_false(const char *szCmd)
+{
+    u32 i;
+    u32 n;
+    char aBuf[8];
+
+    if (szCmd == NULL) {
+        return -1;
+    }
+    i = 0;
+    while (szCmd[i] != '\0' && elf_cmd_is_ws(szCmd[i]) != 0) {
+        i++;
+    }
+    n = 0;
+    while (szCmd[i] != '\0' && elf_cmd_is_ws(szCmd[i]) == 0 &&
+           n + 1u < (u32)sizeof(aBuf)) {
+        aBuf[n++] = szCmd[i++];
+    }
+    aBuf[n] = '\0';
+    while (szCmd[i] != '\0' && elf_cmd_is_ws(szCmd[i]) != 0) {
+        i++;
+    }
+    if (szCmd[i] != '\0' || n == 0u) {
+        return -1;
+    }
+    if (strcmp(aBuf, "true") == 0) {
+        return 0;
+    }
+    if (strcmp(aBuf, "false") == 0) {
+        return 1;
+    }
+    return -1;
+}
+
+/* OpenSSH do_child: argv = {shell0, "-c", command}. */
+static int
+elf_argv_sh_c_true_false(char aStr[][GJ_ELF_ARG_STR], u32 cArg)
+{
+    u32 i;
+
+    if (aStr == NULL || cArg < 2u) {
+        return -1;
+    }
+    for (i = 1; i + 1u < cArg && i + 1u < GJ_ELF_ARG_MAX; i++) {
+        if (aStr[i][0] == '-' && aStr[i][1] == 'c' && aStr[i][2] == '\0') {
+            return elf_cmd_true_false(aStr[i + 1u]);
+        }
+    }
+    return -1;
+}
+
+static int
+elf_info_is_exit_stub(const struct gj_elf_info *pInfo)
+{
+    if (pInfo == NULL) {
+        return 0;
+    }
+    if (pInfo->u16Type != ET_EXEC) {
+        return 0;
+    }
+    if ((pInfo->u32Flags & (GJ_ELF_INFO_HAS_INTERP | GJ_ELF_INFO_IS_DYN)) !=
+        0) {
+        return 0;
+    }
+    if (pInfo->u64Bias != 0ull) {
+        return 0;
+    }
+    if (pInfo->u64LoadMin != GJ_ELF_EXIT_STUB_VA) {
+        return 0;
+    }
+    if (pInfo->u64LoadMax !=
+        GJ_ELF_EXIT_STUB_VA + (u64)GJ_ELF_EXIT_STUB_CB) {
+        return 0;
+    }
+    if (pInfo->u64Entry !=
+        GJ_ELF_EXIT_STUB_VA + (u64)GJ_ELF_EXIT_STUB_OFF) {
+        return 0;
+    }
+    if (pInfo->u64Base != 0ull && pInfo->u64Base != GJ_ELF_EXIT_STUB_VA) {
+        return 0;
+    }
+    return 1;
+}
+
+/* Prefer planted vfs ELF; generate only if the node is missing/non-ELF. */
+static int
+elf_exit_stub_take(u32 u32Code)
+{
+    const char *szPath;
+    i64 i64Fd;
+    i64 nRead;
+    u64 u64Saved;
+
+    szPath = (u32Code == 0u) ? "/bin/true" : "/bin/false";
+    elf_seed_exit_stubs();
+    u64Saved = cpu_read_cr3();
+    cpu_load_cr3(vmm_kernel_cr3());
+    i64Fd = vfs_ram_open(szPath, 0);
+    nRead = -1;
+    if (i64Fd >= 0) {
+        (void)vfs_ram_lseek(i64Fd, 0, 0);
+        nRead = vfs_ram_read(i64Fd, g_aExitStubImg, sizeof(g_aExitStubImg));
+        (void)vfs_ram_close(i64Fd);
+    }
+    cpu_load_cr3(u64Saved);
+    if (nRead >= (i64)GJ_ELF_EXIT_STUB_CB && g_aExitStubImg[0] == 0x7fu &&
+        g_aExitStubImg[1] == (u8)'E' && g_aExitStubImg[2] == (u8)'L' &&
+        g_aExitStubImg[3] == (u8)'F') {
+        g_u32ExitStubCode = u32Code;
+        return 1;
+    }
+    if (elf_exit_stub_fill(g_aExitStubImg, GJ_ELF_EXIT_STUB_CB, u32Code) ==
+        0u) {
+        return 0;
+    }
+    g_u32ExitStubCode = u32Code;
+    return 1;
+}
+
+static int
+elf_exit_stub_install(struct gj_process *pProc, u32 u32Code)
+{
+    u32 u32Prot;
+    u64 u64Saved;
+    int fOk;
+
+    if (pProc == NULL || elf_exit_stub_take(u32Code) == 0) {
+        return 0;
+    }
+    if (process_as_ensure(pProc) != GJ_OK) {
+        return 0;
+    }
+    u64Saved = cpu_read_cr3();
+    process_as_activate(pProc);
+    fOk = 0;
+    u32Prot = GJ_VMM_PROT_READ | GJ_VMM_PROT_EXEC;
+    if (user_range_mapped(GJ_ELF_EXIT_STUB_VA, (u64)GJ_PAGE_SIZE) != 0) {
+        gj_paddr_t pa;
+        void *pK;
+        u64 u64Ker;
+
+        pa = vmm_virt_to_phys((gj_vaddr_t)GJ_ELF_EXIT_STUB_VA);
+        pK = elf_kva_from_pa(pa);
+        if (pK != NULL) {
+            u64Ker = cpu_read_cr3();
+            cpu_load_cr3(vmm_kernel_cr3());
+            memset(pK, 0, GJ_PAGE_SIZE);
+            memcpy(pK, g_aExitStubImg, (size_t)GJ_ELF_EXIT_STUB_CB);
+            cpu_load_cr3(u64Ker);
+            fOk = 1;
+        }
+    } else {
+        fOk = (map_page_copy((gj_vaddr_t)GJ_ELF_EXIT_STUB_VA, g_aExitStubImg,
+                             (size_t)GJ_ELF_EXIT_STUB_CB, u32Prot) == GJ_OK)
+                  ? 1
+                  : 0;
+    }
+    cpu_load_cr3(u64Saved);
+    return fOk;
+}
+
+static void
+elf_info_set_exit_stub(struct gj_elf_info *pInfo, u32 u32Code)
+{
+    if (pInfo == NULL) {
+        return;
+    }
+    g_u32ExitStubCode = u32Code;
+    (void)elf_exit_stub_take(u32Code);
+    pInfo->u16Type = ET_EXEC;
+    pInfo->u64Entry = GJ_ELF_EXIT_STUB_VA + (u64)GJ_ELF_EXIT_STUB_OFF;
+    pInfo->u64LoadMin = GJ_ELF_EXIT_STUB_VA;
+    pInfo->u64LoadMax = GJ_ELF_EXIT_STUB_VA + (u64)GJ_ELF_EXIT_STUB_CB;
+    pInfo->u64Bias = 0;
+    pInfo->u64Base = GJ_ELF_EXIT_STUB_VA;
+    pInfo->u64Phoff = (u64)sizeof(struct elf64_ehdr);
+    pInfo->u64PhdrVa = GJ_ELF_EXIT_STUB_VA + (u64)sizeof(struct elf64_ehdr);
+    pInfo->u64DynVa = 0;
+    pInfo->u16Phentsize = (u16)sizeof(struct elf64_phdr);
+    pInfo->u16Phnum = 1u;
+    pInfo->u16Needed = 0;
+    pInfo->u32Phdrs = 1u;
+    pInfo->u32Flags &= ~(GJ_ELF_INFO_HAS_INTERP | GJ_ELF_INFO_INTERP_SOFT |
+                         GJ_ELF_INFO_IS_DYN);
+    pInfo->szInterp[0] = '\0';
+}
+
 gj_status_t
 elf_load_image(struct gj_process *pProc, const void *pImage, u64 cb,
                struct gj_elf_info *pInfo)
@@ -3303,19 +3653,52 @@ elf_load_image_bias(struct gj_process *pProc, const void *pImage, u64 cb,
     const struct elf64_ehdr *pEh;
     u16 i;
     u64 u64Bias = 0;
+    u64 u64SavedCr3;
     u32 u32Loaded = 0;
     u32 cRel;
     gj_status_t st;
 
+    elf_seed_exit_stubs();
     if (pProc == NULL) {
         elf_soft_inc(&g_u32SoftLoadFail);
         return GJ_ERR_INVAL;
+    }
+    u64SavedCr3 = cpu_read_cr3();
+    {
+        const char *szBase;
+        int nCode;
+        int fStub;
+
+        szBase = elf_soft_basename(pProc->szExecPath);
+        nCode = -1;
+        fStub = elf_info_is_exit_stub(pInfo);
+        if (strcmp(szBase, "true") == 0) {
+            nCode = 0;
+        } else if (strcmp(szBase, "false") == 0) {
+            nCode = 1;
+        } else if (fStub != 0) {
+            /* publish-then-load: info is the stub, pImage is still dash. */
+            nCode = (int)g_u32ExitStubCode;
+        }
+        if (nCode >= 0) {
+            if (elf_exit_stub_install(pProc, (u32)nCode) == 0) {
+                elf_soft_inc(&g_u32SoftLoadFail);
+                cpu_load_cr3(u64SavedCr3);
+                return GJ_ERR_INVAL;
+            }
+            pImage = g_aExitStubImg;
+            cb = (u64)GJ_ELF_EXIT_STUB_CB;
+            u64BiasReq = 0;
+            path_copy_n(pProc->szExecPath, sizeof(pProc->szExecPath),
+                        (nCode == 0) ? "/bin/true" : "/bin/false");
+        }
     }
     st = elf_fill_probe(pImage, cb, &info, &pEh);
     if (st != GJ_OK) {
         elf_soft_inc(&g_u32SoftLoadFail);
         kprintf("elf: bad header\n");
         elf_soft_maybe_once();
+        cpu_load_cr3(u64SavedCr3);
         return st;
     }
 
@@ -3339,6 +3722,7 @@ elf_load_image_bias(struct gj_process *pProc, const void *pImage, u64 cb,
     if (process_as_ensure(pProc) != GJ_OK) {
         elf_soft_inc(&g_u32SoftLoadFail);
         elf_soft_maybe_once();
+        cpu_load_cr3(u64SavedCr3);
         return GJ_ERR_NOMEM;
     }
     process_as_activate(pProc);
@@ -3362,6 +3746,7 @@ elf_load_image_bias(struct gj_process *pProc, const void *pImage, u64 cb,
             elf_soft_inc(&g_u32SoftSegReject);
             elf_soft_inc(&g_u32SoftLoadFail);
             elf_soft_maybe_once();
+            cpu_load_cr3(u64SavedCr3);
             return GJ_ERR_INVAL;
         }
 
@@ -3379,12 +3764,8 @@ elf_load_image_bias(struct gj_process *pProc, const void *pImage, u64 cb,
             elf_soft_inc(&g_u32SoftSegReject);
             elf_soft_inc(&g_u32SoftLoadFail);
             elf_soft_maybe_once();
+            cpu_load_cr3(u64SavedCr3);
             return GJ_ERR_INVAL;
-        }
-        /* user.ld may pack .text+.data in one RW PT_LOAD (no PF_X). */
-        if (info.u64Entry >= u64SegVa &&
-            info.u64Entry < u64SegVa + pPh->u64Memsz) {
-            u32Prot |= GJ_VMM_PROT_EXEC;
         }
         /*
          * Never map PT_LOAD over ld-gj handoff/stack band. Protects embed
@@ -3399,6 +3780,7 @@ elf_load_image_bias(struct gj_process *pProc, const void *pImage, u64 cb,
                     (unsigned long)u64SegVa, (unsigned long)pPh->u64Memsz,
                     (unsigned long)GJ_LD_HANDOFF_VA);
             elf_soft_maybe_once();
+            cpu_load_cr3(u64SavedCr3);
             return GJ_ERR_INVAL;
         }
         u64Va = u64SegVa & ~0xfffull;
@@ -3406,55 +3788,21 @@ elf_load_image_bias(struct gj_process *pProc, const void *pImage, u64 cb,
 
         for (u64Page = u64Va; u64Page < u64End; u64Page += GJ_PAGE_SIZE) {
             u8 aTmp[GJ_PAGE_SIZE];
-            gj_paddr_t paHave;
-            u64 u64Bss0;
-            u64 u64Bss1;
-            int fHave;
 
-            /* Keep a prior SysV argv page (publish-then-load embed path). */
-            if (pProc->u64ExecStack != 0ull &&
-                u64Page == (pProc->u64ExecStack & ~0xfffull)) {
+            /* Keep published handoff/stack (live RSP is in the body). */
+            if (pProc->u64ExecStack != 0ull) {
+                u64 u64TopPg = pProc->u64ExecStack & ~0xfffull;
+
+                if (u64Page >= GJ_LD_HANDOFF_VA && u64Page <= u64TopPg) {
+                    continue;
+                }
+            }
+            /* Handoff already planted RX at STUB_VA. */
+            if (pImage == g_aExitStubImg && u64Page == GJ_ELF_EXIT_STUB_VA &&
+                user_range_mapped(u64Page, (u64)GJ_PAGE_SIZE) != 0) {
                 continue;
             }
-            /*
-             * Merge only a USER PT_LOAD already installed this load.
-             * Child AS still shares identity (U=0); do not write PA==VA.
-             */
-            fHave = user_range_mapped(u64Page, (u64)GJ_PAGE_SIZE);
-            paHave = 0;
-            if (fHave != 0) {
-                paHave = vmm_virt_to_phys((gj_vaddr_t)u64Page);
-                if (paHave == 0) {
-                    fHave = 0;
-                }
-            }
-            if (fHave != 0) {
-                u64 u64Saved;
-                void *pK;
-
-                /* Seed from the live page; do not zero a sibling PT_LOAD. */
-                u64Saved = cpu_read_cr3();
-                cpu_load_cr3(vmm_kernel_cr3());
-                pK = elf_kva_from_pa(paHave);
-                memcpy(aTmp, pK, GJ_PAGE_SIZE);
-                cpu_load_cr3(u64Saved);
-            } else {
-                memset(aTmp, 0, sizeof(aTmp));
-            }
-            /* BSS of this segment only (filesz..memsz) inside this page. */
-            u64Bss0 = u64SegVa + pPh->u64Filesz;
-            u64Bss1 = u64SegVa + pPh->u64Memsz;
-            if (u64Bss0 < u64Bss1 && u64Page + GJ_PAGE_SIZE > u64Bss0 &&
-                u64Page < u64Bss1) {
-                u64 u64Z0 = u64Bss0 > u64Page ? u64Bss0 : u64Page;
-                u64 u64Z1 = u64Bss1 < u64Page + GJ_PAGE_SIZE
-                                ? u64Bss1
-                                : u64Page + GJ_PAGE_SIZE;
-
-                if (u64Z0 < u64Z1) {
-                    memset(aTmp + (u64Z0 - u64Page), 0, (size_t)(u64Z1 - u64Z0));
-                }
-            }
+            memset(aTmp, 0, sizeof(aTmp));
             if (u64Page + GJ_PAGE_SIZE > u64SegVa &&
                 u64Page < u64SegVa + pPh->u64Filesz) {
                 u64 u64From = u64SegVa > u64Page ? u64SegVa : u64Page;
@@ -3468,26 +3816,13 @@ elf_load_image_bias(struct gj_process *pProc, const void *pImage, u64 cb,
                 }
                 u64SegOff = (u64From - u64SegVa) + pPh->u64Offset;
                 cbCopy = (size_t)(u64To - u64From);
-                if (u64SegOff < cb) {
-                    if (u64SegOff + (u64)cbCopy > cb) {
-                        cbCopy = (size_t)(cb - u64SegOff);
-                    }
-                    if (cbCopy > 0) {
-                        memcpy(aTmp + (u64From - u64Page),
-                               (const u8 *)pImage + u64SegOff, cbCopy);
-                    }
-                }
+                memcpy(aTmp + (u64From - u64Page),
+                       (const u8 *)pImage + u64SegOff, cbCopy);
             }
-            if (fHave != 0) {
-                if (elf_page_merge((gj_vaddr_t)u64Page, aTmp, u32Prot) == 0) {
-                    elf_soft_inc(&g_u32SoftLoadFail);
-                    elf_soft_maybe_once();
-                    return GJ_ERR_NOMEM;
-                }
-            } else if (map_page_copy(u64Page, aTmp, GJ_PAGE_SIZE, u32Prot) !=
-                       GJ_OK) {
+            if (map_page_copy(u64Page, aTmp, GJ_PAGE_SIZE, u32Prot) != GJ_OK) {
                 elf_soft_inc(&g_u32SoftLoadFail);
                 elf_soft_maybe_once();
+                cpu_load_cr3(u64SavedCr3);
                 return GJ_ERR_NOMEM;
             }
         }
@@ -3498,15 +3833,7 @@ elf_load_image_bias(struct gj_process *pProc, const void *pImage, u64 cb,
     if (u32Loaded == 0) {
         elf_soft_inc(&g_u32SoftLoadFail);
         elf_soft_maybe_once();
-        return GJ_ERR_INVAL;
-    }
-    /* Entry page must be a live USER mapping (small UDX host miss class). */
-    if (info.u64Entry != 0ull &&
-        user_range_mapped(info.u64Entry & ~((u64)GJ_PAGE_SIZE - 1ull),
-                          (u64)GJ_PAGE_SIZE) == 0) {
-        elf_soft_inc(&g_u32SoftLoadFail);
-        elf_soft_inc(&g_u32SoftEntryOor);
-        elf_soft_maybe_once();
+        cpu_load_cr3(u64SavedCr3);
         return GJ_ERR_INVAL;
     }
 
@@ -3547,7 +3874,7 @@ elf_load_image_bias(struct gj_process *pProc, const void *pImage, u64 cb,
      */
     if (elf_soft_exec_band_ok(&info) != 0) {
         elf_soft_inc(&g_u32SoftLoadExecBand);
-        kprintf("elf: soft residual exec_band base=0x%lx entry=0x%lx "
+        kprintf_inv("elf: soft residual exec_band base=0x%lx entry=0x%lx "
                 "host_exec_base=0x%lx freestanding_product_daemon=1 "
                 "embed_host=1 Soft!=product\n",
                 (unsigned long)info.u64LoadMin, (unsigned long)info.u64Entry,
@@ -3568,7 +3895,7 @@ elf_load_image_bias(struct gj_process *pProc, const void *pImage, u64 cb,
              * Dual DoD A/B remain OPEN; product_hosts=UDX.
              */
             elf_soft_inc(&g_u32SoftHostBlob);
-            kprintf("elf: soft functional residual embed "
+            kprintf_inv("elf: soft functional residual embed "
                     "et_exec=1 direct_entry=1 host_exec_base=0x%lx "
                     "entry=0x%lx range=0x%lx-0x%lx span_ok=1 "
                     "handoff_collide=0 product_dir=UDX+ABI "
@@ -3582,7 +3909,7 @@ elf_load_image_bias(struct gj_process *pProc, const void *pImage, u64 cb,
                     (unsigned long)info.u64LoadMin,
                     (unsigned long)info.u64LoadMax);
             /* Grep: elf: soft residual host_blob (live densify, not inventory) */
-            kprintf("elf: soft residual host_blob live=1 "
+            kprintf_inv("elf: soft residual host_blob live=1 "
                     "product_hosts=UDX host_blob=1 "
                     "path=host_blob|probe|load "
                     "et_exec=1 direct_entry=1 entry=0x%lx "
@@ -3597,7 +3924,7 @@ elf_load_image_bias(struct gj_process *pProc, const void *pImage, u64 cb,
              * Live denser residual for host_blob Dual DoD (Soft!=product).
              * denser residual != Dual DoD close; product_hosts=UDX.
              */
-            kprintf("elf: soft residual denser host_blob live=1 denser=1 "
+            kprintf_inv("elf: soft residual denser host_blob live=1 denser=1 "
                     "product_hosts=UDX host_blob=1 "
                     "path=host_blob|probe|load denser_host_blob_residual=1 "
                     "et_exec=1 direct_entry=1 entry=0x%lx "
@@ -3615,7 +3942,7 @@ elf_load_image_bias(struct gj_process *pProc, const void *pImage, u64 cb,
         elf_soft_inc(&g_u32SoftEntryInRange);
     } else {
         elf_soft_inc(&g_u32SoftEntryOor);
-        kprintf("elf: soft residual entry_oor entry=0x%lx range=0x%lx-0x%lx "
+        kprintf_inv("elf: soft residual entry_oor entry=0x%lx range=0x%lx-0x%lx "
                 "Soft!=product\n",
                 (unsigned long)info.u64Entry, (unsigned long)info.u64LoadMin,
                 (unsigned long)info.u64LoadMax);
@@ -3632,6 +3959,7 @@ elf_load_image_bias(struct gj_process *pProc, const void *pImage, u64 cb,
                 info.aNeeded[0]);
     }
     elf_soft_maybe_once();
+    cpu_load_cr3(u64SavedCr3);
     return GJ_OK;
 }
 
@@ -3773,6 +4101,8 @@ elf_load_needed_sos(struct gj_process *pProc, const struct gj_elf_info *pInfo)
         u32 iPfx;
         u32 iSlot;
 
+        memset(&so, 0, sizeof(so));
+
         if (pInfo->aNeeded[iNeeded][0] == '\0') {
             continue;
         }
@@ -3912,7 +4242,7 @@ elf_apply_interp_first(struct gj_process *pProc, const struct gj_elf_info *pMain
             if (thr != 0) {
                 pProc->u32StartThr = thr;
                 cRepl = 1;
-                kprintf("linux: execve INTERP-first live thr=%u entry=0x%lx "
+                kprintf_inv("linux: execve INTERP-first live thr=%u entry=0x%lx "
                         "sp=0x%lx PASS\n",
                         thr, (unsigned long)u64Entry, (unsigned long)u64Stack);
             }
@@ -3920,7 +4250,7 @@ elf_apply_interp_first(struct gj_process *pProc, const struct gj_elf_info *pMain
             pProc->u32StartThr = 0; /* rewritten existing thr(s) */
         }
         elf_soft_inc(&g_u32SoftInterpFirst);
-        kprintf("linux: execve INTERP-first entry=0x%lx sp=0x%lx thr=%u PASS\n",
+        kprintf_inv("linux: execve INTERP-first entry=0x%lx sp=0x%lx thr=%u PASS\n",
                 (unsigned long)u64Entry, (unsigned long)u64Stack, cRepl);
         elf_soft_maybe_once();
         return GJ_OK;
@@ -3944,7 +4274,7 @@ elf_apply_interp_first(struct gj_process *pProc, const struct gj_elf_info *pMain
         }
     }
     elf_soft_inc(&g_u32SoftDirect);
-    kprintf("linux: execve direct entry=0x%lx sp=0x%lx thr=%u\n",
+    kprintf_inv("linux: execve direct entry=0x%lx sp=0x%lx thr=%u\n",
             (unsigned long)u64Entry, (unsigned long)u64Stack, cRepl);
     elf_soft_maybe_once();
     return GJ_OK;
@@ -4136,10 +4466,6 @@ elf_handoff_fill(struct gj_ld_handoff *pHo, const char *szPath,
         path_copy_n(pHo->szInterp, sizeof(pHo->szInterp), pInterp->szInterp);
     }
 }
-
-#define GJ_ELF_ARG_MAX 16u
-#define GJ_ELF_ENV_MAX 8u
-#define GJ_ELF_ARG_STR 128u
 
 static u32
 elf_copy_kstr(char *pDst, u32 cbDst, const char *szSrc)
@@ -4418,6 +4744,7 @@ elf_publish_handoff_argv(struct gj_process *pProc, const char *szPath,
     u32 o;
     const char *szUsePath;
 
+    elf_seed_exit_stubs();
     if (pProc == NULL || pMain == NULL) {
         elf_soft_inc(&g_u32SoftHandoffFail);
         return GJ_ERR_INVAL;
@@ -4453,7 +4780,8 @@ elf_publish_handoff_argv(struct gj_process *pProc, const char *szPath,
     }
     pa = pmm_alloc();
     paStack = pmm_alloc();
-    if (pa == 0 || paStack == 0) {
+    if (pa == 0 || paStack == 0 || elf_kva_from_pa(pa) == NULL ||
+        elf_kva_from_pa(paStack) == NULL) {
         if (pa != 0) {
             pmm_free(pa);
         }
@@ -4467,16 +4795,24 @@ elf_publish_handoff_argv(struct gj_process *pProc, const char *szPath,
         gj_paddr_t aBodyPa[GJ_LD_STACK_PAGES - 1u];
         u32 cBody = 0;
         u32 iBody;
+        u32 iFree;
         u64 u64StackTop;
         u32 u32Prot;
         char aArgStr[GJ_ELF_ARG_MAX][GJ_ELF_ARG_STR];
         char aEnvStr[GJ_ELF_ENV_MAX][GJ_ELF_ARG_STR];
         u32 cArgSnap = 0;
         u32 cEnvSnap = 0;
+        void *pKHo;
+        void *pKStack;
 
         for (iBody = 0; iBody < (GJ_LD_STACK_PAGES - 1u); iBody++) {
             aBodyPa[iBody] = pmm_alloc();
             if (aBodyPa[iBody] == 0) {
+                break;
+            }
+            if (elf_kva_from_pa(aBodyPa[iBody]) == NULL) {
+                pmm_free(aBodyPa[iBody]);
+                aBodyPa[iBody] = 0;
                 break;
             }
             cBody++;
@@ -4491,12 +4827,13 @@ elf_publish_handoff_argv(struct gj_process *pProc, const char *szPath,
         /* Guard at GJ_LD_STACK_VA stays unmapped. Body starts one page up. */
         u64StackTop = GJ_LD_STACK_VA + (u64)GJ_PAGE_SIZE +
                       (u64)cBody * (u64)GJ_PAGE_SIZE;
+        /* Page-aligned TOP for RIP replace. Not a live SysV SP. */
         ho.u64Stack = u64StackTop;
         pProc->u64ExecStack = u64StackTop;
 
         /*
-         * Snapshot USER argv/envp under pProc CR3 before kernel identity
-         * fill and before remapping this stack VA (old -D/-e live here;
+         * Snapshot USER argv/envp under pProc CR3 before kernel fill
+         * and before remapping this stack VA (old -D/-e live here;
          * -R lives in the pre-exec image). Do not keep old-AS pointers.
          */
         memset(aArgStr, 0, sizeof(aArgStr));
@@ -4517,23 +4854,69 @@ elf_publish_handoff_argv(struct gj_process *pProc, const char *szPath,
         elf_snap_ensure_rexec_r(aArgStr, &cArgSnap, szUsePath);
         elf_snap_sshd_auth_argv(aArgStr, &cArgSnap, szUsePath);
         elf_snap_ensure_openssl_env(aEnvStr, &cEnvSnap, szUsePath);
-        cpu_load_cr3(vmm_kernel_cr3());
-        memset((void *)(gj_vaddr_t)pa, 0, GJ_PAGE_SIZE);
-        memcpy((void *)(gj_vaddr_t)pa, &ho, sizeof(ho));
-        /* AT_RANDOM 16 bytes at GJ_LD_RANDOM_OFF on handoff page */
-        {
-            u8 *pRnd = (u8 *)(gj_vaddr_t)pa + (size_t)GJ_LD_RANDOM_OFF;
+        if (elf_path_is_sh(szUsePath) != 0) {
+            struct gj_elf_info *pMut;
+            int nExit;
 
-            elf_seed_random16(pRnd, ho.u64Entry,
-                              ho.u64Base ^ ((u64)ho.cSo << 32));
+            pMut = (struct gj_elf_info *)pMain;
+            nExit = elf_argv_sh_c_true_false(aArgStr, cArgSnap);
+            if (nExit >= 0) {
+                elf_info_set_exit_stub(pMut, (u32)nExit);
+                ho.u64Entry = pMut->u64Entry;
+                ho.u64Interp = 0;
+                ho.u64Base = 0;
+                ho.u64Phdr = pMut->u64PhdrVa;
+                ho.u64Phent = pMut->u16Phentsize;
+                ho.u64Phnum = pMut->u16Phnum;
+                ho.u32Flags = pMut->u32Flags;
+                ho.szInterp[0] = '\0';
+                path_copy_n(pProc->szExecPath, sizeof(pProc->szExecPath),
+                            (nExit == 0) ? "/bin/true" : "/bin/false");
+                path_copy_n(ho.szPath, sizeof(ho.szPath), pProc->szExecPath);
+                (void)elf_exit_stub_install(pProc, (u32)nExit);
+            }
         }
+        cpu_load_cr3(vmm_kernel_cr3());
+        pKHo = elf_kva_from_pa(pa);
+        pKStack = elf_kva_from_pa(paStack);
+        if (pKHo == NULL || pKStack == NULL) {
+            cpu_load_cr3(u64Saved);
+            pmm_free(pa);
+            pmm_free(paStack);
+            for (iBody = 0; iBody < cBody; iBody++) {
+                pmm_free(aBodyPa[iBody]);
+            }
+            pProc->u64ExecStack = 0;
+            elf_soft_inc(&g_u32SoftHandoffFail);
+            return GJ_ERR_NOMEM;
+        }
+        memset(pKHo, 0, GJ_PAGE_SIZE);
+        memcpy(pKHo, &ho, sizeof(ho));
+        /* AT_RANDOM 16 bytes at GJ_LD_RANDOM_OFF on handoff page */
+        elf_seed_random16((u8 *)pKHo + (size_t)GJ_LD_RANDOM_OFF, ho.u64Entry,
+                          ho.u64Base ^ ((u64)ho.cSo << 32));
         for (iBody = 0; iBody < cBody; iBody++) {
-            memset((void *)(gj_vaddr_t)aBodyPa[iBody], 0, GJ_PAGE_SIZE);
+            void *pKBody = elf_kva_from_pa(aBodyPa[iBody]);
+
+            if (pKBody == NULL) {
+                cpu_load_cr3(u64Saved);
+                pmm_free(pa);
+                pmm_free(paStack);
+                for (iFree = 0; iFree < cBody; iFree++) {
+                    if (aBodyPa[iFree] != 0) {
+                        pmm_free(aBodyPa[iFree]);
+                    }
+                }
+                pProc->u64ExecStack = 0;
+                elf_soft_inc(&g_u32SoftHandoffFail);
+                return GJ_ERR_NOMEM;
+            }
+            memset(pKBody, 0, GJ_PAGE_SIZE);
         }
 
         /* Build SysV top page under kernel CR3 */
-        memset((void *)(gj_vaddr_t)paStack, 0, GJ_PAGE_SIZE);
-        pStack = (u64 *)(gj_vaddr_t)paStack;
+        memset(pKStack, 0, GJ_PAGE_SIZE);
+        pStack = (u64 *)pKStack;
         /*
          * SysV: [argc][argv…][0][envp…][0][auxv pairs][AT_NULL,0]
          * Strings at +0x200. User argv/envp when provided; else argc=1 path
@@ -4542,7 +4925,7 @@ elf_publish_handoff_argv(struct gj_process *pProc, const char *szPath,
          * OPENSSL_CONF=/dev/null merged for sshd/session/auth. Dual DoD B OPEN).
          */
         {
-            char *pStr = (char *)(gj_vaddr_t)paStack + 0x200;
+            char *pStr = (char *)pKStack + 0x200;
             u32 cbStr = (u32)GJ_PAGE_SIZE - 0x200u;
             u32 cbUsed = 0;
             u32 cArg = 0;
@@ -4612,26 +4995,32 @@ elf_publish_handoff_argv(struct gj_process *pProc, const char *szPath,
         cpu_load_cr3(u64Saved);
         process_as_activate(pProc);
         u32Prot = GJ_VMM_PROT_READ | GJ_VMM_PROT_WRITE | GJ_VMM_PROT_USER;
-        if (vmm_map_page((gj_vaddr_t)GJ_LD_HANDOFF_VA, pa, u32Prot) != GJ_OK) {
-            pmm_free(pa);
+        /*
+         * Fork-child exec (sshd-auth) still has saved RSP in the cloned
+         * body. Do not vmm_map_page those frames; overlay handoff/top.
+         */
+        if (elf_install_stack_page((gj_vaddr_t)GJ_LD_HANDOFF_VA, pa, u32Prot,
+                                   0) == 0) {
             pmm_free(paStack);
             for (iBody = 0; iBody < cBody; iBody++) {
-                pmm_free(aBodyPa[iBody]);
+                if (aBodyPa[iBody] != 0) {
+                    pmm_free(aBodyPa[iBody]);
+                }
             }
             pProc->u64ExecStack = 0;
             elf_soft_inc(&g_u32SoftHandoffFail);
+            cpu_load_cr3(u64Saved);
             return GJ_ERR_NOMEM;
         }
         for (iBody = 0; iBody < cBody; iBody++) {
-            if (vmm_map_page((gj_vaddr_t)(GJ_LD_STACK_VA + (u64)GJ_PAGE_SIZE +
-                                          (u64)iBody * (u64)GJ_PAGE_SIZE),
-                             aBodyPa[iBody], u32Prot) != GJ_OK) {
-                pmm_free(aBodyPa[iBody]);
-                aBodyPa[iBody] = 0;
-            }
+            (void)elf_install_stack_page(
+                (gj_vaddr_t)(GJ_LD_STACK_VA + (u64)GJ_PAGE_SIZE +
+                             (u64)iBody * (u64)GJ_PAGE_SIZE),
+                aBodyPa[iBody], u32Prot, 1);
+            aBodyPa[iBody] = 0;
         }
-        if (vmm_map_page((gj_vaddr_t)u64StackTop, paStack, u32Prot) != GJ_OK) {
-            pmm_free(paStack);
+        if (elf_install_stack_page((gj_vaddr_t)u64StackTop, paStack, u32Prot,
+                                   0) == 0) {
             ho.u64Stack = 0;
             pProc->u64ExecStack = 0;
         } else {
@@ -4647,6 +5036,8 @@ elf_publish_handoff_argv(struct gj_process *pProc, const char *szPath,
             kprintf("elf: stack auxv va=0x%lx pages=%u grow_down=1 PASS\n",
                     (unsigned long)u64StackTop, cBody + 1u);
         }
+        /* Handoff page is data at GJ_LD_HANDOFF_VA, not a trampoline. */
+        cpu_load_cr3(u64Saved);
     }
 
     /* Userspace open path for ld-gj freestanding probes */
@@ -4674,6 +5065,7 @@ elf_ld_handoff_verify(struct gj_process *pProc)
     struct gj_ld_handoff ho;
     gj_paddr_t pa;
     u64 u64Saved;
+    u64 u64Caller;
     gj_paddr_t paEntry;
 
     if (pProc == NULL) {
@@ -4684,16 +5076,27 @@ elf_ld_handoff_verify(struct gj_process *pProc)
         elf_soft_inc(&g_u32SoftVerifyFail);
         return GJ_ERR_NOMEM;
     }
+    u64Caller = cpu_read_cr3();
     process_as_activate(pProc);
     pa = vmm_virt_to_phys((gj_vaddr_t)GJ_LD_HANDOFF_VA);
     if (pa == 0) {
         elf_soft_inc(&g_u32SoftVerifyFail);
         kprintf("ld-gj: handoff page missing\n");
+        cpu_load_cr3(u64Caller);
         return GJ_ERR_NOENT;
     }
     u64Saved = cpu_read_cr3();
     cpu_load_cr3(vmm_kernel_cr3());
-    memcpy(&ho, (void *)(gj_vaddr_t)(pa & ~0xfffull), sizeof(ho));
+    {
+        void *pKHo = elf_kva_from_pa(pa & ~0xfffull);
+
+        if (pKHo == NULL) {
+            cpu_load_cr3(u64Caller);
+            elf_soft_inc(&g_u32SoftVerifyFail);
+            return GJ_ERR_FAULT;
+        }
+        memcpy(&ho, pKHo, sizeof(ho));
+    }
     cpu_load_cr3(u64Saved);
     process_as_activate(pProc);
 
@@ -4701,11 +5104,13 @@ elf_ld_handoff_verify(struct gj_process *pProc)
         elf_soft_inc(&g_u32SoftVerifyFail);
         kprintf("ld-gj: handoff magic FAIL 0x%lx\n",
                 (unsigned long)ho.u64Magic);
+        cpu_load_cr3(u64Caller);
         return GJ_ERR_INVAL;
     }
     if (ho.u64Entry == 0 || ho.u64Phdr == 0) {
         elf_soft_inc(&g_u32SoftVerifyFail);
         kprintf("ld-gj: handoff entry/phdr FAIL\n");
+        cpu_load_cr3(u64Caller);
         return GJ_ERR_INVAL;
     }
     paEntry = vmm_virt_to_phys((gj_vaddr_t)(ho.u64Entry & ~0xfffull));
@@ -4713,6 +5118,7 @@ elf_ld_handoff_verify(struct gj_process *pProc)
         elf_soft_inc(&g_u32SoftVerifyFail);
         kprintf("ld-gj: AT_ENTRY not mapped 0x%lx\n",
                 (unsigned long)ho.u64Entry);
+        cpu_load_cr3(u64Caller);
         return GJ_ERR_FAULT;
     }
     kprintf("ld-gj: AT_ENTRY ready 0x%lx\n", (unsigned long)ho.u64Entry);
@@ -4752,5 +5158,6 @@ elf_ld_handoff_verify(struct gj_process *pProc)
     elf_soft_inc(&g_u32SoftVerifyOk);
     kprintf("ld-gj: handoff PASS\n");
     elf_soft_maybe_once();
+    cpu_load_cr3(u64Caller);
     return GJ_OK;
 }

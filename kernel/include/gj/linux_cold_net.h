@@ -207,6 +207,14 @@ u32 gj_linux_cold_poll_mask(i64 i64Fd, u32 u32Want);
  *   alias table first (user fd may be 0/1/2); last ref only
  *   net_tcp_close / net_lo_close the canonical tcp/lo fd
  *   else -EBADF
+ * Child close(connection) drops that name's extra-hold without FIN.
+ * Live identity close (canon[fd]==fd, user==canon) vacates leftover
+ * identity when another name already holds ESTAB, without FIN and
+ * without clamping remaining extras to live names (234 true 98).
+ * Sole leftover identity (sftp, no exec_fds): drop extra-hold to one
+ * and vacate so closefrom is skip; do not last-ref FIN. Vacated close
+ * does not smash. Leftover user-name close may unmap that extra name.
+ * Does not reseat vacated identity. Listen 96/97 never last-ref FIN.
  * Soft!=product - not product fd-table / multi-server close.
  * G-AC-1: UDX+ABI path (userspace Linux-shaped); no .ko product AC.
  *
@@ -221,20 +229,47 @@ i64 gj_linux_cold_close(struct gj_linux_regs *pRegs);
 int gj_linux_cold_fd_ok(i64 i64Fd);
 
 /**
+ * 1 iff accepted ESTAB in net_tcp 96..111 whose LCN name is vacated
+ * (canon[fd] < 0). 0 for listen, live identity (canon[fd]==fd), non-tcp.
+ * close_range skip; extra-hold identity close still runs gj_linux_cold_close.
+ * Dual DoD B OPEN.
+ * greppable: linux_cold_net: vacated ESTAB close_range skip Dual DoD B OPEN
+ */
+int gj_linux_cold_vacated_estab(i64 i64Fd);
+
+/**
  * dup / dup2 / dup3 of a cold net fd (canonical or alias).
  * LINUX_NR_dup allocates a free user fd; dup2/dup3 use arg1 (0/1/2 allowed).
  * Last close of a name calls net_tcp_close / net_lo_close on the canonical
- * fd only. Returns -EBADF when oldfd is not a cold net fd (vfs_ram fallback).
+ * fd only. Returns -EBADF when oldfd is not a cold net fd (vfs_ram fallback);
+ * dup2/dup3 still drop a live LCN newfd without FIN.
  */
 i64 gj_linux_cold_dup2(struct gj_linux_regs *pRegs);
 
 /**
- * linux_fork inherit: one extra LCN holder per live user name so the
- * parent close(newsock) is not last-ref on the accepted ESTAB. Global
- * alias table is not a per-process fd table; leftover refs keep the
- * canonical tcp/lo slot until the child dup2/close path drops them.
+ * linux_fork inherit: one extra LCN holder per already-live ESTAB so
+ * parent close(newsock) / child close(connection) is not last-ref on the
+ * accepted ESTAB. Skip listen 96 (extra refs steal :22 SYN). Extra-hold
+ * close decrements refs; leftover canon refs keep the identity mapped
+ * and the PCB. Does not reseat vacated ESTAB identity (accept 96..111).
+ * Global alias table is not a per-process fd table; leftover refs keep
+ * the canonical tcp/lo slot until the remaining names drop.
  * Soft!=product. Dual DoD B stays OPEN until host interactive SSH login.
  *
  * greppable: linux_cold_net: soft fork dup names
  */
 void gj_linux_cold_fork_dup_names(void);
+
+struct gj_process;
+
+/**
+ * linux_execve image replace: drop this process's extra-hold leftover on
+ * live ESTAB names so the parent sshd-session remains the sole LCN holder
+ * without a dead child name. Does not FIN. Vacated ESTAB keeps one hold
+ * (true 98). Does not unmap leftover canon identity while parent refs
+ * remain. Coordinates with vfs_ram_exec_fds (CLOEXEC ram fds).
+ * Soft!=product. Dual DoD B stays OPEN.
+ *
+ * greppable: linux_cold_net: soft exec fds
+ */
+void gj_linux_cold_exec_fds(struct gj_process *pProc);

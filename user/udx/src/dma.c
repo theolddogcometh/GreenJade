@@ -103,6 +103,10 @@
 #include <udx/device.h>
 #include <udx/host.h>
 
+/* Defined in pci.c. Grants the bound function's IOMMU window. */
+extern int udx_pci_stream_grant(struct udx_device *pDev, udx_dma_addr_t dma,
+                                size_t cb);
+
 #include <stdarg.h>
 
 #if defined(UDX_HOST_LIBC)
@@ -2145,9 +2149,27 @@ udx_dma_ddi_buf_alloc(u32 u32Handle, u32 cPages, u32 u32Flags)
                               (long)u32Handle,
                               (long)cPages,
                               (long)u32Flags);
-        if (ret < 0) {
+        if (ret <= 0) {
             dma_soft_inc(&g_u32DmaDdiBufFail);
-            return ret;
+            return (ret < 0) ? ret : 0;
+        }
+        {
+            size_t cbWin = udx_dma_ddi_pages_to_cb(cPages);
+            udx_dma_addr_t dmaPa = (udx_dma_addr_t)ret;
+
+            /*
+             * !UDX_HOST_LIBC: FORCE32 [0,1GiB) even if flags omit the bit.
+             * Fail-closed 0: never return PA>=1GiB to bounce / TX desc.
+             */
+            if (cbWin == 0 || udx_dma_in_vtd_identity(dmaPa, cbWin) == 0) {
+                (void)udx_gj_syscall4((long)UDX_GJ_SYS_DDI,
+                                      (long)UDX_DDI_OP_DMA_BUF_FREE,
+                                      (long)u32Handle,
+                                      (long)dmaPa,
+                                      (long)cPages);
+                dma_soft_inc(&g_u32DmaDdiBufFail);
+                return 0;
+            }
         }
         dma_soft_inc(&g_u32DmaDdiBufOk);
         dma_soft_log_ddi_buf_residual_once();
@@ -2292,14 +2314,23 @@ udx_dma_ddi_buf_map(u32 u32Handle, udx_dma_addr_t pa, size_t cb)
             dma_soft_inc(&g_u32DmaDdiBufFail);
             return -1;
         }
+        /* !UDX_HOST_LIBC: FORCE32 [0,1GiB); flags cannot waive. */
+        if (udx_dma_in_vtd_identity(pa, cb) == 0) {
+            dma_soft_inc(&g_u32DmaDdiBufFail);
+            return 0;
+        }
         ret = udx_gj_syscall4((long)UDX_GJ_SYS_DDI,
                               (long)UDX_DDI_OP_DMA_BUF_MAP,
                               (long)u32Handle,
                               (long)pa,
                               (long)cb);
-        if (ret < 0) {
+        if (ret <= 0) {
             dma_soft_inc(&g_u32DmaDdiBufFail);
-            return ret;
+            return (ret < 0) ? ret : 0;
+        }
+        if (udx_dma_in_vtd_identity((udx_dma_addr_t)ret, cb) == 0) {
+            dma_soft_inc(&g_u32DmaDdiBufFail);
+            return 0;
         }
         /*
          * Freestanding door: soft map_idem / map_recb residual via last-map
@@ -2365,13 +2396,13 @@ udx_dma_ddi_buf_chain(u32 u32Handle, u32 cPages, u32 u32Flags)
     }
 
     retAlloc = udx_dma_ddi_buf_alloc(u32Handle, cPg, u32Flags);
-    if (retAlloc < 0) {
+    if (retAlloc <= 0) {
         return -1;
     }
     pa = (udx_dma_addr_t)retAlloc;
 
     retMap = udx_dma_ddi_buf_map(u32Handle, pa, cb);
-    if (retMap < 0) {
+    if (retMap <= 0) {
         (void)udx_dma_ddi_buf_free(u32Handle, pa, cPg);
         return -1;
     }
@@ -2382,7 +2413,7 @@ udx_dma_ddi_buf_chain(u32 u32Handle, u32 cPages, u32 u32Flags)
      * Soft!=product; never Dual DoD close.
      */
     retMap2 = udx_dma_ddi_buf_map(u32Handle, pa, cb);
-    if (retMap2 < 0) {
+    if (retMap2 <= 0) {
         (void)udx_dma_ddi_buf_free(u32Handle, pa, cPg);
         return -1;
     }
@@ -2468,7 +2499,9 @@ udx_dma_alloc_coherent(struct udx_device *pDev, size_t cbSize,
      * DUT .84 own_handoff PASS programmed VA cookies (0x1058400-class);
      * elf_load maps BSS page-at-a-time (VA != PA) so Own never cleared
      * and inject stayed 0. Multi-page allocs require PA-contiguous.
-     * FORCE32: refuse bus outside VT-d identity when flag set.
+     * FORCE32: refuse bus outside VT-d identity [0, 1GiB) even if
+     * flags omit UDX_DMA_F_FORCE32 (kernel dma_buf peer; PA>=1GiB
+     * is not DMA-visible under bring-up VT-d identity).
      * Soft!=product: PA cookie != DMA window CNode mint (pair iommu_grant).
      * greppable residual: udx: dma soft residual coherent / mint
      * greppable: udx: soft residual virt_to_phys
@@ -2480,7 +2513,6 @@ udx_dma_alloc_coherent(struct udx_device *pDev, size_t cbSize,
         long i64Pa0;
         size_t off;
         udx_dma_addr_t dma0;
-        int fForce32;
 
         i64Pa0 = udx_gj_virt_to_phys(p);
         if (i64Pa0 <= 0) {
@@ -2528,8 +2560,8 @@ udx_dma_alloc_coherent(struct udx_device *pDev, size_t cbSize,
                 return NULL;
             }
         }
-        fForce32 = ((u32Flags & UDX_DMA_F_FORCE32) != 0u) ? 1 : 0;
-        if (udx_dma_window_ok(dma0, cbSize, fForce32) == 0) {
+        /* !UDX_HOST_LIBC: FORCE32 [0,1GiB) even if flags omit the bit. */
+        if (udx_dma_window_ok(dma0, cbSize, 1) == 0) {
             fs_dma_free(p);
             dma_soft_inc(&g_u32DmaAllocFail);
             return NULL;
@@ -2540,6 +2572,9 @@ udx_dma_alloc_coherent(struct udx_device *pDev, size_t cbSize,
         *pDmaHandle = dma0;
     }
 #endif
+    if (pDev != NULL && *pDmaHandle != 0) {
+        (void)udx_pci_stream_grant(pDev, *pDmaHandle, cbSize);
+    }
     g_u32DmaLastCb = (cbSize > 0xffffffffu) ? 0xffffffffu : (u32)cbSize;
     dma_soft_note_peak(&g_u32DmaPeakCb, g_u32DmaLastCb);
     /*
@@ -2785,6 +2820,12 @@ udx_dma_map_single(struct udx_device *pDev, void *pCpu, size_t cbSize,
             }
             off += 4096u;
         }
+        /* !UDX_HOST_LIBC: FORCE32 [0,1GiB); flags cannot waive. */
+        if (udx_dma_in_vtd_identity(dma,
+                                    (cbSize == 0) ? (size_t)1 : cbSize) == 0) {
+            dma_soft_inc(&g_u32DmaMapNull);
+            return 0;
+        }
         if (eDir == UDX_DMA_TO_DEVICE || eDir == UDX_DMA_BIDIRECTIONAL) {
             fs_dma_clflush_range(pCpu, cbSize);
         }
@@ -2802,7 +2843,74 @@ udx_dma_map_single(struct udx_device *pDev, void *pCpu, size_t cbSize,
     dma_soft_log_map_note_residual_once();
     dma_soft_log_functional_residual_once();
     dma_soft_maybe_once();
+    if (pDev != NULL) {
+        (void)udx_pci_stream_grant(pDev, dma, cbSize);
+    }
     return dma;
+}
+
+void *
+udx_dma_user_pages_alloc(unsigned int order)
+{
+#if defined(UDX_HOST_LIBC)
+    size_t cb;
+    void *p;
+
+    if (order > 4u) {
+        return NULL;
+    }
+    cb = (size_t)4096u << order;
+    p = aligned_alloc(4096u, cb);
+    if (p == NULL) {
+        return NULL;
+    }
+    memset(p, 0, cb);
+    return p;
+#else
+    long va;
+    unsigned int pages;
+    static u8 s_fOk;
+    static u8 s_fFail;
+
+    if (order > 4u) {
+        return NULL;
+    }
+    pages = 1u << order;
+    va = udx_gj_syscall2(UDX_GJ_SYS_PLATFORM_INFO, UDX_GJ_PLAT_DMA_USER_MAP,
+                         (long)pages);
+    if (va <= 0) {
+        if (s_fFail == 0u) {
+            s_fFail = 1u;
+            udx_printk("linux: r8169: dma pages FAIL order=%u st=%ld\n",
+                       order, va);
+        }
+        return NULL;
+    }
+    if (s_fOk == 0u) {
+        s_fOk = 1u;
+        udx_printk("linux: r8169: dma pages order=%u va=0x%llx pages=%u\n",
+                   order, (unsigned long long)va, pages);
+    }
+    return (void *)(uintptr_t)va;
+#endif
+}
+
+void
+udx_dma_user_pages_free(void *pAddr, unsigned int order)
+{
+    unsigned int pages;
+
+    if (pAddr == NULL || order > 4u) {
+        return;
+    }
+    pages = 1u << order;
+#if defined(UDX_HOST_LIBC)
+    (void)pages;
+    free(pAddr);
+#else
+    (void)udx_gj_syscall3(UDX_GJ_SYS_PLATFORM_INFO, UDX_GJ_PLAT_DMA_USER_UNMAP,
+                          (long)(uintptr_t)pAddr, (long)pages);
+#endif
 }
 
 void
@@ -2816,6 +2924,51 @@ udx_dma_unmap_single(struct udx_device *pDev, udx_dma_addr_t dmaHandle,
     if (dma_soft_map_slot_drop(dmaHandle) == 0) {
         dma_soft_inc(&g_u32DmaUnmapMiss);
     }
+}
+
+int
+udx_dma_map_sg(struct udx_device *pDev, struct udx_scatterlist *pSg,
+               int nents, enum udx_dma_data_direction eDir)
+{
+    void *pCpu;
+    udx_dma_addr_t dma;
+    size_t cb;
+
+    if (pSg == NULL || nents != 1) {
+        return 0; /* fail-closed: no multi-sg product */
+    }
+    cb = (size_t)pSg->length;
+    pCpu = pSg->pCpu;
+    if (pCpu == NULL) {
+        pCpu = (void *)(uintptr_t)pSg->dma_address;
+    }
+    if (pCpu == NULL || cb == 0) {
+        return 0;
+    }
+    dma = udx_dma_map_single(pDev, pCpu, cb, eDir);
+    if (udx_dma_mapping_error(pDev, dma) != 0) {
+        return 0;
+    }
+#if !defined(UDX_HOST_LIBC)
+    /* FORCE32: fail-closed outside [0, 1GiB) (same geometric as map_single). */
+    if (udx_dma_in_vtd_identity(dma, cb) == 0) {
+        udx_dma_unmap_single(pDev, dma, cb, eDir);
+        return 0;
+    }
+#endif
+    pSg->dma_address = (u64)dma;
+    return 1;
+}
+
+void
+udx_dma_unmap_sg(struct udx_device *pDev, struct udx_scatterlist *pSg,
+                 int nents, enum udx_dma_data_direction eDir)
+{
+    if (pSg == NULL || nents != 1) {
+        return;
+    }
+    udx_dma_unmap_single(pDev, (udx_dma_addr_t)pSg->dma_address,
+                         (size_t)pSg->length, eDir);
 }
 
 void
@@ -2878,6 +3031,15 @@ udx_dma_sync_single_for_device(struct udx_device *pDev, udx_dma_addr_t dma,
         if (pVa != NULL) {
             fs_dma_clflush_range(pVa, cbSize);
         } else {
+            static u8 s_fDmaSyncVaFail;
+
+            /* No CPU VA for this cookie: do not clflush NULL. */
+            if (s_fDmaSyncVaFail == 0u) {
+                s_fDmaSyncVaFail = 1u;
+                udx_printk("dma sync FAIL va cookie=0x%llx len=%lu\n",
+                           (unsigned long long)dma,
+                           (unsigned long)cbSize);
+            }
             __asm__ volatile("mfence" ::: "memory");
         }
     }

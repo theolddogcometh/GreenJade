@@ -25,8 +25,9 @@ fi
 persist_dir="$1"
 rootfs_dir="${2:-}"
 
-# Same lab pubkey vfs_ram seeds for /home/jay and /root (T0 PTY_OK).
+# Same lab pubkeys vfs_ram seeds for /home/jay and /root (T0 PTY_OK).
 CANON_PUB='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICyCCjetU1+33s+YtEo5td8zFDgjetsOhUYr3+z1efK9 greenjade-hwtest@lab'
+LAB_HOST_PUB='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOjqkdv7Wvhl7UthtCWmB9qTjrNA6VRvW5EKlKmM+FOg root@logicgeeks.com'
 
 mkdir -p build/hwtest-keys
 if [ ! -f build/hwtest-keys/id_ed25519 ]; then
@@ -49,6 +50,7 @@ cat >"$persist_dir/ssh/sshd_config" <<'EOF'
 # OpenSSH-portable 10.5p1 DUT (WITH_OPENSSL, SANDBOX_NULL). Packed != Dual DoD B.
 Port 22
 AddressFamily inet
+ListenAddress 0.0.0.0
 HostKey /etc/ssh/ssh_host_ed25519_key
 PidFile /var/run/sshd.pid
 AuthorizedKeysFile .ssh/authorized_keys
@@ -62,7 +64,9 @@ PermitTTY yes
 PrintMotd no
 PrintLastLog no
 UseDNS no
+Ciphers chacha20-poly1305@openssh.com,aes256-ctr,aes128-ctr
 AcceptEnv LANG LC_*
+Subsystem sftp internal-sftp
 EOF
 chmod 644 "$persist_dir/ssh/sshd_config"
 
@@ -78,6 +82,7 @@ EOF
 auth="$persist_dir/ssh/authorized_keys"
 : >"$auth"
 printf '%s\n' "$CANON_PUB" >>"$auth"
+printf '%s\n' "$LAB_HOST_PUB" >>"$auth"
 if [ -f build/hwtest-keys/id_ed25519.pub ]; then
 	cp -f build/hwtest-keys/id_ed25519.pub "$persist_dir/ssh/id_ed25519.pub"
 	while IFS= read -r line; do

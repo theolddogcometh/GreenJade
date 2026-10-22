@@ -90,6 +90,10 @@
  *   - Covers only [0, 4 GiB). Machines with >4 GiB RAM still boot; PMM uses
  *     the firmware memory map for usable frames, then HHDM grows coverage
  *     (P-MEM-3 / P-MEM-5). This map is a bridge, not the 1 TiB bar.
+ *   - GOP/FB from boot_info is overlaid UC+NX (2 MiB, no U) before CR3 so
+ *     fb_console VA=PA cannot #PF after firmware tables are replaced.
+ *     Typical GRUB linear FB (gfxpayload 1024x768x32, QEMU 0xfd000000) is
+ *     inside the 4 GiB bridge. High PA uses extra GOP PDs (FB span only).
  *   - Higher-half product move remains OPEN (soft honesty; never claims HH).
  *   - g_aPt lives in kernel BSS and must remain identity-reachable while
  *     CR3 points here (linked in the low identity window of the product ELF).
@@ -105,8 +109,12 @@
 
 #define PTE_P   (1ull << 0)
 #define PTE_W   (1ull << 1)
+#define PTE_PWT (1ull << 3) /* UC- with PCD (GOP MMIO, not WB RAM) */
+#define PTE_PCD (1ull << 4)
 #define PTE_PS  (1ull << 7) /* bit 7: page-size (2 MiB when set in PD) */
+#define PTE_NX  (1ull << 63)
 #define PTE_ADDR_MASK 0x000ffffffffff000ull
+#define IDMAP_PS_PA_MASK 0x000fffffffe00000ull
 
 /* Soft inventory constants (must match build loop). */
 #define IDMAP_PT_PAGES      6u
@@ -117,6 +125,9 @@
 #define IDMAP_GIB           4u
 #define IDMAP_LEAF_FLAGS    (PTE_P | PTE_W | PTE_PS)
 #define IDMAP_LINK_FLAGS    (PTE_P | PTE_W)
+#define IDMAP_GOP_LEAF_FLAGS (PTE_P | PTE_W | PTE_PS | PTE_NX | PTE_PCD | PTE_PWT)
+#define IDMAP_GOP_CB_MAX    (64ull * 1024ull * 1024ull)
+#define IDMAP_GOP_PD_MAX    2u
 #define IDMAP_SOFT_WAVE 116u /* Wave 51 exclusive soft deepen stamp */
 #define IDMAP_LEAVES_EXPECT (IDMAP_PD_COUNT * IDMAP_LEAVES_PER_PD)
 #define IDMAP_LEAF_BYTES    (1ull << IDMAP_LEAF_SHIFT)
@@ -125,6 +136,15 @@
 
 /* Six pages: PML4 + PDPT + 4xPD (covers 4 GiB with 2 MiB leaves). */
 static u8 g_aPt[IDMAP_PT_PAGES * 4096u] __attribute__((aligned(4096)));
+
+/*
+ * Extra PD pages for GOP/FB PA >= 4 GiB. Only GOP 2 MiB leaves are present
+ * (not a full extra GiB of devices). Typical GRUB linear FB is 0xfd000000
+ * and stays in the 4 GiB bridge.
+ */
+static u8 g_aGopPd[IDMAP_GOP_PD_MAX * 4096u] __attribute__((aligned(4096)));
+static u32 g_cGopPd;
+static u32 g_aGopPdGib[IDMAP_GOP_PD_MAX];
 
 /* Soft install counter (observability). */
 static u32 g_cSoftIdentityInstall;
@@ -293,7 +313,7 @@ identity_soft_inventory(u64 u64Cr3Expect, u64 u64Cr3Read, u32 cLeavesBuilt)
      * Honesty first: 4 GiB identity bridge is NOT higher-half product.
      * greppable: identity: soft honesty
      */
-    kprintf("identity: soft honesty bridge_only=1 higher_half_product=OPEN "
+    kprintf_inv("identity: soft honesty bridge_only=1 higher_half_product=OPEN "
             "hh_claim=%u cover_gib=%u leaf_mib=%u nx=%u user=%u global=%u "
             "p_mem_3=OPEN p_mem_5=OPEN product_tib=0 "
             "(soft; never closes higher-half)\n",
@@ -304,7 +324,7 @@ identity_soft_inventory(u64 u64Cr3Expect, u64 u64Cr3Read, u32 cLeavesBuilt)
     cAreas++;
 
     /* Grep: identity: soft PASS | PARTIAL | FAIL */
-    kprintf("identity: soft %s cr3=0x%lx cr3_read=0x%lx match=%u "
+    kprintf_inv("identity: soft %s cr3=0x%lx cr3_read=0x%lx match=%u "
             "leaves=%u leaves_ok=%u bad_flag=%u bad_pa=%u gib=%u "
             "pt_pages=%u installs=%u log_n=%u wave=%u\n",
             szVerdict, (unsigned long)u64Cr3Expect,
@@ -316,7 +336,7 @@ identity_soft_inventory(u64 u64Cr3Expect, u64 u64Cr3Read, u32 cLeavesBuilt)
     cAreas++;
 
     /* Grep: identity: soft inventory */
-    kprintf("identity: soft inventory wave=%u pt_pages=%u pd=%u pdpt_ok=%u "
+    kprintf_inv("identity: soft inventory wave=%u pt_pages=%u pd=%u pdpt_ok=%u "
             "pml4_ok=%u leaves_ok=%u leaves_expect=%u empty_upper=%u "
             "aligned=%u cover=%u leaf_shift=%u link_flags=0x%x "
             "leaf_flags=0x%x\n",
@@ -329,7 +349,7 @@ identity_soft_inventory(u64 u64Cr3Expect, u64 u64Cr3Read, u32 cLeavesBuilt)
     cAreas++;
 
     /* Grep: identity: soft layout */
-    kprintf("identity: soft layout pml4=0x%lx pdpt=0x%lx "
+    kprintf_inv("identity: soft layout pml4=0x%lx pdpt=0x%lx "
             "pd0=0x%lx pd1=0x%lx pd2=0x%lx pd3=0x%lx "
             "pt_base=0x%lx pt_bytes=%u\n",
             (unsigned long)u64Pml4Pa, (unsigned long)u64PdptPa,
@@ -342,7 +362,7 @@ identity_soft_inventory(u64 u64Cr3Expect, u64 u64Cr3Read, u32 cLeavesBuilt)
     /* Grep: identity: soft pd */
     for (iPd = 0; iPd < IDMAP_PD_COUNT; iPd++) {
         paExpect = (u64)iPd << IDMAP_GIB_SHIFT;
-        kprintf("identity: soft pd i=%u leaves_ok=%u bad_flag=%u bad_pa=%u "
+        kprintf_inv("identity: soft pd i=%u leaves_ok=%u bad_flag=%u bad_pa=%u "
                 "link_ok=%u base_pa=0x%lx pd_pa=0x%lx gib_span=1\n",
                 (unsigned)iPd, (unsigned)aPdLeavesOk[iPd],
                 (unsigned)aPdBadFlag[iPd], (unsigned)aPdBadPa[iPd],
@@ -352,7 +372,7 @@ identity_soft_inventory(u64 u64Cr3Expect, u64 u64Cr3Read, u32 cLeavesBuilt)
     cAreas++;
 
     /* Grep: identity: soft geometry - design constants (compile-time). */
-    kprintf("identity: soft geometry gib=%u cover_bytes=0x%lx "
+    kprintf_inv("identity: soft geometry gib=%u cover_bytes=0x%lx "
             "leaf_bytes=0x%lx leaf_shift=%u gib_shift=%u "
             "pd=%u leaves_per_pd=%u leaves_expect=%u pt_pages=%u "
             "pt_bytes=%u page=4096 soft PASS\n",
@@ -364,7 +384,7 @@ identity_soft_inventory(u64 u64Cr3Expect, u64 u64Cr3Read, u32 cLeavesBuilt)
     cAreas++;
 
     /* Grep: identity: soft flags - leaf/link PTE flag inventory. */
-    kprintf("identity: soft flags leaf=0x%x link=0x%x P=0x%x W=0x%x "
+    kprintf_inv("identity: soft flags leaf=0x%x link=0x%x P=0x%x W=0x%x "
             "PS=0x%x addr_mask=0x%lx nx_claim=%u user_claim=%u "
             "global_claim=%u soft PASS\n",
             (unsigned)IDMAP_LEAF_FLAGS, (unsigned)IDMAP_LINK_FLAGS,
@@ -374,7 +394,7 @@ identity_soft_inventory(u64 u64Cr3Expect, u64 u64Cr3Read, u32 cLeavesBuilt)
     cAreas++;
 
     /* Grep: identity: soft cover - aggregate readiness lamps. */
-    kprintf("identity: soft cover %s cover=%u match=%u aligned=%u "
+    kprintf_inv("identity: soft cover %s cover=%u match=%u aligned=%u "
             "pml4_ok=%u pdpt_ok=%u/%u leaves_ok=%u/%u bad_flag=%u "
             "bad_pa=%u empty_pdpt_upper=%u/%u\n",
             szVerdict, fCover, fCr3Match, fAligned, (unsigned)cPml4Ok,
@@ -385,14 +405,14 @@ identity_soft_inventory(u64 u64Cr3Expect, u64 u64Cr3Read, u32 cLeavesBuilt)
     cAreas++;
 
     /* Grep: identity: soft cr3 */
-    kprintf("identity: soft cr3 expect=0x%lx read=0x%lx match=%u "
+    kprintf_inv("identity: soft cr3 expect=0x%lx read=0x%lx match=%u "
             "aligned_pt=%u pml4_pa=0x%lx soft %s\n",
             (unsigned long)u64Cr3Expect, (unsigned long)u64Cr3Read,
             fCr3Match, fAligned, (unsigned long)u64Pml4Pa, szVerdict);
     cAreas++;
 
     /* Grep: identity: soft link - PML4 + PDPT link rollup. */
-    kprintf("identity: soft link pml4_ok=%u pdpt_ok=%u/%u "
+    kprintf_inv("identity: soft link pml4_ok=%u pdpt_ok=%u/%u "
             "pd0=%u pd1=%u pd2=%u pd3=%u link_flags=0x%x soft %s\n",
             (unsigned)cPml4Ok, (unsigned)cPdptOk, (unsigned)IDMAP_PD_COUNT,
             (unsigned)aPdLinkOk[0], (unsigned)aPdLinkOk[1],
@@ -401,7 +421,7 @@ identity_soft_inventory(u64 u64Cr3Expect, u64 u64Cr3Read, u32 cLeavesBuilt)
     cAreas++;
 
     /* Grep: identity: soft pml4 - slot0 + upper empty (low-half only). */
-    kprintf("identity: soft pml4 slot0=0x%lx present=%u rw=%u ok=%u "
+    kprintf_inv("identity: soft pml4 slot0=0x%lx present=%u rw=%u ok=%u "
             "empty_upper=%u/511 pdpt_pa=0x%lx low_half_only=1 "
             "hh_slots=0 soft PASS\n",
             (unsigned long)u64Pml4Ent, (unsigned)fPml4Present,
@@ -410,7 +430,7 @@ identity_soft_inventory(u64 u64Cr3Expect, u64 u64Cr3Read, u32 cLeavesBuilt)
     cAreas++;
 
     /* Grep: identity: soft stats */
-    kprintf("identity: soft stats installs=%u log_n=%u leaves_built=%u "
+    kprintf_inv("identity: soft stats installs=%u log_n=%u leaves_built=%u "
             "leaves_ok=%u bad_flag=%u bad_pa=%u pdpt_ok=%u pml4_ok=%u "
             "cover=%u wave=%u\n",
             (unsigned)g_cSoftIdentityInstall, (unsigned)g_cSoftIdentityLog,
@@ -424,7 +444,7 @@ identity_soft_inventory(u64 u64Cr3Expect, u64 u64Cr3Read, u32 cLeavesBuilt)
      * Soft path honesty: UEFI install site + explicit non-claims.
      * greppable: identity: soft path
      */
-    kprintf("identity: soft path claim=uefi_bridge site=boot_install_"
+    kprintf_inv("identity: soft path claim=uefi_bridge site=boot_install_"
             "identity_4gib multiboot=boot.S twin=1 product_hh=OPEN "
             "hhdm=OPEN w_xor_x=OPEN smep=OPEN cover_gib=%u "
             "soft_never_gates=1 wave=%u\n",
@@ -432,7 +452,7 @@ identity_soft_inventory(u64 u64Cr3Expect, u64 u64Cr3Read, u32 cLeavesBuilt)
     cAreas++;
 
     /* Grep: identity: soft leaf - Wave 15 leaf rollup surface. */
-    kprintf("identity: soft leaf ok=%u expect=%u bad_flag=%u bad_pa=%u "
+    kprintf_inv("identity: soft leaf ok=%u expect=%u bad_flag=%u bad_pa=%u "
             "built=%u per_pd=%u leaf_mib=%u soft %s\n",
             (unsigned)cLeavesOk, (unsigned)cLeavesExpect,
             (unsigned)cLeavesBadFlag, (unsigned)cLeavesBadPa,
@@ -441,28 +461,28 @@ identity_soft_inventory(u64 u64Cr3Expect, u64 u64Cr3Read, u32 cLeavesBuilt)
     cAreas++;
 
     /* Grep: identity: soft zero - Wave 15 upper-slot empty surface. */
-    kprintf("identity: soft zero pdpt_upper=%u/%u pml4_upper=%u/511 "
+    kprintf_inv("identity: soft zero pdpt_upper=%u/%u pml4_upper=%u/511 "
             "low_half_only=1 hh_slots=0 soft PASS\n",
             (unsigned)cEmptyUpper, (unsigned)(512u - IDMAP_PD_COUNT),
             (unsigned)cPml4EmptyUpper);
     cAreas++;
 
     /* Grep: identity: soft twin - Multiboot boot.S layout twin note. */
-    kprintf("identity: soft twin multiboot=boot.S uefi=identity_map.c "
+    kprintf_inv("identity: soft twin multiboot=boot.S uefi=identity_map.c "
             "layout_match=1 cover_gib=%u leaf_mib=2 pt_pages=%u "
             "soft PASS\n",
             (unsigned)IDMAP_GIB, (unsigned)IDMAP_PT_PAGES);
     cAreas++;
 
     /* Grep: identity: soft install - install counter surface. */
-    kprintf("identity: soft install n=%u log_n=%u cr3_match=%u "
+    kprintf_inv("identity: soft install n=%u log_n=%u cr3_match=%u "
             "cover=%u soft %s\n",
             (unsigned)g_cSoftIdentityInstall, (unsigned)g_cSoftIdentityLog,
             fCr3Match, fCover, szVerdict);
     cAreas++;
 
     /* Grep: identity: soft surfaces (Wave 20 deepen) */
-    kprintf("identity: soft surfaces count=%u wave=%u "
+    kprintf_inv("identity: soft surfaces count=%u wave=%u "
             "names=honesty,verdict,inventory,layout,pd,geometry,flags,"
             "cover,cr3,link,pml4,stats,path,leaf,zero,twin,install,"
             "catalog,surfaces,note,deepen,residual\n",
@@ -470,13 +490,13 @@ identity_soft_inventory(u64 u64Cr3Expect, u64 u64Cr3Read, u32 cLeavesBuilt)
     cAreas++;
 
     /* Grep: identity: soft note (Wave 20 deepen) */
-    kprintf("identity: soft note milestone=wave98 exclusive=1 "
+    kprintf_inv("identity: soft note milestone=wave98 exclusive=1 "
             "bridge_only=1 soft_only=1 residual_deepen=1 wave=%u\n",
             (unsigned)IDMAP_SOFT_WAVE);
     cAreas++;
 
     /* Grep: identity: soft catalog - Wave 19 area name rollup. */
-    kprintf("identity: soft catalog honesty,verdict,inventory,layout,pd,"
+    kprintf_inv("identity: soft catalog honesty,verdict,inventory,layout,pd,"
             "geometry,flags,cover,cr3,link,pml4,stats,path,leaf,zero,"
             "twin,install,catalog,surfaces,note,deepen,residual "
             "wave=%u soft PASS\n",
@@ -484,7 +504,7 @@ identity_soft_inventory(u64 u64Cr3Expect, u64 u64Cr3Read, u32 cLeavesBuilt)
     cAreas++;
 
     /* Grep: identity: soft deepen - area count (no residual flood). */
-    kprintf("identity: soft deepen wave=%u areas=%u verdict=%s "
+    kprintf_inv("identity: soft deepen wave=%u areas=%u verdict=%s "
             "cover=%u leaves_ok=%u installs=%u log_n=%u "
             "higher_half_product=OPEN residual_deepen=1 "
             "(soft; bridge only)\n",
@@ -504,7 +524,7 @@ identity_soft_inventory(u64 u64Cr3Expect, u64 u64Cr3Read, u32 cLeavesBuilt)
      * greppable: identity: soft residual lean PASS | SKIP
      * greppable: DoD_A=OPEN DoD_B=OPEN agent_ne_close=1 class=C0
      */
-    kprintf("identity: soft residual lean "
+    kprintf_inv("identity: soft residual lean "
             "verdict=%s cover=%u leaves_ok=%u/%u pml4_ok=%u pdpt_ok=%u/%u "
             "cr3_match=%u aligned=%u empty_pdpt_upper=%u/%u "
             "pml4_empty_upper=%u/511 cover_gib=%u leaf_mib=%u "
@@ -528,7 +548,7 @@ identity_soft_inventory(u64 u64Cr3Expect, u64 u64Cr3Read, u32 cLeavesBuilt)
             (unsigned)fNxClaim, (unsigned)fUserClaim, (unsigned)fGlobalClaim,
             (unsigned)g_cSoftIdentityInstall, (unsigned)g_cSoftIdentityLog);
     /* Grep: identity: soft residual lean PASS | SKIP (cover-class lamp) */
-    kprintf("identity: soft residual lean %s "
+    kprintf_inv("identity: soft residual lean %s "
             "cover=%u leaves_ok=%u/%u cr3_match=%u "
             "bridge_only=1 higher_half_product=OPEN "
             "soft=1 product=0 soft_ne_product=1 residual_ne_product=1 "
@@ -539,6 +559,122 @@ identity_soft_inventory(u64 u64Cr3Expect, u64 u64Cr3Read, u32 cLeavesBuilt)
             "not Dual DoD close)\n",
             (fCover != 0u) ? "PASS" : "SKIP", fCover,
             (unsigned)cLeavesOk, (unsigned)cLeavesExpect, fCr3Match);
+}
+
+/**
+ * PD for identity GOP overlay. Low 4 GiB uses the bridge PDs; PA>=4 GiB
+ * allocates a dedicated PD (GOP leaves only).
+ */
+static u64 *
+identity_gop_pd(u32 iGib)
+{
+    u64 *pPdpt;
+    u32 iPd;
+    u8 *pRaw;
+
+    if (iGib < IDMAP_PD_COUNT) {
+        return (u64 *)(void *)&g_aPt[(2u + iGib) * 4096u];
+    }
+    if (iGib >= 512u) {
+        return NULL;
+    }
+    pPdpt = (u64 *)(void *)&g_aPt[4096];
+    for (iPd = 0; iPd < g_cGopPd; iPd++) {
+        if (g_aGopPdGib[iPd] == iGib) {
+            return (u64 *)(void *)&g_aGopPd[iPd * 4096u];
+        }
+    }
+    if (g_cGopPd >= IDMAP_GOP_PD_MAX) {
+        return NULL;
+    }
+    iPd = g_cGopPd;
+    g_cGopPd++;
+    g_aGopPdGib[iPd] = iGib;
+    pRaw = &g_aGopPd[iPd * 4096u];
+    memset(pRaw, 0, 4096u);
+    pPdpt[iGib] = ((u64)(gj_vaddr_t)pRaw) | PTE_P | PTE_W;
+    return (u64 *)(void *)pRaw;
+}
+
+/**
+ * Overlay boot_info GOP/FB as identity UC+NX (no U). Only pitch*height,
+ * capped; not arbitrary BARs. Skip kernel-image collision. *pSkip = leaves
+ * that could not be installed (visible; does not hang).
+ */
+static u32
+identity_map_gop_fb(u32 *pSkip)
+{
+    const struct gj_boot_info *pBi;
+    extern char __kernel_start[];
+    extern char __kernel_end[];
+    u64 paBase;
+    u64 cbFb;
+    u64 paLo;
+    u64 paHi;
+    u64 paLeaf;
+    u64 paKer0;
+    u64 paKer1;
+    u32 cMapped;
+    u32 cSkip;
+    u32 iGib;
+    u32 iPage;
+    u64 *pPd;
+
+    cMapped = 0;
+    cSkip = 0;
+    if (pSkip != NULL) {
+        *pSkip = 0;
+    }
+    pBi = boot_info_get();
+    if (pBi == NULL || pBi->u64FbBase == 0 || pBi->u32FbPitch == 0 ||
+        pBi->u32FbHeight == 0) {
+        return 0;
+    }
+    paBase = pBi->u64FbBase;
+    if ((u64)pBi->u32FbPitch > (IDMAP_GOP_CB_MAX / (u64)pBi->u32FbHeight)) {
+        cbFb = IDMAP_GOP_CB_MAX;
+    } else {
+        cbFb = (u64)pBi->u32FbPitch * (u64)pBi->u32FbHeight;
+    }
+    if (cbFb == 0 || paBase + cbFb < paBase) {
+        if (pSkip != NULL) {
+            *pSkip = 1;
+        }
+        return 0;
+    }
+    paKer0 = (u64)(gj_vaddr_t)__kernel_start;
+    paKer1 = (u64)(gj_vaddr_t)__kernel_end;
+    if (paBase < paKer1 && (paBase + cbFb) > paKer0) {
+        if (pSkip != NULL) {
+            *pSkip = 1;
+        }
+        return 0;
+    }
+    paLo = paBase & ~((1ull << IDMAP_LEAF_SHIFT) - 1ull);
+    paHi = (paBase + cbFb + ((1ull << IDMAP_LEAF_SHIFT) - 1ull)) &
+           ~((1ull << IDMAP_LEAF_SHIFT) - 1ull);
+    if (paHi <= paLo) {
+        if (pSkip != NULL) {
+            *pSkip = 1;
+        }
+        return 0;
+    }
+    g_cGopPd = 0;
+    for (paLeaf = paLo; paLeaf < paHi; paLeaf += (1ull << IDMAP_LEAF_SHIFT)) {
+        iGib = (u32)(paLeaf >> IDMAP_GIB_SHIFT);
+        iPage = (u32)((paLeaf >> IDMAP_LEAF_SHIFT) & (IDMAP_LEAVES_PER_PD - 1u));
+        pPd = identity_gop_pd(iGib);
+        if (pPd == NULL) {
+            cSkip++;
+            continue;
+        }
+        pPd[iPage] = (paLeaf & IDMAP_PS_PA_MASK) | IDMAP_GOP_LEAF_FLAGS;
+        cMapped++;
+    }
+    if (pSkip != NULL) {
+        *pSkip = cSkip;
+    }
+    return cMapped;
 }
 
 /**
@@ -560,6 +696,8 @@ boot_install_identity_4gib(void)
     u64 u64Cr3Expect;
     u64 u64Cr3Read;
     u32 cLeaves;
+    u32 cGopMapped;
+    u32 cGopSkip;
     const struct gj_boot_info *pBi;
 
     memset(g_aPt, 0, sizeof(g_aPt));
@@ -580,6 +718,21 @@ boot_install_identity_4gib(void)
             pPd[iPage] = pa | PTE_P | PTE_W | PTE_PS;
             cLeaves++;
         }
+    }
+
+    /*
+     * GOP/FB from boot_info: identity UC+NX before CR3 replace. Firmware
+     * GOP may sit above 4 GiB; fb_console writes VA=PA after this load.
+     * Log skip while firmware maps still cover GOP (serial then FB).
+     */
+    cGopMapped = 0;
+    cGopSkip = 0;
+    pBi = boot_info_get();
+    if (pBi != NULL && pBi->u64FbBase != 0) {
+        cGopMapped = identity_map_gop_fb(&cGopSkip);
+        kprintf("boot: identity GOP fb=0x%lx mapped=%u skip=%u\n",
+                (unsigned long)pBi->u64FbBase, (unsigned)cGopMapped,
+                (unsigned)cGopSkip);
     }
 
     /*
@@ -627,14 +780,14 @@ boot_install_identity_4gib(void)
             }
         } else {
             fCr3MatchPanel = (u64Cr3Read == u64Cr3Expect) ? 1u : 0u;
-            kprintf("identity: soft inventory SKIP (no COM1 THRE; panel path)\n");
+            kprintf_inv("identity: soft inventory SKIP (no COM1 THRE; panel path)\n");
             /*
              * Panel residual lean SKIP - install-time only; no table walk.
              * greppable: identity: soft residual lean
              * greppable: identity: soft residual lean SKIP
              * greppable: DoD_A=OPEN DoD_B=OPEN agent_ne_close=1 class=C0
              */
-            kprintf("identity: soft residual lean "
+            kprintf_inv("identity: soft residual lean "
                     "verdict=SKIP cover=0 leaves_built=%u/%u "
                     "cr3_match=%u cr3=0x%lx cr3_read=0x%lx "
                     "installs=%u cover_gib=%u leaf_mib=2 pt_pages=%u "
@@ -652,7 +805,7 @@ boot_install_identity_4gib(void)
                     (unsigned long)u64Cr3Read,
                     (unsigned)g_cSoftIdentityInstall, (unsigned)IDMAP_GIB,
                     (unsigned)IDMAP_PT_PAGES);
-            kprintf("identity: soft residual lean SKIP "
+            kprintf_inv("identity: soft residual lean SKIP "
                     "serial_path=panel cr3_match=%u leaves_built=%u "
                     "bridge_only=1 higher_half_product=OPEN "
                     "soft=1 product=0 soft_ne_product=1 residual_ne_product=1 "

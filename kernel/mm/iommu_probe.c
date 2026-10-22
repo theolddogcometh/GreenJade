@@ -215,7 +215,7 @@ iommu_window_cap_soft_inventory(void)
     cUsed = iommu_window_count();
 
     /* Grep: iommu: window cap soft inventory */
-    kprintf("iommu: window cap soft inventory used=%u max=%u create_ok=%u "
+    kprintf_inv("iommu: window cap soft inventory used=%u max=%u create_ok=%u "
             "update=%u destroy=%u revoke=%u full=%u fail=%u reject=%u "
             "logs=%u window_mint=OPEN (soft; not full cap-typed window "
             "object product)\n",
@@ -224,14 +224,14 @@ iommu_window_cap_soft_inventory(void)
             g_cWinCreateFail, g_cWinReject, g_cWinSoftInvLogs);
 
     /* Grep: iommu: window cap soft create_window / create_window soft inventory */
-    kprintf("iommu: window cap soft create_window ok=%u update=%u fail=%u "
+    kprintf_inv("iommu: window cap soft create_window ok=%u update=%u fail=%u "
             "full=%u reject=%u max=%u window_mint=OPEN (create_window soft "
             "inventory; not create_window cap product)\n",
             g_cWinCreateOk, g_cWinCreateUpdate, g_cWinCreateFail, g_cWinFull,
             g_cWinReject, (unsigned)GJ_IOMMU_MAX_WINDOWS);
 
     /* Grep: iommu: window cap soft destroy (destroy/revoke soft tallies) */
-    kprintf("iommu: window cap soft destroy revoke_calls=%u slots_cleared=%u "
+    kprintf_inv("iommu: window cap soft destroy revoke_calls=%u slots_cleared=%u "
             "miss=%u bad=%u live=%u window_mint=OPEN (soft tallies; not "
             "HW-first revoke product)\n",
             g_cWinRevokeCall, g_cWinDestroy, g_cWinRevokeMiss, g_cWinRevokeBad,
@@ -971,10 +971,15 @@ iommu_info_get(struct gj_iommu_info *pOut)
 void
 iommu_enforce_set(int fOn)
 {
-    g_fEnforce = fOn ? 1 : 0;
+    int fNew = fOn ? 1 : 0;
+    int fChanged = (g_fEnforce != fNew);
+
+    g_fEnforce = fNew;
     g_Info.u8Enforce = g_fEnforce ? 1u : 0u;
-    kprintf("iommu: enforce=%u (policy %s)\n", g_fEnforce,
-            g_fEnforce ? "armed" : "disarmed");
+    if (fChanged) {
+        kprintf_inv("iommu: enforce=%u (policy %s)\n", g_fEnforce,
+                    g_fEnforce ? "armed" : "disarmed");
+    }
 }
 
 int
@@ -1021,6 +1026,9 @@ iommu_window_grant(u8 bus, u8 slot, u8 func, u64 pa, u64 cb)
     for (iWin = 0; iWin < GJ_IOMMU_MAX_WINDOWS; iWin++) {
         if (g_aWin[iWin].u8Used && g_aWin[iWin].u8Bus == bus &&
             g_aWin[iWin].u8Slot == slot && g_aWin[iWin].u8Func == func) {
+            if (g_aWin[iWin].u64PaBase == pa && g_aWin[iWin].u64Cb == cb) {
+                return 0; /* same span: poll-path no-op */
+            }
             g_aWin[iWin].u64PaBase = pa;
             g_aWin[iWin].u64Cb = cb;
             g_cWinCreateUpdate++;
@@ -1028,11 +1036,13 @@ iommu_window_grant(u8 bus, u8 slot, u8 func, u64 pa, u64 cb)
             g_Info.u32Windows = cUsed;
             iommu_soft_note_win_peak(cUsed);
             /* Grep: iommu: window cap soft update */
-            kprintf("iommu: window cap soft update %u:%u.%u pa=0x%lx "
-                    "cb=0x%lx used=%u window_mint=OPEN "
-                    "(create_window soft inventory; DDI DMA_NOTE)\n",
-                    bus, slot, func, (unsigned long)pa, (unsigned long)cb,
-                    cUsed);
+            if (g_cWinCreateUpdate == 1u) {
+                kprintf_inv("iommu: window cap soft update %u:%u.%u pa=0x%lx "
+                        "cb=0x%lx used=%u window_mint=OPEN "
+                        "(create_window soft inventory; DDI DMA_NOTE)\n",
+                        bus, slot, func, (unsigned long)pa, (unsigned long)cb,
+                        cUsed);
+            }
             iommu_window_cap_soft_maybe_once();
             return 0;
         }
@@ -1050,7 +1060,7 @@ iommu_window_grant(u8 bus, u8 slot, u8 func, u64 pa, u64 cb)
             g_Info.u32Windows = cUsed;
             iommu_soft_note_win_peak(cUsed);
             /* Grep: iommu: window cap soft grant */
-            kprintf("iommu: window cap soft grant %u:%u.%u pa=0x%lx "
+            kprintf_inv("iommu: window cap soft grant %u:%u.%u pa=0x%lx "
                     "cb=0x%lx used=%u window_mint=OPEN "
                     "(create_window soft; not cap object; DDI DMA_NOTE)\n",
                     bus, slot, func, (unsigned long)pa, (unsigned long)cb,

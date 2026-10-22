@@ -28,9 +28,11 @@
  *       rtl8168_udx  — NIC class host (10ec:8168; Dual DoD B direction)
  *       xhci_udx     — USB HC host (8086:a12f; Dual DoD A direction)
  *     Launch residual path (product host launch OPEN):
- *       process_spawn -> G-PROC-2 mint -> first thr -> wait_register
+ *       process_spawn -> G-PROC-2 mint -> native persona bind
+ *       -> first thr at ELF e_entry when gj_*_elf_blob present
+ *       -> stub park only if embed absent -> wait_register
  *       -> host (native persona) -> DDI/UDX later
- *       -> kill/thr_exit -> G-PROC-5 H3 death -> wait reap
+ *       -> keep_live (never kill/wait-reap product ELF hosts)
  *     Concurrent: HOST_CLASS_N (3) fits SPAWN_MAX; capacity residual.
  *     Catalog -> real spawn hooks (file-local + residual export; Soft!=product):
  *       structured host catalog (name/VID:DID/dual_dod/persona/role)
@@ -56,10 +58,11 @@
  *   Host ELF residual (FUNCTIONAL product path; Soft!=product; G-AC-1; H3):
  *     Catalog carries szElfPath residual per class (ddi/rtl/xhci).
  *     process_spawn_host_launch / _by_name / _by_pci:
- *       G-PROC mint + first thr (stub park if no custom entry)
+ *       G-PROC mint + native persona (gj_process_init LINUX overwritten)
  *       -> weak host ELF embed resolve (gj_*_elf_blob via spawn_host_blob_get)
- *       -> elf_probe -> elf_load into child AS -> user stack map
- *       -> thread_create_user (real ring-3 host entry when embed present)
+ *       -> elf_probe -> elf_load into child AS -> identity stack PA<4GiB
+ *       -> thread_create_user at ELF e_entry when embed present
+ *       -> stub park only if no embed
  *       -> prefer product thr over park stub (no thrash):
  *          arm slot u8HostElfPrefer; QoS DRIVER on ELF thr + BACKGROUND
  *          on stub thr; stub exit path thread_exit (no yield thrash loop)
@@ -165,8 +168,10 @@
  * (ddi_host_gj / rtl8168_udx / xhci_udx). Soft honesty only here. Soft!=product.
  */
 #include <gj/cap.h>
+#include <gj/config.h>
 #include <gj/cpu.h>
 #include <gj/elf_load.h>
+#include <gj/fb_console.h>
 #include <gj/klog.h>
 #include <gj/memobj.h>
 #include <gj/pmm.h>
@@ -176,6 +181,10 @@
 #include <gj/thread.h>
 #include <gj/user_access.h>
 #include <gj/vmm.h>
+
+#ifndef GJ_RTL8168_UDX_LAUNCH
+#define GJ_RTL8168_UDX_LAUNCH 0
+#endif
 
 /*
  * Weak host ELF embeds (product residual; Soft!=product). Present when
@@ -271,19 +280,19 @@ static void spawn_host_stub_entry(void *pArg);
  */
 static const struct spawn_host_class g_aHostCatalog[GJ_SPAWN_HOST_CLASS_N] = {
     {
-        GJ_SPAWN_HOST_DDI_NAME, 0u, 0u, 0u, GJ_SPAWN_HOST_PERSONA_NATIVE,
+        GJ_SPAWN_HOST_DDI_NAME, 0u, 0u, 0u, GJ_SPAWN_HOST_PERSONA_LINUX,
         { 0, 0 }, "ddi_door_residual", "/bin/ddi_host_gj",
         spawn_host_stub_entry
     },
     {
         GJ_SPAWN_HOST_RTL_NAME, GJ_SPAWN_HOST_RTL_VEND, GJ_SPAWN_HOST_RTL_DEV,
-        2u, GJ_SPAWN_HOST_PERSONA_NATIVE,
+        2u, GJ_SPAWN_HOST_PERSONA_LINUX,
         { 0, 0 }, "udx_nic", "/usr/lib/udx/rtl8168_udx",
         spawn_host_stub_entry
     },
     {
         GJ_SPAWN_HOST_XHCI_NAME, GJ_SPAWN_HOST_XHCI_VEND, GJ_SPAWN_HOST_XHCI_DEV,
-        1u, GJ_SPAWN_HOST_PERSONA_NATIVE,
+        1u, GJ_SPAWN_HOST_PERSONA_LINUX,
         { 0, 0 }, "udx_usb_hc", "/bin/xhci_udx",
         spawn_host_stub_entry
     },
@@ -789,7 +798,7 @@ spawn_host_stub_entry(void *pArg)
             spawn_soft_inc(&g_u32SoftHostElfStubExit);
             /* Grep: spawn: soft host_launch elf prefer */
             /* Grep: spawn: soft host_launch elf prefer no_thrash */
-            kprintf("spawn: soft host_launch elf prefer stub_exit "
+            kprintf_inv("spawn: soft host_launch elf prefer stub_exit "
                     "host_class=%u dual_dod=%u vend=0x%x dev=0x%x "
                     "prefer_elf_thr=1 stub_park=0 no_thrash=1 "
                     "stub_thr=%u elf_thr=%u "
@@ -803,7 +812,7 @@ spawn_host_stub_entry(void *pArg)
                     (unsigned)pSlot->u16HostDev,
                     pSlot->u32StubThrId, pSlot->u32ElfThrId,
                     GJ_SPAWN_SOFT_WAVE);
-            kprintf("spawn: soft host_launch elf prefer no_thrash "
+            kprintf_inv("spawn: soft host_launch elf prefer no_thrash "
                     "stub_exit=1 prefer_elf_thr=1 stub_park=0 "
                     "host_class=%u dual_dod=%u "
                     "product_host_launch=OPEN soft_ne_product=1 "
@@ -909,8 +918,8 @@ spawn_host_catalog_from_arg(void *pArg)
 
 /**
  * Pin catalog UDX host identity on the live PCB.
- * gj_process_init defaults LINUX; GJ_SYS_NET (96) is gettimeofday then.
- * process_keep_live_refuse_kill matches szExecPath / u32StartThr / native.
+ * LINUX personality: 96/98/99/103 are gettimeofday/getrusage/sysinfo/klogctl.
+ * DDI/NET/PLATFORM/NOTIFY live at 480-483 (always-native route).
  */
 static void
 spawn_host_keep_live_bind(struct gj_process *pChild,
@@ -923,7 +932,8 @@ spawn_host_keep_live_bind(struct gj_process *pChild,
     if (pChild == NULL) {
         return;
     }
-    pChild->u32Personality = GJ_SPAWN_HOST_PERSONA_NATIVE;
+    pChild->u32Alive = 1u;
+    pChild->u32Personality = GJ_SPAWN_HOST_PERSONA_LINUX;
     if (pHost != NULL) {
         sz = pHost->szName;
         if (pHost->szElfPath != NULL && pHost->szElfPath[0] != '\0') {
@@ -947,8 +957,19 @@ static int
 spawn_host_keep_live_p(const struct spawn_slot *pSlot,
                        const struct gj_process *pProc)
 {
+    const void *pBlob;
+    u64 cb;
+    u32 u32Idx;
+
     if (pSlot == NULL || pProc == NULL || pSlot->u8HostClass == 0u) {
         return 0;
+    }
+    u32Idx = (u32)pSlot->u8HostClass - 1u;
+    pBlob = NULL;
+    cb = 0ull;
+    if (u32Idx < GJ_SPAWN_HOST_CLASS_N &&
+        spawn_host_blob_get(u32Idx, &pBlob, &cb) != 0) {
+        return 1;
     }
     if (pSlot->u8HostElfPrefer != 0u || pSlot->u32ElfThrId != 0u) {
         return 1;
@@ -1023,8 +1044,27 @@ spawn_host_blob_get(u32 u32ClassIdx, const void **ppBlob, u64 *pcb)
     return 1;
 }
 
+/*
+ * Kernel VA for a host-stack frame. Identity only when PA < 4GiB.
+ * 186: HIGH PA as identity VA #PF. Never walk HIGH as VA=PA.
+ */
+static void *
+spawn_host_kva_from_pa(gj_paddr_t pa)
+{
+    if (pa == 0) {
+        return NULL;
+    }
+    if (hhdm_ready() != 0) {
+        return (void *)hhdm_to_virt(pa);
+    }
+    if (pa >= (gj_paddr_t)(1ull << 32)) {
+        return NULL;
+    }
+    return (void *)(gj_vaddr_t)pa;
+}
+
 /**
- * Map one private U|W user page at va (zeroed under kernel identity).
+ * Map one private U|W user page at va (zeroed via HHDM, else identity <4GiB).
  * Returns 1 on success, 0 on fail. Caller holds child AS active intent;
  * this helper re-activates child CR3 after PA zero.
  */
@@ -1033,23 +1073,41 @@ spawn_host_map_one_uw(struct gj_process *pProc, u64 u64Va, u64 u64ChildCr3,
                       u64 u64Ker)
 {
     gj_paddr_t pa;
+    void *pK;
 
     if (pProc == NULL || u64Va == 0ull || (u64Va & 0xfffull) != 0ull ||
         u64ChildCr3 == 0ull) {
         return 0u;
     }
+    /*
+     * 186: never identity-memset HIGH (VA=PA #PF; identity [0,4GiB)).
+     * pmm_alloc, not pmm_alloc_low (that chews VT-d identity DMA).
+     * Host stack is identity-walked: refuse PA >= 4GiB even after HHDM.
+     * Kernel CR3 during zero: SMAP vs a U=1 child leaf.
+     */
     pa = pmm_alloc();
-    if (pa == 0) {
+    if (pa == 0 || pa >= (gj_paddr_t)(1ull << 32)) {
+        if (pa != 0) {
+            pmm_free(pa);
+        }
+        /* Fallback: still PA < 4GiB. pmm_alloc_low only if ordinary handed HIGH. */
+        pa = pmm_alloc_low();
+        if (pa == 0 || pa >= (gj_paddr_t)(1ull << 32)) {
+            if (pa != 0) {
+                pmm_free(pa);
+            }
+            return 0u;
+        }
+    }
+    pK = spawn_host_kva_from_pa(pa);
+    if (pK == NULL) {
+        pmm_free(pa);
         return 0u;
     }
-    /*
-     * Zero frame under kernel identity (PA==VA). SMAP would #PF a store
-     * to a U=1 leaf from supervisor under child CR3.
-     */
     if (u64Ker != 0ull) {
         cpu_load_cr3(u64Ker);
     }
-    memset((void *)(gj_vaddr_t)pa, 0, 4096);
+    memset(pK, 0, 4096);
     cpu_load_cr3(u64ChildCr3);
     /*
      * Force private U|W leaf (walk_pte COWs / splits 2MiB identity PS).
@@ -1058,11 +1116,30 @@ spawn_host_map_one_uw(struct gj_process *pProc, u64 u64Va, u64 u64ChildCr3,
     if (vmm_map_page((gj_vaddr_t)u64Va, pa,
                      GJ_VMM_PROT_READ | GJ_VMM_PROT_WRITE |
                          GJ_VMM_PROT_USER) != GJ_OK) {
-        kprintf("spawn: soft host stack map fail va=0x%lx Soft!=product\n",
+        kprintf_inv("spawn: soft host stack map fail va=0x%lx Soft!=product\n",
                 (unsigned long)u64Va);
+        pmm_free(pa);
         return 0u;
     }
     return 1u;
+}
+
+/*
+ * STATUS 3/4: catalog ELF mint vs miss. Userspace _start overwrites with
+ * live op11. Blank 3-6 on 187/189 means this path never minted a thr.
+ */
+static void
+spawn_host_glass_udx(const struct spawn_host_class *pHost, int fElfOk)
+{
+    if (pHost == NULL) {
+        return;
+    }
+    if (pHost->u8DualDod == 1u) {
+        fb_console_hold(3u, (fElfOk != 0) ? "UDX xhci elf" : "UDX xhci miss");
+    } else if (pHost->u8DualDod == 2u) {
+        fb_console_hold(4u, (fElfOk != 0) ? "UDX inj=0 tx=0 lnk=0"
+                                          : "UDX rtl miss");
+    }
 }
 
 /**
@@ -1116,7 +1193,7 @@ spawn_host_map_stack(struct gj_process *pProc, u64 u64StackTop, u32 cPages)
     if (u64Bot < 0x0000000000800000ull ||
         u64GuardEnd > 0x0000000080000000ull ||
         (u64Bot < 0x0000000001400000ull && u64GuardEnd > 0x0000000001000000ull)) {
-        kprintf("spawn: soft host stack map REJECT top=0x%lx bot=0x%lx "
+        kprintf_inv("spawn: soft host stack map REJECT top=0x%lx bot=0x%lx "
                 "guard_end=0x%lx pages=%u (user_band|freestanding_link) "
                 "Soft!=product dual_dod OPEN\n",
                 (unsigned long)u64StackTop, (unsigned long)u64Bot,
@@ -1128,7 +1205,7 @@ spawn_host_map_stack(struct gj_process *pProc, u64 u64StackTop, u32 cPages)
     }
     u64ChildCr3 = pProc->u64Cr3;
     if (u64ChildCr3 == 0ull) {
-        kprintf("spawn: soft host stack map REJECT cr3=0 Soft!=product\n");
+        kprintf_inv("spawn: soft host stack map REJECT cr3=0 Soft!=product\n");
         return 0u;
     }
     process_as_activate(pProc);
@@ -1137,7 +1214,7 @@ spawn_host_map_stack(struct gj_process *pProc, u64 u64StackTop, u32 cPages)
     for (iPg = 0u; iPg < cPages; iPg++) {
         u64Va = u64StackTop - (u64)(iPg + 1u) * 4096ull;
         if (spawn_host_map_one_uw(pProc, u64Va, u64ChildCr3, u64Ker) == 0u) {
-            kprintf("spawn: soft host stack map nomem|fail page=%u/%u "
+            kprintf_inv("spawn: soft host stack map nomem|fail page=%u/%u "
                     "va=0x%lx Soft!=product\n",
                     iPg + 1u, cPages, (unsigned long)u64Va);
             break;
@@ -1145,7 +1222,7 @@ spawn_host_map_stack(struct gj_process *pProc, u64 u64StackTop, u32 cPages)
         cOk++;
     }
     if (cOk != cPages) {
-        kprintf("spawn: soft host stack map PARTIAL top=0x%lx bot=0x%lx "
+        kprintf_inv("spawn: soft host stack map PARTIAL top=0x%lx bot=0x%lx "
                 "ok=%u need=%u Soft!=product dual_dod OPEN\n",
                 (unsigned long)u64StackTop, (unsigned long)u64Bot, cOk,
                 cPages);
@@ -1159,7 +1236,7 @@ spawn_host_map_stack(struct gj_process *pProc, u64 u64StackTop, u32 cPages)
     for (iPg = 0u; iPg < cGuardNeed; iPg++) {
         u64Va = u64StackTop + (u64)iPg * 4096ull;
         if (spawn_host_map_one_uw(pProc, u64Va, u64ChildCr3, u64Ker) == 0u) {
-            kprintf("spawn: soft host stack map GUARD_FAIL va=0x%lx "
+            kprintf_inv("spawn: soft host stack map GUARD_FAIL va=0x%lx "
                     "page=%u/%u Soft!=product thr82_class=1\n",
                     (unsigned long)u64Va, iPg + 1u, cGuardNeed);
             return 0u;
@@ -1171,7 +1248,7 @@ spawn_host_map_stack(struct gj_process *pProc, u64 u64StackTop, u32 cPages)
      */
     process_as_activate(pProc);
     if (!user_range_mapped_access(u64Bot, u64Bytes, GJ_USER_ACCESS_WRITE)) {
-        kprintf("spawn: soft host stack map VERIFY_FAIL top=0x%lx bot=0x%lx "
+        kprintf_inv("spawn: soft host stack map VERIFY_FAIL top=0x%lx bot=0x%lx "
                 "pages=%u need=P|U|W Soft!=product dual_dod OPEN "
                 "thr82_class=1\n",
                 (unsigned long)u64StackTop, (unsigned long)u64Bot, cPages);
@@ -1181,7 +1258,7 @@ spawn_host_map_stack(struct gj_process *pProc, u64 u64StackTop, u32 cPages)
         !user_range_mapped_access(u64StackTop,
                                   (u64)cGuard * 4096ull,
                                   GJ_USER_ACCESS_WRITE)) {
-        kprintf("spawn: soft host stack map GUARD_VERIFY_FAIL top=0x%lx "
+        kprintf_inv("spawn: soft host stack map GUARD_VERIFY_FAIL top=0x%lx "
                 "guard_pages=%u need=P|U|W Soft!=product thr82_class=1\n",
                 (unsigned long)u64StackTop, cGuard);
         return 0u;
@@ -1192,7 +1269,7 @@ spawn_host_map_stack(struct gj_process *pProc, u64 u64StackTop, u32 cPages)
     }
     cpu_load_cr3(u64ChildCr3);
     /* Grep: spawn: soft host stack map */
-    kprintf("spawn: soft host stack map PASS top=0x%lx bot=0x%lx "
+    kprintf_inv("spawn: soft host stack map PASS top=0x%lx bot=0x%lx "
             "pages=%u guard=%u guard_end=0x%lx bytes=%lu private_uw=1 "
             "verify_write=1 product_hosts=UDX dual_dod OPEN Soft!=product "
             "bar=v2026.08.04.80 thr82_class=fixed cr2_top_guard=1 "
@@ -1209,7 +1286,10 @@ spawn_host_map_stack(struct gj_process *pProc, u64 u64StackTop, u32 cPages)
  *   arm u8HostElfPrefer; QoS DRIVER on product thr + BACKGROUND on stub
  *   (no thrash); stub exit path (see spawn_host_stub_entry).
  * Returns user thr id or 0 (stub park remains; Dual DoD stays OPEN).
- * Restores caller CR3. H3: thr_exit before as_destroy on kill (process_death).
+ * Restores caller CR3. Does not yield into the DRIVER host — pick_next
+ * ranks DRIVER over kmain, and a non-yielding UDX ELF never returns
+ * (soft preempt is request-only). Host launch must return so kmain can
+ * mint OpenSSH. H3: thr_exit before as_destroy on kill (process_death).
  * Denser residual honesty when embed present (Soft!=product; product_hosts=UDX):
  *   per-step greppable probe/load/stack/thr residual lines (Dual DoD OPEN).
  * greppable: spawn: soft host_launch elf
@@ -1241,6 +1321,8 @@ spawn_host_elf_try_run(struct gj_process *pChild,
     if (pChild == NULL || pHost == NULL) {
         return 0u;
     }
+    /* Catalog UDX: LINUX on the PCB before probe/load/user thr (DDI 483 vs klogctl 103). */
+    spawn_host_keep_live_bind(pChild, pHost, 0u);
     szPath = (pHost->szElfPath != NULL && pHost->szElfPath[0] != '\0')
                  ? pHost->szElfPath
                  : "?";
@@ -1248,7 +1330,7 @@ spawn_host_elf_try_run(struct gj_process *pChild,
         spawn_soft_inc(&g_u32SoftHostElfMiss);
         /* Grep: spawn: soft host_launch elf OPEN */
         /* Grep: spawn: soft host_launch elf host_blob */
-        kprintf("spawn: soft host_launch elf OPEN host=%s path=%s "
+        kprintf_inv("spawn: soft host_launch elf OPEN host=%s path=%s "
                 "host_blob=0 need=host_elf embed=0 probe=0 load=0 "
                 "stack=0 thr=0 product_hosts=UDX class_idx=%u "
                 "product_host_launch=OPEN dual_dod OPEN dual_dod=%u "
@@ -1259,11 +1341,12 @@ spawn_host_elf_try_run(struct gj_process *pChild,
                 "host_blob miss; product_hosts=UDX; densify residual)\n",
                 pHost->szName, szPath, u32ClassIdx,
                 (unsigned)pHost->u8DualDod, GJ_SPAWN_SOFT_WAVE);
+        spawn_host_glass_udx(pHost, 0);
         return 0u;
     }
     spawn_soft_inc(&g_u32SoftHostElfEmbed);
     /* Grep: spawn: soft host_launch elf host_blob (embed present densify) */
-    kprintf("spawn: soft host_launch elf host_blob host=%s path=%s "
+    kprintf_inv("spawn: soft host_launch elf host_blob host=%s path=%s "
             "host_blob=1 embed=1 cb=%lu class_idx=%u dual_dod=%u "
             "product_hosts=UDX steps=probe|load|stack|thr|prefer|no_thrash "
             "hooks=spawn_host_blob_get|elf_try_run "
@@ -1279,7 +1362,7 @@ spawn_host_elf_try_run(struct gj_process *pChild,
     if (st != GJ_OK) {
         spawn_soft_inc(&g_u32SoftHostElfProbeFail);
         /* Grep: spawn: soft host_launch elf probe */
-        kprintf("spawn: soft host_launch elf probe_fail host=%s path=%s "
+        kprintf_inv("spawn: soft host_launch elf probe_fail host=%s path=%s "
                 "host_blob=1 probe=0 st=%d cb=%lu embed=1 need=host_elf_ok "
                 "prefer_elf_thr=0 stub_park=1 no_thrash=0 "
                 "product_hosts=UDX product_host_launch=OPEN dual_dod OPEN "
@@ -1288,11 +1371,12 @@ spawn_host_elf_try_run(struct gj_process *pChild,
         if (u64SavedCr3 != 0ull) {
             cpu_load_cr3(u64SavedCr3);
         }
+        spawn_host_glass_udx(pHost, 0);
         return 0u;
     }
     spawn_soft_inc(&g_u32SoftHostElfProbeOk);
     /* Grep: spawn: soft host_launch elf probe (embed present densify) */
-    kprintf("spawn: soft host_launch elf probe host=%s path=%s "
+    kprintf_inv("spawn: soft host_launch elf probe host=%s path=%s "
             "host_blob=1 probe=1 load=0 stack=0 thr=0 "
             "entry=0x%lx cb=%lu embed=1 class_idx=%u dual_dod=%u "
             "product_hosts=UDX product_host_launch=OPEN dual_dod OPEN "
@@ -1305,7 +1389,7 @@ spawn_host_elf_try_run(struct gj_process *pChild,
     if (st != GJ_OK) {
         spawn_soft_inc(&g_u32SoftHostElfLoadFail);
         /* Grep: spawn: soft host_launch elf load */
-        kprintf("spawn: soft host_launch elf load_fail host=%s path=%s "
+        kprintf_inv("spawn: soft host_launch elf load_fail host=%s path=%s "
                 "host_blob=1 probe=1 load=0 st=%d entry=0x%lx cb=%lu "
                 "need=elf_load_ok prefer_elf_thr=0 stub_park=1 no_thrash=0 "
                 "product_hosts=UDX product_host_launch=OPEN dual_dod OPEN "
@@ -1315,12 +1399,13 @@ spawn_host_elf_try_run(struct gj_process *pChild,
         if (u64SavedCr3 != 0ull) {
             cpu_load_cr3(u64SavedCr3);
         }
+        spawn_host_glass_udx(pHost, 0);
         return 0u;
     }
     spawn_soft_inc(&g_u32SoftHostElfLoadOk);
     spawn_host_keep_live_bind(pChild, pHost, 0u);
     /* Grep: spawn: soft host_launch elf load (embed present densify) */
-    kprintf("spawn: soft host_launch elf load host=%s path=%s "
+    kprintf_inv("spawn: soft host_launch elf load host=%s path=%s "
             "host_blob=1 probe=1 load=1 stack=0 thr=0 "
             "entry=0x%lx cb=%lu embed=1 class_idx=%u dual_dod=%u "
             "product_hosts=UDX product_host_launch=OPEN dual_dod OPEN "
@@ -1334,7 +1419,7 @@ spawn_host_elf_try_run(struct gj_process *pChild,
     if (cStack == 0u) {
         spawn_soft_inc(&g_u32SoftHostElfStackFail);
         /* Grep: spawn: soft host_launch elf stack */
-        kprintf("spawn: soft host_launch elf stack_fail host=%s path=%s "
+        kprintf_inv("spawn: soft host_launch elf stack_fail host=%s path=%s "
                 "host_blob=1 probe=1 load=1 stack=0 thr=0 need=user_as "
                 "prefer_elf_thr=0 stub_park=1 no_thrash=0 "
                 "product_hosts=UDX product_host_launch=OPEN dual_dod OPEN "
@@ -1343,10 +1428,11 @@ spawn_host_elf_try_run(struct gj_process *pChild,
         if (u64SavedCr3 != 0ull) {
             cpu_load_cr3(u64SavedCr3);
         }
+        spawn_host_glass_udx(pHost, 0);
         return 0u;
     }
     /* Grep: spawn: soft host_launch elf stack (embed present densify) */
-    kprintf("spawn: soft host_launch elf stack host=%s path=%s "
+    kprintf_inv("spawn: soft host_launch elf stack host=%s path=%s "
             "host_blob=1 probe=1 load=1 stack=1 thr=0 "
             "stack_top=0x%lx stack_pages=%u class_idx=%u dual_dod=%u "
             "product_hosts=UDX product_host_launch=OPEN dual_dod OPEN "
@@ -1358,14 +1444,16 @@ spawn_host_elf_try_run(struct gj_process *pChild,
     /*
      * Enter RSP below exclusive top (16B aligned slack). Body pages cover
      * [top-256KiB, top); 2MiB fill covers [top, top+2MiB). Soft!=product.
+     * LINUX on the PCB before the user thr is RUNNABLE (DDI 483 vs klogctl 103).
      */
+    spawn_host_keep_live_bind(pChild, pHost, 0u);
     u32Thr = thread_create_user(pChild, info.u64Entry,
                                 GJ_SPAWN_HOST_STACK_TOP -
                                     GJ_SPAWN_HOST_STACK_RSP_SLACK);
     if (u32Thr == 0u) {
         spawn_soft_inc(&g_u32SoftHostElfThrFail);
         /* Grep: spawn: soft host_launch elf thr */
-        kprintf("spawn: soft host_launch elf thr_fail host=%s path=%s "
+        kprintf_inv("spawn: soft host_launch elf thr_fail host=%s path=%s "
                 "host_blob=1 probe=1 load=1 stack=1 thr=0 "
                 "entry=0x%lx need=thr prefer_elf_thr=0 stub_park=1 "
                 "no_thrash=0 product_hosts=UDX product_host_launch=OPEN "
@@ -1374,6 +1462,7 @@ spawn_host_elf_try_run(struct gj_process *pChild,
         if (u64SavedCr3 != 0ull) {
             cpu_load_cr3(u64SavedCr3);
         }
+        spawn_host_glass_udx(pHost, 0);
         return 0u;
     }
     /* Soft tag: short host name (max 11 + NUL in thread soft tag). */
@@ -1389,7 +1478,7 @@ spawn_host_elf_try_run(struct gj_process *pChild,
         spawn_soft_inc(&g_u32SoftHostElfByClass[u32ClassIdx]);
     }
     /* Grep: spawn: soft host_launch elf thr (embed present densify) */
-    kprintf("spawn: soft host_launch elf thr host=%s path=%s "
+    kprintf_inv("spawn: soft host_launch elf thr host=%s path=%s "
             "host_blob=1 probe=1 load=1 stack=1 thr=1 thr_id=%u "
             "entry=0x%lx stack_top=0x%lx class_idx=%u dual_dod=%u "
             "product_hosts=UDX product_host_launch=OPEN dual_dod OPEN "
@@ -1428,7 +1517,7 @@ spawn_host_elf_try_run(struct gj_process *pChild,
     /* Grep: spawn: soft host_launch elf ok */
     /* Grep: spawn: soft host_launch elf prefer */
     /* Grep: spawn: soft host_launch elf prefer no_thrash */
-    kprintf("spawn: soft host_launch elf ok host=%s path=%s "
+    kprintf_inv("spawn: soft host_launch elf ok host=%s path=%s "
             "host_blob=1 probe=1 load=1 stack=1 thr=1 "
             "entry=0x%lx thr=%u stack=0x%lx cb=%lu dual_dod=%u "
             "stack_pages=%u class_idx=%u by_class=%u "
@@ -1447,7 +1536,7 @@ spawn_host_elf_try_run(struct gj_process *pChild,
                 ? g_u32SoftHostElfByClass[u32ClassIdx]
                 : 0u,
             g_u32SoftHostElfPrefer, u32StubThr, GJ_SPAWN_SOFT_WAVE);
-    kprintf("spawn: soft host_launch elf prefer host=%s thr=%u "
+    kprintf_inv("spawn: soft host_launch elf prefer host=%s thr=%u "
             "class_idx=%u dual_dod=%u prefer_elf_thr=1 stub_park=0 "
             "no_thrash=1 prefer_arm=%u stub_exit=%u "
             "stub_thr=%u qos_prefer=%u host_blob=1 "
@@ -1458,7 +1547,7 @@ spawn_host_elf_try_run(struct gj_process *pChild,
             (unsigned)pHost->u8DualDod, g_u32SoftHostElfPrefer,
             g_u32SoftHostElfStubExit, u32StubThr,
             g_u32SoftHostElfQosPrefer, GJ_SPAWN_SOFT_WAVE);
-    kprintf("spawn: soft host_launch elf prefer no_thrash host=%s "
+    kprintf_inv("spawn: soft host_launch elf prefer no_thrash host=%s "
             "elf_thr=%u stub_thr=%u dual_dod=%u "
             "prefer_elf_thr=1 stub_park=0 no_thrash=1 "
             "qos_product=DRIVER qos_stub=BACKGROUND host_blob=1 "
@@ -1468,6 +1557,13 @@ spawn_host_elf_try_run(struct gj_process *pChild,
             " PASS\n",
             pHost->szName, u32Thr, u32StubThr,
             (unsigned)pHost->u8DualDod, GJ_SPAWN_SOFT_WAVE);
+    spawn_host_glass_udx(pHost, 1);
+    /*
+     * Product thr is RUNNABLE at DRIVER. Do not yield: even-gen pick_next
+     * prefers DRIVER over kmain, timer preempt is request-only, and a
+     * UDX host that never yields (ICMP / product program) wait-forevers
+     * this path. keep_live=1 already; kmain must resume to mint OpenSSH.
+     */
     if (u64SavedCr3 != 0ull) {
         cpu_load_cr3(u64SavedCr3);
     }
@@ -1476,9 +1572,9 @@ spawn_host_elf_try_run(struct gj_process *pChild,
 
 /**
  * Real catalog->spawn hook (G-PROC mint residual + host ELF functional path).
- * Resolves class, forces catalog persona pref, process_spawn, tags slot.
- * pfnEntry NULL -> catalog soft park stub (yield until kill; H3 safe).
- * After mint: weak embed ELF probe|load|user thr when present (not only stub).
+ * Resolves class, forces NATIVE persona, process_spawn, tags slot.
+ * Prefer gj_*_elf_blob: first thr at ELF e_entry. Stub only if no embed.
+ * After mint: weak embed ELF probe|load|identity stack|user thr when present.
  * Prefer product thr over stub park when try_run succeeds (prefer arm +
  * QoS DRIVER/BACKGROUND no_thrash; stub exits, does not thrash).
  * Soft!=product; not multi-server confine; ddi_cap_mint OPEN; Dual DoD OPEN.
@@ -1510,6 +1606,12 @@ process_spawn_host_launch(struct gj_process *pParent, u32 u32ClassIdx,
         spawn_soft_inc(&g_u32SoftHostHookDeny);
         return GJ_ERR_INVAL;
     }
+    if (GJ_RTL8168_UDX_LAUNCH == 0 &&
+        pHost->szName != NULL &&
+        strcmp(pHost->szName, GJ_SPAWN_HOST_RTL_NAME) == 0) {
+        kprintf("spawn: rtl8168_udx skip GJ_RTL8168_UDX_LAUNCH=0 Dual_DoD_B=OPEN\n");
+        return GJ_ERR_NOSUPPORT;
+    }
     pfn = (pfnEntry != NULL) ? pfnEntry : pHost->pfnStubEntry;
     if (pfn == NULL) {
         spawn_soft_inc(&g_u32SoftHostHookDeny);
@@ -1517,15 +1619,11 @@ process_spawn_host_launch(struct gj_process *pParent, u32 u32ClassIdx,
     }
 
     /*
-     * Host ELF residual: when caller uses catalog stub path (NULL or
-     * pfnStubEntry), try weak embed -> real ring-3 host thr. Custom
-     * pfnEntry leaves ELF alone (caller owns entry). Soft!=product.
+     * Catalog UDX (rtl/xhci/ddi): prefer weak ELF blob as first product
+     * thr. Stub park only when the embed is absent. Custom pfnEntry does
+     * not skip the blob. Soft!=product.
      */
-    fTryElf = 0;
-    if (pfnEntry == NULL || pfnEntry == pHost->pfnStubEntry ||
-        pfn == spawn_host_stub_entry) {
-        fTryElf = 1;
-    }
+    fTryElf = 1;
     /* Pre-resolve weak embed for honesty (prefer path intent). */
     fEmbedPre = 0;
     if (fTryElf != 0) {
@@ -1545,14 +1643,16 @@ process_spawn_host_launch(struct gj_process *pParent, u32 u32ClassIdx,
      * passes NULL so process_spawn can tag without a second channel.
      */
     args.pArg = (pArg != NULL) ? pArg : (void *)pHost;
-    /* Catalog UDX hosts are native GJ_SYS_* (not Linux NR 96 gettimeofday). */
-    args.u32Personality = GJ_SPAWN_HOST_PERSONA_NATIVE;
+    /* Catalog UDX hosts are LINUX; doors are 480-483 (not gettimeofday/syslog). */
+    args.u32Personality = GJ_SPAWN_HOST_PERSONA_LINUX;
     args.u32Jit = 0;
 
     pChild = NULL;
     memset(&ref, 0, sizeof(ref));
     st = process_spawn(pParent, &args, &pChild, &ref);
     if (st != GJ_OK) {
+        /* 191 glass: try_run never ran on spawn fail — hold3/4 stayed blank. */
+        spawn_host_glass_udx(pHost, 0);
         return st;
     }
 
@@ -1571,7 +1671,10 @@ process_spawn_host_launch(struct gj_process *pParent, u32 u32ClassIdx,
 
     spawn_host_keep_live_bind(pChild, pHost, 0u);
     u32ElfThr = 0u;
-    if (fTryElf != 0 && pChild != NULL) {
+    if (pSlot != NULL) {
+        u32ElfThr = pSlot->u32ElfThrId;
+    }
+    if (u32ElfThr == 0u && fTryElf != 0 && pChild != NULL) {
         u32ElfThr = spawn_host_elf_try_run(pChild, pHost, u32ClassIdx);
     }
     fPreferElf = 0;
@@ -1582,7 +1685,7 @@ process_spawn_host_launch(struct gj_process *pParent, u32 u32ClassIdx,
 
     /* Grep: spawn: soft host_launch class */
     /* Grep: host_blob / Soft!=product / dual_dod OPEN / product_hosts=UDX */
-    kprintf("spawn: soft host_launch class idx=%u host=%s role=%s "
+    kprintf_inv("spawn: soft host_launch class idx=%u host=%s role=%s "
             "vend=0x%x dev=0x%x dual_dod=%u persona=%u "
             "elf_path=%s elf_thr=%u embed_pre=%u host_blob=%u "
             "prefer_elf_thr=%u stub_park=%u no_thrash=%u "
@@ -1752,7 +1855,7 @@ soft_inventory_log(const char *szVia)
     u16Core = GJ_SPAWN_PROCESS_RIGHTS_CORE;
 
     /* Grep: spawn: soft inventory */
-    kprintf("spawn: soft inventory via=%s max=%u slots=%u live=%u free=%u "
+    kprintf_inv("spawn: soft inventory via=%s max=%u slots=%u live=%u free=%u "
             "peak=%u rights_base=0x%x rights_core=0x%x logs=%u wave=%u\n",
             szViaSafe, GJ_SPAWN_MAX, (unsigned)GJ_SPAWN_CNODE_SLOTS,
             cLive, u32Free, g_u32SoftLivePeak,
@@ -1760,13 +1863,13 @@ soft_inventory_log(const char *szVia)
             GJ_SPAWN_SOFT_WAVE);
 
     /* Grep: spawn: soft stats */
-    kprintf("spawn: soft stats ok=%u fail=%u live=%u kill=%u wait=%u "
+    kprintf_inv("spawn: soft stats ok=%u fail=%u live=%u kill=%u wait=%u "
             "mint_ok=%u mint_fail=%u mint_soft=%u mint_soft_bad=%u\n",
             g_cSpawned, g_cSpawnFail, cLive, g_cKill, g_cWait,
             g_cMintOk, g_cMintFail, g_cMintSoft, g_cMintSoftBad);
 
     /* Grep: spawn: soft spawn */
-    kprintf("spawn: soft spawn enter=%u ok=%u fail=%u deny_null=%u "
+    kprintf_inv("spawn: soft spawn enter=%u ok=%u fail=%u deny_null=%u "
             "deny_cnode=%u deny_full=%u deny_meta=%u deny_as=%u "
             "deny_mint=%u deny_thr=%u\n",
             g_u32SoftSpawnEnter, g_cSpawned, g_cSpawnFail,
@@ -1775,7 +1878,7 @@ soft_inventory_log(const char *szVia)
             g_u32SoftDenyThr);
 
     /* Grep: spawn: soft mint */
-    kprintf("spawn: soft mint install_ok=%u install_fail=%u soft_pass=%u "
+    kprintf_inv("spawn: soft mint install_ok=%u install_fail=%u soft_pass=%u "
             "soft_bad=%u null_arg=%u null_ref=%u resolve=%u type=%u "
             "obj=%u gen=%u core_rights=%u rights=%u from_cap=%u "
             "jit=%u nojit=%u\n",
@@ -1786,7 +1889,7 @@ soft_inventory_log(const char *szVia)
             g_u32SoftMintFromCap, g_u32SoftMintJit, g_u32SoftMintNoJit);
 
     /* Grep: spawn: soft kill */
-    kprintf("spawn: soft kill enter=%u ok=%u idem=%u deny_null=%u "
+    kprintf_inv("spawn: soft kill enter=%u ok=%u idem=%u deny_null=%u "
             "deny_resolve=%u deny_type=%u deny_rights=%u deny_noent=%u\n",
             g_u32SoftKillEnter, g_cKill, g_u32SoftKillIdem,
             g_u32SoftKillDenyNull, g_u32SoftKillDenyResolve,
@@ -1794,7 +1897,7 @@ soft_inventory_log(const char *szVia)
             g_u32SoftKillDenyNoent);
 
     /* Grep: spawn: soft wait */
-    kprintf("spawn: soft wait enter=%u ok=%u again=%u deny_null=%u "
+    kprintf_inv("spawn: soft wait enter=%u ok=%u again=%u deny_null=%u "
             "deny_resolve=%u deny_type=%u deny_rights=%u deny_noent=%u "
             "slot_free=%u cap_inv=%u\n",
             g_u32SoftWaitEnter, g_cWait, g_u32SoftWaitAgain,
@@ -1804,23 +1907,23 @@ soft_inventory_log(const char *szVia)
             g_u32SoftWaitCapInv);
 
     /* Grep: spawn: soft from_cap */
-    kprintf("spawn: soft from_cap hit=%u miss=%u\n",
+    kprintf_inv("spawn: soft from_cap hit=%u miss=%u\n",
             g_u32SoftFromCapHit, g_u32SoftFromCapMiss);
 
     /* Grep: spawn: soft teardown (Wave 15 reverse path) */
-    kprintf("spawn: soft teardown fail_cleanup=%u as_teardown=%u "
+    kprintf_inv("spawn: soft teardown fail_cleanup=%u as_teardown=%u "
             "as_skip=%u\n",
             g_u32SoftFailCleanup, g_u32SoftAsTeardown,
             g_u32SoftAsTeardownSkip);
 
     /* Grep: spawn: soft lifecycle (Wave 15) */
-    kprintf("spawn: soft lifecycle wait_reg=%u persona_native=%u "
+    kprintf_inv("spawn: soft lifecycle wait_reg=%u persona_native=%u "
             "persona_linux=%u last_thr=%u peak=%u\n",
             g_u32SoftWaitReg, g_u32SoftPersonaNative, g_u32SoftPersonaLinux,
             g_u32SoftLastThrId, g_u32SoftLivePeak);
 
     /* Grep: spawn: soft capacity (Wave 15 geometry) */
-    kprintf("spawn: soft capacity max=%u cnode_slots=%u live=%u free=%u "
+    kprintf_inv("spawn: soft capacity max=%u cnode_slots=%u live=%u free=%u "
             "peak=%u rights_base=0x%x rights_core=0x%x "
             "fail_cleanup=%u as_teardown=%u wave=%u\n",
             GJ_SPAWN_MAX, (unsigned)GJ_SPAWN_CNODE_SLOTS, cLive, u32Free,
@@ -1832,7 +1935,7 @@ soft_inventory_log(const char *szVia)
      * not full posix_spawn / multi-server confine.
      * Grep: spawn: soft path
      */
-    kprintf("spawn: soft path claim=process_spawn G-PROC-2=mint "
+    kprintf_inv("spawn: soft path claim=process_spawn G-PROC-2=mint "
             "G-PROC-5=death fixed_table=1 table_max=%u cnode_slots=%u "
             "posix_spawn=0 multi_server_confine=0 via=%s wave=%u "
             "(soft inventory)\n",
@@ -1844,7 +1947,7 @@ soft_inventory_log(const char *szVia)
      * Wave 19 return-path catalog - spawn/mint/kill/wait deny outcomes.
      * Soft != posix_spawn / multi-server confine product. product_kernel=OPEN.
      */
-    kprintf("spawn: soft return spawn_ok=%u spawn_fail=%u deny_null=%u "
+    kprintf_inv("spawn: soft return spawn_ok=%u spawn_fail=%u deny_null=%u "
             "deny_full=%u deny_as=%u deny_mint=%u deny_thr=%u "
             "mint_ok=%u mint_fail=%u mint_soft=%u mint_soft_bad=%u "
             "kill_ok=%u kill_idem=%u wait_ok=%u wait_again=%u "
@@ -1858,7 +1961,7 @@ soft_inventory_log(const char *szVia)
             GJ_SPAWN_SOFT_WAVE);
 
     /* Grep: spawn: soft ret_surface - Wave 19 terminal return classes */
-    kprintf("spawn: soft ret_surface spawn=ok|fail "
+    kprintf_inv("spawn: soft ret_surface spawn=ok|fail "
             "deny=null|full|as|mint|thr mint=ok|fail|soft|soft_bad "
             "kill=ok|idem wait=ok|again from_cap=hit|miss teardown "
             "host_launch=ok|lean|class|elf c2_udx_launch=ok|lean|fail_bits "
@@ -1873,7 +1976,7 @@ soft_inventory_log(const char *szVia)
             GJ_SPAWN_SOFT_WAVE);
 
     /* Grep: spawn: soft surface - host-launch residual area catalog */
-    kprintf("spawn: soft surface inventory,stats,spawn,mint,kill,wait,"
+    kprintf_inv("spawn: soft surface inventory,stats,spawn,mint,kill,wait,"
             "from_cap,teardown,lifecycle,capacity,path,return,ret_surface,"
             "sshd,dual_dod_b,residual,udx_host,driver_host,host_launch,"
             "host_launch_lean,host_launch_class,host_launch_elf,"
@@ -1901,11 +2004,11 @@ soft_inventory_log(const char *szVia)
      * Grep: spawn: soft sshd
      * Grep: spawn: soft dual_dod_b
      */
-    kprintf("spawn: soft sshd live_embed=0 sshd_gj=abandoned "
+    kprintf_inv("spawn: soft sshd live_embed=0 sshd_gj=abandoned "
             "product_sshd_tcp22=OPEN dual_dod_b=OPEN G-AC-1=1 "
             "via=%s wave=%u (Soft!=product)\n",
             szViaSafe, GJ_SPAWN_SOFT_WAVE);
-    kprintf("spawn: soft dual_dod_b residual=spawn_wait_poll "
+    kprintf_inv("spawn: soft dual_dod_b residual=spawn_wait_poll "
             "sshd_live=0 port=22 soft_ne_product=1 product=OPEN "
             "wave=%u\n",
             GJ_SPAWN_SOFT_WAVE);
@@ -1928,7 +2031,7 @@ soft_inventory_log(const char *szVia)
      * Grep: spawn: soft host_launch
      * Grep: spawn: soft host_launch lean
      */
-    kprintf("spawn: soft residual udx_host=OPEN driver_host=OPEN "
+    kprintf_inv("spawn: soft residual udx_host=OPEN driver_host=OPEN "
             "role=userspace_udx_driver_host_start "
             "hosts=%s,%s,%s class_n=%u "
             "fixed_table=%u live=%u peak=%u mint_soft=%u mint_soft_bad=%u "
@@ -1941,7 +2044,7 @@ soft_inventory_log(const char *szVia)
             GJ_SPAWN_MAX, cLive, g_u32SoftLivePeak, g_cMintSoft,
             g_cMintSoftBad, g_u32SoftHostLaunchOk, g_u32SoftWaitAgain,
             szViaSafe);
-    kprintf("spawn: soft residual lean claim=process_spawn "
+    kprintf_inv("spawn: soft residual lean claim=process_spawn "
             "role=udx_driver_host_start "
             "hosts=%s,%s,%s class_n=%u "
             "table_max=%u cnode_slots=%u "
@@ -1959,7 +2062,7 @@ soft_inventory_log(const char *szVia)
             g_u32SoftPersonaNative, g_u32SoftPersonaLinux,
             g_u32SoftHostLaunchOk);
     /* Grep: spawn: soft residual lean host */
-    kprintf("spawn: soft residual lean host "
+    kprintf_inv("spawn: soft residual lean host "
             "ddi_host=OPEN rtl8168_udx=OPEN xhci_udx=OPEN "
             "launch=process_spawn fixed_table=%u live=%u class_n=%u "
             "mint_ok=%u mint_soft=%u kill=%u wait=%u wait_again=%u "
@@ -1980,7 +2083,7 @@ soft_inventory_log(const char *szVia)
      * Grep: spawn: soft residual host_catalog
      */
     spawn_soft_inc(&g_u32SoftHostCatalogLog);
-    kprintf("spawn: soft residual host_catalog class_n=%u table_max=%u "
+    kprintf_inv("spawn: soft residual host_catalog class_n=%u table_max=%u "
             "fit=%u structured=1 hooks=1 elf_path=1 "
             "ddi_host=%s role=%s elf=%s ddi_sys=103 dual_dod=none "
             "rtl=%s vend=0x%x dev=0x%x dual_dod=B role=%s elf=%s "
@@ -2025,7 +2128,7 @@ soft_inventory_log(const char *szVia)
      * Grep: spawn: soft host_launch elf prefer
      * Grep: spawn: soft host_launch elf prefer no_thrash
      */
-    kprintf("spawn: soft residual host_elf "
+    kprintf_inv("spawn: soft residual host_elf "
             "host_blob embed=%u miss=%u probe_ok=%u probe_fail=%u "
             "load_ok=%u load_fail=%u stack_fail=%u thr_fail=%u "
             "run_ok=%u prefer=%u stub_exit=%u no_thrash=%u qos_prefer=%u "
@@ -2086,7 +2189,7 @@ soft_inventory_log(const char *szVia)
      * CRITICAL preserve host blob embeds ddi/rtl/xhci.
      */
     spawn_soft_inc(&g_u32SoftHostBlobLog);
-    kprintf("spawn: soft residual host_blob "
+    kprintf_inv("spawn: soft residual host_blob "
             "host_blob=1 soft_residual=1 "
             "product_hosts=UDX hosts=%s,%s,%s class_n=%u "
             "embed=%u miss=%u "
@@ -2207,7 +2310,7 @@ soft_inventory_log(const char *szVia)
                 g_u64SoftHostBlobCbByClass[u32Idx] = 0ull;
             }
             /* Grep: spawn: soft residual host_blob class */
-            kprintf("spawn: soft residual host_blob class "
+            kprintf_inv("spawn: soft residual host_blob class "
                     "idx=%u host=%s dual_dod=%u path=%s "
                     "host_blob=%u present=%u miss=%u cb=%lu "
                     "product_hosts=UDX dual_dod OPEN "
@@ -2266,7 +2369,7 @@ soft_inventory_log(const char *szVia)
         }
 
         /* Grep: spawn: soft residual host_blob densify */
-        kprintf("spawn: soft residual host_blob densify "
+        kprintf_inv("spawn: soft residual host_blob densify "
             "host_blob=1 soft_residual=1 densify=1 "
             "product_hosts=UDX hosts=%s,%s,%s class_n=%u "
             "live_present=%u live_absent=%u "
@@ -2300,7 +2403,7 @@ soft_inventory_log(const char *szVia)
             szViaSafe, GJ_SPAWN_SOFT_WAVE);
 
         /* Grep: spawn: soft residual host_blob lean */
-        kprintf("spawn: soft residual host_blob lean ok=%u/%u "
+        kprintf_inv("spawn: soft residual host_blob lean ok=%u/%u "
             "fail_bits=0x%x class_n=%u "
             "live_present=%u live_absent=%u "
             "ddi=%s rtl=%s xhci=%s "
@@ -2322,14 +2425,14 @@ soft_inventory_log(const char *szVia)
             g_u32SoftHostBlobLean, g_u32SoftHostBlobLog,
             szViaSafe, GJ_SPAWN_SOFT_WAVE);
         if (u32BlobOk == GJ_SPAWN_HOST_BLOB_OK_N && u32BlobFailBits == 0u) {
-            kprintf("spawn: soft residual host_blob lean PASS via=%s "
+            kprintf_inv("spawn: soft residual host_blob lean PASS via=%s "
                     "ok=%u/%u fail_bits=0x0 product_hosts=UDX "
                     "dual_dod OPEN Soft!=product "
                     "wave=%u \n",
                     szViaSafe, u32BlobOk, GJ_SPAWN_HOST_BLOB_OK_N,
                     GJ_SPAWN_SOFT_WAVE);
         } else {
-            kprintf("spawn: soft residual host_blob lean FAIL via=%s "
+            kprintf_inv("spawn: soft residual host_blob lean FAIL via=%s "
                     "ok=%u/%u fail_bits=0x%x "
                     "(soft residual only; not product gate; "
                     "Soft!=product; dual_dod OPEN)\n",
@@ -2488,7 +2591,7 @@ soft_inventory_log(const char *szVia)
             /* Grep: spawn: soft residual host_blob denser */
             /* Grep: denser_arms= denser_ok= denser_min= host_blob denser */
             /* Grep: keep_live=1 / never_kill_embed / preserve embeds */
-            kprintf("spawn: soft residual host_blob denser %s denser=1 "
+            kprintf_inv("spawn: soft residual host_blob denser %s denser=1 "
                     "denser_arms=%u denser_ok=%u denser_min=%u denser_fail=%u "
                     "class_geom=%u embeds_preserve=%u dual_dod_map=%u "
                     "fail_closed=%u live_probe=%u product_hosts_udx=%u "
@@ -2527,7 +2630,7 @@ soft_inventory_log(const char *szVia)
                     GJ_SPAWN_HOST_XHCI_NAME, GJ_SPAWN_HOST_CLASS_N,
                     szViaSafe, GJ_SPAWN_SOFT_WAVE);
             if (u32DenseOk != 0u) {
-                kprintf("spawn: soft residual host_blob denser PASS via=%s "
+                kprintf_inv("spawn: soft residual host_blob denser PASS via=%s "
                         "denser=1 denser_arms=%u denser_ok=1 denser_min=%u "
                         "product_hosts=UDX dual_dod OPEN Soft!=product "
                         "embeds_preserve=1 ddi|rtl|xhci "
@@ -2538,7 +2641,7 @@ soft_inventory_log(const char *szVia)
                         (unsigned)GJ_SPAWN_HOST_BLOB_DENSE_MIN,
                         GJ_SPAWN_SOFT_WAVE);
             } else {
-                kprintf("spawn: soft residual host_blob denser FAIL via=%s "
+                kprintf_inv("spawn: soft residual host_blob denser FAIL via=%s "
                         "denser=1 denser_arms=%u denser_ok=0 denser_min=%u "
                         "denser_fail=%u "
                         "(soft residual only; not product gate; "
@@ -2764,7 +2867,7 @@ soft_inventory_log(const char *szVia)
                 /* Grep: spawn: soft residual host_blob denser2 */
                 /* Grep: denser2_arms= denser2_ok= denser2_min= host_blob denser2 */
                 /* Grep: keep_live=1 / never_kill_embed / preserve embeds */
-                kprintf("spawn: soft residual host_blob denser2 %s denser2=1 "
+                kprintf_inv("spawn: soft residual host_blob denser2 %s denser2=1 "
                         "denser2_arms=%u denser2_ok=%u denser2_min=%u "
                         "denser2_fail=%u denser1_held=%u embeds_preserve2=%u "
                         "pci_class_ids=%u re_probe=%u cb_honesty=%u "
@@ -2806,7 +2909,7 @@ soft_inventory_log(const char *szVia)
                         GJ_SPAWN_HOST_XHCI_NAME, GJ_SPAWN_HOST_CLASS_N,
                         szViaSafe, GJ_SPAWN_SOFT_WAVE);
                 if (u32Dense2Ok != 0u) {
-                    kprintf("spawn: soft residual host_blob denser2 PASS via=%s "
+                    kprintf_inv("spawn: soft residual host_blob denser2 PASS via=%s "
                             "denser2=1 denser2_arms=%u denser2_ok=1 denser2_min=%u "
                             "product_hosts=UDX dual_dod OPEN Soft!=product "
                             "embeds_preserve2=1 ddi|rtl|xhci "
@@ -2817,7 +2920,7 @@ soft_inventory_log(const char *szVia)
                             (unsigned)GJ_SPAWN_HOST_BLOB_DENSE2_MIN,
                             GJ_SPAWN_SOFT_WAVE);
                 } else {
-                    kprintf("spawn: soft residual host_blob denser2 FAIL via=%s "
+                    kprintf_inv("spawn: soft residual host_blob denser2 FAIL via=%s "
                             "denser2=1 denser2_arms=%u denser2_ok=0 denser2_min=%u "
                             "denser2_fail=%u "
                             "(soft residual only; not product gate; "
@@ -2909,11 +3012,11 @@ soft_inventory_log(const char *szVia)
                      * product_hosts=UDX confined C path (Soft!=product).
                      */
                     if (g_aHostCatalog[0].u8PersonaPref ==
-                            GJ_SPAWN_HOST_PERSONA_NATIVE &&
+                            GJ_SPAWN_HOST_PERSONA_LINUX &&
                         g_aHostCatalog[1].u8PersonaPref ==
-                            GJ_SPAWN_HOST_PERSONA_NATIVE &&
+                            GJ_SPAWN_HOST_PERSONA_LINUX &&
                         g_aHostCatalog[2].u8PersonaPref ==
-                            GJ_SPAWN_HOST_PERSONA_NATIVE) {
+                            GJ_SPAWN_HOST_PERSONA_LINUX) {
                         fPersonaNative = 1u;
                         u32Dense3++;
                     }
@@ -3024,7 +3127,7 @@ soft_inventory_log(const char *szVia)
                     /* Grep: spawn: soft residual host_blob denser3 */
                     /* Grep: denser3_arms= denser3_ok= denser3_min= host_blob denser3 */
                     /* Grep: keep_live=1 / never_kill_embed / preserve embeds */
-                    kprintf("spawn: soft residual host_blob denser3 %s denser3=1 "
+                    kprintf_inv("spawn: soft residual host_blob denser3 %s denser3=1 "
                             "denser3_arms=%u denser3_ok=%u denser3_min=%u "
                             "denser3_fail=%u denser2_held=%u embeds_preserve3=%u "
                             "persona_native=%u triple_probe=%u dual_dod_ab_open=%u "
@@ -3067,7 +3170,7 @@ soft_inventory_log(const char *szVia)
                             GJ_SPAWN_HOST_XHCI_NAME, GJ_SPAWN_HOST_CLASS_N,
                             szViaSafe, GJ_SPAWN_SOFT_WAVE);
                     if (u32Dense3Ok != 0u) {
-                        kprintf("spawn: soft residual host_blob denser3 PASS via=%s "
+                        kprintf_inv("spawn: soft residual host_blob denser3 PASS via=%s "
                                 "denser3=1 denser3_arms=%u denser3_ok=1 denser3_min=%u "
                                 "product_hosts=UDX dual_dod OPEN Soft!=product "
                                 "embeds_preserve3=1 ddi|rtl|xhci "
@@ -3078,7 +3181,7 @@ soft_inventory_log(const char *szVia)
                                 (unsigned)GJ_SPAWN_HOST_BLOB_DENSE3_MIN,
                                 GJ_SPAWN_SOFT_WAVE);
                     } else {
-                        kprintf("spawn: soft residual host_blob denser3 FAIL via=%s "
+                        kprintf_inv("spawn: soft residual host_blob denser3 FAIL via=%s "
                                 "denser3=1 denser3_arms=%u denser3_ok=0 denser3_min=%u "
                                 "denser3_fail=%u "
                                 "(soft residual only; not product gate; "
@@ -3318,7 +3421,7 @@ soft_inventory_log(const char *szVia)
                         /* Grep: spawn: soft residual host_blob denser4 */
                         /* Grep: denser4_arms= denser4_ok= denser4_min= host_blob denser4 */
                         /* Grep: keep_live=1 / never_kill_embed / preserve embeds */
-                        kprintf("spawn: soft residual host_blob denser4 %s denser4=1 "
+                        kprintf_inv("spawn: soft residual host_blob denser4 %s denser4=1 "
                                 "denser4_arms=%u denser4_ok=%u denser4_min=%u "
                                 "denser4_fail=%u denser3_held=%u embeds_preserve4=%u "
                                 "role_exact=%u quad_probe=%u dual_dod_status_open=%u "
@@ -3365,7 +3468,7 @@ soft_inventory_log(const char *szVia)
                                 GJ_SPAWN_HOST_XHCI_NAME, GJ_SPAWN_HOST_CLASS_N,
                                 szViaSafe, GJ_SPAWN_SOFT_WAVE);
                         if (u32Dense4Ok != 0u) {
-                            kprintf("spawn: soft residual host_blob denser4 PASS via=%s "
+                            kprintf_inv("spawn: soft residual host_blob denser4 PASS via=%s "
                                     "denser4=1 denser4_arms=%u denser4_ok=1 denser4_min=%u "
                                     "product_hosts=UDX dual_dod OPEN Soft!=product "
                                     "embeds_preserve4=1 ddi|rtl|xhci "
@@ -3377,7 +3480,7 @@ soft_inventory_log(const char *szVia)
                                     (unsigned)GJ_SPAWN_HOST_BLOB_DENSE4_MIN,
                                     GJ_SPAWN_SOFT_WAVE);
                         } else {
-                            kprintf("spawn: soft residual host_blob denser4 FAIL via=%s "
+                            kprintf_inv("spawn: soft residual host_blob denser4 FAIL via=%s "
                                     "denser4=1 denser4_arms=%u denser4_ok=0 denser4_min=%u "
                                     "denser4_fail=%u "
                                     "(soft residual only; not product gate; "
@@ -3628,7 +3731,7 @@ soft_inventory_log(const char *szVia)
                             /* Grep: spawn: soft residual host_blob denser5 */
                             /* Grep: denser5_arms= denser5_ok= denser5_min= host_blob denser5 */
                             /* Grep: keep_live=1 / never_kill_embed / preserve embeds */
-                            kprintf("spawn: soft residual host_blob denser5 %s denser5=1 "
+                            kprintf_inv("spawn: soft residual host_blob denser5 %s denser5=1 "
                                     "denser5_arms=%u denser5_ok=%u denser5_min=%u "
                                     "denser5_fail=%u denser4_held=%u embeds_preserve5=%u "
                                     "catalog_geom_exact=%u penta_probe=%u dual_dod_open5=%u "
@@ -3676,7 +3779,7 @@ soft_inventory_log(const char *szVia)
                                     GJ_SPAWN_HOST_XHCI_NAME, GJ_SPAWN_HOST_CLASS_N,
                                     szViaSafe, GJ_SPAWN_SOFT_WAVE);
                             if (u32Dense5Ok != 0u) {
-                                kprintf("spawn: soft residual host_blob denser5 PASS via=%s "
+                                kprintf_inv("spawn: soft residual host_blob denser5 PASS via=%s "
                                         "denser5=1 denser5_arms=%u denser5_ok=1 denser5_min=%u "
                                         "product_hosts=UDX dual_dod OPEN Soft!=product "
                                         "embeds_preserve5=1 ddi|rtl|xhci "
@@ -3688,7 +3791,7 @@ soft_inventory_log(const char *szVia)
                                         (unsigned)GJ_SPAWN_HOST_BLOB_DENSE5_MIN,
                                         GJ_SPAWN_SOFT_WAVE);
                             } else {
-                                kprintf("spawn: soft residual host_blob denser5 FAIL via=%s "
+                                kprintf_inv("spawn: soft residual host_blob denser5 FAIL via=%s "
                                         "denser5=1 denser5_arms=%u denser5_ok=0 denser5_min=%u "
                                         "denser5_fail=%u "
                                         "(soft residual only; not product gate; "
@@ -3937,7 +4040,7 @@ soft_inventory_log(const char *szVia)
                                 /* Grep: spawn: soft residual host_blob denser6 */
                                 /* Grep: denser6_arms= denser6_ok= denser6_min= host_blob denser6 */
                                 /* Grep: keep_live=1 / never_kill_embed / preserve embeds */
-                                kprintf("spawn: soft residual host_blob denser6 %s denser6=1 "
+                                kprintf_inv("spawn: soft residual host_blob denser6 %s denser6=1 "
                                         "denser6_arms=%u denser6_ok=%u denser6_min=%u "
                                         "denser6_fail=%u denser5_held=%u embeds_preserve6=%u "
                                         "product_hosts_exact=%u hexa_probe=%u dual_dod_open6=%u "
@@ -3985,7 +4088,7 @@ soft_inventory_log(const char *szVia)
                                         GJ_SPAWN_HOST_XHCI_NAME, GJ_SPAWN_HOST_CLASS_N,
                                         szViaSafe, GJ_SPAWN_SOFT_WAVE);
                                 if (u32Dense6Ok != 0u) {
-                                    kprintf("spawn: soft residual host_blob denser6 PASS via=%s "
+                                    kprintf_inv("spawn: soft residual host_blob denser6 PASS via=%s "
                                             "denser6=1 denser6_arms=%u denser6_ok=1 denser6_min=%u "
                                             "product_hosts=UDX dual_dod OPEN Soft!=product "
                                             "embeds_preserve6=1 ddi|rtl|xhci "
@@ -3997,7 +4100,7 @@ soft_inventory_log(const char *szVia)
                                             (unsigned)GJ_SPAWN_HOST_BLOB_DENSE6_MIN,
                                             GJ_SPAWN_SOFT_WAVE);
                                 } else {
-                                    kprintf("spawn: soft residual host_blob denser6 FAIL via=%s "
+                                    kprintf_inv("spawn: soft residual host_blob denser6 FAIL via=%s "
                                             "denser6=1 denser6_arms=%u denser6_ok=0 denser6_min=%u "
                                             "denser6_fail=%u "
                                             "(soft residual only; not product gate; "
@@ -4250,7 +4353,7 @@ soft_inventory_log(const char *szVia)
                                     /* Grep: spawn: soft residual host_blob denser7 */
                                     /* Grep: denser7_arms= denser7_ok= denser7_min= host_blob denser7 */
                                     /* Grep: keep_live=1 / never_kill_embed / preserve embeds */
-                                    kprintf("spawn: soft residual host_blob denser7 %s denser7=1 "
+                                    kprintf_inv("spawn: soft residual host_blob denser7 %s denser7=1 "
                                             "denser7_arms=%u denser7_ok=%u denser7_min=%u "
                                             "denser7_fail=%u denser6_held=%u embeds_preserve7=%u "
                                             "dual_dod_class_exact=%u hepta_probe=%u dual_dod_open7=%u "
@@ -4298,7 +4401,7 @@ soft_inventory_log(const char *szVia)
                                             GJ_SPAWN_HOST_XHCI_NAME, GJ_SPAWN_HOST_CLASS_N,
                                             szViaSafe, GJ_SPAWN_SOFT_WAVE);
                                     if (u32Dense7Ok != 0u) {
-                                        kprintf("spawn: soft residual host_blob denser7 PASS via=%s "
+                                        kprintf_inv("spawn: soft residual host_blob denser7 PASS via=%s "
                                                 "denser7=1 denser7_arms=%u denser7_ok=1 denser7_min=%u "
                                                 "product_hosts=UDX dual_dod OPEN Soft!=product "
                                                 "embeds_preserve7=1 ddi|rtl|xhci "
@@ -4310,7 +4413,7 @@ soft_inventory_log(const char *szVia)
                                                 (unsigned)GJ_SPAWN_HOST_BLOB_DENSE7_MIN,
                                                 GJ_SPAWN_SOFT_WAVE);
                                     } else {
-                                        kprintf("spawn: soft residual host_blob denser7 FAIL via=%s "
+                                        kprintf_inv("spawn: soft residual host_blob denser7 FAIL via=%s "
                                                 "denser7=1 denser7_arms=%u denser7_ok=0 denser7_min=%u "
                                                 "denser7_fail=%u "
                                                 "(soft residual only; not product gate; "
@@ -4579,7 +4682,7 @@ soft_inventory_log(const char *szVia)
                                         /* Grep: spawn: soft residual host_blob denser8 */
                                         /* Grep: denser8_arms= denser8_ok= denser8_min= host_blob denser8 */
                                         /* Grep: keep_live=1 / never_kill_embed / preserve embeds */
-                                        kprintf("spawn: soft residual host_blob denser8 %s denser8=1 "
+                                        kprintf_inv("spawn: soft residual host_blob denser8 %s denser8=1 "
                                                 "denser8_arms=%u denser8_ok=%u denser8_min=%u "
                                                 "denser8_fail=%u denser7_held=%u embeds_preserve8=%u "
                                                 "product_udx_triple=%u octa_probe=%u dual_dod_open8=%u "
@@ -4627,7 +4730,7 @@ soft_inventory_log(const char *szVia)
                                                 GJ_SPAWN_HOST_XHCI_NAME, GJ_SPAWN_HOST_CLASS_N,
                                                 szViaSafe, GJ_SPAWN_SOFT_WAVE);
                                         if (u32Dense8Ok != 0u) {
-                                            kprintf("spawn: soft residual host_blob denser8 PASS via=%s "
+                                            kprintf_inv("spawn: soft residual host_blob denser8 PASS via=%s "
                                                     "denser8=1 denser8_arms=%u denser8_ok=1 denser8_min=%u "
                                                     "product_hosts=UDX dual_dod OPEN Soft!=product "
                                                     "embeds_preserve8=1 ddi|rtl|xhci "
@@ -4639,7 +4742,7 @@ soft_inventory_log(const char *szVia)
                                                     (unsigned)GJ_SPAWN_HOST_BLOB_DENSE8_MIN,
                                                     GJ_SPAWN_SOFT_WAVE);
                                         } else {
-                                            kprintf("spawn: soft residual host_blob denser8 FAIL via=%s "
+                                            kprintf_inv("spawn: soft residual host_blob denser8 FAIL via=%s "
                                                     "denser8=1 denser8_arms=%u denser8_ok=0 denser8_min=%u "
                                                     "denser8_fail=%u "
                                                     "(soft residual only; not product gate; "
@@ -4663,7 +4766,7 @@ soft_inventory_log(const char *szVia)
      * Host launch path residual (lifecycle steps; Soft!=product).
      * Grep: spawn: soft residual host_path
      */
-    kprintf("spawn: soft residual host_path "
+    kprintf_inv("spawn: soft residual host_path "
             "steps=spawn,mint_G-PROC-2,first_thr,wait_reg,"
             "host_blob_probe_load_stack_thr_prefer_no_thrash,"
             "ddi_udx_later,kill_or_thr_exit,death_G-PROC-5_H3,wait_reap "
@@ -4699,7 +4802,7 @@ soft_inventory_log(const char *szVia)
      * Grep: spawn: soft residual dual_dod
      * greppable: dual_dod OPEN / product_hosts=UDX / host_blob / Soft!=product
      */
-    kprintf("spawn: soft residual dual_dod "
+    kprintf_inv("spawn: soft residual dual_dod "
             "A=xhci_udx vend=0x%x dev=0x%x status=OPEN "
             "B=rtl8168_udx vend=0x%x dev=0x%x status=OPEN "
             "ddi_host=%s status=OPEN dual_dod OPEN "
@@ -4750,7 +4853,7 @@ soft_inventory_log(const char *szVia)
         }
 
         /* Grep: spawn: soft residual c2 */
-        kprintf("spawn: soft residual c2 class=C2 "
+        kprintf_inv("spawn: soft residual c2 class=C2 "
                 "role=udx_ddi_host_launch product=UDX+ABI "
                 "dual_dod_A=OPEN dual_dod_B=OPEN "
                 "freestanding_rtl=SKIP freestanding_xhci=SKIP "
@@ -4772,7 +4875,7 @@ soft_inventory_log(const char *szVia)
          * ddi residual != Dual DoD close; A/B OPEN until USB path / interactive SSH login.
          * Grep: spawn: soft residual c2_host_map
          */
-        kprintf("spawn: soft residual c2_host_map class=C2 "
+        kprintf_inv("spawn: soft residual c2_host_map class=C2 "
                 "ddi=%s role=ddi_door_residual dual_dod=none status=OPEN "
                 "rtl=%s role=udx_nic dual_dod=B vend=0x%x dev=0x%x status=OPEN "
                 "xhci=%s role=udx_usb_hc dual_dod=A vend=0x%x dev=0x%x status=OPEN "
@@ -4792,7 +4895,7 @@ soft_inventory_log(const char *szVia)
                 szViaSafe, GJ_SPAWN_SOFT_WAVE);
 
         /* Grep: spawn: soft residual udx_launch */
-        kprintf("spawn: soft residual udx_launch residual=1 class=C2 "
+        kprintf_inv("spawn: soft residual udx_launch residual=1 class=C2 "
                 "path=process_spawn,G-PROC-2,first_thr,wait_reg,host_run,"
                 "ddi_udx_later,kill_or_thr_exit,death_G-PROC-5_H3,wait_reap "
                 "path_steps=%u table_max=%u live=%u free=%u class_n=%u "
@@ -4874,7 +4977,7 @@ soft_inventory_log(const char *szVia)
         if (u32C2Ok == GJ_SPAWN_C2_UDX_LAUNCH_OK_N) {
             spawn_soft_inc(&g_u32SoftC2UdxLaunchOk);
         }
-        kprintf("spawn: soft residual c2_udx_launch ok=%u/%u class=C2 "
+        kprintf_inv("spawn: soft residual c2_udx_launch ok=%u/%u class=C2 "
                 "class_n=%u table_max=%u fit=%u cap_ready=%u "
                 "path_steps=%u cnode_min=%llu cnode_slots=%llu "
                 "rights_base=0x%x rights_core=0x%x fail_bits=0x%x "
@@ -4906,12 +5009,12 @@ soft_inventory_log(const char *szVia)
                 g_u32SoftHostLaunchOk, g_u32SoftC2UdxLaunchOk,
                 szViaSafe, GJ_SPAWN_SOFT_WAVE);
         if (u32C2Ok == GJ_SPAWN_C2_UDX_LAUNCH_OK_N && u32C2FailBits == 0u) {
-            kprintf("spawn: soft residual c2_udx_launch PASS via=%s "
+            kprintf_inv("spawn: soft residual c2_udx_launch PASS via=%s "
                     "ok=%u/%u fail_bits=0x0 wave=%u\n",
                     szViaSafe, u32C2Ok, GJ_SPAWN_C2_UDX_LAUNCH_OK_N,
                     GJ_SPAWN_SOFT_WAVE);
         } else {
-            kprintf("spawn: soft residual c2_udx_launch FAIL via=%s "
+            kprintf_inv("spawn: soft residual c2_udx_launch FAIL via=%s "
                     "ok=%u/%u fail_bits=0x%x "
                     "(soft residual only; not product gate)\n",
                     szViaSafe, u32C2Ok, GJ_SPAWN_C2_UDX_LAUNCH_OK_N,
@@ -4920,7 +5023,7 @@ soft_inventory_log(const char *szVia)
     }
 
     /* Grep: spawn: soft host_launch */
-    kprintf("spawn: soft host_launch residual=1 "
+    kprintf_inv("spawn: soft host_launch residual=1 "
             "ddi_host_gj=OPEN rtl8168_udx=OPEN xhci_udx=OPEN "
             "path=process_spawn|host_blob|probe|load|stack|thr|"
             "prefer_elf|no_thrash table_max=%u "
@@ -4990,7 +5093,7 @@ soft_inventory_log(const char *szVia)
         if (u32HostOk == GJ_SPAWN_HOST_LAUNCH_OK_N) {
             spawn_soft_inc(&g_u32SoftHostLaunchLean);
         }
-        kprintf("spawn: soft host_launch lean ok=%u/%u "
+        kprintf_inv("spawn: soft host_launch lean ok=%u/%u "
                 "class_n=%u table_max=%u fit=%u "
                 "ddi=%s rtl=%s xhci=%s "
                 "rtl_id=%04x:%04x xhci_id=%04x:%04x "
@@ -5015,12 +5118,12 @@ soft_inventory_log(const char *szVia)
                 g_u32SoftHostLaunchOk, g_u32SoftHostLaunchLean,
                 szViaSafe, GJ_SPAWN_SOFT_WAVE);
         if (u32HostOk == GJ_SPAWN_HOST_LAUNCH_OK_N) {
-            kprintf("spawn: soft host_launch lean PASS via=%s "
+            kprintf_inv("spawn: soft host_launch lean PASS via=%s "
                     "ok=%u/%u wave=%u\n",
                     szViaSafe, u32HostOk, GJ_SPAWN_HOST_LAUNCH_OK_N,
                     GJ_SPAWN_SOFT_WAVE);
         } else {
-            kprintf("spawn: soft host_launch lean FAIL via=%s "
+            kprintf_inv("spawn: soft host_launch lean FAIL via=%s "
                     "ok=%u/%u (soft residual only; not product gate)\n",
                     szViaSafe, u32HostOk, GJ_SPAWN_HOST_LAUNCH_OK_N);
         }
@@ -5133,9 +5236,9 @@ soft_inventory_log(const char *szVia)
         if (g_aHostCatalog[0].pfnStubEntry != NULL &&
             g_aHostCatalog[1].pfnStubEntry != NULL &&
             g_aHostCatalog[2].pfnStubEntry != NULL &&
-            g_aHostCatalog[0].u8PersonaPref == GJ_SPAWN_HOST_PERSONA_NATIVE &&
-            g_aHostCatalog[1].u8PersonaPref == GJ_SPAWN_HOST_PERSONA_NATIVE &&
-            g_aHostCatalog[2].u8PersonaPref == GJ_SPAWN_HOST_PERSONA_NATIVE) {
+            g_aHostCatalog[0].u8PersonaPref == GJ_SPAWN_HOST_PERSONA_LINUX &&
+            g_aHostCatalog[1].u8PersonaPref == GJ_SPAWN_HOST_PERSONA_LINUX &&
+            g_aHostCatalog[2].u8PersonaPref == GJ_SPAWN_HOST_PERSONA_LINUX) {
             u32HookOk++;
         } else {
             u32HookFailBits |= (1u << 8);
@@ -5155,7 +5258,7 @@ soft_inventory_log(const char *szVia)
         if (u32HookOk == GJ_SPAWN_HOST_HOOK_OK_N && u32HookFailBits == 0u) {
             spawn_soft_inc(&g_u32SoftHostHookOk);
         }
-        kprintf("spawn: soft residual host_hook ok=%u/%u "
+        kprintf_inv("spawn: soft residual host_hook ok=%u/%u "
                 "class_n=%u structured=1 "
                 "lookup_name=1 lookup_pci=1 launch_fail_closed=1 "
                 "stub_park=1 auto_tag=pArg elf_path=1 "
@@ -5190,12 +5293,12 @@ soft_inventory_log(const char *szVia)
                 g_u32SoftHostTagAuto, g_u32SoftHostHookDeny, u32HookFailBits,
                 szViaSafe, GJ_SPAWN_SOFT_WAVE);
         if (u32HookOk == GJ_SPAWN_HOST_HOOK_OK_N && u32HookFailBits == 0u) {
-            kprintf("spawn: soft residual host_hook PASS via=%s "
+            kprintf_inv("spawn: soft residual host_hook PASS via=%s "
                     "ok=%u/%u fail_bits=0x0 wave=%u\n",
                     szViaSafe, u32HookOk, GJ_SPAWN_HOST_HOOK_OK_N,
                     GJ_SPAWN_SOFT_WAVE);
         } else {
-            kprintf("spawn: soft residual host_hook FAIL via=%s "
+            kprintf_inv("spawn: soft residual host_hook FAIL via=%s "
                     "ok=%u/%u fail_bits=0x%x "
                     "(soft residual only; not product gate)\n",
                     szViaSafe, u32HookOk, GJ_SPAWN_HOST_HOOK_OK_N,
@@ -5204,7 +5307,7 @@ soft_inventory_log(const char *szVia)
     }
 
     /* Grep: spawn: soft deepen */
-    kprintf("spawn: soft deepen wave=%u via=%s enter=%u ok=%u fail=%u "
+    kprintf_inv("spawn: soft deepen wave=%u via=%s enter=%u ok=%u fail=%u "
             "live=%u peak=%u mint_soft=%u mint_soft_bad=%u teardown=%u "
             "host_launch_ok=%u host_launch_lean=%u host_launch_class=%u "
             "host_hook_ok=%u host_elf_run=%u host_elf_embed=%u "
@@ -5294,14 +5397,14 @@ soft_inventory_log(const char *szVia)
      * Grep: spawn: soft inventory PASS | spawn: soft PASS
      */
     if (GJ_SPAWN_MAX > 0u && u16Core != 0) {
-        kprintf("spawn: soft inventory PASS via=%s logs=%u live=%u "
+        kprintf_inv("spawn: soft inventory PASS via=%s logs=%u live=%u "
                 "peak=%u mint_soft=%u mint_soft_bad=%u wave=%u\n",
                 szViaSafe, g_u32SoftLogN, cLive, g_u32SoftLivePeak,
                 g_cMintSoft, g_cMintSoftBad, GJ_SPAWN_SOFT_WAVE);
-        kprintf("spawn: soft PASS via=%s wave=%u\n", szViaSafe,
+        kprintf_inv("spawn: soft PASS via=%s wave=%u\n", szViaSafe,
                 GJ_SPAWN_SOFT_WAVE);
     } else {
-        kprintf("spawn: soft FAIL via=%s max=%u core=0x%x "
+        kprintf_inv("spawn: soft FAIL via=%s max=%u core=0x%x "
                 "(soft inventory only; not product gate)\n",
                 szViaSafe, GJ_SPAWN_MAX, (unsigned)u16Core);
     }
@@ -5690,7 +5793,7 @@ process_kill(struct gj_process *pParent, const struct gj_cap_ref *pRef,
         pLiveSlot = spawn_slot_of(pChild);
         if (spawn_host_keep_live_p(pLiveSlot, pChild) != 0) {
             pChild->u32Alive = 1;
-            pChild->u32Personality = GJ_SPAWN_HOST_PERSONA_NATIVE;
+            pChild->u32Personality = GJ_SPAWN_HOST_PERSONA_LINUX;
             soft_inventory_maybe_once();
             return GJ_OK;
         }
@@ -5793,7 +5896,7 @@ process_wait(struct gj_process *pParent, const struct gj_cap_ref *pRef,
     pSlot = spawn_slot_of(pChild);
     if (spawn_host_keep_live_p(pSlot, pChild) != 0) {
         pChild->u32Alive = 1;
-        pChild->u32Personality = GJ_SPAWN_HOST_PERSONA_NATIVE;
+        pChild->u32Personality = GJ_SPAWN_HOST_PERSONA_LINUX;
         spawn_soft_inc(&g_u32SoftWaitAgain);
         soft_inventory_maybe_once();
         thread_yield();
@@ -5833,7 +5936,7 @@ process_wait(struct gj_process *pParent, const struct gj_cap_ref *pRef,
         spawn_soft_inc(&g_u32SoftWaitSlotFree);
     }
     g_cWait++;
-    kprintf("spawn: soft wait reaped exit=%u wait_pid=%u PASS\n", u32Exit,
+    kprintf_inv("spawn: soft wait reaped exit=%u wait_pid=%u PASS\n", u32Exit,
             u32WaitPid);
     kprintf("spawn: wait reaped exit=%u PASS\n", u32Exit);
     soft_inventory_maybe_once();
@@ -5920,10 +6023,11 @@ process_spawn(struct gj_process *pParent, const struct gj_spawn_args *pArgs,
     gj_process_init(pChild, &pSlot->cnode, pSlot->aSlots, GJ_SPAWN_CNODE_SLOTS);
     pChild->pParent = pParent;
     pChild->u32Alive = 1;
-    /* gj_process_init plants LINUX. Catalog UDX must stay native on the PCB. */
+    /* gj_process_init plants LINUX=1. Catalog UDX stays LINUX; doors 480-483. */
     u32Persona = pArgs->u32Personality;
     if (pHostArg != NULL) {
-        u32Persona = GJ_SPAWN_HOST_PERSONA_NATIVE;
+        u32Persona = GJ_SPAWN_HOST_PERSONA_LINUX;
+        spawn_host_keep_live_bind(pChild, pHostArg, 0u);
     }
     pChild->u32Personality = u32Persona;
     if (u32Persona == 0u) {
@@ -5962,21 +6066,36 @@ process_spawn(struct gj_process *pParent, const struct gj_spawn_args *pArgs,
     }
 
     if (pHostArg != NULL) {
-        pChild->u32Personality = GJ_SPAWN_HOST_PERSONA_NATIVE;
-    }
-    u32Thr = thread_create(pChild, pArgs->pfnEntry, pArgs->pArg);
-    if (u32Thr == 0) {
-        spawn_fail_cleanup(pSlot, pParent, &ref);
-        g_cSpawnFail++;
-        spawn_soft_inc(&g_u32SoftDenyThr);
-        soft_inventory_maybe_once();
-        return GJ_ERR_NOMEM;
+        pChild->u32Personality = GJ_SPAWN_HOST_PERSONA_LINUX;
     }
     /*
-     * Record first thr as park stub id (host_launch may later promote a
-     * product ELF thr and demote this stub; Soft!=product no thrash).
+     * Catalog UDX: tag + keep_live + prefer ELF blob as first thr
+     * (entry = e_entry, not stub-park) before any user syscall.
+     * Stub only if the embed is absent or load/stack/thr failed.
      */
-    pSlot->u32StubThrId = u32Thr;
+    if (pHostArg != NULL && u32HostIdx != (u32)-1) {
+        spawn_host_slot_tag(pSlot, pHostArg, u32HostIdx);
+        spawn_host_keep_live_bind(pChild, pHostArg, 0u);
+        spawn_soft_inc(&g_u32SoftHostTagAuto);
+        if (u32HostIdx < GJ_SPAWN_HOST_CLASS_N) {
+            spawn_soft_inc(&g_u32SoftHostLaunchByClass[u32HostIdx]);
+        }
+        u32Thr = spawn_host_elf_try_run(pChild, pHostArg, u32HostIdx);
+        spawn_host_keep_live_bind(pChild, pHostArg, u32Thr);
+    } else {
+        u32Thr = 0u;
+    }
+    if (u32Thr == 0u) {
+        u32Thr = thread_create(pChild, pArgs->pfnEntry, pArgs->pArg);
+        if (u32Thr == 0) {
+            spawn_fail_cleanup(pSlot, pParent, &ref);
+            g_cSpawnFail++;
+            spawn_soft_inc(&g_u32SoftDenyThr);
+            soft_inventory_maybe_once();
+            return GJ_ERR_NOMEM;
+        }
+        pSlot->u32StubThrId = u32Thr;
+    }
 
     /*
      * Wait-register after first thr is live so process_death reclaims CNode +
@@ -5990,19 +6109,6 @@ process_spawn(struct gj_process *pParent, const struct gj_spawn_args *pArgs,
     g_cSpawned++;
     soft_note_live_peak();
     spawn_soft_inc(&g_u32SoftHostLaunchOk);
-
-    /*
-     * Catalog auto-tag residual: when pArg is a catalog entry, tag the
-     * fixed slot so kill/wait paths can name the host class. Soft!=product.
-     */
-    if (pHostArg != NULL && u32HostIdx != (u32)-1 && pSlot != NULL) {
-        spawn_host_slot_tag(pSlot, pHostArg, u32HostIdx);
-        spawn_host_keep_live_bind(pChild, pHostArg, 0u);
-        spawn_soft_inc(&g_u32SoftHostTagAuto);
-        if (u32HostIdx < GJ_SPAWN_HOST_CLASS_N) {
-            spawn_soft_inc(&g_u32SoftHostLaunchByClass[u32HostIdx]);
-        }
-    }
 
     /*
      * Host-launch residual: fixed-table mint is the lean start path for
@@ -6025,7 +6131,7 @@ process_spawn(struct gj_process *pParent, const struct gj_spawn_args *pArgs,
             (pHostArg != NULL && pHostArg->szName != NULL)
                 ? pHostArg->szName
                 : "-");
-    kprintf("spawn: soft host_launch ok thr=%u live=%u peak=%u "
+    kprintf_inv("spawn: soft host_launch ok thr=%u live=%u peak=%u "
             "hosts=%s,%s,%s path=process_spawn class=C2 "
             "host_class=%u tag_auto=%u "
             "G-PROC-2=mint wait_reg=1 ddi_cap_mint=OPEN "
@@ -6038,7 +6144,7 @@ process_spawn(struct gj_process *pParent, const struct gj_spawn_args *pArgs,
             (pSlot != NULL) ? (unsigned)pSlot->u8HostClass : 0u,
             g_u32SoftHostTagAuto, GJ_SPAWN_SOFT_WAVE);
     /* Grep: spawn: soft residual udx_launch ok (success path sample) */
-    kprintf("spawn: soft residual udx_launch ok thr=%u live=%u peak=%u "
+    kprintf_inv("spawn: soft residual udx_launch ok thr=%u live=%u peak=%u "
             "class=C2 class_n=%u persona=%u host_class=%u "
             "path=process_spawn G-PROC-2=mint wait_reg=1 H3=1 "
             "hosts=%s,%s,%s ddi_cap_mint=OPEN "

@@ -69,35 +69,83 @@
 #include <gj/user_access.h>
 #include <gj/vmm.h>
 
-/* SMAP-safe load of a user/shared futex word (STAC/CLAC). */
-static u32
-futex_load_u32(volatile u32 *pU32)
+/*
+ * Load the futex word. User-window VA: process CR3 + user_load only.
+ * Never kernel-deref a user address (wrong CR3 / SMAP reads garbage and
+ * a USER child parks forever on a value nobody will wake). Kernel BSS
+ * smoke stays a direct load. 0 = ok; non-zero = EFAULT, do not park.
+ */
+static int
+futex_load_u32(volatile u32 *pU32, u32 *pOut)
 {
-    u32 u32Val = 0;
+    u64 u64Uaddr;
+    struct gj_thread *pThr;
+    u64 u64Want;
+    u64 u64Saved;
+    int fSwitched;
+    int fOk;
 
-    if (pU32 == NULL) {
+    if (pU32 == NULL || pOut == NULL) {
+        return -1;
+    }
+    u64Uaddr = (u64)(gj_vaddr_t)pU32;
+    if (!user_range_ok(u64Uaddr, sizeof(u32))) {
+        *pOut = *pU32;
         return 0;
     }
-    if (user_load_u32((u64)(gj_vaddr_t)pU32, &u32Val) != GJ_OK) {
-        /* Kernel BSS / non-user smoke: direct load */
-        u32Val = *pU32;
+
+    pThr = thread_current();
+    u64Want = 0;
+    if (pThr != NULL && pThr->pProc != NULL && pThr->pProc->u64Cr3 != 0) {
+        u64Want = pThr->pProc->u64Cr3;
+    } else if (pThr != NULL && pThr->u64Cr3 != 0) {
+        u64Want = pThr->u64Cr3;
     }
-    return u32Val;
+    fSwitched = 0;
+    u64Saved = cpu_read_cr3();
+    if (u64Want != 0 && (u64Want & ~0xfffull) != (u64Saved & ~0xfffull)) {
+        cpu_load_cr3(u64Want);
+        fSwitched = 1;
+    }
+    fOk = (user_load_u32(u64Uaddr, pOut) == GJ_OK) ? 1 : 0;
+    if (fSwitched) {
+        cpu_load_cr3(u64Saved);
+    }
+    return fOk ? 0 : -1;
 }
 
-/* SMAP-safe store; returns 0 on success. */
+/* SMAP-safe store; returns 0 on success. User-window: no kernel fallback. */
 static int
 futex_store_u32(u64 u64Uaddr, u32 u32Val)
 {
+    if (user_range_ok(u64Uaddr, sizeof(u32))) {
+        return (user_store_u32(u64Uaddr, u32Val) == GJ_OK) ? 0 : -1;
+    }
     if (user_store_u32(u64Uaddr, u32Val) == GJ_OK) {
         return 0;
     }
-    /* Kernel BSS smoke path */
     if (u64Uaddr != 0) {
         *(volatile u32 *)(gj_vaddr_t)u64Uaddr = u32Val;
         return 0;
     }
     return -1;
+}
+
+/* Leave the wait path RUNNING; slot may already have been cleared. */
+static void
+futex_thr_unpark(struct gj_thread *pThr, void *pBlockObj)
+{
+    if (pThr == NULL) {
+        return;
+    }
+    if (pThr->u32State == GJ_THR_BLOCKED &&
+        (pBlockObj == NULL || pThr->pBlockObj == pBlockObj)) {
+        pThr->pBlockObj = NULL;
+        pThr->u32BlockTag = 0;
+        pThr->u32State = GJ_THR_RUNNING;
+    } else if (pThr->u32State == GJ_THR_RUNNABLE) {
+        pThr->u32State = GJ_THR_RUNNING;
+    }
 }
 
 #define GJ_FUTEX_MAX_WAITERS 64
@@ -404,7 +452,7 @@ futex_soft_log(void)
      * never claim product RR / preemption / image version.
      */
     /* Grep: futex: soft wait inventory */
-    kprintf("futex: soft wait inventory slots=%u park=thread_block+schedule "
+    kprintf_inv("futex: soft wait inventory slots=%u park=thread_block+schedule "
             "paths=eagain,etimedout,enomem,einval,cancel,early_wake,bitset "
             "lost_wake=recheck_under_lock g_fut3=no_product_spin "
             "enter=%lu park=%lu ok=%lu eagain=%lu etimedout=%lu enomem=%lu "
@@ -429,7 +477,7 @@ futex_soft_log(void)
             (unsigned)FUTEX_SOFT_DEEPEN_WAVE);
 
     /* Grep: futex: soft wake inventory */
-    kprintf("futex: soft wake inventory match=key+bitset_and irqsave_lock=1 "
+    kprintf_inv("futex: soft wake inventory match=key+bitset_and irqsave_lock=1 "
             "timer_reap=futex_timer_check thr_cancel=futex_cancel_thr "
             "enter=%lu hit=%lu miss=%lu woken=%lu einval=%lu zero=%lu "
             "bitset=%lu classic=%lu bitset_miss=%lu reap=%lu thr_cancel=%lu "
@@ -450,7 +498,7 @@ futex_soft_log(void)
             (unsigned)FUTEX_SOFT_DEEPEN_WAVE);
 
     /* Grep: futex: soft wait - path tallies (Wave 15 deepen) */
-    kprintf("futex: soft wait enter=%lu park=%lu ok=%lu eagain=%lu "
+    kprintf_inv("futex: soft wait enter=%lu park=%lu ok=%lu eagain=%lu "
             "eagain_fast=%lu eagain_lock=%lu eagain_cancel=%lu "
             "etimedout=%lu etimed_imm=%lu etimed_park=%lu enomem=%lu "
             "einval=%lu cancel=%lu early=%lu bitset=%lu classic=%lu "
@@ -480,7 +528,7 @@ futex_soft_log(void)
             (unsigned)FUTEX_SOFT_DEEPEN_WAVE);
 
     /* Grep: futex: soft wait eagain - split surface */
-    kprintf("futex: soft wait eagain total=%lu fast=%lu lock=%lu "
+    kprintf_inv("futex: soft wait eagain total=%lu fast=%lu lock=%lu "
             "cancel=%lu wave=%u\n",
             (unsigned long)g_soft.u64WaitEagain,
             (unsigned long)g_soft.u64WaitEagainFast,
@@ -489,7 +537,7 @@ futex_soft_log(void)
             (unsigned)FUTEX_SOFT_DEEPEN_WAVE);
 
     /* Grep: futex: soft wait etimedout - split surface */
-    kprintf("futex: soft wait etimedout total=%lu imm=%lu park=%lu "
+    kprintf_inv("futex: soft wait etimedout total=%lu imm=%lu park=%lu "
             "timer_reap=%lu wave=%u\n",
             (unsigned long)g_soft.u64WaitEtimedout,
             (unsigned long)g_soft.u64WaitEtimedImm,
@@ -498,7 +546,7 @@ futex_soft_log(void)
             (unsigned)FUTEX_SOFT_DEEPEN_WAVE);
 
     /* Grep: futex: soft wait einval - Wave 15 split surface */
-    kprintf("futex: soft wait einval total=%lu null=%lu align=%lu "
+    kprintf_inv("futex: soft wait einval total=%lu null=%lu align=%lu "
             "bitset0=%lu shared0=%lu no_thr=%lu wave=%u\n",
             (unsigned long)g_soft.u64WaitEinval,
             (unsigned long)g_soft.u64WaitEinvalNull,
@@ -509,7 +557,7 @@ futex_soft_log(void)
             (unsigned)FUTEX_SOFT_DEEPEN_WAVE);
 
     /* Grep: futex: soft wait park / enomem / einval / cancel / bitset */
-    kprintf("futex: soft wait park=%lu enomem=%lu einval=%lu cancel=%lu "
+    kprintf_inv("futex: soft wait park=%lu enomem=%lu einval=%lu cancel=%lu "
             "early=%lu bitset=%lu classic=%lu wave=%u\n",
             (unsigned long)g_soft.u64WaitPark,
             (unsigned long)g_soft.u64WaitEnomem,
@@ -521,7 +569,7 @@ futex_soft_log(void)
             (unsigned)FUTEX_SOFT_DEEPEN_WAVE);
 
     /* Grep: futex: soft wait outcome - rollup */
-    kprintf("futex: soft wait outcome ok=%lu eagain=%lu etimedout=%lu "
+    kprintf_inv("futex: soft wait outcome ok=%lu eagain=%lu etimedout=%lu "
             "enomem=%lu einval=%lu cancel=%lu park=%lu early=%lu "
             "claim=%lu wave=%u\n",
             (unsigned long)g_soft.u64WaitOk,
@@ -536,7 +584,7 @@ futex_soft_log(void)
             (unsigned)FUTEX_SOFT_DEEPEN_WAVE);
 
     /* Grep: futex: soft wake - path tallies (Wave 15 deepen) */
-    kprintf("futex: soft wake enter=%lu hit=%lu miss=%lu woken=%lu "
+    kprintf_inv("futex: soft wake enter=%lu hit=%lu miss=%lu woken=%lu "
             "einval=%lu zero=%lu bitset=%lu classic=%lu bitset_miss=%lu "
             "key_match=%lu priv=%lu shared=%lu wave=%u\n",
             (unsigned long)g_soft.u64WakeEnter,
@@ -554,7 +602,7 @@ futex_soft_log(void)
             (unsigned)FUTEX_SOFT_DEEPEN_WAVE);
 
     /* Grep: futex: soft wake einval - Wave 15 split surface */
-    kprintf("futex: soft wake einval total=%lu null=%lu bitset0=%lu "
+    kprintf_inv("futex: soft wake einval total=%lu null=%lu bitset0=%lu "
             "shared0=%lu wave=%u\n",
             (unsigned long)g_soft.u64WakeEinval,
             (unsigned long)g_soft.u64WakeEinvalNull,
@@ -563,7 +611,7 @@ futex_soft_log(void)
             (unsigned)FUTEX_SOFT_DEEPEN_WAVE);
 
     /* Grep: futex: soft wake hit / miss / bitset */
-    kprintf("futex: soft wake hit=%lu miss=%lu woken=%lu bitset=%lu "
+    kprintf_inv("futex: soft wake hit=%lu miss=%lu woken=%lu bitset=%lu "
             "bitset_miss=%lu classic=%lu wave=%u\n",
             (unsigned long)g_soft.u64WakeHit,
             (unsigned long)g_soft.u64WakeMiss,
@@ -574,7 +622,7 @@ futex_soft_log(void)
             (unsigned)FUTEX_SOFT_DEEPEN_WAVE);
 
     /* Grep: futex: soft wake outcome - rollup */
-    kprintf("futex: soft wake outcome hit=%lu miss=%lu woken=%lu "
+    kprintf_inv("futex: soft wake outcome hit=%lu miss=%lu woken=%lu "
             "einval=%lu zero=%lu bitset_miss=%lu key_match=%lu wave=%u\n",
             (unsigned long)g_soft.u64WakeHit,
             (unsigned long)g_soft.u64WakeMiss,
@@ -586,7 +634,7 @@ futex_soft_log(void)
             (unsigned)FUTEX_SOFT_DEEPEN_WAVE);
 
     /* Grep: futex: soft stats */
-    kprintf("futex: soft stats wait_enter=%lu wait_park=%lu wait_ok=%lu "
+    kprintf_inv("futex: soft stats wait_enter=%lu wait_park=%lu wait_ok=%lu "
             "wait_eagain=%lu wait_etimedout=%lu wait_enomem=%lu "
             "wait_einval=%lu wait_cancel=%lu wait_early=%lu "
             "wait_bitset=%lu wait_classic=%lu wake_enter=%lu wake_hit=%lu "
@@ -625,7 +673,7 @@ futex_soft_log(void)
             (unsigned)FUTEX_SOFT_DEEPEN_WAVE);
 
     /* Grep: futex: soft table */
-    kprintf("futex: soft table waiters_max=%u used=%u free=%u waiting=%u "
+    kprintf_inv("futex: soft table waiters_max=%u used=%u free=%u waiting=%u "
             "peak_used=%lu peak_wait=%lu robust_max=%u robust_used=%u "
             "robust_free=%u peak_robust=%lu samples=%lu wave=%u\n",
             (unsigned)GJ_FUTEX_MAX_WAITERS, g_u32SoftUsed, g_u32SoftFree,
@@ -637,7 +685,7 @@ futex_soft_log(void)
             (unsigned)FUTEX_SOFT_DEEPEN_WAVE);
 
     /* Grep: futex: soft slot - Wave 15 live class snap */
-    kprintf("futex: soft slot used=%u waiting=%u priv=%u shared=%u "
+    kprintf_inv("futex: soft slot used=%u waiting=%u priv=%u shared=%u "
             "deadline=%u bitset=%u classic=%u timed_out=%u has_thr=%u "
             "robust_used=%u wave=%u\n",
             g_u32SoftUsed, g_u32SoftWaiting, g_u32SoftWaitPriv,
@@ -647,7 +695,7 @@ futex_soft_log(void)
             (unsigned)FUTEX_SOFT_DEEPEN_WAVE);
 
     /* Grep: futex: soft capacity - fixed table lamps */
-    kprintf("futex: soft capacity waiters_max=%u robust_slots=%u "
+    kprintf_inv("futex: soft capacity waiters_max=%u robust_slots=%u "
             "robust_walk_max=%u bitset_match_any=0x%x heap=0 "
             "spin_product=0 wave=%u\n",
             (unsigned)GJ_FUTEX_MAX_WAITERS,
@@ -657,7 +705,7 @@ futex_soft_log(void)
             (unsigned)FUTEX_SOFT_DEEPEN_WAVE);
 
     /* Grep: futex: soft key */
-    kprintf("futex: soft key priv_ok=%lu shared_ok=%lu shared_fault=%lu "
+    kprintf_inv("futex: soft key priv_ok=%lu shared_ok=%lu shared_fault=%lu "
             "align_fail=%lu null_out=%lu cr3_switch=%lu identity=%lu "
             "g_fut1=shared_pa private=as+va wave=%u\n",
             (unsigned long)g_soft.u64KeyPrivateOk,
@@ -670,7 +718,7 @@ futex_soft_log(void)
             (unsigned)FUTEX_SOFT_DEEPEN_WAVE);
 
     /* Grep: futex: soft robust */
-    kprintf("futex: soft robust set_ok=%lu set_fail=%lu get_ok=%lu "
+    kprintf_inv("futex: soft robust set_ok=%lu set_fail=%lu get_ok=%lu "
             "get_miss=%lu exit_enter=%lu exit_empty=%lu marked=%lu "
             "walk=%lu wake=%lu pending=%lu slots=%u walk_max=%u "
             "g_fut_robust=1 wave=%u\n",
@@ -693,7 +741,7 @@ futex_soft_log(void)
      * Product-active: WAIT/WAKE/WAIT_BITSET/WAKE_BITSET + robust helpers.
      * REQUEUE/PI/FD remain soft catalog only (not implemented here).
      */
-    kprintf("futex: soft catalog wait=1 wake=1 wait_bitset=1 wake_bitset=1 "
+    kprintf_inv("futex: soft catalog wait=1 wake=1 wait_bitset=1 wake_bitset=1 "
             "robust=1 requeue=0 cmp_requeue=0 wake_op=0 pi=0 fd=0 "
             "g_fut1=1 g_fut2=1 g_fut3=1 wave=%u\n",
             (unsigned)FUTEX_SOFT_DEEPEN_WAVE);
@@ -705,7 +753,7 @@ futex_soft_log(void)
      * UDX multi-thr host residual: cancel_thr + robust exit companion to
      * thr_exit_before_as_destroy (udx_host_teardown=1). freestanding SKIP.
      */
-    kprintf("futex: soft path park=thread_block+schedule "
+    kprintf_inv("futex: soft path park=thread_block+schedule "
             "lost_wake=recheck_under_lock match=key+bitset_and "
             "irqsave_lock=1 timer=futex_timer_check "
             "thr_cancel=futex_cancel_thr g_fut1=shared_pa "
@@ -718,7 +766,7 @@ futex_soft_log(void)
             (unsigned)FUTEX_SOFT_DEEPEN_WAVE);
 
     /* Grep: futex: soft timer - IRQ-safe check/reap (no kprintf on IRQ path) */
-    kprintf("futex: soft timer check=%lu reap=%lu "
+    kprintf_inv("futex: soft timer check=%lu reap=%lu "
             "path=futex_timer_check irqsafe_counter=1 g_fut2=1 wave=%u\n",
             (unsigned long)g_soft.u64TimerCheck,
             (unsigned long)g_soft.u64TimerReap,
@@ -735,7 +783,7 @@ futex_soft_log(void)
      * Soft residual != Dual DoD A/B close != product multi-CPU thr-kill.
      * product_kernel=OPEN. dual=MIT_OR_Apache-2.0. No version stamp.
      */
-    kprintf("futex: soft thr cancel_calls=%lu slots_cleared=%lu "
+    kprintf_inv("futex: soft thr cancel_calls=%lu slots_cleared=%lu "
             "none=%lu waiting=%lu idle=%lu priv=%lu shared=%lu "
             "deadline=%lu bitset=%lu classic=%lu timed_out=%lu "
             "robust_scrub=%lu path=futex_cancel_thr "
@@ -760,7 +808,7 @@ futex_soft_log(void)
             (unsigned)FUTEX_SOFT_DEEPEN_WAVE);
 
     /* Grep: futex: soft claim - waiter slot claim surface */
-    kprintf("futex: soft claim n=%lu peak_used=%lu peak_wait=%lu "
+    kprintf_inv("futex: soft claim n=%lu peak_used=%lu peak_wait=%lu "
             "max=%u heap=0 wave=%u\n",
             (unsigned long)g_soft.u64WaitClaim,
             (unsigned long)g_soft.u64TablePeakUsed,
@@ -769,7 +817,7 @@ futex_soft_log(void)
             (unsigned)FUTEX_SOFT_DEEPEN_WAVE);
 
     /* Grep: futex: soft peak - table peak rollup */
-    kprintf("futex: soft peak used=%lu wait=%lu robust=%lu "
+    kprintf_inv("futex: soft peak used=%lu wait=%lu robust=%lu "
             "samples=%lu wave=%u\n",
             (unsigned long)g_soft.u64TablePeakUsed,
             (unsigned long)g_soft.u64TablePeakWait,
@@ -782,7 +830,7 @@ futex_soft_log(void)
      * Honesty: G-FUT lamps + Soft!=product (!= RR/preempt complete).
      * UDX host thr residual companion lamps (not product Dual DoD close).
      */
-    kprintf("futex: soft g_fut g_fut1=1 g_fut2=1 g_fut3=1 bitset=1 "
+    kprintf_inv("futex: soft g_fut g_fut1=1 g_fut2=1 g_fut3=1 bitset=1 "
             "robust=1 requeue=0 pi=0 fd=0 udx_host_teardown=1 "
             "freestanding_class=SKIP product=UDX product_kernel=OPEN "
             "rr_complete=0 preempt_complete=0 soft_ne_product=1 "
@@ -791,7 +839,7 @@ futex_soft_log(void)
             (unsigned)FUTEX_SOFT_DEEPEN_WAVE);
 
     /* Grep: futex: soft match - key + bitset AND surface */
-    kprintf("futex: soft match key_eq=1 bitset_and=1 key_match=%lu "
+    kprintf_inv("futex: soft match key_eq=1 bitset_and=1 key_match=%lu "
             "bitset_miss=%lu woken=%lu hit=%lu miss=%lu wave=%u\n",
             (unsigned long)g_soft.u64WakeKeyMatch,
             (unsigned long)g_soft.u64WakeBitsetMiss,
@@ -841,14 +889,14 @@ futex_soft_log(void)
         } else {
             u32KeyOkBp = 0;
         }
-        kprintf("futex: soft ratio wait_ok_bp=%u wake_hit_bp=%u "
+        kprintf_inv("futex: soft ratio wait_ok_bp=%u wake_hit_bp=%u "
                 "key_ok_bp=%u used=%u waiting=%u wave=%u\n",
                 u32WaitOkBp, u32WakeHitBp, u32KeyOkBp, g_u32SoftUsed,
                 g_u32SoftWaiting, (unsigned)FUTEX_SOFT_DEEPEN_WAVE);
     }
 
     /* Grep: futex: soft headroom - free waiter/robust slots */
-    kprintf("futex: soft headroom free=%u waiters_max=%u robust_free=%u "
+    kprintf_inv("futex: soft headroom free=%u waiters_max=%u robust_free=%u "
             "robust_max=%u used=%u waiting=%u wave=%u\n",
             g_u32SoftFree, (unsigned)GJ_FUTEX_MAX_WAITERS, g_u32SoftRobFree,
             (unsigned)GJ_FUTEX_ROBUST_SLOTS, g_u32SoftUsed, g_u32SoftWaiting,
@@ -866,7 +914,7 @@ futex_soft_log(void)
      * greppable: hosts=rtl8168_udx|xhci_udx|ddi_host * multi_thr_host=1
      * greppable: G-AC-1 * product_kernel=OPEN * dual_dod_a=OPEN
      */
-    kprintf("futex: soft residual lean udx_host_teardown=1 "
+    kprintf_inv("futex: soft residual lean udx_host_teardown=1 "
             "thr_cancel=futex_cancel_thr robust_exit=futex_exit_robust_list "
             "death_orphan=wake_clear thr_exit_before_as_destroy=1 "
             "H3=death_residual multi_thr_host=1 "
@@ -893,7 +941,7 @@ futex_soft_log(void)
             (unsigned)FUTEX_SOFT_LOG_CAP,
             (unsigned)FUTEX_SOFT_DEEPEN_AREAS,
             (unsigned)FUTEX_SOFT_DEEPEN_WAVE);
-    kprintf("futex: soft residual lean PASS soft_ne_product=1 "
+    kprintf_inv("futex: soft residual lean PASS soft_ne_product=1 "
             "udx_host_teardown=1 multi_thr_host=1 "
             "hosts=rtl8168_udx|xhci_udx|ddi_host "
             "product_kernel=OPEN G-AC-1 dual=MIT_OR_Apache-2.0 "
@@ -901,7 +949,7 @@ futex_soft_log(void)
             (unsigned)FUTEX_SOFT_DEEPEN_WAVE);
 
     /* Grep: futex: soft surface - area catalog (lean residual) */
-    kprintf("futex: soft surface wait,wake,stats,table,key,robust,path,"
+    kprintf_inv("futex: soft surface wait,wake,stats,table,key,robust,path,"
             "timer,thr,slot,capacity,catalog,claim,peak,g_fut,match,"
             "ratio,surface,headroom,einval,outcome,eagain,etimedout,"
             "bitset,inventory,deepen,residual_lean,PASS,cancel,park "
@@ -910,7 +958,7 @@ futex_soft_log(void)
             (unsigned)FUTEX_SOFT_DEEPEN_WAVE);
 
     /* Grep: futex: soft deepen - Soft!=product; no stamp storms; no version stamp */
-    kprintf("futex: soft deepen wave=%u areas=%u wait_enter=%lu "
+    kprintf_inv("futex: soft deepen wave=%u areas=%u wait_enter=%lu "
             "wake_enter=%lu used=%u waiting=%u soft_log=%lu "
             "log_cap=%u soft_ne_product=1 G-AC-1 "
             "product_kernel=OPEN ok=1 skip=0\n",
@@ -922,14 +970,14 @@ futex_soft_log(void)
             (unsigned)FUTEX_SOFT_LOG_CAP);
 
     /* Grep: futex: soft inventory PASS / futex: soft PASS */
-    kprintf("futex: soft inventory PASS soft_log=%lu log_cap=%u "
+    kprintf_inv("futex: soft inventory PASS soft_log=%lu log_cap=%u "
             "wave=%u areas=%u soft_ne_product=1 G-AC-1 "
             "product_kernel=OPEN\n",
             (unsigned long)g_soft.u64SoftLog,
             (unsigned)FUTEX_SOFT_LOG_CAP,
             (unsigned)FUTEX_SOFT_DEEPEN_WAVE,
             (unsigned)FUTEX_SOFT_DEEPEN_AREAS);
-    kprintf("futex: soft PASS wave=%u log_cap=%u soft_ne_product=1 "
+    kprintf_inv("futex: soft PASS wave=%u log_cap=%u soft_ne_product=1 "
             "G-AC-1 product_kernel=OPEN\n",
             (unsigned)FUTEX_SOFT_DEEPEN_WAVE,
             (unsigned)FUTEX_SOFT_LOG_CAP);
@@ -1225,6 +1273,7 @@ futex_wait_common(volatile u32 *pU32, u32 u32Val, const struct gj_futex_key *pKe
     struct futex_waiter *pW;
     struct gj_thread *pThr;
     u32 u32TimedOut;
+    u32 u32Cur;
     u64 u64Flags;
 
     /* futex: soft wait enter (classic or bitset). */
@@ -1291,7 +1340,11 @@ futex_wait_common(volatile u32 *pU32, u32 u32Val, const struct gj_futex_key *pKe
     }
 
     /* Fast path: already mismatched before taking the table lock. */
-    if (futex_load_u32(pU32) != u32Val) {
+    if (futex_load_u32(pU32, &u32Cur) != 0) {
+        futex_soft_maybe_once();
+        return -LINUX_EFAULT;
+    }
+    if (u32Cur != u32Val) {
         /* futex: soft wait eagain (fast) */
         futex_soft_inc(&g_soft.u64WaitEagain);
         futex_soft_inc(&g_soft.u64WaitEagainFast);
@@ -1320,7 +1373,12 @@ futex_wait_common(volatile u32 *pU32, u32 u32Val, const struct gj_futex_key *pKe
      * Recheck under lock, then register block *before* unlock so a concurrent
      * wake/timer cannot miss this waiter (lost-wake).
      */
-    if (futex_load_u32(pU32) != u32Val) {
+    if (futex_load_u32(pU32, &u32Cur) != 0) {
+        gj_spin_unlock_irqrestore(&g_lockFutex, u64Flags);
+        futex_soft_maybe_once();
+        return -LINUX_EFAULT;
+    }
+    if (u32Cur != u32Val) {
         gj_spin_unlock_irqrestore(&g_lockFutex, u64Flags);
         /* futex: soft wait eagain (under lock) */
         futex_soft_inc(&g_soft.u64WaitEagain);
@@ -1358,7 +1416,13 @@ futex_wait_common(volatile u32 *pU32, u32 u32Val, const struct gj_futex_key *pKe
     thread_block(pW, 0);
 
     /* Value changed after enqueue+block: cancel and return EAGAIN. */
-    if (futex_load_u32(pU32) != u32Val) {
+    if (futex_load_u32(pU32, &u32Cur) != 0) {
+        waiter_cancel_blocked(pW);
+        gj_spin_unlock_irqrestore(&g_lockFutex, u64Flags);
+        futex_soft_maybe_once();
+        return -LINUX_EFAULT;
+    }
+    if (u32Cur != u32Val) {
         waiter_cancel_blocked(pW);
         gj_spin_unlock_irqrestore(&g_lockFutex, u64Flags);
         /* futex: soft wait cancel */
@@ -1375,14 +1439,7 @@ futex_wait_common(volatile u32 *pU32, u32 u32Val, const struct gj_futex_key *pKe
         pW->u8Used = 0;
         pW->u8Waiting = 0;
         pW->u32Bitset = 0;
-        if (pThr->u32State == GJ_THR_BLOCKED && pThr->pBlockObj == (void *)pW) {
-            pThr->pBlockObj = NULL;
-            pThr->u32BlockTag = 0;
-            pThr->u32State = GJ_THR_RUNNING;
-        } else if (pThr->u32State == GJ_THR_RUNNABLE) {
-            /* thread_wake ran; stay current without schedule. */
-            pThr->u32State = GJ_THR_RUNNING;
-        }
+        futex_thr_unpark(pThr, pW);
         gj_spin_unlock_irqrestore(&g_lockFutex, u64Flags);
         futex_soft_inc(&g_soft.u64WaitEarlyWake);
         if (u32TimedOut) {
@@ -1402,10 +1459,31 @@ futex_wait_common(volatile u32 *pU32, u32 u32Val, const struct gj_futex_key *pKe
     schedule();
 
     u64Flags = gj_spin_lock_irqsave(&g_lockFutex);
+    /*
+     * schedule() may return while still waiting (self-pick / idle skipped
+     * when sshd is live). Dropping the slot then leaves the USER child
+     * BLOCKED with no waiter — parked forever. Re-block until wake/timeout.
+     */
+    while (pW->pThr == pThr && pW->u8Used != 0 && pW->u8Waiting != 0) {
+        if (pThr->u32State != GJ_THR_BLOCKED || pThr->pBlockObj != (void *)pW) {
+            thread_block(pW, 0);
+        }
+        gj_spin_unlock_irqrestore(&g_lockFutex, u64Flags);
+        schedule();
+        u64Flags = gj_spin_lock_irqsave(&g_lockFutex);
+    }
+    if (pW->pThr != pThr || pW->u8Used == 0) {
+        gj_spin_unlock_irqrestore(&g_lockFutex, u64Flags);
+        futex_thr_unpark(pThr, NULL);
+        futex_soft_inc(&g_soft.u64WaitOk);
+        futex_soft_maybe_once();
+        return 0;
+    }
     u32TimedOut = pW->u32TimedOut;
     pW->u8Used = 0;
     pW->u8Waiting = 0;
     pW->u32Bitset = 0;
+    futex_thr_unpark(pThr, pW);
     gj_spin_unlock_irqrestore(&g_lockFutex, u64Flags);
 
     if (u32TimedOut) {

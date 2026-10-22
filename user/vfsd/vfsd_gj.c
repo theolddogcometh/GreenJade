@@ -72,6 +72,10 @@
 #include <gj/string.h>
 #include <gj/syscalls.h>
 
+#if !defined(GJ_SYS_EXIT) || (GJ_SYS_EXIT != 485)
+#error "vfsd_gj: GJ_SYS_EXIT must be 485 from current syscalls.h"
+#endif
+
 /*
  * Prefer libgj GJ_VFS_OP_* / GJ_STORE_OP_* from syscalls.h.
  * Local fallbacks are self-describing only — values must match
@@ -243,6 +247,20 @@ append_x(char *aLine, unsigned cb, unsigned *pO, unsigned long uVal)
     append_s(aLine, cb, pO, aTmp);
 }
 
+/*
+ * RING3 terminate via current GJ_SYS_EXIT (485). Do not call libgj gj_exit:
+ * its fallback hlt is #GP in ring-3 if EXIT returns. Dual DoD A/B OPEN.
+ */
+static void vfsd_exit(int nCode) __attribute__((noreturn));
+static void
+vfsd_exit(int nCode)
+{
+    (void)gj_syscall1(GJ_SYS_EXIT, (long)nCode);
+    for (;;) {
+        __asm__ volatile ("pause" ::: "memory");
+    }
+}
+
 static void
 fail_exit(const char *szWhy)
 {
@@ -251,7 +269,7 @@ fail_exit(const char *szWhy)
         (void)gj_vfs(GJ_VFS_OP_RELEASE, (long)g_uToken, 0, 0);
         g_uToken = 0u;
     }
-    gj_exit(1);
+    vfsd_exit(1);
 }
 
 /* True if needle appears as a contiguous substring of hay (no NUL in needle). */
@@ -1186,5 +1204,5 @@ _start(void)
         fail_exit("vfsd-gj: named cache sticky fail\n");
     }
     msg("vfsd-gj: live path PASS (door+mini-FS+named cache)\n");
-    gj_exit(0);
+    vfsd_exit(0);
 }

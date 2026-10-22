@@ -73,6 +73,7 @@
  */
 #pragma once
 
+#include <gj/arch.h>
 #include <udx/types.h>
 
 /*
@@ -150,6 +151,14 @@
 #define UDX_MMIO_RTL_PREF_BAR_MASK   ((1u << UDX_MMIO_RTL_PREF_BAR0) | \
                                       (1u << UDX_MMIO_RTL_PREF_BAR2))
 #define UDX_MMIO_XHCI_PREF_BAR_MASK  (1u << UDX_MMIO_XHCI_PREF_BAR0)
+/* ioremap phys: strip PCI MEM decode bits 3:0 (keep 64-bit high dword). */
+#define UDX_MMIO_BAR_DECODE_MASK     0xfull
+
+static inline u64
+udx_mmio_bar_phys(u64 u64Phys)
+{
+    return u64Phys & ~UDX_MMIO_BAR_DECODE_MASK;
+}
 
 /* Opaque MMIO mapping (≈ ioremap result). Soft residual cookie only. */
 struct udx_iomem {
@@ -171,6 +180,16 @@ struct udx_iomem {
  * greppable residual: udx: mmio soft residual mint
  */
 struct udx_iomem *udx_ioremap(u64 u64Phys, u64 u64Len);
+
+/* Linux pci_iomap token. readl(token + reg) decodes slot and offset. */
+void *udx_linux_mmio_publish(struct udx_iomem *pIo);
+void  udx_linux_mmio_release(const volatile void *pAddr);
+u32   udx_linux_readl(const volatile void *pAddr);
+void  udx_linux_writel(const volatile void *pAddr, u32 u32Val);
+u16   udx_linux_readw(const volatile void *pAddr);
+void  udx_linux_writew(const volatile void *pAddr, u16 u16Val);
+u8    udx_linux_readb(const volatile void *pAddr);
+void  udx_linux_writeb(const volatile void *pAddr, u8 u8Val);
 
 /*
  * Unmap soft residual iomem bookkeeping.
@@ -486,23 +505,29 @@ udx_memset_io(struct udx_iomem *pIo, u64 u64Off, u8 u8Val, size_t cb)
 }
 
 /**
- * Compiler/CPU fence after a batch of MMIO writes (posted-write flush intent).
- * Soft residual: does not change map attrs; UC leaf still host/VMM owned.
- * Product hosts: rtl8168_udx IntrStatus / IntrMask write then flush.
- * greppable residual (impl): udx: mmio soft residual accessors
- * greppable residual (impl): udx: mmio soft residual uc_map
+ * CPU fence only. Does not read the BAR. A read of offset 0 does not
+ * drain a store to another register, and a ChipCmd (0x37) read hangs
+ * on VFIO x-no-mmap. Drain a specific store with udx_mmio_posted_flush.
  */
 static inline void
 udx_mmio_flush(const struct udx_iomem *pIo)
 {
     (void)pIo;
-#if defined(__x86_64__) || defined(__i386__)
-    __asm__ volatile("mfence" ::: "memory");
-#elif defined(__aarch64__)
-    __asm__ volatile("dmb sy" ::: "memory");
-#else
-    __atomic_thread_fence(__ATOMIC_SEQ_CST);
-#endif
+    gj_arch_mfence();
+}
+
+/**
+ * Drain one store: mfence, then readl of that offset.
+ * Offset 0x37 is 8168 ChipCmd; a read hangs under VFIO x-no-mmap.
+ */
+static inline void
+udx_mmio_posted_flush(struct udx_iomem *pIo, u64 u64Off)
+{
+    gj_arch_mfence();
+    if (u64Off == 0x37ull) {
+        return;
+    }
+    (void)udx_readl(pIo, u64Off);
 }
 
 /**
@@ -517,43 +542,28 @@ static inline void
 udx_writel_flush(struct udx_iomem *pIo, u64 u64Off, u32 u32Val)
 {
     udx_writel(pIo, u64Off, u32Val);
-    udx_mmio_flush(pIo);
+    udx_mmio_posted_flush(pIo, u64Off);
 }
 
 static inline void
 udx_writew_flush(struct udx_iomem *pIo, u64 u64Off, u16 u16Val)
 {
     udx_writew(pIo, u64Off, u16Val);
-    udx_mmio_flush(pIo);
+    udx_mmio_posted_flush(pIo, u64Off);
 }
 
 static inline void
 udx_writeb_flush(struct udx_iomem *pIo, u64 u64Off, u8 u8Val)
 {
     udx_writeb(pIo, u64Off, u8Val);
-    udx_mmio_flush(pIo);
+    udx_mmio_posted_flush(pIo, u64Off);
 }
 
 static inline void
 udx_writeq_flush(struct udx_iomem *pIo, u64 u64Off, u64 u64Val)
 {
     udx_writeq(pIo, u64Off, u64Val);
-    udx_mmio_flush(pIo);
-}
-
-/**
- * Soft residual PCI posted-write drain intent:
- *   CPU fence then fail-closed readl at a caller-chosen safe offset
- *   (side-effect-free status/id reg preferred). Soft!=product; not a
- *   product bridge/CFG flush claim. UC leaf still host/VMM owned.
- * greppable residual: udx: mmio soft residual write_flush
- * greppable residual: udx: mmio soft residual uc_map
- */
-static inline void
-udx_mmio_posted_flush(struct udx_iomem *pIo, u64 u64Off)
-{
-    udx_mmio_flush(pIo);
-    (void)udx_readl(pIo, u64Off);
+    udx_mmio_posted_flush(pIo, u64Off);
 }
 
 /* ---- Soft residual queries / shape (observation only; Soft!=product) - */

@@ -47,7 +47,9 @@ __libc_start_main(int (*pfnMain)(int, char **, char **), int argc, char **argv,
     /* greppable: CGJ_START_SOFT_NULL_MAIN */
     if (pfnMain == NULL) {
         exit(127);
-        return 127;
+        for (;;) {
+            __asm__ volatile("pause" ::: "memory");
+        }
     }
 
     nArgc = argc;
@@ -87,5 +89,7 @@ __libc_start_main(int (*pfnMain)(int, char **, char **), int argc, char **argv,
         pfnFini();
     }
     exit(nCode);
-    return nCode;
+    for (;;) {
+        __asm__ volatile("pause" ::: "memory");
+    }
 }

@@ -459,7 +459,8 @@ gdt_soft_inventory(void)
         (u8KcodeAcc == 0x9au && u8KcodeGran == 0xafu) ? 1u : 0u;
     u32KdataOk =
         (u8KdataAcc == 0x92u && u8KdataGran == 0xcfu) ? 1u : 0u;
-    u32TssOk = (u8TssAcc == 0x89u) ? 1u : 0u;
+    /* After LTR the descriptor is busy (0x8B); 0x89 is pre-LTR available. */
+    u32TssOk = (u8TssAcc == 0x89u || u8TssAcc == 0x8bu) ? 1u : 0u;
     u32Cs32GranOk = (u8Cs32Gran == 0xcfu) ? 1u : 0u;
     u32Cs64GranOk = (u8Cs64Gran == 0xafu) ? 1u : 0u;
     u32DsGranOk = (u8DsGran == 0xcfu) ? 1u : 0u;
@@ -498,7 +499,7 @@ gdt_soft_inventory(void)
      * Aggregated presence snapshot for product smoke / agent greps.
      * Wave 15 stamps wave=15; existing keys remain prefix-stable.
      */
-    kprintf("gdt: soft inventory slots=%u limit=%u base=0x%lx live=%u "
+    kprintf_inv("gdt: soft inventory slots=%u limit=%u base=0x%lx live=%u "
             "inits=%u ap=%u logs=%u tss_sel=0x%x wave=%u\n",
             u32Slots, u32Limit, (unsigned long)g_GdtPtr.u64Base,
             (unsigned)(g_fSoftSnapLive ? 1u : 0u), g_u32SoftInits,
@@ -506,7 +507,7 @@ gdt_soft_inventory(void)
             (unsigned)GJ_GDT_TSS_SEL_LOCAL, (unsigned)GJ_GDT_SOFT_WAVE);
 
     /* Grep: gdt: soft slots - raw access/gran per product index */
-    kprintf("gdt: soft slots null_acc=0x%x kcode_acc=0x%x kcode_gran=0x%x "
+    kprintf_inv("gdt: soft slots null_acc=0x%x kcode_acc=0x%x kcode_gran=0x%x "
             "kdata_acc=0x%x cs32_acc=0x%x cs32_gran=0x%x ds_acc=0x%x "
             "cs64_acc=0x%x cs64_gran=0x%x tss_acc=0x%x tss_gran=0x%x\n",
             (unsigned)u8NullAcc, (unsigned)u8KcodeAcc, (unsigned)u8KcodeGran,
@@ -519,7 +520,7 @@ gdt_soft_inventory(void)
      * Grep: gdt: soft user - STAR user base 0x18 layout (RPL3 selectors).
      * Index 3=CS32 0x1B, 4=DS 0x23, 5=CS64 0x2B.
      */
-    kprintf("gdt: soft user cs32_sel=0x%x ds_sel=0x%x cs64_sel=0x%x "
+    kprintf_inv("gdt: soft user cs32_sel=0x%x ds_sel=0x%x cs64_sel=0x%x "
             "cs32_ready=%u cs32_compat=%u cs64_long=%u ds_ok=%u "
             "star_base=0x18\n",
             (unsigned)g_SoftSnap.u16Cs32Sel, (unsigned)g_SoftSnap.u16DsSel,
@@ -528,7 +529,7 @@ gdt_soft_inventory(void)
             (unsigned)g_SoftSnap.u8DsOk);
 
     /* Grep: gdt: soft tss - RSP0 / IST1 / dedicated IRQ stack */
-    kprintf("gdt: soft tss rsp0=0x%lx ist1=0x%lx irq_rsp0=0x%lx "
+    kprintf_inv("gdt: soft tss rsp0=0x%lx ist1=0x%lx irq_rsp0=0x%lx "
             "iomap=%u tss_bytes=%u busy_ap_ltr=0 rsp0_match=%u "
             "ist1_nz=%u ist1_match=%u tss_lim_ok=%u tss_base_match=%u\n",
             (unsigned long)g_SoftSnap.u64Rsp0,
@@ -538,7 +539,7 @@ gdt_soft_inventory(void)
             u32TssLimOk, u32TssBaseMatch);
 
     /* Grep: gdt: soft lamps - readiness bits (software verify only) */
-    kprintf("gdt: soft lamps ready=%u compat=%u long=%u ds_ok=%u "
+    kprintf_inv("gdt: soft lamps ready=%u compat=%u long=%u ds_ok=%u "
             "kcode_ok=%u kdata_ok=%u tss_ok=%u lar_ok=%u null_ok=%u\n",
             (unsigned)g_SoftSnap.u8Cs32Ready,
             (unsigned)g_SoftSnap.u8Cs32Compat,
@@ -547,7 +548,7 @@ gdt_soft_inventory(void)
             (unsigned)g_SoftSnap.u8LarOk, u32NullOk);
 
     /* Grep: gdt: soft counters - monotonic soft tallies */
-    kprintf("gdt: soft counters inits=%u ap=%u lar_probe=%u lar_ok=%u "
+    kprintf_inv("gdt: soft counters inits=%u ap=%u lar_probe=%u lar_ok=%u "
             "lar_bad=%u verify_ok=%u verify_bad=%u inv_logs=%u "
             "rsp0_set=%u rsp0_use_irq=%u verify_call=%u\n",
             g_u32SoftInits, g_u32SoftApLoads, g_u32SoftLarProbes,
@@ -559,7 +560,7 @@ gdt_soft_inventory(void)
      * Grep: gdt: soft star - IA32_STAR user-base selector geometry.
      * Product SYSRETQ expects CS64=base+16|RPL3, SS=base+8|RPL3.
      */
-    kprintf("gdt: soft star user_base=0x18 cs32=0x1b ds=0x23 cs64=0x2b "
+    kprintf_inv("gdt: soft star user_base=0x18 cs32=0x1b ds=0x23 cs64=0x2b "
             "kcs=0x08 kds=0x10 tss=0x30 idx_cs32=3 idx_ds=4 idx_cs64=5\n");
 
     /*
@@ -567,7 +568,7 @@ gdt_soft_inventory(void)
      * Soft inventory != product multi-CPU TSS, != full SEH.
      * pe32 companion residual != Steam/Proton product close; Dual DoD OPEN.
      */
-    kprintf("gdt: soft path claim=0 per_cpu_tss=0 seh=0 "
+    kprintf_inv("gdt: soft path claim=0 per_cpu_tss=0 seh=0 "
             "shared_gdt=1 bsp_ltr=1 ap_ltr=0 hard_gate=0 "
             "pe32_companion=%u dual_dod_a=OPEN dual_dod_b=OPEN "
             "product_steam=0 product_proton=0 soft_ne_product=1 "
@@ -579,7 +580,7 @@ gdt_soft_inventory(void)
      */
 
     /* Grep: gdt: soft kernel - ring-0 code/data product bytes */
-    kprintf("gdt: soft kernel kcs_sel=0x08 kds_sel=0x10 "
+    kprintf_inv("gdt: soft kernel kcs_sel=0x08 kds_sel=0x10 "
             "kcode_acc=0x%x kcode_gran=0x%x kcode_base=0x%x "
             "kdata_acc=0x%x kdata_gran=0x%x kdata_base=0x%x "
             "kcode_ok=%u kdata_ok=%u expect_acc=0x9a,0x92 "
@@ -589,12 +590,12 @@ gdt_soft_inventory(void)
             u32KcodeOk, u32KdataOk);
 
     /* Grep: gdt: soft null - index 0 must stay zero */
-    kprintf("gdt: soft null acc=0x%x gran=0x%x ok=%u expect_acc=0 "
+    kprintf_inv("gdt: soft null acc=0x%x gran=0x%x ok=%u expect_acc=0 "
             "expect_gran=0 idx=0\n",
             (unsigned)u8NullAcc, (unsigned)u8NullGran, u32NullOk);
 
     /* Grep: gdt: soft cs32 - compat CS decode (WoW64 / PE32 iretq) */
-    kprintf("gdt: soft cs32 sel=0x%x acc=0x%x gran=0x%x base=0x%x "
+    kprintf_inv("gdt: soft cs32 sel=0x%x acc=0x%x gran=0x%x base=0x%x "
             "lim20=0x%x P=%u DPL=%u S=%u type=0x%x G=%u D=%u L=%u "
             "ready=%u compat=%u expect_acc=0xfa expect_gran=0xcf\n",
             (unsigned)GJ_GDT_USER_CS32, (unsigned)u8Cs32Acc,
@@ -604,7 +605,7 @@ gdt_soft_inventory(void)
             (unsigned)g_SoftSnap.u8Cs32Compat);
 
     /* Grep: gdt: soft cs64 - long-mode user CS (SYSRETQ target) */
-    kprintf("gdt: soft cs64 sel=0x%x acc=0x%x gran=0x%x base=0x%x "
+    kprintf_inv("gdt: soft cs64 sel=0x%x acc=0x%x gran=0x%x base=0x%x "
             "lim20=0x%x P=%u DPL=%u L=%u D=%u long=%u "
             "expect_acc=0xfa expect_gran_live=0xaf expect_flags=0xa0 "
             "gran_ok=%u sysretq=1\n",
@@ -614,7 +615,7 @@ gdt_soft_inventory(void)
             u32Cs64GranOk);
 
     /* Grep: gdt: soft ds - user data / SS for ring-3 */
-    kprintf("gdt: soft ds sel=0x%x acc=0x%x gran=0x%x base=0x%x "
+    kprintf_inv("gdt: soft ds sel=0x%x acc=0x%x gran=0x%x base=0x%x "
             "lim20=0x%x P=%u DPL=%u ok=%u expect_acc=0xf2 "
             "expect_gran=0xcf rpl3=1\n",
             (unsigned)GJ_GDT_USER_DS, (unsigned)u8DsAcc, (unsigned)u8DsGran,
@@ -622,21 +623,21 @@ gdt_soft_inventory(void)
             (unsigned)g_SoftSnap.u8DsOk);
 
     /* Grep: gdt: soft desc - flat user descriptor reconstruction */
-    kprintf("gdt: soft desc cs32_base=0x%x cs32_lim20=0x%x "
+    kprintf_inv("gdt: soft desc cs32_base=0x%x cs32_lim20=0x%x "
             "ds_base=0x%x ds_lim20=0x%x cs64_base=0x%x cs64_lim20=0x%x "
             "flat_user=1 g_bit_4g=1\n",
             u32Cs32Base, u32Cs32Lim20, u32DsBase, u32DsLim20, u32Cs64Base,
             u32Cs64Lim20);
 
     /* Grep: gdt: soft lar - hardware LAR probe surface */
-    kprintf("gdt: soft lar probe=%u ok=%u bad=%u last_ar=0x%x "
+    kprintf_inv("gdt: soft lar probe=%u ok=%u bad=%u last_ar=0x%x "
             "snap_lar_ok=%u sel=0x%x require=P|DPL3|code path=larl\n",
             g_u32SoftLarProbes, g_u32SoftLarOk, g_u32SoftLarBad,
             g_SoftSnap.u32LarAr, (unsigned)g_SoftSnap.u8LarOk,
             (unsigned)GJ_GDT_USER_CS32);
 
     /* Grep: gdt: soft verify - full soft verify tallies */
-    kprintf("gdt: soft verify call=%u ok=%u bad=%u "
+    kprintf_inv("gdt: soft verify call=%u ok=%u bad=%u "
             "need=cs32_compat+cs64_long+ds_ok optional_lar=1 "
             "live=%u wave=%u\n",
             g_u32SoftVerifyCall, g_u32SoftVerifyOk, g_u32SoftVerifyBad,
@@ -644,7 +645,7 @@ gdt_soft_inventory(void)
             (unsigned)GJ_GDT_SOFT_WAVE);
 
     /* Grep: gdt: soft init - BSP/AP + accessor soft path tallies */
-    kprintf("gdt: soft init bsp=%u ap=%u rsp0_set=%u rsp0_use_irq=%u "
+    kprintf_inv("gdt: soft init bsp=%u ap=%u rsp0_set=%u rsp0_use_irq=%u "
             "rsp0_use_skip=%u info_get=%u log_call=%u "
             "cs32_ready_q=%u cs32_compat_q=%u cs64_long_q=%u ds_ok_q=%u\n",
             g_u32SoftInits, g_u32SoftApLoads, g_u32SoftRsp0Set,
@@ -653,7 +654,7 @@ gdt_soft_inventory(void)
             g_u32SoftCs64LongQ, g_u32SoftDsOkQ);
 
     /* Grep: gdt: soft stack - dedicated IRQ / IST stack soft bits */
-    kprintf("gdt: soft stack irq_bytes=%u ist_bytes=%u irq_rsp0=0x%lx "
+    kprintf_inv("gdt: soft stack irq_bytes=%u ist_bytes=%u irq_rsp0=0x%lx "
             "tss_rsp0=0x%lx ist1=0x%lx ist1_expect=0x%lx "
             "rsp0_align16=%u ist1_align16=%u irq_align16=%u "
             "rsp0_match_irq=%u ist1_match=%u dedicated_irq=1 "
@@ -669,14 +670,14 @@ gdt_soft_inventory(void)
             u32Ist1Match);
 
     /* Grep: gdt: soft geom - index -> selector STAR geometry table */
-    kprintf("gdt: soft geom idx0=null/0x00 idx1=kcs/0x08 idx2=kds/0x10 "
+    kprintf_inv("gdt: soft geom idx0=null/0x00 idx1=kcs/0x08 idx2=kds/0x10 "
             "idx3=cs32/0x1b idx4=ds/0x23 idx5=cs64/0x2b "
             "idx6=tss/0x30 idx7=tss_hi star_user_base=0x18 "
             "sysret_cs=base+16|3 sysret_ss=base+8|3 slots=%u\n",
             u32Slots);
 
     /* Grep: gdt: soft tssbase - descriptor base reconstruct vs &g_Tss */
-    kprintf("gdt: soft tssbase desc_base=0x%lx live_tss=0x%lx "
+    kprintf_inv("gdt: soft tssbase desc_base=0x%lx live_tss=0x%lx "
             "match=%u lim=0x%x lim_ok=%u acc=0x%x gran=0x%x sel=0x%x "
             "type=avail_tss64 span_slots=2 reserved0=%u\n",
             (unsigned long)u64TssBase,
@@ -690,7 +691,7 @@ gdt_soft_inventory(void)
      * Grep: gdt: soft expect - product expected access/gran catalog.
      * gran values are *live stored* bytes after limit merge (not flag-only).
      */
-    kprintf("gdt: soft expect null=0x00/0x00 kcode=0x9a/0xaf "
+    kprintf_inv("gdt: soft expect null=0x00/0x00 kcode=0x9a/0xaf "
             "kdata=0x92/0xcf cs32=0xfa/0xcf ds=0xf2/0xcf cs64=0xfa/0xaf "
             "tss_acc=0x89 tss_lim=%u star_base=0x18 tss_sel=0x30 "
             "irq_stack=8192 ist_stack=8192 wave=%u\n",
@@ -698,7 +699,7 @@ gdt_soft_inventory(void)
 
 
     /* Grep: gdt: soft honesty */
-    kprintf("gdt: soft honesty claim=0 per_cpu_tss=0 seh=0 "
+    kprintf_inv("gdt: soft honesty claim=0 per_cpu_tss=0 seh=0 "
             "hard_gate=0 shared_gdt=1 bsp_ltr=1 ap_ltr=0 "
             "pe32_companion=%u dual_dod_a=OPEN dual_dod_b=OPEN "
             "product_steam=0 product_proton=0 product_pe_close=0 "
@@ -707,7 +708,7 @@ gdt_soft_inventory(void)
             (unsigned)GJ_GDT_PE32_COMPANION, (unsigned)GJ_GDT_SOFT_WAVE);
 
     /* Grep: gdt: soft query - accessor / soft-API sample tallies */
-    kprintf("gdt: soft query info_get=%u log_call=%u verify_call=%u "
+    kprintf_inv("gdt: soft query info_get=%u log_call=%u verify_call=%u "
             "cs32_ready_q=%u cs32_compat_q=%u cs64_long_q=%u ds_ok_q=%u "
             "rsp0_get=%u irq_rsp0_q=%u ctr_get=%u byte_get=%u "
             "cs32_sel_q=%u inv_logs=%u\n",
@@ -718,7 +719,7 @@ gdt_soft_inventory(void)
             g_u32SoftInvLogs);
 
     /* Grep: gdt: soft match - expect-vs-live lamps (product slots) */
-    kprintf("gdt: soft match null=%u kcode=%u kdata=%u "
+    kprintf_inv("gdt: soft match null=%u kcode=%u kdata=%u "
             "cs32_acc=%u cs32_gran=%u cs32_compat=%u "
             "ds_acc=%u ds_gran=%u ds_ok=%u "
             "cs64_acc=%u cs64_gran=%u cs64_long=%u "
@@ -740,7 +741,7 @@ gdt_soft_inventory(void)
                            : 0u));
 
     /* Grep: gdt: soft selector - raw selector catalog + STAR base */
-    kprintf("gdt: soft selector null=0x00 kcs=0x08 kds=0x10 "
+    kprintf_inv("gdt: soft selector null=0x00 kcs=0x08 kds=0x10 "
             "cs32=0x%x ds=0x%x cs64=0x%x tss=0x%x "
             "star_user_base=0x18 rpl3=1 idx_cs32=3 idx_ds=4 idx_cs64=5 "
             "idx_tss=6\n",
@@ -748,7 +749,7 @@ gdt_soft_inventory(void)
             (unsigned)GJ_GDT_USER_CS, (unsigned)GJ_GDT_TSS_SEL_LOCAL);
 
     /* Grep: gdt: soft tssrsp - RSP0/IST1 tops + match/align lamps */
-    kprintf("gdt: soft tssrsp rsp0=0x%lx ist1=0x%lx irq_rsp0=0x%lx "
+    kprintf_inv("gdt: soft tssrsp rsp0=0x%lx ist1=0x%lx irq_rsp0=0x%lx "
             "rsp0_match_irq=%u ist1_match=%u rsp0_align16=%u "
             "ist1_align16=%u irq_align16=%u ist1_nz=%u iomap=%u "
             "tss_bytes=%u tss_lim_ok=%u rsp0_set=%u rsp0_use_irq=%u "
@@ -765,14 +766,14 @@ gdt_soft_inventory(void)
 
 
     /* Grep: gdt: soft exclusive */
-    kprintf("gdt: soft exclusive wave=%u exclusive=1 soft=1 "
+    kprintf_inv("gdt: soft exclusive wave=%u exclusive=1 soft=1 "
             "unit=gdt.c hard_gate=0 per_cpu_tss=0 seh=0 "
             "pe32_companion=%u dual_dod_a=OPEN dual_dod_b=OPEN "
             "soft_ne_product=1 g_ac1=1 C0=1\n",
             (unsigned)GJ_GDT_SOFT_WAVE, (unsigned)GJ_GDT_PE32_COMPANION);
 
     /* Grep: gdt: soft claim - shared GDT/TSS product bounds */
-    kprintf("gdt: soft claim slots=8 tss_sel=0x30 star_user_base=0x18 "
+    kprintf_inv("gdt: soft claim slots=8 tss_sel=0x30 star_user_base=0x18 "
             "shared_gdt=1 bsp_ltr=1 ap_ltr=0 per_cpu_tss=0 "
             "user_cs32=1 user_cs64=1 user_ds=1 flat=1 "
             "pe32_companion=%u pe32_cs32_sel=0x%x pe32_ds_sel=0x%x "
@@ -783,7 +784,7 @@ gdt_soft_inventory(void)
             (unsigned)GJ_GDT_SOFT_WAVE);
 
     /* Grep: gdt: soft ratio - init/ap/rsp0/query path ratios */
-    kprintf("gdt: soft ratio inits=%u ap=%u logs=%u "
+    kprintf_inv("gdt: soft ratio inits=%u ap=%u logs=%u "
             "rsp0_set=%u rsp0_use_irq=%u rsp0_use_skip=%u "
             "info_get=%u log_call=%u verify_call=%u "
             "ctr_get=%u byte_get=%u inv_logs=%u inv_skip=%u wave=%u\n",
@@ -798,14 +799,14 @@ gdt_soft_inventory(void)
      * Fills deepen areas return|return_selftest|retmap|return_rate|retcode.
      */
     /* Grep: gdt: soft return */
-    kprintf("gdt: soft return verify_ok=%u verify_bad=%u lar_ok=%u "
+    kprintf_inv("gdt: soft return verify_ok=%u verify_bad=%u lar_ok=%u "
             "lar_bad=%u verify_call=%u live=%u soft_ne_product=1\n",
             g_u32SoftVerifyOk, g_u32SoftVerifyBad, g_u32SoftLarOk,
             g_u32SoftLarBad, g_u32SoftVerifyCall,
             (unsigned)(g_fSoftSnapLive ? 1u : 0u));
 
     /* Grep: gdt: soft return_selftest */
-    kprintf("gdt: soft return_selftest cs32_compat=%u cs64_long=%u "
+    kprintf_inv("gdt: soft return_selftest cs32_compat=%u cs64_long=%u "
             "ds_ok=%u kcode_ok=%u kdata_ok=%u tss_ok=%u null_ok=%u "
             "cs32_gran=%u cs64_gran=%u ds_gran=%u "
             "rsp0_match=%u ist1_match=%u tss_lim_ok=%u tss_base=%u "
@@ -820,12 +821,12 @@ gdt_soft_inventory(void)
             (unsigned)(fPass ? 1u : 0u));
 
     /* Grep: gdt: soft retmap - selector retmap (STAR layout) */
-    kprintf("gdt: soft retmap null=0x00 kcs=0x08 kds=0x10 cs32=0x1b "
+    kprintf_inv("gdt: soft retmap null=0x00 kcs=0x08 kds=0x10 cs32=0x1b "
             "ds=0x23 cs64=0x2b tss=0x30 star_user_base=0x18 "
             "idx_cs32=3 idx_ds=4 idx_cs64=5 idx_tss=6\n");
 
     /* Grep: gdt: soft return_rate */
-    kprintf("gdt: soft return_rate ok=%u bad=%u lar_ok=%u lar_bad=%u "
+    kprintf_inv("gdt: soft return_rate ok=%u bad=%u lar_ok=%u lar_bad=%u "
             "inits=%u ap=%u inv=%u skip=%u soft_ne_product=1\n",
             g_u32SoftVerifyOk, g_u32SoftVerifyBad, g_u32SoftLarOk,
             g_u32SoftLarBad, g_u32SoftInits, g_u32SoftApLoads,
@@ -839,7 +840,7 @@ gdt_soft_inventory(void)
         szRetcode = "FAIL";
     }
     /* Grep: gdt: soft retcode */
-    kprintf("gdt: soft retcode rc=%s pass=%u fail=%u idle=%u "
+    kprintf_inv("gdt: soft retcode rc=%s pass=%u fail=%u idle=%u "
             "soft_ne_product=1\n",
             szRetcode,
             (unsigned)(fPass ? 1u : 0u),
@@ -854,7 +855,7 @@ gdt_soft_inventory(void)
      * pe32 companion residual: CS32/DS/LAR geometry for pe32.c smokes only.
      * Dual DoD A/B OPEN (agent!=close). Soft PASS != product PE/Steam close.
      */
-    kprintf("gdt: soft residual lean shared_gdt=1 bsp_ltr=1 ap_ltr=0 "
+    kprintf_inv("gdt: soft residual lean shared_gdt=1 bsp_ltr=1 ap_ltr=0 "
             "per_cpu_tss=0 seh=0 hard_gate=0 storm=0 "
             "rsp0_match=%u ist1_match=%u tss_lim_ok=%u tss_base=%u "
             "kcode_ok=%u kdata_ok=%u "
@@ -883,7 +884,7 @@ gdt_soft_inventory(void)
      * Surfaces CS32/DS selector geometry + live bytes pe32:compat gdt /
      * pe32:hw ready / pe32 int80 CS32 consume. Not Wine/Proton/Steam close.
      */
-    kprintf("gdt: soft residual lean pe32 companion=%u "
+    kprintf_inv("gdt: soft residual lean pe32 companion=%u "
             "cs32_sel=0x%x ds_sel=0x%x cs64_sel=0x%x star_user_base=0x%x "
             "cs32_acc=0x%x cs32_gran=0x%x cs32_compat=%u cs32_ready=%u "
             "ds_acc=0x%x ds_gran=0x%x ds_ok=%u "
@@ -915,7 +916,7 @@ gdt_soft_inventory(void)
             (unsigned)GJ_GDT_PE32_EXPECT_DS_GRN);
 
     /* Grep: gdt: soft deepen - areas catalog (prefix-stable; lean residual) */
-    kprintf("gdt: soft deepen wave=%u areas="
+    kprintf_inv("gdt: soft deepen wave=%u areas="
             "inventory,slots,user,tss,lamps,counters,star,path,"
             "kernel,null,cs32,cs64,ds,desc,lar,verify,init,stack,"
             "geom,tssbase,expect,honesty,query,match,selector,tssrsp,"
@@ -930,19 +931,19 @@ gdt_soft_inventory(void)
     /* lean residual inventory verdict (Soft!=product) */
     if (!g_fSoftSnapLive) {
         /* Grep: gdt: soft inventory idle */
-        kprintf("gdt: soft inventory idle (GDT not loaded)\n");
-        kprintf("gdt: soft idle\n");
+        kprintf_inv("gdt: soft inventory idle (GDT not loaded)\n");
+        kprintf_inv("gdt: soft idle\n");
     } else if (fPass) {
         /* Grep: gdt: soft inventory PASS */
-        kprintf("gdt: soft inventory PASS wave=%u Soft!=product\n",
+        kprintf_inv("gdt: soft inventory PASS wave=%u Soft!=product\n",
                 (unsigned)GJ_GDT_SOFT_WAVE);
-        kprintf("gdt: soft PASS wave=%u Soft!=product\n",
+        kprintf_inv("gdt: soft PASS wave=%u Soft!=product\n",
                 (unsigned)GJ_GDT_SOFT_WAVE);
     } else {
         /* Grep: gdt: soft inventory FAIL */
-        kprintf("gdt: soft inventory FAIL wave=%u Soft!=product\n",
+        kprintf_inv("gdt: soft inventory FAIL wave=%u Soft!=product\n",
                 (unsigned)GJ_GDT_SOFT_WAVE);
-        kprintf("gdt: soft FAIL wave=%u Soft!=product\n",
+        kprintf_inv("gdt: soft FAIL wave=%u Soft!=product\n",
                 (unsigned)GJ_GDT_SOFT_WAVE);
     }
 }

@@ -1,0 +1,35 @@
+# Linux-named UDX headers (compile-time SDK)
+
+SPDX-License-Identifier: MIT OR Apache-2.0
+Copyright (c) 2026 Project GreenJade contributors
+
+These headers are the compile-time ABI: `#include <linux/pci.h>` aliases
+UDX (`udx_pci_register_driver`, `udx_readl`, …). They do **not** run when
+a user tries to load a `.ko`. This is not a load-time generator and not
+`insmod`.
+
+Loading a Linux `.ko` into the GreenJade kernel is forbidden (**G-AC-1**).
+
+`readl(va)` / `writel(val, va)` match Linux pointer arithmetic.
+`module_pci_driver()` records init in section `udx_mod_init`.
+Link `user/udx/src/linux_mod.c` and call `udx_linux_module_init_run()`
+after `udx_init()`.
+
+Unmodified Linux v6.8 `r8169.c`, `r8169_firmware.c`, `r8169_phy_config.c`,
+and `r8169_leds.c` compile against these headers.
+`struct pci_dev` is a real tag (a macro would rewrite `tp->pci_dev`).
+`pcim_iomap_table()` returns the `readl(mmio + reg)` token.
+`register_netdev` sets the MAC and does not arm the wire.
+
+`phy_read`/`phy_write` call the driver's `mii_bus` ops. Link state is
+BMSR/LPA, not a fixed 100/full note. `request_firmware` reads
+`/lib/firmware/<name>` or `/linux-drivers/firmware/<name>` and returns
+`-ENOENT` when the file is absent. `udelay`/`msleep` call `nanosleep`.
+NAPI runs the driver's poll, and queued stack frames are pulled into
+`ndo_start_xmit`. The catalog ELF remains `rtl8168_udx`. This is not
+Dual DoD B. GPL `r8169*.c` stays off this tree.
+
+ELF `_start` / `main` must call `udx_init` + register / `udx_exit`.
+`module_init` / `MODULE_LICENSE` are documentation no-ops.
+
+Dual DoD A/B OPEN. Soft≠product.

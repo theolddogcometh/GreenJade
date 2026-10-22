@@ -48,7 +48,9 @@ deadline (`TZ=America/Chicago`). Do not spawn sibling STOP/path-lock loops.
 ## Off-path unless named this turn
 
 PTY / `TIOCSCTTY` · vfork · dash `/bin/sh` · GOP/STATUS lamps · `rtl8168_udx` laptop
-wire · Dual DoD A `USBCMD.RS=1` · densify kprintf · relink DUT · stamp bump.
+wire · Dual DoD A `USBCMD.RS=1` · densify kprintf · relink DUT · stamp bump ·
+**OpenPAM / sudo / sudoers** (WAIT: T0 logs are host serial + root scp; plan in
+[TODO.md](TODO.md) Current track item **9**).
 
 Product SSH = OpenSSH-portable 10.5p1 LINUX `user.ld` **0x4000000**.
 `abandoned/user/sshd` is not product.

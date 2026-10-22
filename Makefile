@@ -16,6 +16,7 @@ CFLAGS   := -std=c11 -ffreestanding -fno-builtin -fno-stack-protector \
             -Ikernel/include -Iuser/vulkan_icd/include \
             -Iuser/vulkan_icd/include/vulkan \
             -DGJ_VK_KERNEL_SMOKE=1 \
+            -DGJ_ARCH_X86_64=1 \
             -g -O2
 
 # Assembler via CC (gas)
@@ -37,6 +38,7 @@ C_SRCS := \
 	kernel/cpu/smp.c \
 	kernel/lib/string.c \
 	kernel/lib/stdio_k.c \
+	kernel/lib/klog_ring.c \
 	kernel/mm/pmm.c \
 	kernel/mm/vmm.c \
 	kernel/mm/kheap.c \
@@ -126,6 +128,7 @@ S_SRCS := \
 	kernel/proc/hda_client_embed.S \
 	kernel/proc/vfsd_embed.S \
 	kernel/proc/shell_embed.S \
+	kernel/proc/ls_embed.S \
 	user/protonrt-server/server.S
 
 C_OBJS := $(patsubst %.c,$(BUILD)/%.o,$(C_SRCS))
@@ -140,15 +143,17 @@ UDX_SRC := \
 	user/udx/src/irq.c \
 	user/udx/src/dma.c \
 	user/udx/src/mmio.c \
-	user/udx/src/work.c
+	user/udx/src/work.c \
+	user/udx/src/netdev.c \
+	user/udx/src/linux_host.c
 
 UDX_OBJS := $(patsubst %.c,$(BUILD)/%.o,$(UDX_SRC))
 UDX_LIB  := $(BUILD)/libudx.a
 UDX_EXAMPLE := $(BUILD)/udx_skeleton
 
-UDX_CFLAGS := -std=c11 -Wall -Wextra -Werror -Iuser/udx/include -Iuser/udx/src -O2 -g
+UDX_CFLAGS := -std=c11 -Wall -Wextra -Werror -Iuser/udx/include -Iuser/udx/src -Iuser/libgj/include -O2 -g
 
-.PHONY: all clean run license udx udx-example udx-fs ddi-host-gj drivers-udx uefi-stub uefi greenjade.efi ovmf smoke stage-esp stage-rootfs install-img install-usb live-iso hwtest-img install-hwtest-usb linux-hwtest-img install-linux-hwtest hwtest-ssh-setup steam-fetch steam-stage steam-host-prep steam-host-prep-all steam-to-persist steam-to-rootfs userland vulkan-icd sessiond sessiond-gj netstackd netstackd-gj sshd-gj storaged storaged-gj shell-gj ld-gj libcgj libgj-so libgj-gnu vfsd-gj personality-gj dash openssh-gj openssl-gj openssl-libcgj openssh-host openssh-host-sshd openssh-dut
+.PHONY: all clean run license udx udx-example udx-fs ddi-host-gj drivers-udx uefi-stub uefi greenjade.efi ovmf smoke stage-esp stage-rootfs install-img install-usb live-iso hwtest-img install-hwtest-usb linux-hwtest-img install-linux-hwtest hwtest-ssh-setup steam-fetch steam-stage steam-host-prep steam-host-prep-all steam-to-persist steam-to-rootfs userland vulkan-icd sessiond sessiond-gj netstackd netstackd-gj sshd-gj storaged storaged-gj shell-gj ld-gj libcgj libgj-so libgj-gnu vfsd-gj personality-gj dash ls openssh-gj openssl-gj openssl-libcgj openssh-host openssh-host-sshd openssh-dut
 
 all: $(KERNEL)
 
@@ -363,8 +368,12 @@ $(BUILD)/kernel/boot/uefi_stub.o: kernel/boot/uefi_stub.c
 # kernel FXSAVE/XSAVE (not enabled yet); host smoke and careful product paths OK.
 USER_CFLAGS := -std=c11 -ffreestanding -fno-builtin -fno-stack-protector \
 	-fno-pic -mno-red-zone -msse2 \
-	-Wall -Wextra -Werror -Iuser/libgj/include -g -O2
+	-Wall -Wextra -Werror -Iuser/libgj/include -g -O2 \
+	-DGJ_ARCH_X86_64=1
 USER_LDFLAGS := -nostdlib -static -T user/init/user.ld -z max-page-size=0x1000
+# gj_exit / gj_yield / gj_debug_log are static inlines here (not libgj.a).
+LIBGJ_SYSCALLS_H := user/libgj/include/gj/syscalls.h
+LIBGJ_ARCH_H := user/libgj/include/gj/arch.h
 
 LIBGJ_OBJS := \
 	$(BUILD)/user/libgj/src/syscall.o \
@@ -373,6 +382,7 @@ LIBGJ := $(BUILD)/user/libgj.a
 INIT_ELF := $(BUILD)/user/init.elf
 SHELL_ELF := $(BUILD)/user/shell.elf
 DASH_ELF := $(BUILD)/user/dash.elf
+LS_ELF := $(BUILD)/user/ls.elf
 LD_GJ_ELF := $(BUILD)/user/ld-gj.so.1
 
 SESSIOND_GJ_ELF := $(BUILD)/user/sessiond.elf
@@ -410,7 +420,8 @@ libgj-gnu: $(LIBGJ_GNU)
 vfsd-gj: $(VFSD_GJ_ELF)
 	@echo "vfsd-gj: $(VFSD_GJ_ELF)"
 
-$(VFSD_GJ_ELF): user/vfsd/vfsd_gj.c $(LIBGJ) user/init/user.ld
+$(VFSD_GJ_ELF): user/vfsd/vfsd_gj.c $(LIBGJ) user/init/user.ld \
+		$(LIBGJ_SYSCALLS_H)
 	@mkdir -p $(dir $@) $(BUILD)/user/vfsd
 	$(CC) $(USER_CFLAGS) -c -o $(BUILD)/user/vfsd/vfsd_gj.o user/vfsd/vfsd_gj.c
 	$(LD) $(USER_LDFLAGS) -o $@ $(BUILD)/user/vfsd/vfsd_gj.o $(LIBGJ)
@@ -419,7 +430,8 @@ $(VFSD_GJ_ELF): user/vfsd/vfsd_gj.c $(LIBGJ) user/init/user.ld
 sessiond-gj: $(SESSIOND_GJ_ELF)
 	@echo "sessiond-gj: $(SESSIOND_GJ_ELF)"
 
-$(SESSIOND_GJ_ELF): user/session/sessiond_gj.c $(LIBGJ) user/init/user.ld
+$(SESSIOND_GJ_ELF): user/session/sessiond_gj.c $(LIBGJ) user/init/user.ld \
+		$(LIBGJ_SYSCALLS_H)
 	@mkdir -p $(dir $@) $(BUILD)/user/session
 	$(CC) $(USER_CFLAGS) -c -o $(BUILD)/user/session/sessiond_gj.o \
 		user/session/sessiond_gj.c
@@ -429,7 +441,8 @@ $(SESSIOND_GJ_ELF): user/session/sessiond_gj.c $(LIBGJ) user/init/user.ld
 netstackd-gj: $(NETSTACKD_GJ_ELF)
 	@echo "netstackd-gj: $(NETSTACKD_GJ_ELF)"
 
-$(NETSTACKD_GJ_ELF): user/netstackd/src/netstackd_gj.c $(LIBGJ) user/init/user.ld
+$(NETSTACKD_GJ_ELF): user/netstackd/src/netstackd_gj.c $(LIBGJ) user/init/user.ld \
+		$(LIBGJ_SYSCALLS_H)
 	@mkdir -p $(dir $@) $(BUILD)/user/netstackd
 	$(CC) $(USER_CFLAGS) -c -o $(BUILD)/user/netstackd/netstackd_gj.o \
 		user/netstackd/src/netstackd_gj.c
@@ -441,7 +454,8 @@ PERSONALITY_GJ_ELF := $(BUILD)/user/personality.elf
 .PHONY: personality-gj
 personality-gj: $(PERSONALITY_GJ_ELF)
 	@echo "personality-gj: $(PERSONALITY_GJ_ELF)"
-$(PERSONALITY_GJ_ELF): user/personality/personality_gj.c $(LIBGJ) user/init/user.ld
+$(PERSONALITY_GJ_ELF): user/personality/personality_gj.c $(LIBGJ) user/init/user.ld \
+		$(LIBGJ_SYSCALLS_H)
 	@mkdir -p $(dir $@) $(BUILD)/user/personality
 	$(CC) $(USER_CFLAGS) -c -o $(BUILD)/user/personality/personality_gj.o \
 		user/personality/personality_gj.c
@@ -472,7 +486,9 @@ UDX_FS_OBJS     := \
 	$(BUILD)/user/udx-fs/irq.o \
 	$(BUILD)/user/udx-fs/dma.o \
 	$(BUILD)/user/udx-fs/mmio.o \
-	$(BUILD)/user/udx-fs/work.o
+	$(BUILD)/user/udx-fs/work.o \
+	$(BUILD)/user/udx-fs/netdev.o \
+	$(BUILD)/user/udx-fs/linux_host.o
 
 .PHONY: ddi-host-gj drivers-udx udx-fs
 ddi-host-gj: $(DDI_HOST_BIN)
@@ -481,7 +497,8 @@ ddi-host-gj: $(DDI_HOST_BIN)
 udx-fs: $(UDX_FS_LIB)
 	@echo "udx-fs: $(UDX_FS_LIB)"
 
-$(BUILD)/user/udx-fs/%.o: user/udx/src/%.c
+$(BUILD)/user/udx-fs/%.o: user/udx/src/%.c $(LIBGJ_SYSCALLS_H) $(LIBGJ_ARCH_H) \
+		user/udx/include/linux/netdevice.h
 	@mkdir -p $(dir $@)
 	$(CC) $(UDX_FS_CFLAGS) -c -o $@ $<
 
@@ -492,8 +509,10 @@ $(UDX_FS_LIB): $(UDX_FS_OBJS)
 
 # Freestanding NATIVE DDI host (GJ_SYS_DDI scan/bind for G752 IDs). Soft≠product.
 $(DDI_HOST_BIN): user/drivers/ddi_host_gj/ddi_host_gj.c $(LIBGJ) user/init/user.ld \
-		user/drivers/ddi_host_gj/Makefile
+		user/drivers/ddi_host_gj/Makefile $(LIBGJ_SYSCALLS_H)
 	@mkdir -p $(dir $@) user/drivers/ddi_host_gj/build
+	$(CC) $(USER_CFLAGS) -c -o user/drivers/ddi_host_gj/build/ddi_host_gj.o \
+		user/drivers/ddi_host_gj/ddi_host_gj.c
 	$(MAKE) -C user/drivers/ddi_host_gj \
 		OUT=$(abspath user/drivers/ddi_host_gj/build/ddi_host.elf) \
 		LIBGJ=$(abspath $(LIBGJ)) || \
@@ -512,13 +531,71 @@ drivers-udx: $(DDI_HOST_BIN) $(RTL8168_UDX_BIN) $(XHCI_UDX_BIN)
 
 # Freestanding product rtl8168_udx (option 3 Dual DoD B): static + libudx-fs + libgj.
 # Embed + stage-esp use this binary (not host-libc inject lab).
+# Userspace r8169 host. GPL sources stay outside the tree (GJ_R8169_SRC).
+# The NIC slot embed incbins this ELF. Not a .ko. Dual DoD B OPEN.
+GJ_R8169_SRC ?= /tmp
+R8169_UDX_BIN := $(BUILD)/user/drivers/r8169_udx
+R8169_UDX_CFLAGS := -std=gnu11 -ffreestanding -fno-builtin -fno-stack-protector \
+	-fno-pic -mno-red-zone -msse2 -O2 -g -DGJ_ARCH_X86_64=1 \
+	-Iuser/udx/include -Iuser/libgj/include -I$(GJ_R8169_SRC) \
+	-DKBUILD_MODNAME='"r8169"' \
+	-Wno-unused-parameter -Wno-sign-compare -Wno-missing-field-initializers \
+	-Wno-unused-variable -Wno-unused-but-set-variable
+R8169_SRCS := $(GJ_R8169_SRC)/r8169.c $(GJ_R8169_SRC)/r8169_firmware.c \
+	$(GJ_R8169_SRC)/r8169_phy_config.c $(GJ_R8169_SRC)/r8169_leds.c
+
+.PHONY: r8169-udx
+r8169-udx: $(R8169_UDX_BIN)
+
+$(R8169_UDX_BIN): user/drivers/r8169_host/crt0.S \
+		user/drivers/r8169_host/r8169_udx.c \
+		user/drivers/r8169_host/r8169.ld \
+		user/udx/src/linux_mod.c user/udx/src/linux_host.c \
+		user/udx/include/linux/netdevice.h \
+		$(R8169_SRCS) $(UDX_FS_LIB) $(LIBGJ) \
+		$(LIBGJ_SYSCALLS_H) $(LIBGJ_ARCH_H)
+	@test -f $(GJ_R8169_SRC)/r8169.c || \
+		(echo "r8169-udx: FAIL missing $(GJ_R8169_SRC)/r8169.c (set GJ_R8169_SRC)" >&2; exit 1)
+	@mkdir -p $(dir $@) $(BUILD)/user/drivers
+	$(CC) $(UDX_FS_CFLAGS) -c -o $(BUILD)/user/drivers/r8169_udx.crt0.o \
+		user/drivers/r8169_host/crt0.S
+	$(CC) $(UDX_FS_CFLAGS) -c -o $(BUILD)/user/drivers/r8169_udx_glue.o \
+		user/drivers/r8169_host/r8169_udx.c
+	$(CC) $(UDX_FS_CFLAGS) -c -o $(BUILD)/user/drivers/linux_mod.o \
+		user/udx/src/linux_mod.c
+	$(CC) $(R8169_UDX_CFLAGS) -c -o $(BUILD)/user/drivers/r8169_main.o \
+		$(GJ_R8169_SRC)/r8169.c
+	$(CC) $(R8169_UDX_CFLAGS) -c -o $(BUILD)/user/drivers/r8169_firmware.o \
+		$(GJ_R8169_SRC)/r8169_firmware.c
+	$(CC) $(R8169_UDX_CFLAGS) -c -o $(BUILD)/user/drivers/r8169_phy_config.o \
+		$(GJ_R8169_SRC)/r8169_phy_config.c
+	$(CC) $(R8169_UDX_CFLAGS) -c -o $(BUILD)/user/drivers/r8169_leds.o \
+		$(GJ_R8169_SRC)/r8169_leds.c
+	$(LD) -nostdlib -static -T user/drivers/r8169_host/r8169.ld \
+		-z max-page-size=0x1000 -o $@ \
+		$(BUILD)/user/drivers/r8169_udx.crt0.o \
+		$(BUILD)/user/drivers/r8169_udx_glue.o \
+		$(BUILD)/user/drivers/r8169_main.o \
+		$(BUILD)/user/drivers/r8169_firmware.o \
+		$(BUILD)/user/drivers/r8169_phy_config.o \
+		$(BUILD)/user/drivers/r8169_leds.o \
+		$(BUILD)/user/drivers/linux_mod.o \
+		$(UDX_FS_LIB) $(LIBGJ)
+	@test -f $@ || (echo "r8169-udx: FAIL missing $@" >&2; exit 1)
+	@echo "built $@  (userspace r8169 host; NIC slot embed; Dual DoD B OPEN)"
+
 $(RTL8168_UDX_BIN): user/drivers/rtl8168_udx/rtl8168_udx.c \
 		user/drivers/rtl8168_udx/rtl8168_udx_regs.h \
-		$(UDX_FS_LIB) $(LIBGJ) user/init/user.ld
+		user/drivers/rtl8168_udx/crt0.S \
+		$(UDX_FS_LIB) $(LIBGJ) user/init/user.ld \
+		$(LIBGJ_SYSCALLS_H) $(LIBGJ_ARCH_H)
 	@mkdir -p $(dir $@) $(BUILD)/user/drivers
+	$(CC) $(UDX_FS_CFLAGS) -c -o $(BUILD)/user/drivers/rtl8168_udx.crt0.o \
+		user/drivers/rtl8168_udx/crt0.S
 	$(CC) $(UDX_FS_CFLAGS) -c -o $(BUILD)/user/drivers/rtl8168_udx.o \
 		user/drivers/rtl8168_udx/rtl8168_udx.c
-	$(LD) $(USER_LDFLAGS) -o $@ $(BUILD)/user/drivers/rtl8168_udx.o \
+	$(LD) $(USER_LDFLAGS) -o $@ $(BUILD)/user/drivers/rtl8168_udx.crt0.o \
+		$(BUILD)/user/drivers/rtl8168_udx.o \
 		$(UDX_FS_LIB) $(LIBGJ)
 	@test -f $@ || (echo "drivers-udx: FAIL missing $@" >&2; exit 1)
 	@echo "built $@  (freestanding rtl8168_udx; option3 product program)"
@@ -545,11 +622,16 @@ $(RTL8168_UDX_HOST): $(UDX_LIB) user/drivers/rtl8168_udx/rtl8168_udx.c \
 # (USBCMD.RS stays OPEN; irq_bind=PASS/FAIL/OPEN after IMAN.IE; PORTSC CCS
 # once-read after doorbell; never write PORTSC).
 $(XHCI_UDX_BIN): user/drivers/xhci_udx/xhci_udx.c \
-		$(UDX_FS_LIB) $(LIBGJ) user/init/user.ld
+		user/drivers/xhci_udx/crt0.S \
+		$(UDX_FS_LIB) $(LIBGJ) user/init/user.ld \
+		$(LIBGJ_SYSCALLS_H) $(LIBGJ_ARCH_H)
 	@mkdir -p $(dir $@) $(BUILD)/user/drivers
+	$(CC) $(UDX_FS_CFLAGS) -c -o $(BUILD)/user/drivers/xhci_udx.crt0.o \
+		user/drivers/xhci_udx/crt0.S
 	$(CC) $(UDX_FS_CFLAGS) -c -o $(BUILD)/user/drivers/xhci_udx.o \
 		user/drivers/xhci_udx/xhci_udx.c
-	$(LD) $(USER_LDFLAGS) -o $@ $(BUILD)/user/drivers/xhci_udx.o \
+	$(LD) $(USER_LDFLAGS) -o $@ $(BUILD)/user/drivers/xhci_udx.crt0.o \
+		$(BUILD)/user/drivers/xhci_udx.o \
 		$(UDX_FS_LIB) $(LIBGJ)
 	@test -f $@ || (echo "drivers-udx: FAIL missing $@" >&2; exit 1)
 	@echo "built $@  (freestanding xhci_udx; Dual DoD A product path)"
@@ -577,7 +659,8 @@ sshd-gj:
 storaged-gj: $(STORAGED_GJ_ELF)
 	@echo "storaged-gj: $(STORAGED_GJ_ELF)"
 
-$(STORAGED_GJ_ELF): user/storaged/src/storaged_gj.c $(LIBGJ) user/init/user.ld
+$(STORAGED_GJ_ELF): user/storaged/src/storaged_gj.c $(LIBGJ) user/init/user.ld \
+		$(LIBGJ_SYSCALLS_H)
 	@mkdir -p $(dir $@) $(BUILD)/user/storaged
 	$(CC) $(USER_CFLAGS) -c -o $(BUILD)/user/storaged/storaged_gj.o \
 		user/storaged/src/storaged_gj.c
@@ -589,7 +672,8 @@ SCSI_MID_GJ_ELF := $(BUILD)/user/scsi_mid.elf
 scsi_mid-gj: $(SCSI_MID_GJ_ELF)
 	@echo "scsi_mid-gj: $(SCSI_MID_GJ_ELF)"
 
-$(SCSI_MID_GJ_ELF): user/scsi_mid/src/scsi_mid_gj.c $(LIBGJ) user/init/user.ld
+$(SCSI_MID_GJ_ELF): user/scsi_mid/src/scsi_mid_gj.c $(LIBGJ) user/init/user.ld \
+		$(LIBGJ_SYSCALLS_H)
 	@mkdir -p $(dir $@) $(BUILD)/user/scsi_mid
 	$(CC) $(USER_CFLAGS) -c -o $(BUILD)/user/scsi_mid/scsi_mid_gj.o \
 		user/scsi_mid/src/scsi_mid_gj.c
@@ -602,7 +686,8 @@ HDA_CLIENT_GJ_ELF := $(BUILD)/user/hda_client.elf
 hda_client-gj: $(HDA_CLIENT_GJ_ELF)
 	@echo "hda_client-gj: $(HDA_CLIENT_GJ_ELF)"
 
-$(HDA_CLIENT_GJ_ELF): user/hda_client/hda_gj.c $(LIBGJ) user/init/user.ld
+$(HDA_CLIENT_GJ_ELF): user/hda_client/hda_gj.c $(LIBGJ) user/init/user.ld \
+		$(LIBGJ_SYSCALLS_H)
 	@mkdir -p $(dir $@) $(BUILD)/user/hda_client
 	$(CC) $(USER_CFLAGS) -c -o $(BUILD)/user/hda_client/hda_gj.o \
 		user/hda_client/hda_gj.c
@@ -610,16 +695,38 @@ $(HDA_CLIENT_GJ_ELF): user/hda_client/hda_gj.c $(LIBGJ) user/init/user.ld
 	@echo "built $@"
 
 
-userland: $(INIT_ELF) $(SHELL_ELF) $(DASH_ELF) $(LD_GJ_ELF) $(LIBCGJ) $(LIBC_SO) \
+IFCONFIG_ELF := $(BUILD)/user/ifconfig.elf
+
+userland: $(INIT_ELF) $(SHELL_ELF) $(DASH_ELF) $(LS_ELF) $(LD_GJ_ELF) $(LIBCGJ) $(LIBC_SO) \
 	$(LIBGJ_SO) $(LIBGJ_GNU) $(SESSIOND_GJ_ELF) $(NETSTACKD_GJ_ELF) \
-	$(STORAGED_GJ_ELF) $(VFSD_GJ_ELF)
-	@echo "userland: $(INIT_ELF) $(SHELL_ELF) $(DASH_ELF) $(LD_GJ_ELF) $(LIBC_SO) $(LIBGJ_SO) $(LIBGJ_GNU) $(SESSIOND_GJ_ELF) $(NETSTACKD_GJ_ELF) $(STORAGED_GJ_ELF) $(VFSD_GJ_ELF)"
+	$(STORAGED_GJ_ELF) $(VFSD_GJ_ELF) $(IFCONFIG_ELF)
+	@echo "userland: $(INIT_ELF) $(SHELL_ELF) $(DASH_ELF) $(LS_ELF) $(LD_GJ_ELF) $(LIBC_SO) $(LIBGJ_SO) $(LIBGJ_GNU) $(SESSIOND_GJ_ELF) $(NETSTACKD_GJ_ELF) $(STORAGED_GJ_ELF) $(VFSD_GJ_ELF) $(IFCONFIG_ELF)"
+
+ifconfig: $(IFCONFIG_ELF)
+	@echo "ifconfig: $(IFCONFIG_ELF)"
+
+$(BUILD)/user/ifconfig/crt0.o: user/ifconfig/crt0.S
+	@mkdir -p $(dir $@)
+	$(CC) -ffreestanding -c -o $@ $<
+
+$(BUILD)/user/ifconfig/ifconfig.o: user/ifconfig/ifconfig.c
+	@mkdir -p $(dir $@)
+	$(CC) -std=c11 -ffreestanding -fno-builtin -fno-stack-protector \
+		-fno-pic -mno-red-zone -Wall -Wextra -Werror \
+		-Iuser/libgj/include -g -O2 -c -o $@ $<
+
+$(IFCONFIG_ELF): $(BUILD)/user/ifconfig/crt0.o $(BUILD)/user/ifconfig/ifconfig.o \
+		$(LIBGJ) user/init/user.ld
+	$(CC) -nostdlib -static -T user/init/user.ld -z max-page-size=0x1000 \
+		-o $@ $(BUILD)/user/ifconfig/crt0.o $(BUILD)/user/ifconfig/ifconfig.o \
+		$(LIBGJ) -lgcc
+	@echo "built $@"
 
 $(LIBGJ): $(LIBGJ_OBJS)
 	@mkdir -p $(dir $@)
 	ar rcs $@ $(LIBGJ_OBJS)
 
-$(BUILD)/user/libgj/src/%.o: user/libgj/src/%.c
+$(BUILD)/user/libgj/src/%.o: user/libgj/src/%.c $(LIBGJ_SYSCALLS_H)
 	@mkdir -p $(dir $@)
 	$(CC) $(USER_CFLAGS) -c -o $@ $<
 
@@ -627,13 +734,15 @@ $(BUILD)/user/libgj/src/%.o: user/libgj/src/%.S
 	@mkdir -p $(dir $@)
 	$(CC) $(USER_CFLAGS) -c -o $@ $<
 
-$(INIT_ELF): user/init/init.c $(LIBGJ) user/init/user.ld
+$(INIT_ELF): user/init/init.c $(LIBGJ) user/init/user.ld \
+		$(LIBGJ_SYSCALLS_H)
 	@mkdir -p $(dir $@) $(BUILD)/user/init
 	$(CC) $(USER_CFLAGS) -c -o $(BUILD)/user/init/init.o user/init/init.c
 	$(LD) $(USER_LDFLAGS) -o $@ $(BUILD)/user/init/init.o $(LIBGJ)
 	@echo "built $@"
 
-$(SHELL_ELF): user/shell/shell.c $(LIBGJ) user/init/user.ld
+$(SHELL_ELF): user/shell/shell.c $(LIBGJ) user/init/user.ld \
+		$(LIBGJ_SYSCALLS_H)
 	@mkdir -p $(dir $@) $(BUILD)/user/shell
 	$(CC) $(USER_CFLAGS) -c -o $(BUILD)/user/shell/shell.o user/shell/shell.c
 	$(LD) $(USER_LDFLAGS) -o $@ $(BUILD)/user/shell/shell.o $(LIBGJ)
@@ -814,6 +923,46 @@ $(DASH_ELF): $(DASH_OBJS) user/init/user.ld
 		(echo "dash: need $(BUILD)/user/libcgj.a (make libcgj)" >&2; exit 1)
 	$(CC) -nostdlib -static -T user/init/user.ld -z max-page-size=0x1000 \
 		-o $@ $(DASH_OBJS) $(BUILD)/user/libcgj.a -lgcc
+	@echo "built $@"
+
+# OpenBSD ls (BSD-3-Clause vendor) + GJ glue. -DSMALL: util.c mbsprint, no utf8.c.
+LS_SRC := third_party/bsd/openbsd-ls
+LS_GEN := $(BUILD)/user/ls
+LS_CFLAGS := -std=c11 -ffreestanding -fno-builtin -fno-stack-protector \
+	-fno-pic -mno-red-zone -msse2 \
+	-Wall -DSMALL \
+	-Iuser/ls/include -I$(LS_SRC) -Iuser/libcgj/include \
+	-include getopt.h -include sys/sysmacros.h -include sys/param.h -g -O2
+LS_OBJS := \
+	$(LS_GEN)/crt0.o \
+	$(LS_GEN)/glue.o \
+	$(LS_GEN)/main.o \
+	$(LS_GEN)/ls.o \
+	$(LS_GEN)/cmp.o \
+	$(LS_GEN)/print.o \
+	$(LS_GEN)/util.o
+
+ls: $(LS_ELF)
+	@echo "ls: $(LS_ELF)"
+
+$(LS_GEN)/crt0.o: user/ls/crt0.S
+	@mkdir -p $(dir $@)
+	$(CC) -ffreestanding -c -o $@ $<
+
+$(LS_GEN)/glue.o: user/ls/glue.c user/ls/include/util.h
+	@mkdir -p $(dir $@)
+	$(CC) $(LS_CFLAGS) -c -o $@ $<
+
+$(LS_GEN)/%.o: $(LS_SRC)/%.c $(LS_SRC)/ls.h $(LS_SRC)/extern.h
+	@mkdir -p $(dir $@)
+	$(CC) $(LS_CFLAGS) -c -o $@ $<
+
+$(LS_ELF): $(LS_OBJS) user/init/user.ld
+	@mkdir -p $(dir $@)
+	@test -f $(BUILD)/user/libcgj.a || \
+		(echo "ls: need $(BUILD)/user/libcgj.a (make libcgj)" >&2; exit 1)
+	$(CC) -nostdlib -static -T user/init/user.ld -z max-page-size=0x1000 \
+		-o $@ $(LS_OBJS) $(BUILD)/user/libcgj.a -lgcc
 	@echo "built $@"
 
 # ---------------------------------------------------------------------------
@@ -1306,7 +1455,8 @@ openssh-dut: $(OPENSSH_DUT_SSHD) $(OPENSSH_DUT_SSHD_SESSION) $(OPENSSH_DUT_SSHD_
 	@echo "openssh-dut: compile ≠ login; Dual DoD B OPEN; not Dual DoD B close"
 
 # Freestanding dynamic linker scaffold (PT_INTERP target /lib/ld-gj.so.1)
-$(LD_GJ_ELF): user/ld-gj/ld_gj.c $(LIBGJ) user/ld-gj/ld-gj.ld
+$(LD_GJ_ELF): user/ld-gj/ld_gj.c $(LIBGJ) user/ld-gj/ld-gj.ld \
+		$(LIBGJ_SYSCALLS_H)
 	@mkdir -p $(dir $@) $(BUILD)/user/ld-gj
 	$(CC) $(USER_CFLAGS) -c -o $(BUILD)/user/ld-gj/ld_gj.o user/ld-gj/ld_gj.c
 	$(LD) -nostdlib -static -T user/ld-gj/ld-gj.ld -z max-page-size=0x1000 \
@@ -28308,13 +28458,14 @@ $(BUILD)/kernel/proc/ld_gj_embed.o: $(LD_GJ_ELF)
 $(BUILD)/kernel/proc/sessiond_embed.o: $(SESSIOND_GJ_ELF)
 $(BUILD)/kernel/proc/netstackd_embed.o: $(NETSTACKD_GJ_ELF)
 $(BUILD)/kernel/proc/ddi_host_embed.o: $(DDI_HOST_BIN)
-$(BUILD)/kernel/proc/rtl8168_udx_embed.o: $(RTL8168_UDX_BIN)
+$(BUILD)/kernel/proc/rtl8168_udx_embed.o: $(R8169_UDX_BIN)
 $(BUILD)/kernel/proc/xhci_udx_embed.o: $(XHCI_UDX_BIN)
 $(BUILD)/kernel/proc/storaged_embed.o: $(STORAGED_GJ_ELF)
 $(BUILD)/kernel/proc/scsi_mid_embed.o: $(SCSI_MID_GJ_ELF)
 $(BUILD)/kernel/proc/hda_client_embed.o: $(HDA_CLIENT_GJ_ELF)
 $(BUILD)/kernel/proc/vfsd_embed.o: $(VFSD_GJ_ELF)
 $(BUILD)/kernel/proc/shell_embed.o: $(DASH_ELF)
+$(BUILD)/kernel/proc/ls_embed.o: $(LS_ELF)
 
 kernel/proc/init_embed.S: $(INIT_ELF)
 kernel/proc/openssh_sshd_embed.S: $(OPENSSH_DUT_SSHD)
@@ -28324,13 +28475,14 @@ kernel/proc/ld_gj_embed.S: $(LD_GJ_ELF)
 kernel/proc/sessiond_embed.S: $(SESSIOND_GJ_ELF)
 kernel/proc/netstackd_embed.S: $(NETSTACKD_GJ_ELF)
 kernel/proc/ddi_host_embed.S: $(DDI_HOST_BIN)
-kernel/proc/rtl8168_udx_embed.S: $(RTL8168_UDX_BIN)
+kernel/proc/rtl8168_udx_embed.S: $(R8169_UDX_BIN)
 kernel/proc/xhci_udx_embed.S: $(XHCI_UDX_BIN)
 kernel/proc/storaged_embed.S: $(STORAGED_GJ_ELF)
 kernel/proc/scsi_mid_embed.S: $(SCSI_MID_GJ_ELF)
 kernel/proc/hda_client_embed.S: $(HDA_CLIENT_GJ_ELF)
 kernel/proc/vfsd_embed.S: $(VFSD_GJ_ELF)
 kernel/proc/shell_embed.S: $(DASH_ELF)
+kernel/proc/ls_embed.S: $(LS_ELF)
 
 $(KERNEL): $(OBJS) kernel/arch/x86_64/linker.ld $(INIT_ELF)
 	@mkdir -p $(dir $@)
@@ -28387,6 +28539,7 @@ AARCH64_OBJS := \
 	$(BUILD)/aarch64/switch.o \
 	$(BUILD)/aarch64/shared/string.o \
 	$(BUILD)/aarch64/shared/stdio_k.o \
+	$(BUILD)/aarch64/shared/klog_ring.o \
 	$(BUILD)/aarch64/shared/pmm_freelist.o \
 	$(BUILD)/aarch64/shared/sched_coop.o
 
@@ -28416,6 +28569,10 @@ $(BUILD)/aarch64/shared/string.o: kernel/lib/string.c
 	$(AARCH64_CC) $(AARCH64_CFLAGS) -c -o $@ $<
 
 $(BUILD)/aarch64/shared/stdio_k.o: kernel/lib/stdio_k.c
+	@mkdir -p $(dir $@)
+	$(AARCH64_CC) $(AARCH64_CFLAGS) -c -o $@ $<
+
+$(BUILD)/aarch64/shared/klog_ring.o: kernel/lib/klog_ring.c
 	@mkdir -p $(dir $@)
 	$(AARCH64_CC) $(AARCH64_CFLAGS) -c -o $@ $<
 

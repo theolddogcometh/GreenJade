@@ -89,6 +89,10 @@
 #include <gj/string.h>
 #include <gj/syscalls.h>
 
+#if !defined(GJ_SYS_EXIT) || (GJ_SYS_EXIT != 485)
+#error "storaged_gj: GJ_SYS_EXIT must be 485 from current syscalls.h"
+#endif
+
 /* Local fallbacks if libgj headers lag the door surface (keep op numbers fixed). */
 #ifndef GJ_STORE_OP_STATS
 #define GJ_STORE_OP_STATS      1u
@@ -243,6 +247,20 @@ append_u(char *aLine, unsigned cb, unsigned *pO, unsigned long uVal)
 }
 
 /*
+ * RING3 terminate via current GJ_SYS_EXIT (485). Header gj_exit belts with
+ * hlt, which #GPs in user (188 sessiond). Pause-spin if the kernel returns.
+ */
+static void storaged_exit(int nCode) __attribute__((noreturn));
+static void
+storaged_exit(int nCode)
+{
+    (void)gj_syscall1(GJ_SYS_EXIT, (long)nCode);
+    for (;;) {
+        __asm__ volatile("pause" ::: "memory");
+    }
+}
+
+/*
  * Hard failure: best-effort RELEASE if we still own the door, then exit 1.
  * Soft ring / soft door skips must never call this.
  */
@@ -256,7 +274,7 @@ fail_exit(const char *szWhy)
         (void)gj_store(GJ_STORE_OP_RELEASE, (long)g_uToken, 0, 0);
         g_uToken = 0u;
     }
-    gj_exit(1);
+    storaged_exit(1);
 }
 
 /* True when export looks ready for MAP_RING (virtio-blk present). */
@@ -1084,8 +1102,9 @@ _start(void)
     /*
      * C2 product live path PASS: store-door smoke + optional UDX ring map.
      * Soft residual lamps above are observation only (Soft!=product).
-     * H3: RELEASE already cleared ownership; clean gj_exit after PASS.
+     * H3: RELEASE already cleared ownership; GJ_SYS_EXIT 485 after PASS.
+     * Dual DoD A/B remain OPEN. Stamp-free (no GJ_IMAGE_VERSION bump).
      */
     msg("storaged-gj: live path PASS\n");
-    gj_exit(0);
+    storaged_exit(0);
 }

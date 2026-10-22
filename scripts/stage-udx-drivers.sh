@@ -86,6 +86,8 @@ persist_root="${2:-${GJ_PERSIST_DIR:-}}"
 if [ -z "$persist_root" ] && [ -d build/persist ]; then
 	persist_root=build/persist
 fi
+# Retired hop: do not pack rtl8168_udx unless a named residual.
+rtl_launch=${GJ_RTL8168_UDX_LAUNCH:-0}
 gj="$out/EFI/GREENJADE"
 drv_dir="$gj/drivers"
 user_dir="$gj/user"
@@ -142,6 +144,11 @@ stage_one() {
 	case "$_name" in
 	*.o|*.d|*.a|*.c|*.h|*.txt|*.md|Makefile|README*) return 0 ;;
 	esac
+	if [ "$_name" = "rtl8168_udx" ] || [ "$_name" = "rtl8168_udx.elf" ]; then
+		if [ "$rtl_launch" != "1" ]; then
+			return 0
+		fi
+	fi
 	cp -f "$_src" "$drv_dir/$_name"
 	drv_n=$((drv_n + 1))
 }
@@ -175,7 +182,12 @@ if [ -d user/drivers ]; then
 		prod_name=$dname
 		case "$dname" in
 		ddi_host_gj|ddi_host) prod_name=ddi_host ;;
-		rtl8168_udx) prod_name=rtl8168_udx ;;
+		rtl8168_udx)
+			if [ "$rtl_launch" != "1" ]; then
+				continue
+			fi
+			prod_name=rtl8168_udx
+			;;
 		xhci_udx) prod_name=xhci_udx ;;
 		esac
 		# Common out-of-tree layouts (prefer product dest name for known hosts)
@@ -306,15 +318,17 @@ ensure_drv ddi_host \
 	user/udx/build/udx_skeleton \
 	"$drv_dir/udx_skeleton"
 
-# G752 class soft hosts (RTL8168 NIC + Intel xHCI) — product names on ESP
-ensure_drv rtl8168_udx \
-	build/user/drivers/rtl8168_udx \
-	build/user/drivers/rtl8168_udx.elf \
-	user/drivers/rtl8168_udx/build/rtl8168_udx \
-	user/drivers/rtl8168_udx/build/rtl8168_udx.elf \
-	build/user/rtl8168_udx \
-	build/user/rtl8168_udx.elf \
-	"$drv_dir/rtl8168_udx.elf"
+# G752 class hosts. rtl8168_udx only if GJ_RTL8168_UDX_LAUNCH=1.
+if [ "$rtl_launch" = "1" ]; then
+	ensure_drv rtl8168_udx \
+		build/user/drivers/rtl8168_udx \
+		build/user/drivers/rtl8168_udx.elf \
+		user/drivers/rtl8168_udx/build/rtl8168_udx \
+		user/drivers/rtl8168_udx/build/rtl8168_udx.elf \
+		build/user/rtl8168_udx \
+		build/user/rtl8168_udx.elf \
+		"$drv_dir/rtl8168_udx.elf"
+fi
 
 ensure_drv xhci_udx \
 	build/user/drivers/xhci_udx \
@@ -350,6 +364,9 @@ for _ph in ddi_host rtl8168_udx xhci_udx; do
 		fi
 	fi
 done
+if [ "$rtl_launch" != "1" ]; then
+	rm -f "$drv_dir/rtl8168_udx" "$drv_dir/rtl8168_udx.elf"
+fi
 func_densify=1
 
 # Optional: ship libudx.a for lab re-link of out-of-tree hosts (not a .ko)

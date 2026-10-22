@@ -26,6 +26,7 @@ This is not legal advice. Dual DoD A/B stay **OPEN**.
 | Product kernel TCB (`build/greenjade.elf`) | `kernel/` | MIT OR Apache-2.0 | yes |
 | DUT OpenSSH trio | `third_party/bsd/openssh` + `user/openssh` glue + `third_party/apache-2.0/openssl` libcrypto | OpenSSH **BSD/ISC**; OpenSSL **Apache-2.0**; glue **MIT OR Apache-2.0** | yes (`make openssh-dut`; embeds) |
 | Product `/bin/sh` | `third_party/bsd/dash` + `user/dash` glue (`crt0`, headers, `signames.c`) | dash **BSD-3-Clause**; glue **MIT OR Apache-2.0** | yes (`make dash`) |
+| Product `/bin/ls` | `third_party/bsd/openbsd-ls` + `user/ls` glue | OpenBSD ls **BSD-3-Clause**/ISC; glue **MIT OR Apache-2.0** | yes (`make ls`; embed) |
 | zsh / tcsh | `third_party/licenseref-zsh/zsh`, `third_party/bsd/tcsh` | LicenseRef-zsh / BSD-3-Clause | **no** (vendor only; not in `C_SRCS`) |
 | `sshd_gj` | `abandoned/user/sshd/` (GJ dual only) | MIT OR Apache-2.0 | **no** (abandoned, not linked) |
 | Abandoned Ed25519 | `third_party/public-domain/ed25519/` | Public Domain | **no** (not next to GJ dual sources) |
@@ -41,6 +42,7 @@ Packed rootfs must carry vendor texts under `/usr/share/licenses/`
 | Path | Upstream | License | Version / git | Hash | Notes |
 |------|----------|---------|---------------|------|-------|
 | `third_party/bsd/dash/` | http://gondor.apana.org.au/~herbert/dash/files/dash-0.5.13.5.tar.gz | BSD-3-Clause | 0.5.13.5 (2026-08-14) | sha256 `40090101a2a491f13e901d3d48e90414f26634628b9bfff35ff540363c227a7d` (tarball) | Official Herbert Xu release. Omitted GPL: `compile`, `depcomp`, `missing`, `src/mksignames.c`. Product `/bin/sh`. GJ `user/dash/signames.c` replaces mksignames (original table, not bash). |
+| `third_party/bsd/openbsd-ls/` | https://github.com/openbsd/src `bin/ls` @ `403a44ea860fc597cc0fefaa6c5a962aa69a0668` | BSD-3-Clause AND ISC | 2026-08-28 commit | see `NOTICE` per-file SHA-256 | Official OpenBSD `ls`. No GPL in `bin/ls`. Product `/bin/ls`. Glue: `user/ls/`. |
 | `third_party/licenseref-zsh/zsh/` | https://www.zsh.org/pub/zsh-5.9.2.tar.xz | LicenseRef-zsh (MIT-like; `LICENCE`) | 5.9.2 / tag `zsh-5.9.2` (2026-08-14) | sha256 `36fa734374b44783582cec09bcd67822e2f992c779ec1624ab5596df078d2f81` (tarball; matches zsh.org SHA256SUM) | Official zsh.org. Omitted GPL completions / `config.guess` / `config.sub`. **Not linked.** |
 | `third_party/bsd/tcsh/` | https://astron.com/pub/tcsh/tcsh-6.24.16.tar.gz | BSD-3-Clause | 6.24.16 / tag `TCSH6_24_16` (2026-08-14) | sha256 `4208cf4630fb64d91d81987f854f9570a5a0e8a001a92827def37d0ed8f37364` (tarball) | Official astron.com. Omitted GPL: `acaux/config.guess`, `acaux/config.sub`, `nls/pl/`. **Not linked.** |
 | `third_party/bsd/openssh/` | https://cdn.openbsd.org/pub/OpenBSD/OpenSSH/portable/openssh-10.5p1.tar.gz | BSD/ISC (`LICENCE`; “OpenSSH contains no GPL code.”) | 10.5p1 (2026-08-21) | sha256 `d44d28a839ea9daf969cc69150fde59910b2b39361dad81a3bd6cbd19218db11` (tarball) | Official portable. Omitted GPL Autoconf: `config.guess`, `config.sub`. Product SSH on Linux ABI. libcrypto = `third_party/apache-2.0/openssl`. |

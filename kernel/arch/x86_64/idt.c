@@ -676,7 +676,7 @@ idt_soft_residual_lean_emit(const char *szVia)
      * DualDoD=OPEN; no version stamp; no ret*angle / retmap residue.
      * via=init|inv|ap distinguishes residual path (C0 deepen).
      */
-    kprintf("idt: soft residual lean via=%s shared_idt=1 bsp_lidt=1 "
+    kprintf_inv("idt: soft residual lean via=%s shared_idt=1 bsp_lidt=1 "
             "ap_lidt=1 ist0=1 multi_server=0 hard_gate=0 storm=0 "
             "exc32=1 int80=1 dynamic_gates=1 hot_irq_kprintf=0 "
             "match_all=%u match_exc=%u match_int80=%u match_bp=%u "
@@ -815,7 +815,7 @@ idt_soft_inventory_print(void)
             : 0u;
 
     /* Grep: idt: soft inventory */
-    kprintf("idt: soft inventory wave=%u inits=%u ap=%u install=%u "
+    kprintf_inv("idt: soft inventory wave=%u inits=%u ap=%u install=%u "
             "exc=%u int80=%u irq=%u reject=%u reinstall=%u inv_logs=%u\n",
             (unsigned)IDT_SOFT_WAVE, g_u32SoftInits, g_u32SoftApLoads,
             g_u32SoftInstalls, g_u32SoftException, g_u32SoftInt80,
@@ -823,7 +823,7 @@ idt_soft_inventory_print(void)
             g_u32SoftInvLogs);
 
     /* Grep: idt: soft present */
-    kprintf("idt: soft present total=%u dpl0=%u dpl1=%u dpl2=%u dpl3=%u "
+    kprintf_inv("idt: soft present total=%u dpl0=%u dpl1=%u dpl2=%u dpl3=%u "
             "int=%u trap=%u exc_p=%u int80_p=%u absent=%u\n",
             g_SoftSnap.u32Present, g_SoftSnap.u32Dpl0, g_u32SoftDpl1,
             g_u32SoftDpl2, g_SoftSnap.u32Dpl3, g_SoftSnap.u32IntStyle,
@@ -831,7 +831,7 @@ idt_soft_inventory_print(void)
             g_u32SoftInt80Present, g_u32SoftAbsent);
 
     /* Grep: idt: soft layout */
-    kprintf("idt: soft layout limit=%u base=0x%lx ready=%u slots=256 "
+    kprintf_inv("idt: soft layout limit=%u base=0x%lx ready=%u slots=256 "
             "ist_nz=%u sel_mis=%u zero_off=%u zero_pad_nz=%u cs=0x%x\n",
             (unsigned)g_IdtPtr.u16Limit,
             (unsigned long)g_IdtPtr.u64Base,
@@ -840,7 +840,7 @@ idt_soft_inventory_print(void)
             g_u32SoftZeroPadNz, (unsigned)GJ_GDT_KERNEL_CS);
 
     /* Grep: idt: soft contract */
-    kprintf("idt: soft contract bp=%u of=%u int80=%u base_ready=%u "
+    kprintf_inv("idt: soft contract bp=%u of=%u int80=%u base_ready=%u "
             "exc_dpl0_int=%u exc_dpl3_trap=%u verify_ok=%u "
             "verify_bad=%u\n",
             g_u32SoftBpOk, g_u32SoftOfOk, g_u32SoftInt80Ok,
@@ -848,7 +848,7 @@ idt_soft_inventory_print(void)
             g_u32SoftExcDpl3Trap, g_u32SoftVerifyOk, g_u32SoftVerifyBad);
 
     /* Grep: idt: soft bands - vector-range present tallies */
-    kprintf("idt: soft bands exc=%u pic=%u lapic=%u mid=%u int80=%u "
+    kprintf_inv("idt: soft bands exc=%u pic=%u lapic=%u mid=%u int80=%u "
             "high=%u extra=%u (ranges 0-31/32-47/48-63/64-127/128/"
             "129-255)\n",
             g_u32SoftBandExc, g_u32SoftBandPic, g_u32SoftBandLapic,
@@ -856,21 +856,21 @@ idt_soft_inventory_print(void)
             g_u32SoftExtraBeyondBase);
 
     /* Grep: idt: soft type - exact attribute-byte tallies */
-    kprintf("idt: soft type 8e=%u ef=%u ee=%u other=%u nibble_o=%u "
+    kprintf_inv("idt: soft type 8e=%u ef=%u ee=%u other=%u nibble_o=%u "
             "int_style=%u trap_style=%u (expect base 8e=30 ef=2 ee=1)\n",
             g_u32SoftType8e, g_u32SoftTypeEf, g_u32SoftTypeEe,
             g_u32SoftTypeOther, g_u32SoftTypeNibbleO,
             g_SoftSnap.u32IntStyle, g_SoftSnap.u32TrapStyle);
 
     /* Grep: idt: soft span - first/last present + free */
-    kprintf("idt: soft span first_p=%u last_p=%u first_abs_exc=%u "
+    kprintf_inv("idt: soft span first_p=%u last_p=%u first_abs_exc=%u "
             "first_irq=%u absent=%u present=%u base_expect=33\n",
             g_u32SoftFirstPresent, g_u32SoftLastPresent,
             g_u32SoftFirstAbsentExc, g_u32SoftFirstIrqVec,
             g_u32SoftAbsent, g_SoftSnap.u32Present);
 
     /* Grep: idt: soft vectors - key vector contract lamps */
-    kprintf("idt: soft vectors v0=0x%x bp3=0x%x of4=0x%x pf14=0x%x "
+    kprintf_inv("idt: soft vectors v0=0x%x bp3=0x%x of4=0x%x pf14=0x%x "
             "int80=0x%x bp_ok=%u of_ok=%u int80_ok=%u first_irq=%u\n",
             g_u32SoftVec0Type, g_u32SoftVec3Type, g_u32SoftVec4Type,
             g_u32SoftVec14Type, g_u32SoftVec128Type,
@@ -878,7 +878,7 @@ idt_soft_inventory_print(void)
             g_u32SoftFirstIrqVec);
 
     /* Grep: idt: soft entry - key entry offset samples */
-    kprintf("idt: soft entry v0_off=0x%lx bp_off=0x%lx of_off=0x%lx "
+    kprintf_inv("idt: soft entry v0_off=0x%lx bp_off=0x%lx of_off=0x%lx "
             "pf_off=0x%lx int80_off=0x%lx last_off=0x%lx\n",
             (unsigned long)g_u64SoftVec0Off,
             (unsigned long)g_u64SoftVec3Off,
@@ -888,7 +888,7 @@ idt_soft_inventory_print(void)
             (unsigned long)g_SoftSnap.u64LastOff);
 
     /* Grep: idt: soft last */
-    kprintf("idt: soft last vec=%u type=0x%x dpl=%u trap=%u ist=%u "
+    kprintf_inv("idt: soft last vec=%u type=0x%x dpl=%u trap=%u ist=%u "
             "off=0x%lx sel=0x%x live=%u\n",
             g_SoftSnap.u32LastVec, (unsigned)g_SoftSnap.u8LastType,
             (unsigned)g_SoftSnap.u8LastDpl, (unsigned)g_SoftSnap.u8LastTrap,
@@ -898,7 +898,7 @@ idt_soft_inventory_print(void)
             g_fSoftSnapLive ? 1u : 0u);
 
     /* Grep: idt: soft stats - rollup */
-    kprintf("idt: soft stats wave=%u inits=%u ap=%u install=%u "
+    kprintf_inv("idt: soft stats wave=%u inits=%u ap=%u install=%u "
             "reject=%u reinstall=%u inv_logs=%u inv_skip=%u cap=%u "
             "verify_ok=%u verify_bad=%u present=%u ready=%u\n",
             (unsigned)IDT_SOFT_WAVE, g_u32SoftInits, g_u32SoftApLoads,
@@ -912,7 +912,7 @@ idt_soft_inventory_print(void)
      * Grep: idt: soft path
      * Honesty: soft IDT inventory != product multi-server close.
      */
-    kprintf("idt: soft path claim=exc32+int80+dynamic_gates "
+    kprintf_inv("idt: soft path claim=exc32+int80+dynamic_gates "
             "base_verify=1 shared_idt=1 ap_lidt=1 "
             "soft_ne_product=1 DualDoD=OPEN product_close=0 "
             "wave=%u (soft inventory; Soft!=product)\n",
@@ -923,7 +923,7 @@ idt_soft_inventory_print(void)
      * Soft inventory != product multi-server / hard-gate. Dual-license soft.
      * DualDoD=OPEN: soft PASS never closes product Dual DoD.
      */
-    kprintf("idt: soft honesty claim=exc32+int80+dynamic_gates "
+    kprintf_inv("idt: soft honesty claim=exc32+int80+dynamic_gates "
             "multi_server=0 hard_gate=0 soft_only=1 "
             "shared_idt=1 ap_lidt=1 soft_ne_product=1 dual_license=1 "
             "DualDoD=OPEN product_close=0 g_ac1=1 no_ko_product_ac=1 "
@@ -931,7 +931,7 @@ idt_soft_inventory_print(void)
             (unsigned)IDT_SOFT_WAVE);
 
     /* Grep: idt: soft query - soft-API sample tallies */
-    kprintf("idt: soft query ready_q=%u inv_call=%u verify_call=%u "
+    kprintf_inv("idt: soft query ready_q=%u inv_call=%u verify_call=%u "
             "info_get=%u log_call=%u ctr_get=%u last_get=%u "
             "set_gate=%u inv_logs=%u inv_skip=%u cap=%u "
             "reject=%u reinstall=%u\n",
@@ -942,7 +942,7 @@ idt_soft_inventory_print(void)
             g_u32SoftReject, g_u32SoftReinstall);
 
     /* Grep: idt: soft expect - base product expect catalog */
-    kprintf("idt: soft expect slots=256 base_present=33 "
+    kprintf_inv("idt: soft expect slots=256 base_present=33 "
             "exc=32 int80=1 type_8e=30 type_ef=2 type_ee=1 "
             "bp_type=0xef of_type=0xef int80_type=0xee "
             "cs=0x%x base_match=%u type_base_ok=%u wave=%u\n",
@@ -950,7 +950,7 @@ idt_soft_inventory_print(void)
             (unsigned)IDT_SOFT_WAVE);
 
     /* Grep: idt: soft ist - IST / pad / zero-off lamps */
-    kprintf("idt: soft ist nonzero=%u zero_off=%u zero_pad_nz=%u "
+    kprintf_inv("idt: soft ist nonzero=%u zero_off=%u zero_pad_nz=%u "
             "sel_mis=%u first_p=%u last_p=%u first_irq=%u "
             "extra=%u absent=%u product_ist0=1\n",
             g_u32SoftIstNonzero, g_u32SoftZeroOff, g_u32SoftZeroPadNz,
@@ -959,7 +959,7 @@ idt_soft_inventory_print(void)
             g_u32SoftExtraBeyondBase, g_u32SoftAbsent);
 
     /* Grep: idt: soft sel - kernel-CS contract surface */
-    kprintf("idt: soft sel expect_cs=0x%x mismatch=%u "
+    kprintf_inv("idt: soft sel expect_cs=0x%x mismatch=%u "
             "last_sel=0x%x last_vec=%u last_type=0x%x "
             "live=%u ready=%u\n",
             (unsigned)GJ_GDT_KERNEL_CS, g_u32SoftSelMismatch,
@@ -968,21 +968,21 @@ idt_soft_inventory_print(void)
             g_fSoftSnapLive ? 1u : 0u, g_fIdtReady ? 1u : 0u);
 
     /* Grep: idt: soft exclusive · Soft!=product · DualDoD=OPEN */
-    kprintf("idt: soft exclusive wave=%u exclusive=1 soft=1 "
+    kprintf_inv("idt: soft exclusive wave=%u exclusive=1 soft=1 "
             "unit=idt.c multi_server=0 hard_gate=0 "
             "soft_ne_product=1 DualDoD=OPEN product_close=0 "
             "g_ac1=1 no_ko_product_ac=1 dual_license=1 Soft!=product\n",
             (unsigned)IDT_SOFT_WAVE);
 
     /* Grep: idt: soft claim - product claim bounds */
-    kprintf("idt: soft claim exc32=1 int80=1 dynamic_gates=1 "
+    kprintf_inv("idt: soft claim exc32=1 int80=1 dynamic_gates=1 "
             "base_present=33 type_8e=30 type_ef=2 type_ee=1 "
             "shared_idt=1 ap_lidt=1 multi_server=0 "
             "hard_gate=0 soft_ne_product=1 wave=%u\n",
             (unsigned)IDT_SOFT_WAVE);
 
     /* Grep: idt: soft ratio - install/reject/verify/band path ratios */
-    kprintf("idt: soft ratio install=%u reject=%u reinstall=%u "
+    kprintf_inv("idt: soft ratio install=%u reject=%u reinstall=%u "
             "exc=%u int80=%u irq=%u verify_ok=%u verify_bad=%u "
             "present=%u absent=%u band_exc=%u band_int80=%u "
             "inv_logs=%u wave=%u\n",
@@ -998,7 +998,7 @@ idt_soft_inventory_print(void)
      * Soft only; never hard-gates product. Complements soft expect/contract.
      * C0 residual: limit/base structural match folded in.
      */
-    kprintf("idt: soft match exc32=%u int80=%u bp=%u of=%u "
+    kprintf_inv("idt: soft match exc32=%u int80=%u bp=%u of=%u "
             "type_base=%u sel=%u ist0=%u pad0=%u zero_off0=%u "
             "limit=%u base_ptr=%u base=%u all=%u ready=%u "
             "soft_ne_product=1\n",
@@ -1011,7 +1011,7 @@ idt_soft_inventory_print(void)
      * Grep: idt: soft ap - AP lidt path honesty.
      * Shared table; APs reload IDTR only (no gate rebuild).
      */
-    kprintf("idt: soft ap loads=%u ready=%u shared=1 rebuild=0 "
+    kprintf_inv("idt: soft ap loads=%u ready=%u shared=1 rebuild=0 "
             "lidt_only=1 inits=%u present=%u wave=%u "
             "soft_ne_product=1\n",
             g_u32SoftApLoads, g_fIdtReady ? 1u : 0u,
@@ -1027,7 +1027,7 @@ idt_soft_inventory_print(void)
      * residual_lean + residual_via=init|inv|ap cover C0 residual honesty.
      * Soft!=product; never hard-gates product paths. DualDoD=OPEN.
      */
-    kprintf("idt: soft deepen wave=%u "
+    kprintf_inv("idt: soft deepen wave=%u "
             "areas=inventory,present,layout,contract,bands,type,span,"
             "vectors,entry,last,stats,path,program,verify,"
             "honesty,query,expect,ist,sel,exclusive,claim,ratio,"
@@ -1054,7 +1054,7 @@ idt_soft_inventory_print(void)
     }
 
     /* Grep: idt: soft verify */
-    kprintf("idt: soft verify %s ok=%u bad=%u present=%u bands_exc=%u "
+    kprintf_inv("idt: soft verify %s ok=%u bad=%u present=%u bands_exc=%u "
             "bands_int80=%u type_8e=%u type_ef=%u type_ee=%u wave=%u\n",
             szVerdict, g_u32SoftVerifyOk, g_u32SoftVerifyBad,
             g_SoftSnap.u32Present, g_u32SoftBandExc, g_u32SoftBandInt80,
@@ -1067,16 +1067,16 @@ idt_soft_inventory_print(void)
      */
     if (g_fIdtReady && g_u32SoftBpOk && g_u32SoftOfOk &&
         g_u32SoftInt80Ok && g_u32SoftExcPresent == 32u) {
-        kprintf("idt: soft PASS wave=%u present=%u type_8e=%u type_ef=%u "
+        kprintf_inv("idt: soft PASS wave=%u present=%u type_8e=%u type_ef=%u "
                 "type_ee=%u extra=%u base_match=%u match_all=%u "
                 "Soft!=product DualDoD=OPEN\n",
                 (unsigned)IDT_SOFT_WAVE, g_SoftSnap.u32Present,
                 g_u32SoftType8e, g_u32SoftTypeEf, g_u32SoftTypeEe,
                 g_u32SoftExtraBeyondBase, u32BaseMatch, u32MatchAll);
     } else if (!g_fIdtReady) {
-        kprintf("idt: soft idle (IDT not loaded)\n");
+        kprintf_inv("idt: soft idle (IDT not loaded)\n");
     } else {
-        kprintf("idt: soft PARTIAL ready=%u exc_p=%u bp=%u of=%u "
+        kprintf_inv("idt: soft PARTIAL ready=%u exc_p=%u bp=%u of=%u "
                 "int80=%u first_abs_exc=%u wave=%u Soft!=product\n",
                 g_fIdtReady ? 1u : 0u, g_u32SoftExcPresent,
                 g_u32SoftBpOk, g_u32SoftOfOk, g_u32SoftInt80Ok,
@@ -1152,7 +1152,7 @@ idt_init(void)
     kprintf("idt: loaded 32 exception gates + int80\n");
 
     /* Greppable soft program line under idt: soft ... */
-    kprintf("idt: soft program wave=%u installs=%u exc=%u int80=%u "
+    kprintf_inv("idt: soft program wave=%u installs=%u exc=%u int80=%u "
             "last vec=%u type=0x%x\n",
             (unsigned)IDT_SOFT_WAVE, g_u32SoftInstalls, g_u32SoftException,
             g_u32SoftInt80, g_SoftSnap.u32LastVec,
@@ -1168,7 +1168,7 @@ idt_init(void)
             g_SoftSnap.u32LastVec, (unsigned)g_SoftSnap.u8LastType);
 
     if (idt_gate_soft_verify_inner()) {
-        kprintf("idt: soft verify PASS present=%u dpl0=%u dpl3=%u "
+        kprintf_inv("idt: soft verify PASS present=%u dpl0=%u dpl3=%u "
                 "int=%u trap=%u type_8e=%u type_ef=%u type_ee=%u\n",
                 g_SoftSnap.u32Present, g_SoftSnap.u32Dpl0,
                 g_SoftSnap.u32Dpl3, g_SoftSnap.u32IntStyle,
@@ -1180,7 +1180,7 @@ idt_init(void)
                 g_SoftSnap.u32Dpl3, g_SoftSnap.u32IntStyle,
                 g_SoftSnap.u32TrapStyle);
     } else {
-        kprintf("idt: soft verify FAIL installs=%u\n",
+        kprintf_inv("idt: soft verify FAIL installs=%u\n",
                 g_u32SoftInstalls);
         kprintf("idt: gate soft verify FAIL installs=%u\n",
                 g_u32SoftInstalls);

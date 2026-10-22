@@ -536,7 +536,7 @@ timer_init(void)
         timer_mono_pref_soft_log();
         timer_soft_inventory_log();
     } else {
-        kprintf("timer: soft inventory SKIP (panel path)\n");
+        kprintf_inv("timer: soft inventory SKIP (panel path)\n");
     }
 }
 
@@ -896,7 +896,7 @@ timer_soft_apic_mono_log(void)
      * Grep: timer: soft apic mono
      * Preferred APIC when armed; pit demoted soft-fallback; INIT/CUR sample.
      */
-    kprintf("timer: soft apic mono preferred=%s apic_src=%u ready=%u "
+    kprintf_inv("timer: soft apic mono preferred=%s apic_src=%u ready=%u "
             "jiffies=%lu apic_ticks=%lu pit_ticks=%lu switches=%lu "
             "demotions=%lu pit_stray=%lu init_cnt=%u cur_cnt=%u "
             "elapsed=%u frac_ppm=%u x2apic_en=%u x2apic_supp=%u "
@@ -918,15 +918,15 @@ timer_soft_apic_mono_log(void)
 
     /* Twin lamp under soft prefix (legacy bare lamp kept in mono_pref). */
     if (fApic != 0) {
-        kprintf("timer: soft apic mono preferred PASS\n");
+        kprintf_inv("timer: soft apic mono preferred PASS\n");
         /* irq0_masked=0: HLT wake; mono still only from timer_tick_apic. */
-        kprintf("timer: soft apic mono %s init_armed=%u cur_live=%u "
+        kprintf_inv("timer: soft apic mono %s init_armed=%u cur_live=%u "
                 "pit_mono_advance=0 irq0_masked=0 irq0_hlt_wake=1\n",
                 szVerdict,
                 (unsigned)(u32Init >= 2u ? 1u : 0u),
                 (unsigned)(u32Init >= 2u && u32Cur <= u32Init ? 1u : 0u));
     } else {
-        kprintf("timer: soft apic mono preferred %s "
+        kprintf_inv("timer: soft apic mono preferred %s "
                 "apic_src=0 pit_active=%u\n",
                 szVerdict,
                 (unsigned)(g_fTimerReady ? 1u : 0u));
@@ -966,7 +966,7 @@ timer_soft_inventory_log(void)
     }
     /* Panel path (dead COM1): skip multi-line dump entirely. */
     if (serial_thre_dead() != 0u) {
-        kprintf("timer: soft inventory SKIP (panel path cap)\n");
+        kprintf_inv("timer: soft inventory SKIP (panel path cap)\n");
         timer_soft_inc(&g_u64SoftInventoryLogs);
         return;
     }
@@ -1034,7 +1034,7 @@ timer_soft_inventory_log(void)
      * lean residual surface below owns dual_dod_b detail.
      * Grep: timer: soft inventory | net_eth_poll=run_loop_only | net_eth_irq=0
      */
-    kprintf("timer: soft inventory ready=%u src=%s hz=%u quantum=%u "
+    kprintf_inv("timer: soft inventory ready=%u src=%s hz=%u quantum=%u "
             "jiffies=%lu npt=%lu logs=%lu/%u "
             "g_timer_mono=1 soft_mono=1 apic_src=1 preempt=1 "
             "apic_pref=1 pit_fallback=1 cap=init_handoff "
@@ -1048,7 +1048,7 @@ timer_soft_inventory_log(void)
             (unsigned)TIMER_SOFT_INV_CAP);
 
     /* Grep: timer: soft mono | timer: soft preempt | timer: soft source */
-    kprintf("timer: soft mono coarse=%lu soft=%lu delta=%lu "
+    kprintf_inv("timer: soft mono coarse=%lu soft=%lu delta=%lu "
             "jiffies=%lu npt=%lu pit_ticks=%lu apic_ticks=%lu switches=%lu "
             "samples=%lu interp=%lu coarse_only=%lu clamp=%lu\n",
             (unsigned long)stMono.u64MonoNsec,
@@ -1063,7 +1063,7 @@ timer_soft_inventory_log(void)
             (unsigned long)g_u64SoftMonoInterp,
             (unsigned long)g_u64SoftMonoCoarseOnly,
             (unsigned long)g_u64SoftMonoClamp);
-    kprintf("timer: soft preempt quantum=%u slice_left=%u preempts=%lu "
+    kprintf_inv("timer: soft preempt quantum=%u slice_left=%u preempts=%lu "
             "yields=%lu checks=%lu hits=%lu check_yields=%lu sets=%lu "
             "q_ticks=%lu\n",
             (unsigned)stPre.u32Quantum, (unsigned)stPre.u32SliceLeft,
@@ -1075,7 +1075,7 @@ timer_soft_inventory_log(void)
             (unsigned long)stPre.u64QuantumSets,
             (unsigned long)stPre.u64QuantumTicks);
     /* irq0_masked=0 after handoff: HLT wake; mono only from APIC tick. */
-    kprintf("timer: soft source=%s apic=%u preferred=%s pit_soft_fallback=%u "
+    kprintf_inv("timer: soft source=%s apic=%u preferred=%s pit_soft_fallback=%u "
             "init_cnt=%u cur_cnt=%u vector_pit=32 vector_apic=48 "
             "switches=%lu demotions=%lu pit_stray=%lu "
             "x2apic_en=%u x2apic_supp=%u irq0_masked=0 irq0_hlt_wake=1\n",
@@ -1093,7 +1093,7 @@ timer_soft_inventory_log(void)
      * Collapsed handoff + interpolate + path (was 3 storm lines).
      * Grep: timer: soft handoff | timer: soft interpolate | timer: soft path
      */
-    kprintf("timer: soft handoff switches=%lu demotions=%lu "
+    kprintf_inv("timer: soft handoff switches=%lu demotions=%lu "
             "apic_src=%u preferred=%s pit_soft_fallback=%u "
             "irq0_masked=0 irq0_hlt_wake=1 mono_from_pit=%u mono_from_apic=%u "
             "pit_stray=%lu npt=%lu "
@@ -1122,7 +1122,7 @@ timer_soft_inventory_log(void)
      * Grep: timer: soft lamps | stats | vectors | quantum | futex | honesty |
      *       surface | exclusive | claim | ratio | eoi | deepen
      */
-    kprintf("timer: soft lamps ready=%u apic=%u x2=%u x2_supp=%u "
+    kprintf_inv("timer: soft lamps ready=%u apic=%u x2=%u x2_supp=%u "
             "interp=%u quantum=%u handoff=%u futex=%u pit_active=%u "
             "preferred=%s "
             "stats tick_pit=%lu tick_apic=%lu tick_pit_eoi=%lu "
@@ -1159,7 +1159,7 @@ timer_soft_inventory_log(void)
      * on the lean residual + eth lamps below - not restated here (storm lean).
      * Grep: timer: soft honesty | soft_ne_product
      */
-    kprintf("timer: soft honesty soft_ne_full_x2apic=1 "
+    kprintf_inv("timer: soft honesty soft_ne_full_x2apic=1 "
             "full_x2apic_icr_timer_replace=0 apic_src=%u x2apic_en=%u "
             "x2apic_supp=%u claim=PARTIAL product_complete=0 "
             "surface bits=0x%x exclusive=1 unit=timer.c "
@@ -1190,7 +1190,7 @@ timer_soft_inventory_log(void)
      * Grep: net_eth_poll=run_loop_only | net_eth_irq=0 | dual_dod_b | G-AC-1
      * Grep: fault_class=H1_irq_stack_smash | TIMER_H1_ | soft_ne_product=1
      */
-    kprintf("timer: soft eth net_eth_poll=run_loop_only net_eth_irq=%u "
+    kprintf_inv("timer: soft eth net_eth_poll=run_loop_only net_eth_irq=%u "
             "tick_path=%u tick_apic_path=%u irq_timer_handler=%u "
             "owner=scheduler_run stack=thr fault_class=H1_irq_stack_smash "
             "surf_eth_runloop=1 thr_only=%u G-AC-1=1 soft_ne_product=1 "
@@ -1200,7 +1200,7 @@ timer_soft_inventory_log(void)
             (unsigned)TIMER_H1_TICK_APIC_PATH,
             (unsigned)TIMER_H1_IRQ_HANDLER,
             (unsigned)TIMER_H1_RUN_LOOP_ONLY);
-    kprintf("timer: soft residual dual_dod_a=OPEN dual_dod_b=OPEN "
+    kprintf_inv("timer: soft residual dual_dod_a=OPEN dual_dod_b=OPEN "
             "net_eth_poll=run_loop_only net_eth_irq=%u "
             "owner=scheduler_run never_on_timer_irq=1 "
             "product_sshd_tcp22=OPEN eth_poll_irq=%u lean_checks=%u "
@@ -1219,9 +1219,9 @@ timer_soft_inventory_log(void)
         fSoftPass = 1;
     }
     if (fSoftPass != 0) {
-        kprintf("timer: soft PASS\n");
+        kprintf_inv("timer: soft PASS\n");
     } else {
-        kprintf("timer: soft FAIL\n");
+        kprintf_inv("timer: soft FAIL\n");
     }
 }
 
@@ -1303,18 +1303,18 @@ timer_sleep_until(u64 u64DeadlineMonoNsec)
         return;
     }
     /*
-     * Yield + STI/HLT so IRQs and other threads can progress. Cap spins so a
-     * stuck mono clock (e.g. after a user #PF path) cannot hang forever.
-     * Soft-preempt check deepens quantum consume on sleep paths.
+     * Stay on this CPU. Yielding never comes back while an
+     * established :22 session is preferred, so the auth-fail
+     * delay never ends. The timer IRQ advances the clock and
+     * returns to this HLT. Cap the spins so a huge timespec
+     * still returns. Dual DoD B OPEN.
      */
     for (u32Guard = 0;
-         timer_mono_nsec() < u64DeadlineMonoNsec && u32Guard < 1000000u;
+         timer_mono_nsec() < u64DeadlineMonoNsec && u32Guard < 32u;
          u32Guard++) {
-        timer_preempt_check();
-        thread_yield();
-        __asm__ volatile ("sti; hlt");
+        __asm__ volatile ("sti; hlt" ::: "memory");
     }
-    if (u32Guard >= 1000000u) {
+    if (u32Guard >= 32u) {
         timer_soft_inc(&g_u64SoftSleepGuard);
     }
 }

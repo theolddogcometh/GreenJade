@@ -228,10 +228,6 @@ entry_bridge_soft_retclass(u64 u64RetBits)
 static u32
 entry_bridge_soft_native_shape(u64 u64Nr)
 {
-    /* Diagnostics / scheduling */
-    if (u64Nr <= 2u) {
-        return 1u;
-    }
     /* Door IPC */
     if (u64Nr >= 10u && u64Nr <= 12u) {
         return 1u;
@@ -263,8 +259,12 @@ entry_bridge_soft_native_shape(u64 u64Nr)
     if (u64Nr >= 80u && u64Nr <= 82u) {
         return 1u;
     }
-    /* GPU / memobj / HDA / doors / platform / notify / vfs / console / scsi / ddi */
-    if (u64Nr >= 90u && u64Nr <= 103u) {
+    /* GPU / memobj / HDA / SESSION (not Linux 96-103) */
+    if (u64Nr >= (u64)GJ_SYS_GPU_PRESENT && u64Nr <= (u64)GJ_SYS_SESSION) {
+        return 1u;
+    }
+    /* NET / PLATFORM / NOTIFY / DDI / YIELD / EXIT / DEBUG_LOG */
+    if (u64Nr >= (u64)GJ_SYS_NET && u64Nr <= (u64)GJ_SYS_DEBUG_LOG) {
         return 1u;
     }
     return 0u;
@@ -284,12 +284,13 @@ entry_bridge_soft_nrshape(u64 u64Nr)
 
 /**
  * Soft EXIT-shaped NR note (pre-handoff residual honesty for non-return).
- * Native GJ_SYS_EXIT=2; Linux exit=60 exit_group=231. Never product gate.
+ * Native GJ_SYS_EXIT=485; Linux exit=60 exit_group=231. Never product gate.
+ * Linux open=2 is not EXIT.
  */
 static u32
 entry_bridge_soft_nr_is_exit_shaped(u64 u64Nr)
 {
-    if (u64Nr == 2u /* GJ_SYS_EXIT */ ||
+    if (u64Nr == (u64)GJ_SYS_EXIT ||
         u64Nr == 60u /* Linux exit */ ||
         u64Nr == 231u /* Linux exit_group */) {
         return 1u;
@@ -531,13 +532,12 @@ entry_bridge_soft_residual_lean_once(void)
         u32DeepOk++;
     }
     u32DeepChecks++;
-    sz = entry_bridge_soft_nrshape(0u /* Linux read / also native DEBUG_LOG */);
-    if (sz != NULL && (sz[0] == 'n' || sz[0] == 'l')) {
-        /* NR 0 is both native DEBUG_LOG and Linux read shape; native wins. */
+    sz = entry_bridge_soft_nrshape((u64)GJ_SYS_DEBUG_LOG);
+    if (sz != NULL && sz[0] == 'n') {
         u32DeepOk++;
     }
     u32DeepChecks++;
-    sz = entry_bridge_soft_nrshape(1u /* Linux write / native YIELD */);
+    sz = entry_bridge_soft_nrshape((u64)GJ_SYS_YIELD);
     if (sz != NULL && sz[0] == 'n') {
         u32DeepOk++;
     }
@@ -552,10 +552,10 @@ entry_bridge_soft_residual_lean_once(void)
         u32DeepOk++;
     }
     u32DeepChecks++;
-    if (entry_bridge_soft_nr_is_exit_shaped(2u) == 1u &&
+    if (entry_bridge_soft_nr_is_exit_shaped((u64)GJ_SYS_EXIT) == 1u &&
         entry_bridge_soft_nr_is_exit_shaped(60u) == 1u &&
         entry_bridge_soft_nr_is_exit_shaped(231u) == 1u &&
-        entry_bridge_soft_nr_is_exit_shaped(0u) == 0u) {
+        entry_bridge_soft_nr_is_exit_shaped(2u) == 0u) {
         u32DeepOk++;
     }
     /* UDX product surface NRs still frozen (native_shape; never .ko). */
@@ -585,8 +585,8 @@ entry_bridge_soft_residual_lean_once(void)
      * greppable: product=UDX+sshd
      */
     u32HostChecks++;
-    if (GJ_SYS_DDI == 103u && GJ_SYS_NET == 96u &&
-        GJ_SYS_PLATFORM_INFO == 98u && GJ_SYS_NOTIFY_WAIT == 99u) {
+    if (GJ_SYS_DDI == 483u && GJ_SYS_NET == 480u &&
+        GJ_SYS_PLATFORM_INFO == 481u && GJ_SYS_NOTIFY_WAIT == 482u) {
         u32HostOk++;
     }
     u32HostChecks++;
@@ -632,7 +632,7 @@ entry_bridge_soft_residual_lean_once(void)
      * for sessiond/sshd/storaged/vfsd + UDX net door). Soft!=product.
      */
     u32HostChecks++;
-    if (GJ_SYS_SESSION == 95u && GJ_SYS_NET == 96u &&
+    if (GJ_SYS_SESSION == 95u && GJ_SYS_NET == 480u &&
         GJ_SYS_STORE == 97u && GJ_SYS_VFS == 100u) {
         u32HostOk++;
     }
@@ -680,7 +680,7 @@ entry_bridge_soft_residual_lean_once(void)
      * Grep: ENTRY_BRIDGE_C2_DEEPEN
      * Grep: ENTRY_BRIDGE_HOST_LAUNCH
      */
-    kprintf("entry_bridge: soft residual lean PASS ok=%u/%u "
+    kprintf_inv("entry_bridge: soft residual lean PASS ok=%u/%u "
             "deepen_ok=%u/%u host_ok=%u/%u "
             "retclass=1 edge_contract=1 bridge_selects=0 "
             "native_or_linux=dispatch_only hot_cold=linux_dispatch "
@@ -790,7 +790,7 @@ entry_bridge_soft_residual_lean_log(void)
      * Linux/native honesty: bridge never selects; dispatch owns both routes.
      * Dual DoD A/B OPEN: residual agent never closes product USB/NIC DoD.
      */
-    kprintf("entry_bridge: soft residual lean "
+    kprintf_inv("entry_bridge: soft residual lean "
             "path=LSTAR->note_bridge->dispatch "
             "hybrid=OptionC personality=dispatch_only "
             "native=gj_native_syscall_dispatch "
@@ -849,7 +849,7 @@ entry_bridge_soft_residual_lean_log(void)
      * Grep: entry_bridge: soft residual
      * Compact twin - route ownership honesty for Linux/native personality.
      */
-    kprintf("entry_bridge: soft residual "
+    kprintf_inv("entry_bridge: soft residual "
             "edge=LSTAR handoff=gj_syscall_dispatch "
             "native_or_linux=1 hot_cold=1 bridge_selects=0 "
             "native=gj_native_syscall_dispatch "
@@ -878,7 +878,7 @@ entry_bridge_soft_residual_lean_log(void)
      * Never selects personality; never closes Dual DoD A/B; no .ko product.
      * greppable: ENTRY_BRIDGE_C2_DEEPEN
      */
-    kprintf("entry_bridge: soft residual deepen "
+    kprintf_inv("entry_bridge: soft residual deepen "
             "C2=1 edge=LSTAR product=UDX+sshd "
             "product_path=UDX_DDI_hot_cold_ABI after_host_launch=1 "
             "bridge_selects=0 ret_rewrite=0 "
@@ -946,7 +946,7 @@ entry_bridge_soft_residual_lean_log(void)
      * greppable: ENTRY_BRIDGE_HOST_LAUNCH
      * greppable: product=UDX+sshd
      */
-    kprintf("entry_bridge: soft residual host_launch "
+    kprintf_inv("entry_bridge: soft residual host_launch "
             "ENTRY_BRIDGE_HOST_LAUNCH=1 "
             "path=host_launch->LSTAR->dispatch->UDX_or_sshd "
             "product=UDX+sshd product_path=UDX_DDI_hot_cold_ABI "
@@ -990,7 +990,7 @@ entry_bridge_soft_residual_lean_log(void)
      * Dual DoD A/B residual honesty at C2 ABI edge (never product close).
      * A = USB UDX/DDI; B = NIC UDX/DDI; freestanding rtl/USB = SKIP.
      */
-    kprintf("entry_bridge: soft residual DoD OPEN "
+    kprintf_inv("entry_bridge: soft residual DoD OPEN "
             "DoD_A=OPEN need=xhci_udx class=USB_UDX "
             "DoD_B=OPEN need=rtl8168_udx class=NIC_UDX "
             "product=UDX+sshd product_path=UDX_DDI_hot_cold_ABI "
@@ -1005,7 +1005,7 @@ entry_bridge_soft_residual_lean_log(void)
      * Grep: entry_bridge: soft path
      * Claim: bridge notes + intact handoff; native/linux handlers elsewhere.
      */
-    kprintf("entry_bridge: soft path "
+    kprintf_inv("entry_bridge: soft path "
             "claim=LSTAR+note_bridge+dispatch_handoff "
             "native=gj_native_syscall_dispatch "
             "linux=gj_linux_syscall_dispatch "
@@ -1022,7 +1022,7 @@ entry_bridge_soft_residual_lean_log(void)
      * Linux/native entry bridge honesty - Soft!=product · G-AC-1.
      * Dual DoD A/B OPEN at this edge; agent residual never closes.
      */
-    kprintf("entry_bridge: soft honesty "
+    kprintf_inv("entry_bridge: soft honesty "
             "hybrid=OptionC open=1 "
             "native_vs_linux=dispatch_only "
             "product_drivers=userspace udx=1 sshd=1 "
@@ -1039,7 +1039,7 @@ entry_bridge_soft_residual_lean_log(void)
      * Grep: entry_bridge: soft inventory
      * Lean one-line capacity + edge lifetime (alias for older greps).
      */
-    kprintf("entry_bridge: soft inventory enter=%lu null=%lu route=%lu "
+    kprintf_inv("entry_bridge: soft inventory enter=%lu null=%lu route=%lu "
             "handoff=%lu logs=%lu routed=%u handed=%u "
             "lean_ok=%u deepen_ok=%u host_ok=%u "
             "surf_udx=%lu surf_sshd=%lu "
@@ -1062,7 +1062,7 @@ entry_bridge_soft_residual_lean_log(void)
             (unsigned)ENTRY_BRIDGE_SOFT_WAVE);
 
     /* Grep: entry_bridge: soft PASS / entry_bridge: soft inventory PASS */
-    kprintf("entry_bridge: soft inventory PASS wave=%u logs=%lu "
+    kprintf_inv("entry_bridge: soft inventory PASS wave=%u logs=%lu "
             "enter=%lu route=%lu handoff=%lu "
             "lean_ok=%u deepen_ok=%u host_ok=%u lean=1 "
             "soft_ne_product=1 dual=MIT_OR_Apache-2.0 G-AC-1=1 "
@@ -1075,7 +1075,7 @@ entry_bridge_soft_residual_lean_log(void)
             (unsigned)g_u32BridgeSoftLeanOk,
             (unsigned)g_u32BridgeSoftDeepenOk,
             (unsigned)g_u32BridgeSoftHostOk);
-    kprintf("entry_bridge: soft PASS wave=%u logs=%lu lean=1 lean_ok=%u "
+    kprintf_inv("entry_bridge: soft PASS wave=%u logs=%lu lean=1 lean_ok=%u "
             "deepen_ok=%u host_ok=%u soft_ne_product=1 "
             "dual=MIT_OR_Apache-2.0 G-AC-1=1 "
             "hot_cold=dispatch stamp_storm=0 "
@@ -1141,7 +1141,7 @@ entry_bridge_soft_residual_handoff_once(void)
      * Grep: entry_bridge: soft residual handoff
      * Functional deepen: first returning handoff + measured nr/args integrity.
      */
-    kprintf("entry_bridge: soft residual handoff "
+    kprintf_inv("entry_bridge: soft residual handoff "
             "edge=post_dispatch handoff=%lu nr_ok=%lu nr_drift=%lu "
             "arg_ok=%lu arg_drift=%lu nr_intact=%u arg_intact=%u "
             "frame_intact=%u last_nr=%lu last_ret=%lu retclass=%s nrshape=%s "

@@ -51,4 +51,7 @@ _start(void)
 
 	nCode = main(nArgc, ppArgv, ppEnvp);
 	exit(nCode);
+	for (;;) {
+		__asm__ volatile("pause" ::: "memory");
+	}
 }

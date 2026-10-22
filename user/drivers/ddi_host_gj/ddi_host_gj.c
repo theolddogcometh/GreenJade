@@ -446,8 +446,22 @@ static void
 msg(const char *sz)
 {
     size_t n = 0;
+    const char *p;
+    int fFail = 0;
 
     if (sz == 0) {
+        return;
+    }
+    /* Residual/inventory/PASS stay off the log. FAIL is needed. */
+    p = sz;
+    while (*p != '\0') {
+        if (p[0] == 'F' && p[1] == 'A' && p[2] == 'I' && p[3] == 'L') {
+            fFail = 1;
+            break;
+        }
+        p++;
+    }
+    if (fFail == 0) {
         return;
     }
     while (sz[n] != '\0') {
@@ -5703,11 +5717,19 @@ main(void)
     return 0;
 }
 
+/*
+ * keep_live: park on GJ_SYS_YIELD 484. Never gj_exit — its pause
+ * fallback busy-spins in GJ_QOS_DRIVER and starves rtl8168_udx
+ * (timer preempt is request-only; kmain 32-yield never finishes).
+ * Even-gen DRIVER self-pick is a no-op; second yield is odd-gen
+ * longest-wait so rtl's L2 poll actually runs. Dual DoD B OPEN.
+ */
 void
 _start(void)
 {
-    int n;
-
-    n = main();
-    gj_exit(n);
+    (void)main();
+    for (;;) {
+        gj_yield();
+        gj_yield();
+    }
 }

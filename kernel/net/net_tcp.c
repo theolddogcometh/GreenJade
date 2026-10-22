@@ -69,7 +69,8 @@
  *   greppable: denser_h1_sub | denser_path_sub | thr-only door eth poll
  *
  * Multi-segment TX (product / netstackd 3000 B bulk smoke):
- *   net_tcp_send chunks payloads into TCP_MSS (1024) segments with FL_PSH.
+ *   net_tcp_send chunks payloads into TCP_MSS segments with FL_PSH.
+ *   A built frame fits GJ_ETH_FRAME_LEN (shim MTU, no FCS).
  *   Door bounce NET_XFER_MAX (4096) must stay ≥ bulk; one SEND -> ≥3 segs.
  *   Loopback path requires full peer RX push per segment (no silent short
  *   fill) so multi-seg integrity holds across the whole door transfer.
@@ -118,12 +119,17 @@
  * greppable: denser_h1_sub | denser_path_sub | thr-only door eth poll
  * greppable: stamp-free bar v2026.08.04.75 | never invent .76
  */
+#include <gj/fb_console.h>
 #include <gj/klog.h>
 #include <gj/net_door.h>
+#include <gj/net_eth.h>
 #include <gj/net_l2.h>
 #include <gj/net_tcp.h>
+#include <gj/spinlock.h>
 #include <gj/string.h>
+#include <gj/thread.h>
 #include <gj/timer.h>
+#include <gj/vfs_ram.h>
 #include <gj/virtio_net.h>
 
 #define TCP_MAX      16
@@ -131,8 +137,8 @@
 /* RX ring + design per-call TX cap; both ≥ multi-seg bulk (3000) + preamble. */
 #define TCP_RX_MAX   4096
 #define TCP_TX_MAX   4096
-/* Multi-seg chunk size; eth frames stay under MTU (hdr+MSS ≤ 1518). */
-#define TCP_MSS      1024
+/* One segment. 14+20+20+MSS = GJ_ETH_FRAME_LEN at MTU 1500. */
+#define TCP_MSS      (GJ_ETH_DATA_LEN - 40u)
 #define TCP_WND      4096
 /*
  * SYN-ACK rtx: lab rtl TX can be busy (ARP greets / ICMP). Prefer shorter
@@ -366,6 +372,20 @@ tcp_udx_tx_full(void)
 }
 
 /*
+ * Ident / last-seg / bare-FIN rtx: a copy already waits in ETH_TX_PULL.
+ * Re-enqueue fills the door (drop_head) so ARP/ICMP cannot land.
+ * SYN-ACK still uses tcp_udx_tx_full only. Soft!=product Dual DoD B.
+ */
+static int
+tcp_udx_tx_copy_queued(void)
+{
+	return (tcp_udx_l2_live() != 0 &&
+		net_door_udx_tx_pending() != 0u)
+		   ? 1
+		   : 0;
+}
+
+/*
  * Pull guest IP/MAC from net_l2 whenever a backend is selected or UDX L2
  * is live (ETH_UDX_READY under freestanding rtl SKIP). Ready==0 (handoff
  * pending / not up) still exposes the programmed lab IP so SYN demux does
@@ -476,12 +496,17 @@ struct tcp_sock {
 	u8  aRip[4];
 	u8  aRmac[6];
 	u16 u16PeerWnd;
-	u16 u16Pad;
+	u8  u8Hold; /* accept extra: parent close(newsock) != last-ref FIN */
+	u8  u8Taken; /* 1 = accept() took this TCB; not AcceptQ / listen POLLIN */
 	u32 u32SndUna;
 	u32 u32SndNxt;
 	u32 u32RcvNxt;
 	u32 u32RxLen;
 	u32 u32RxHead;
+	u32 u32RxTot; /* bytes pushed on this TCB */
+	u8  u8RxKick; /* one ppoll wake after the client KEX */
+	u8  u8PostAuth; /* 1 = server send passed userauth */
+	u32 u32TxApp; /* payload bytes this socket accepted */
 	u8  aRx[TCP_RX_MAX];
 	/* retransmit: last unacked data segment, or SYN/SYN-ACK (u8RtxSyn) */
 	u32 u32RtxSeq;
@@ -493,16 +518,17 @@ struct tcp_sock {
 	u8  u8RtxSyn; /* 1 = control SYN/SYN-ACK rtx (no data payload) */
 	u8  u8RtxBusy; /* 1 = last TX busy -> immediate poll rtx. Soft!=product. */
 	u8  u8RtxBusyN; /* busy-attempt counter for rate-limited logs */
+	u8  u8IdentLamp; /* bit0=tx kprintf once, bit1=skip kprintf once */
+	u8  u8Pad3;
 	i16 i16Peer;
-	u16 u16Pad3;
 	u32 u32TwTick; /* TIME_WAIT start (ms) */
 };
 
 /*
- * Dual DoD B: re-busy :22 SYN-ACK / banner only when never-landed or still
- * TX-fail. Clean post-success uses denser wall interval (POST22_DIV) - do
- * not re-arm busy every multi-pass or RtxCount burns to giveup before peer
- * ACK under pure POLL flood. Soft!=product.
+ * Dual DoD B: re-busy :22 SYN-ACK / banner only when never-enqueued or still
+ * TX-fail. Door enqueue is not peer ACK. After ident enqueue, POST22 wall
+ * (not int0) so RtxCount does not burn TCP_RTX_MAX in one poll.
+ * Soft!=product.
  */
 static int
 tcp_rtx22_need_busy(const struct tcp_sock *p)
@@ -510,15 +536,213 @@ tcp_rtx22_need_busy(const struct tcp_sock *p)
 	if (p == 0 || p->u8RtxValid == 0u) {
 		return 0;
 	}
-	if (p->u8RtxBusy != 0u || p->u8RtxBusyN != 0u ||
-	    p->u32RtxCount == 0u) {
+	if (p->u8RtxBusy != 0u || p->u8RtxBusyN != 0u) {
+		return 1;
+	}
+	if (p->u32RtxCount == 0u) {
+		/*
+		 * Ident already enqueued (SndNxt past last-seg): wall rtx.
+		 * Never-enqueued (SndNxt still at RtxSeq) stays int0.
+		 */
+		if (p->u16Lport == (u16)TCP_SOFT_SSH_PORT &&
+		    p->u8RtxSyn == 0u && p->u32RtxLen > 0u &&
+		    p->u32SndNxt != p->u32RtxSeq) {
+			return 0;
+		}
 		return 1;
 	}
 	return 0;
 }
 
 static struct tcp_sock g_aT[TCP_MAX];
+/* sshd-session + poll rtx + input ACK share slots; no other lock. */
+static struct gj_spinlock g_lockT = GJ_SPINLOCK_INIT;
+static u32 g_u32LockHeld;
 static u32 g_u32Accepts;
+
+static void
+tcp_lock(void)
+{
+	gj_spin_lock(&g_lockT);
+	g_u32LockHeld = 1u;
+}
+
+static void
+tcp_unlock(void)
+{
+	g_u32LockHeld = 0u;
+	gj_spin_unlock(&g_lockT);
+}
+
+/* 1 = last-seg still unacked at a different seq than this SEND. */
+static int
+tcp_lastseg_keep(u32 u32S, u32 u32Seq)
+{
+	if (u32S >= TCP_MAX || g_aT[u32S].u8RtxValid == 0u ||
+	    g_aT[u32S].u8RtxSyn != 0u || g_aT[u32S].u32RtxLen == 0u) {
+		return 0;
+	}
+	if (g_aT[u32S].u32SndUna >=
+	    g_aT[u32S].u32RtxSeq + g_aT[u32S].u32RtxLen) {
+		return 0;
+	}
+	return (u32Seq != g_aT[u32S].u32RtxSeq) ? 1 : 0;
+}
+
+/*
+ * Tiny SSH records (WINDOW_ADJUST / CHANNEL_SUCCESS / EOF / close).
+ * Unique-small is ≤128. Unique-MSS second while last-seg RtxLen>=MSS
+ * is 225 leftover (lastseg_keep owns aRtx). ECDH_REPLY
+ * waits for ACK. Last-seg may be coalesced KEX/OPEN_CONFIRM. Not
+ * past+chunk bulk. Same-write MSS leftover stays one-unacked (225 / 229).
+ */
+#define TCP_SSH_SMALL_MAX 128u
+/* POLLOUT stand-in: >SMALL_MAX <MSS so 500–900 B EAGAIN is honest. Not 0 (229). */
+#define TCP_SSH_POLLOUT_PROBE 512u
+
+static int tcp_slot_ident22_waiting(u32 u32S);
+static int tcp_slot_ident22_never_enq(u32 u32S);
+
+/*
+ * 1 = UDX :22 may enqueue unique-small (≤128) while last-seg is in
+ * ETH_TX_PULL. Unique next-seq (SndNxt == landed): ≤SMALL_MAX even
+ * if last RtxLen >= MSS (WINDOW_ADJUST), or one
+ * extra ≤MSS when last-seg was not MSS. Unique-MSS second while
+ * last-seg RtxLen>=MSS is 225 leftover. ECDH_REPLY (~500–900)
+ * waits for KEXINIT ACK (in_flight==0). Follow-up while past
+ * ≤2*SMALL_MAX so 98/96/97 can TX after 93+99 when last was not MSS.
+ * Last-seg itself may exceed 128. Ident copies stay skip_copy.
+ * Never-enqueued first ident still SEND (waiting is true until peer ACK;
+ * in_flight must not EAGAIN it). After ident enqueue (SndNxt != RtxSeq)
+ * unique next-seq may SEND. Same-write leftover (SndNxt > landed) with
+ * last MSS stays one-unacked (225 / 229). Not past+chunk bulk.
+ * lastseg_keep owns aRtx. virtio/loop stay off. Dual DoD B OPEN.
+ */
+static int
+tcp_udx22_small_second(u32 u32S, u32 u32Chunk)
+{
+	u32 u32RtxLen;
+	u32 u32Landed;
+	u32 u32Past;
+
+	if (u32S >= TCP_MAX || g_aT[u32S].u8Used == 0u) {
+		return 0;
+	}
+	if (tcp_udx_l2_live() == 0 ||
+	    g_aT[u32S].u16Lport != (u16)TCP_SOFT_SSH_PORT ||
+	    g_aT[u32S].u8IsLoop != 0u) {
+		return 0;
+	}
+	/* First ident (never-enqueued) and post-enqueue unique next-seq. */
+	if (tcp_slot_ident22_never_enq(u32S) != 0) {
+		return 1;
+	}
+	if (tcp_slot_ident22_waiting(u32S) != 0) {
+		return 1;
+	}
+	if (g_aT[u32S].u8RtxValid == 0u || g_aT[u32S].u8RtxSyn != 0u) {
+		return 0;
+	}
+	u32RtxLen = g_aT[u32S].u32RtxLen;
+	if (u32RtxLen == 0u) {
+		return 0;
+	}
+	u32Landed = g_aT[u32S].u32RtxSeq + u32RtxLen;
+	if (g_aT[u32S].u32SndNxt < u32Landed) {
+		return 0;
+	}
+	u32Past = g_aT[u32S].u32SndNxt - u32Landed;
+	if (g_aT[u32S].u32SndUna >= g_aT[u32S].u32SndNxt) {
+		return 0;
+	}
+	if (g_aT[u32S].u32SndNxt == u32Landed) {
+		/*
+		 * Unique next-seq: ≤SMALL_MAX even if last was MSS
+		 * (WINDOW_ADJUST). Unique-MSS second is 225 leftover;
+		 * ECDH_REPLY waits for ACK. Dual DoD B OPEN.
+		 */
+		if (u32Chunk <= TCP_SSH_SMALL_MAX) {
+			return 1;
+		}
+		if (u32RtxLen >= (u32)TCP_MSS) {
+			return 0;
+		}
+		return (u32Chunk <= (u32)TCP_MSS) ? 1 : 0;
+	}
+	/* Same-write leftover after MSS last-seg: one-unacked (225 / 229). */
+	if (u32RtxLen >= (u32)TCP_MSS) {
+		return 0;
+	}
+	if (u32Chunk > TCP_SSH_SMALL_MAX) {
+		if (u32Chunk >= (u32)TCP_MSS) {
+			return 0;
+		}
+	}
+	if (u32Past <= 2u * TCP_SSH_SMALL_MAX) {
+		return 1;
+	}
+	return 0;
+}
+
+/*
+ * POLLOUT while UDX :22 unacked: probe >SMALL_MAX so unique next-seq
+ * with last-seg RtxLen>=MSS is off (ECDH_REPLY 500–900 would EAGAIN).
+ * Unique-small send policy unchanged. Same-write leftover (SndNxt >
+ * landed) stays off (225 / 229). Probe not 0 (229). Dual DoD B OPEN.
+ */
+int
+net_tcp_ssh_post_auth(void)
+{
+	u32 i;
+
+	for (i = 0; i < TCP_MAX; i++) {
+		if (g_aT[i].u8Used == 0u || g_aT[i].u8IsLoop != 0u) {
+			continue;
+		}
+		if (g_aT[i].u16Lport != (u16)TCP_SOFT_SSH_PORT) {
+			continue;
+		}
+		if (g_aT[i].u8PostAuth != 0u) {
+			return 1;
+		}
+	}
+	return 0;
+}
+
+int
+net_tcp_ssh_past_kex(void)
+{
+	u32 i;
+
+	for (i = 0; i < TCP_MAX; i++) {
+		u32 u32Sent;
+		u32 u32Isn;
+
+		if (g_aT[i].u8Used == 0u || g_aT[i].u8IsLoop != 0u) {
+			continue;
+		}
+		if (g_aT[i].u16Lport != (u16)TCP_SOFT_SSH_PORT ||
+		    g_aT[i].u8State != ST_ESTABLISHED) {
+			continue;
+		}
+		u32Isn = 0x1000u + i * 0x100u;
+		if (g_aT[i].u32SndNxt <= u32Isn) {
+			continue;
+		}
+		u32Sent = g_aT[i].u32SndNxt - u32Isn;
+		if (u32Sent > 2900u) {
+			return 1;
+		}
+	}
+	return 0;
+}
+
+static int
+tcp_udx22_pollout_tiny(u32 u32S)
+{
+	return tcp_udx22_small_second(u32S, TCP_SSH_POLLOUT_PROBE);
+}
+
 static u32 g_u32Segs;
 static u32 g_u32RxB;
 static u32 g_u32TxB;
@@ -529,8 +753,9 @@ static u16 g_u16IpId;
 static i32 g_i32SoftListen22 = -1;
 
 /*
- * Wire TX success: bump RtxCount off 0 so need_busy does not treat a clean
- * first land as never-landed (post-success every-poll thrash). Soft!=product.
+ * Wire TX enqueue: bump RtxCount off 0 so need_busy does not int0-thrash
+ * SYN-ACK. Unacked :22 ident is not landed (ETH_TX_PULL != peer ACK).
+ * Soft!=product. Dual DoD B OPEN.
  */
 static void
 tcp_rtx_mark_landed(u32 s)
@@ -538,12 +763,207 @@ tcp_rtx_mark_landed(u32 s)
 	if (s >= TCP_MAX || g_aT[s].u8Used == 0u) {
 		return;
 	}
+	g_aT[s].u8RtxBusy = 0;
+	g_aT[s].u8RtxBusyN = 0;
+	if (tcp_slot_ident22_waiting(s) != 0) {
+		return;
+	}
 	if (g_aT[s].u32RtxCount == 0u) {
 		g_aT[s].u32RtxCount = 1u;
 	}
-	g_aT[s].u8RtxBusy = 0;
-	g_aT[s].u8RtxBusyN = 0;
 }
+
+/*
+ * Live :22 ESTAB waiting for SSH-2.0 ident (never-landed banner, or
+ * 3WHS done with no payload yet). Dual DoD B OPEN.
+ */
+static int
+tcp_slot_ident22_waiting(u32 u32S)
+{
+	u32 u32Isn1;
+
+	if (u32S >= TCP_MAX || g_aT[u32S].u8Used == 0u ||
+	    g_aT[u32S].u8IsLoop != 0u) {
+		return 0;
+	}
+	if (g_aT[u32S].u16Lport != (u16)TCP_SOFT_SSH_PORT) {
+		return 0;
+	}
+	if (g_aT[u32S].u8State != ST_ESTABLISHED ||
+	    g_aT[u32S].u8RstSeen != 0u) {
+		return 0;
+	}
+	u32Isn1 = 0x1000u + u32S * 0x100u + 1u;
+	/*
+	 * First payload is ident. Stay waiting until the peer ACKs it
+	 * (not merely until net_l2_tx land=1). Else leftover session-1
+	 * rtx fills ETH_TX_PULL and drop_head eats the 22-byte banner.
+	 * Dual DoD B OPEN.
+	 */
+	if (g_aT[u32S].u8RtxValid != 0u && g_aT[u32S].u8RtxSyn == 0u &&
+	    g_aT[u32S].u32RtxLen > 0u && g_aT[u32S].u32RtxSeq <= u32Isn1 &&
+	    g_aT[u32S].u32SndUna <= g_aT[u32S].u32RtxSeq) {
+		return 1;
+	}
+	if (g_aT[u32S].u32SndNxt == g_aT[u32S].u32SndUna &&
+	    g_aT[u32S].u32SndNxt <= u32Isn1) {
+		return 1;
+	}
+	return 0;
+}
+
+/*
+ * 1 = live :22 ESTAB whose SSH ident has not been enqueued. Waiting
+ * stays until peer ACK; never-enqueued is SndNxt still at ISN+1 /
+ * RtxSeq (or no data arm). SYN in-flight (SndNxt != SndUna) with no
+ * payload yet is still owed. Dual DoD B OPEN.
+ */
+static int
+tcp_slot_ident22_never_enq(u32 u32S)
+{
+	u32 u32Isn1;
+
+	if (tcp_slot_ident22_waiting(u32S) != 0) {
+		if (g_aT[u32S].u8RtxValid == 0u ||
+		    g_aT[u32S].u32SndNxt == g_aT[u32S].u32RtxSeq ||
+		    g_aT[u32S].u32SndNxt == g_aT[u32S].u32SndUna) {
+			return 1;
+		}
+		return 0;
+	}
+	if (u32S >= TCP_MAX || g_aT[u32S].u8Used == 0u ||
+	    g_aT[u32S].u8IsLoop != 0u) {
+		return 0;
+	}
+	if (g_aT[u32S].u16Lport != (u16)TCP_SOFT_SSH_PORT ||
+	    g_aT[u32S].u8State != ST_ESTABLISHED ||
+	    g_aT[u32S].u8RstSeen != 0u) {
+		return 0;
+	}
+	u32Isn1 = 0x1000u + u32S * 0x100u + 1u;
+	if (g_aT[u32S].u32SndNxt > u32Isn1) {
+		return 0;
+	}
+	if (g_aT[u32S].u8RtxValid != 0u && g_aT[u32S].u8RtxSyn == 0u &&
+	    g_aT[u32S].u32RtxLen > 0u &&
+	    g_aT[u32S].u32SndNxt != g_aT[u32S].u32RtxSeq) {
+		return 0;
+	}
+	return 1;
+}
+
+static int
+tcp_ident22_waiting_other(u32 u32Skip)
+{
+	u32 i;
+
+	for (i = 0; i < TCP_MAX; i++) {
+		if (i != u32Skip && tcp_slot_ident22_waiting(i) != 0) {
+			return 1;
+		}
+	}
+	return 0;
+}
+
+/*
+ * Session-1 leftover :22 CLOSE_WAIT/FIN/last-seg. Live AcceptQ ident
+ * is not leftover. Dual DoD B OPEN.
+ */
+static int
+tcp_slot_leftover22_rtx(u32 u32S)
+{
+	u8 u8St;
+
+	if (u32S >= TCP_MAX || g_aT[u32S].u8Used == 0u) {
+		return 0;
+	}
+	if (g_aT[u32S].u16Lport != (u16)TCP_SOFT_SSH_PORT) {
+		return 0;
+	}
+	if (g_aT[u32S].u8AcceptQ != 0u && g_aT[u32S].u8Taken == 0u) {
+		return 0;
+	}
+	u8St = g_aT[u32S].u8State;
+	if (tcp_slot_ident22_waiting(u32S) != 0) {
+		return 0;
+	}
+	if (u8St == ST_CLOSE_WAIT || u8St == ST_FIN_WAIT1 ||
+	    u8St == ST_FIN_WAIT2 || u8St == ST_LAST_ACK) {
+		return 1;
+	}
+	if (g_aT[u32S].u8FinSent != 0u) {
+		return 1;
+	}
+	if (u8St == ST_ESTABLISHED && g_aT[u32S].u8Taken != 0u &&
+	    g_aT[u32S].u8RtxValid != 0u && g_aT[u32S].u8RtxSyn == 0u &&
+	    tcp_slot_ident22_waiting(u32S) == 0) {
+		return 1;
+	}
+	return 0;
+}
+
+/* 1 = leftover :22 rtx would starve a live session-2 ident. */
+static int
+tcp_skip_leftover22_rtx(u32 u32S)
+{
+	if (tcp_slot_leftover22_rtx(u32S) == 0) {
+		return 0;
+	}
+	return tcp_ident22_waiting_other(u32S);
+}
+
+/*
+ * Ident/FIN rtx skip. After first enqueue, occupancy is
+ * tcp_udx_tx_copy_queued (any pending), not cap. land=1 is
+ * enqueue, not wire; host has not necessarily seen SSH-2.0. Never-enqueued
+ * ident (RtxValid && SndNxt==RtxSeq, or SndNxt==SndUna) still TX. Other
+ * last-seg: skip if any copy already waits in ETH_TX_PULL. Dual DoD B OPEN.
+ */
+static int
+tcp_udx_ident_copy_skip(u32 u32S)
+{
+	if (u32S >= TCP_MAX || g_aT[u32S].u8Used == 0u) {
+		return 0;
+	}
+	if (tcp_slot_ident22_never_enq(u32S) != 0) {
+		return 0;
+	}
+	if (tcp_slot_ident22_waiting(u32S) != 0) {
+		/* Ident copies only. Unique KEXINIT is not SSH-2.0-. */
+		if (g_aT[u32S].u32RtxLen < 8u ||
+		    memcmp(g_aT[u32S].aRtx, "SSH-2.0-", 8) != 0) {
+			return 0;
+		}
+		return tcp_udx_tx_copy_queued();
+	}
+	if (g_aT[u32S].u32RtxCount == 0u) {
+		return 0;
+	}
+	return tcp_udx_tx_copy_queued();
+}
+
+/*
+ * Skip last-seg TX at door cap. Never-enqueued :22 ident still tries
+ * (enqueue is not ACK). After first enqueue, skip at cap (same as
+ * occupancy). Dual DoD B OPEN.
+ */
+static int
+tcp_udx_ident_skip_full(u32 u32S)
+{
+	if (tcp_udx_tx_full() == 0) {
+		return 0;
+	}
+	if (tcp_slot_ident22_never_enq(u32S) != 0 ||
+	    tcp_slot_ident22_waiting(u32S) != 0) {
+		return tcp_udx_ident_copy_skip(u32S);
+	}
+	return 1;
+}
+
+#define TCP_IDENT_LAMP_TX   1u
+#define TCP_IDENT_LAMP_SKIP 2u
+static void tcp_ident22_note(u32 u32S, const char *szWhat, u32 u32Cb, int nLand);
+
 /* Once-ish lamp for greppable soft listen :22 (no periodic multi-ensure storm). */
 static u8 g_u8SoftListen22Logged;
 static u32 g_u32SoftListen22Ticks;
@@ -557,6 +977,10 @@ static u32 g_u32SoftPollStampN;
 
 /* Forward: soft ensure listen :22 after net_l2 ready (defined near poll). */
 static void tcp_soft_ensure_listen22(void);
+static int tcp_slot_listen22(u32 u32S);
+static int tcp_slot_reclaim22(u32 u32S);
+static int tcp_slot_is_listener(u32 u32S);
+static void tcp_heal_leftover_estab22(void);
 
 /* 1 = may emit one residual/ensure/poll stamp; 0 = silence (cap hit). */
 static int
@@ -617,6 +1041,10 @@ struct tcp_soft {
 	u64 u64AcceptQRehook; /* listen/accept/poll ready ESTABLISHED rehook */
 	u64 u64InputHit;     /* net_tcp_input consumed frame */
 	u64 u64InputMiss;    /* ignored / not ours */
+	u64 u64InputAck22;   /* :22 ACK passed dest_is_ours (handshake) */
+	u64 u64AcceptTake;   /* net_tcp_accept returned a child fd */
+	u64 u64IdentTx22;    /* :22 payload landed net_l2_tx (ident/data) */
+	u64 u64IdentSkip22;  /* :22 ident/FIN rtx skipped (copy/leftover) */
 	u64 u64InputLabDemux; /* dest lab 10.200.125.50 accepted (silent) */
 	u64 u64InputDemuxForce; /* rtl/lab force path used (silent) */
 	u64 u64InputSyn;     /* passive SYN accepted into table */
@@ -660,6 +1088,42 @@ tcp_soft_bump(u64 *pCnt)
 		return;
 	}
 	(*pCnt)++; /* wrap OK */
+}
+
+/*
+ * Once-per-slot ident glass (GOP keeps this prefix; net_tcp: soft is dropped).
+ * land=1 = payload reached net_l2_tx (UDX ETH_TX_PULL / virtio). Dual DoD B OPEN.
+ */
+static void
+tcp_ident22_note(u32 u32S, const char *szWhat, u32 u32Cb, int nLand)
+{
+	u8 u8Bit;
+
+	if (u32S >= TCP_MAX || szWhat == NULL) {
+		return;
+	}
+	if (g_aT[u32S].u16Lport != (u16)TCP_SOFT_SSH_PORT) {
+		return;
+	}
+	if (nLand != 0) {
+		/* Every payload L2 TX (hold9 id=). kprintf once per slot. */
+		tcp_soft_bump(&g_soft.u64IdentTx22);
+		u8Bit = (u8)TCP_IDENT_LAMP_TX;
+	} else {
+		u8Bit = (u8)TCP_IDENT_LAMP_SKIP;
+		/* Poll skip is sticky; count/lamp once or sk= races. */
+		if ((g_aT[u32S].u8IdentLamp & u8Bit) != 0u) {
+			return;
+		}
+		tcp_soft_bump(&g_soft.u64IdentSkip22);
+	}
+	if ((g_aT[u32S].u8IdentLamp & u8Bit) != 0u) {
+		return;
+	}
+	g_aT[u32S].u8IdentLamp = (u8)(g_aT[u32S].u8IdentLamp | u8Bit);
+	kprintf("net_tcp: ident22 %s slot=%u cb=%u land=%d rtxc=%u id=%u sk=%u\n",
+	    szWhat, u32S, u32Cb, nLand, g_aT[u32S].u32RtxCount,
+	    (u32)g_soft.u64IdentTx22, (u32)g_soft.u64IdentSkip22);
 }
 
 /* Live-table tallies for soft inventory (no alloc; walk TCP_MAX). */
@@ -811,7 +1275,7 @@ tcp_soft_print(int fForce)
 		g_soft.u32SoftLogN++;
 	}
 	/* Grep: net: tcp soft inventory (one-line; never multi-kprintf) */
-	kprintf("net: tcp soft inventory used=%u free=%u listen=%u estab=%u "
+	kprintf_inv("net: tcp soft inventory used=%u free=%u listen=%u estab=%u "
 		"syn=%u pending=%u accept=%llu shut=%llu name=%llu peer=%llu "
 		"rtx=%llu hwm=%llu ops=%llu log_n=%u "
 		"(one-line Soft!=product Dual DoD B; !=host_banner_proof; "
@@ -1124,7 +1588,7 @@ tcp_soft_residual_lean_once(void)
 	 * One lean line - Soft!=product dual license; no version stamp; no storm.
 	 * H2 once. denser multi-arm wire22 listen/accept path honesty.
 	 */
-	kprintf("net_tcp: soft residual lean "
+	kprintf_inv("net_tcp: soft residual lean "
 		"class=C1 dual_dod_a=OPEN dual_dod_b=OPEN "
 		"product_sshd_tcp22=OPEN until_DUT=1 "
 		"freestanding_class=SKIP product=UDX "
@@ -1166,7 +1630,7 @@ tcp_soft_residual_lean_once(void)
 	 * path honesty (once; Soft!=product; H2 once; product_sshd_tcp22=OPEN
 	 * until DUT).
 	 */
-	kprintf("net_tcp: soft residual wire22 Soft!=product "
+	kprintf_inv("net_tcp: soft residual wire22 Soft!=product "
 		"wire_handoff+tcp22=1 wire22_ok=%u denser=1 denser_arms=%u/%u "
 		"denser_h1_sub=%u/%u denser_path_sub=%u/%u "
 		"listen_accept_path_ok=%u listen_accept_path_honesty=1 "
@@ -1216,7 +1680,7 @@ tcp_soft_residual_lean_once(void)
 	 * greppable: arm_product_sshd_open | until_DUT | product_sshd_tcp22=OPEN
 	 * greppable: denser_h1_sub | denser_path_sub | thr-only door eth poll
 	 */
-	kprintf("net_tcp: soft residual wire22 denser Soft!=product denser=1 "
+	kprintf_inv("net_tcp: soft residual wire22 denser Soft!=product denser=1 "
 		"STRONGER=1 denser_arms=%u/%u denser_min=%u wire22_ok=%u "
 		"arm_h1_poll=%u denser_h1_sub=%u/%u denser_path_sub=%u/%u "
 		"arm_listen22=%u arm_accept22=%u "
@@ -1256,7 +1720,7 @@ tcp_soft_residual_lean_once(void)
 		 * Soft residual only - never product Dual DoD close.
 		 * H2 once. denser multi-arm wire22 listen/accept path honesty.
 		 */
-		kprintf("net_tcp: soft residual lean PASS checks=%u ok=%u "
+		kprintf_inv("net_tcp: soft residual lean PASS checks=%u ok=%u "
 			"class=C1 dual_dod_a=OPEN dual_dod_b=OPEN "
 			"product_sshd_tcp22=OPEN until_DUT=1 "
 			"freestanding_class=SKIP "
@@ -1386,9 +1850,38 @@ static int
 alloc_slot(void)
 {
 	u32 i;
+	u32 u32Pass;
 
-	for (i = 0; i < TCP_MAX; i++) {
-		if (!g_aT[i].u8Used) {
+	for (u32Pass = 0; u32Pass < 2u; u32Pass++) {
+		for (i = 0; i < TCP_MAX; i++) {
+			if (u32Pass == 0u) {
+				if (g_aT[i].u8Used != 0u) {
+					continue;
+				}
+			} else {
+				/* ST_CLOSED / TIME_WAIT / RST / leftover :22. */
+				if (g_aT[i].u8Used == 0u) {
+					continue;
+				}
+				if (g_aT[i].u8Listening != 0u ||
+				    g_aT[i].u8AcceptQ != 0u ||
+				    g_aT[i].u8State == ST_LISTEN ||
+				    g_aT[i].u8State == ST_SYN_RCVD ||
+				    tcp_slot_listen22(i)) {
+					continue;
+				}
+				/* Live ESTABLISHED is KEX — do not steal. */
+				if (g_aT[i].u8State == ST_ESTABLISHED &&
+				    g_aT[i].u8RstSeen == 0u) {
+					continue;
+				}
+				if (g_aT[i].u8State != ST_CLOSED &&
+				    g_aT[i].u8State != ST_TIME_WAIT &&
+				    g_aT[i].u8RstSeen == 0u &&
+				    !tcp_slot_reclaim22(i)) {
+					continue;
+				}
+			}
 			memset(&g_aT[i], 0, sizeof(g_aT[i]));
 			g_aT[i].u8Used = 1;
 			g_aT[i].i16Peer = -1;
@@ -1445,10 +1938,34 @@ now_ms(void)
 	return (u32)(timer_mono_nsec() / 1000000ull);
 }
 
+static void trace72_ack(u32 s);
+
+/* Segment payload. ifconfig mtu lowers it. Headers stay in the frame. */
+static u32
+tcp_udx_mss_now(void)
+{
+	u32 u32Mss;
+	int nMtu;
+
+	u32Mss = TCP_MSS;
+	nMtu = net_if_mtu_get();
+	if (nMtu > 40) {
+		u32 u32Room;
+
+		u32Room = (u32)nMtu - 40u;
+		if (u32Room < u32Mss) {
+			u32Mss = u32Room;
+		}
+	} else {
+		u32Mss = 1u;
+	}
+	return u32Mss;
+}
+
 static int
 tcp_tx_raw(u32 s, u8 flags, u32 seq, const u8 *pPay, u32 cbPay)
 {
-	u8 aOut[1518];
+	u8 aOut[GJ_ETH_FRAME_LEN];
 	u8 *pIp;
 	u8 *pTcp;
 	u32 cbTcp;
@@ -1529,9 +2046,12 @@ tcp_tx_raw(u32 s, u8 flags, u32 seq, const u8 *pPay, u32 cbPay)
 	if (net_l2_ready() == 0 && !virtio_net_ready()) {
 		return -1;
 	}
-	/* Eth: one segment ≤ MSS; frame buf is 1518 (14+20+20+MSS). */
+	/* Eth: one segment. Frame buf is GJ_ETH_FRAME_LEN. */
 	if (cbPay > TCP_MSS) {
 		cbPay = TCP_MSS;
+	}
+	if (tcp_udx_l2_live() != 0 && cbPay > tcp_udx_mss_now()) {
+		cbPay = tcp_udx_mss_now();
 	}
 	memset(aOut, 0, sizeof(aOut));
 	memcpy(aOut, g_aT[s].aRmac, 6);
@@ -1541,6 +2061,13 @@ tcp_tx_raw(u32 s, u8 flags, u32 seq, const u8 *pPay, u32 cbPay)
 	pIp = aOut + 14;
 	pIp[0] = 0x45;
 	cbTcp = 20u + cbPay;
+	/*
+	 * UDX SYN/SYN-ACK: MSS option so the peer does not fall back to
+	 * 536. Four bytes, data offset 6. No window scale. Dual DoD B OPEN.
+	 */
+	if ((flags & FL_SYN) != 0 && tcp_udx_l2_live() != 0) {
+		cbTcp = 24u + cbPay;
+	}
 	cbIp = 20u + cbTcp;
 	pIp[2] = (u8)(cbIp >> 8);
 	pIp[3] = (u8)cbIp;
@@ -1580,7 +2107,16 @@ tcp_tx_raw(u32 s, u8 flags, u32 seq, const u8 *pPay, u32 cbPay)
 		pTcp[10] = (u8)(ack >> 8);
 		pTcp[11] = (u8)ack;
 	}
-	pTcp[12] = (5 << 4); /* data offset = 5 (20-byte hdr, no options) */
+	if ((flags & FL_SYN) != 0 && tcp_udx_l2_live() != 0 &&
+	    cbTcp >= 24u + cbPay) {
+		pTcp[12] = (6 << 4); /* 24-byte hdr: MSS */
+		pTcp[20] = 2;
+		pTcp[21] = 4;
+		pTcp[22] = (u8)(tcp_udx_mss_now() >> 8);
+		pTcp[23] = (u8)(tcp_udx_mss_now() & 0xffu);
+	} else {
+		pTcp[12] = (5 << 4); /* data offset = 5 (20-byte hdr) */
+	}
 	pTcp[13] = flags;
 	wnd = (u16)(TCP_RX_MAX - g_aT[s].u32RxLen);
 	if (wnd > TCP_WND) {
@@ -1602,11 +2138,47 @@ tcp_tx_raw(u32 s, u8 flags, u32 seq, const u8 *pPay, u32 cbPay)
 	if (cbTot < 60u) {
 		cbTot = 60u;
 	}
-	if (net_l2_tx(aOut, cbTot) != 0) {
-		return -1;
+	/*
+	 * Queued :22 KEX still has the ack from when it was built.
+	 * pull copies that KEX before a later pure ACK, so the peer
+	 * retransmits. Stamp live RcvNxt onto those frames first.
+	 * Single vCPU; g_lockT still held. Dual DoD B OPEN.
+	 */
+	if (s < TCP_MAX && g_aT[s].u8Used != 0u &&
+	    g_aT[s].u16Lport == (u16)TCP_SOFT_SSH_PORT &&
+	    (flags & FL_ACK) != 0u) {
+		net_door_udx_tx_set_ack(g_aT[s].u16Lport,
+		    g_aT[s].u16Rport, g_aT[s].u32RcvNxt);
+		if (cbPay == 0u) {
+			trace72_ack(s);
+		}
+	}
+	/*
+	 * Spinlock is not recursive. net_l2_tx must not run under g_lockT
+	 * (nested input/poll/send). Frame is already on the stack.
+	 */
+	{
+		u32 u32Held = g_u32LockHeld;
+		int nL2;
+
+		if (u32Held != 0u) {
+			tcp_unlock();
+		}
+		nL2 = net_l2_tx(aOut, cbTot);
+		if (u32Held != 0u) {
+			tcp_lock();
+		}
+		if (nL2 != 0) {
+			return -1;
+		}
 	}
 	g_u32Segs++;
 	g_u32TxB += cbPay;
+	if (s < TCP_MAX && g_aT[s].u8Used != 0u &&
+	    g_aT[s].u16Lport == (u16)TCP_SOFT_SSH_PORT && cbPay > 0u &&
+	    (flags & FL_SYN) == 0u) {
+		tcp_ident22_note(s, "tx", cbPay, 1);
+	}
 	return (int)cbPay;
 }
 
@@ -1636,11 +2208,41 @@ tcp_tx(u32 s, u8 flags, const u8 *pPay, u32 cbPay)
 			fOverlap = 1;
 		}
 		if (fOverlap != 0) {
-			if (g_aT[s].u16Lport == (u16)TCP_SOFT_SSH_PORT) {
+			int fSame = 0;
+
+			if (pPay != 0 && cbPay == g_aT[s].u32RtxLen &&
+			    memcmp(pPay, g_aT[s].aRtx,
+				   g_aT[s].u32RtxLen) == 0) {
+				fSame = 1;
+			}
+			if (fSame == 0) {
+				/*
+				 * Unique next-seq (KEXINIT) while ident
+				 * last-seg is unacked: SEND below. Same-seq
+				 * unique after ident enqueue: EAGAIN.
+				 */
+				if (seq < u32ArmedEnd &&
+				    tcp_slot_ident22_never_enq(s) == 0) {
+					return -11;
+				}
+			} else if (g_aT[s].u16Lport ==
+				   (u16)TCP_SOFT_SSH_PORT) {
 				int nCo = -1;
 				u32 u32Shot;
 
-				if (tcp_udx_tx_full() != 0) {
+				/*
+				 * Never-enqueued ident: try TX even at cap.
+				 * After first enqueue, skip_full at cap
+				 * (one copy is enough). Dual DoD B OPEN.
+				 */
+				if (tcp_udx_ident_copy_skip(s) != 0) {
+					tcp_ident22_note(s, "skip_copy",
+					    g_aT[s].u32RtxLen, 0);
+					return -1;
+				}
+				if (tcp_udx_ident_skip_full(s) != 0) {
+					tcp_ident22_note(s, "skip_full",
+					    g_aT[s].u32RtxLen, 0);
 					return -1;
 				}
 
@@ -1662,15 +2264,26 @@ tcp_tx(u32 s, u8 flags, const u8 *pPay, u32 cbPay)
 				if (nCo >= 0) {
 					g_aT[s].u32RtxTick = now_ms();
 					tcp_rtx_mark_landed(s);
-					return -1;
+					if (g_aT[s].u32SndNxt == g_aT[s].u32RtxSeq) {
+						g_aT[s].u32SndNxt +=
+						    g_aT[s].u32RtxLen;
+					}
+					return (int)g_aT[s].u32RtxLen;
 				}
+				g_aT[s].u8RtxBusy = 1;
+				g_aT[s].u32RtxTick = now_ms();
+				if (g_aT[s].u8RtxBusyN < 255u) {
+					g_aT[s].u8RtxBusyN++;
+				}
+				return -1;
+			} else {
+				g_aT[s].u8RtxBusy = 1;
+				g_aT[s].u32RtxTick = now_ms();
+				if (g_aT[s].u8RtxBusyN < 255u) {
+					g_aT[s].u8RtxBusyN++;
+				}
+				return -1;
 			}
-			g_aT[s].u8RtxBusy = 1;
-			g_aT[s].u32RtxTick = now_ms();
-			if (g_aT[s].u8RtxBusyN < 255u) {
-				g_aT[s].u8RtxBusyN++;
-			}
-			return -1;
 		}
 		/*
 		 * New data at SndNxt (KEXINIT) after a landed banner: do
@@ -1766,11 +2379,40 @@ tcp_tx(u32 s, u8 flags, const u8 *pPay, u32 cbPay)
 				}
 			}
 			if (r < 0) {
+				if (nTry <= TCP_MSS) {
+					if (tcp_lastseg_keep(s, seq) != 0) {
+						/* Unacked last-seg: poll rtx at old seq. */
+						return -11;
+					}
+					if (tcp_slot_ident22_waiting(s) != 0 &&
+					    tcp_slot_ident22_never_enq(s) ==
+						0) {
+						return -11;
+					}
+					memcpy(g_aT[s].aRtx, pPay, nTry);
+					g_aT[s].u32RtxLen = nTry;
+					g_aT[s].u32RtxSeq = seq;
+					g_aT[s].u32RtxTick = now_ms();
+					g_aT[s].u32RtxCount = 0;
+					g_aT[s].u8RtxValid = 1;
+					g_aT[s].u8RtxSyn = 0;
+					g_aT[s].u8RtxBusy = 1;
+					if (g_aT[s].u8RtxBusyN < 255u) {
+						g_aT[s].u8RtxBusyN++;
+					}
+				}
 				return -11;
 			}
 			/* busy-shot enqueued: SndNxt / last-seg below */
 		} else if ((flags & FL_FIN) != 0u && cbPay == 0u &&
 			   g_aT[s].u8IsLoop == 0u) {
+			if (tcp_slot_ident22_waiting(s) != 0) {
+				if (g_aT[s].u8FinSent == 0u) {
+					g_aT[s].u32SndNxt = seq + 1u;
+					g_aT[s].u8FinSent = 1;
+				}
+				return 0;
+			}
 			g_aT[s].u32RtxSeq = seq;
 			g_aT[s].u32RtxLen = 0;
 			g_aT[s].u32RtxTick = now_ms();
@@ -1813,13 +2455,17 @@ tcp_tx(u32 s, u8 flags, const u8 *pPay, u32 cbPay)
 		}
 	}
 	if (flags & FL_FIN) {
+		int fKeepIdentFin;
+
+		fKeepIdentFin = tcp_slot_ident22_waiting(s);
 		g_aT[s].u32SndNxt++;
 		g_aT[s].u8FinSent = 1;
 		/*
 		 * Successful bare FIN: arm last control for peer-loss rtx
-		 * (RtxLen=0, !RtxSyn). Soft!=product · sshd half-close.
+		 * (RtxLen=0, !RtxSyn). Keep unacked ident aRtx. Soft!=product.
 		 */
-		if (cbPay == 0u && g_aT[s].u8IsLoop == 0u) {
+		if (cbPay == 0u && g_aT[s].u8IsLoop == 0u &&
+		    fKeepIdentFin == 0) {
 			g_aT[s].u32RtxSeq = seq;
 			g_aT[s].u32RtxLen = 0;
 			g_aT[s].u32RtxTick = now_ms();
@@ -1831,10 +2477,41 @@ tcp_tx(u32 s, u8 flags, const u8 *pPay, u32 cbPay)
 	}
 	if (cbPay && r > 0) {
 		u32 n = (u32)r;
+		u32 u32Isn1 = 0x1000u + s * 0x100u + 1u;
+		int fKeepIdent;
 
 		g_aT[s].u32SndNxt += n;
-		/* save for retransmit (data path; clears SYN-only flag) */
-		if (n <= TCP_MSS) {
+		if (g_aT[s].u16Lport == (u16)TCP_SOFT_SSH_PORT &&
+		    g_aT[s].u8PostAuth == 0u) {
+			/*
+			 * Count accepted payload, not the slot
+			 * ISN guess. The channel confirm is
+			 * after this. The signature is not.
+			 * Dual DoD B OPEN.
+			 */
+			g_aT[s].u32TxApp += n;
+			if (g_aT[s].u32TxApp > 3000u) {
+				g_aT[s].u8PostAuth = 1u;
+			}
+		}
+		/*
+		 * Keep unacked last-seg so poll does not emit a newer
+		 * payload at the old seq. A later :22 SEND while aRtx is
+		 * still the ident must arm that payload at its own seq.
+		 * Forcing keep left poll retransmitting only SSH-2.0-.
+		 */
+		fKeepIdent = tcp_lastseg_keep(s, seq);
+		if (g_aT[s].u16Lport == (u16)TCP_SOFT_SSH_PORT &&
+		    g_aT[s].u8RtxValid != 0u && g_aT[s].u8RtxSyn == 0u &&
+		    g_aT[s].u32RtxLen > 0u &&
+		    g_aT[s].u32RtxSeq <= u32Isn1 &&
+		    g_aT[s].u32SndUna <= g_aT[s].u32RtxSeq &&
+		    seq != g_aT[s].u32RtxSeq) {
+			fKeepIdent = 0;
+		}
+		if (n <= TCP_MSS && fKeepIdent == 0) {
+			static u8 s_u8Kex22ArmOnce;
+
 			memcpy(g_aT[s].aRtx, pPay, n);
 			g_aT[s].u32RtxLen = n;
 			g_aT[s].u32RtxSeq = seq;
@@ -1842,8 +2519,16 @@ tcp_tx(u32 s, u8 flags, const u8 *pPay, u32 cbPay)
 			g_aT[s].u32RtxCount = 0;
 			g_aT[s].u8RtxValid = 1;
 			g_aT[s].u8RtxSyn = 0;
-			/* residual: mark landed so need_busy uses wall interval */
 			tcp_rtx_mark_landed(s);
+			if (s_u8Kex22ArmOnce == 0u &&
+			    g_aT[s].u16Lport == (u16)TCP_SOFT_SSH_PORT &&
+			    pPay != 0 &&
+			    (n < 8u ||
+			     memcmp(pPay, "SSH-2.0-", 8) != 0)) {
+				s_u8Kex22ArmOnce = 1u;
+				kprintf("net_tcp: kex22 arm cb=%u seq=%u\n",
+				    n, seq);
+			}
 		}
 	}
 	return r;
@@ -1870,8 +2555,15 @@ tcp_acceptq_reparent(u32 u32Ls, u16 u16Port)
 	u8 u8OldPend;
 	i16 i16OldPeer;
 
-	if (u32Ls >= TCP_MAX || g_aT[u32Ls].u8Used == 0u ||
-	    g_aT[u32Ls].u8Listening == 0u) {
+	if (u32Ls >= TCP_MAX || g_aT[u32Ls].u8Used == 0u) {
+		return 0;
+	}
+	/*
+	 * Parent may have lost u8Listening (:22 ST_LISTEN still owns sshd's
+	 * fd). Do not reparent onto AcceptQ children, leftover ESTAB, or
+	 * SHUT_RD.
+	 */
+	if (!tcp_slot_is_listener(u32Ls)) {
 		return 0;
 	}
 	u8OldPend = g_aT[u32Ls].u8Pending;
@@ -1880,9 +2572,13 @@ tcp_acceptq_reparent(u32 u32Ls, u16 u16Port)
 		if (j == u32Ls) {
 			continue;
 		}
-		if (g_aT[j].u8Used == 0u || g_aT[j].u8Listening != 0u ||
-		    g_aT[j].u8AcceptQ == 0u ||
-		    g_aT[j].u16Lport != u16Port) {
+		if (g_aT[j].u8Used == 0u || g_aT[j].u8AcceptQ == 0u ||
+		    g_aT[j].u8Taken != 0u || g_aT[j].u16Lport != u16Port) {
+			continue;
+		}
+		/* Leftover listen-bit ESTAB AcceptQ is still a child. */
+		if (g_aT[j].u8Listening != 0u &&
+		    g_aT[j].u8State != ST_ESTABLISHED) {
 			continue;
 		}
 		cPend++;
@@ -1906,6 +2602,7 @@ tcp_acceptq_reparent(u32 u32Ls, u16 u16Port)
 	if (i16Hint < 0 || (u32)i16Hint >= TCP_MAX ||
 	    g_aT[(u32)i16Hint].u8Used == 0u ||
 	    g_aT[(u32)i16Hint].u8AcceptQ == 0u ||
+	    g_aT[(u32)i16Hint].u8Taken != 0u ||
 	    g_aT[(u32)i16Hint].u16Lport != u16Port) {
 		/* Functional STRONGER: eth ESTAB > any ESTAB > half-open. */
 		if (i16EthEst >= 0) {
@@ -1943,6 +2640,45 @@ tcp_acceptq_reparent(u32 u32Ls, u16 u16Port)
 }
 
 /*
+ * Oldest ESTABLISHED AcceptQ child for listen port (lowest slot = oldest).
+ * Eth/non-loop preferred. Never the listener slot (listeners are ST_LISTEN,
+ * u8AcceptQ==0, u8Listening==1). fAllowListenBit: leftover u8Listening on an
+ * AcceptQ ESTABLISHED child is allowed (poll_mask already POLLIN). Dual DoD B
+ * OPEN.
+ */
+static i16
+tcp_acceptq_estab_child(u32 u32Ls, u16 u16Port, int fAllowListenBit)
+{
+	u32 i;
+	i16 i16Eth = -1;
+	i16 i16Any = -1;
+
+	for (i = 0; i < TCP_MAX; i++) {
+		if (i == u32Ls) {
+			continue;
+		}
+		if (g_aT[i].u8Used == 0u || g_aT[i].u8AcceptQ == 0u ||
+		    g_aT[i].u8Taken != 0u || g_aT[i].u16Lport != u16Port ||
+		    g_aT[i].u8State != ST_ESTABLISHED) {
+			continue;
+		}
+		if (fAllowListenBit == 0 && g_aT[i].u8Listening != 0u) {
+			continue;
+		}
+		if (g_aT[i].u8IsLoop == 0u && i16Eth < 0) {
+			i16Eth = (i16)i;
+		}
+		if (i16Any < 0) {
+			i16Any = (i16)i;
+		}
+		if (i16Eth >= 0 && i16Any >= 0) {
+			break;
+		}
+	}
+	return (i16Eth >= 0) ? i16Eth : i16Any;
+}
+
+/*
  * Functional listen/accept/poll residual (sshd :22 product path):
  * Rehook i16Peer to oldest ESTABLISHED AcceptQ child for this listener
  * (eth/non-loop preferred, then any). POLLIN / accept take the same child.
@@ -1954,52 +2690,32 @@ tcp_acceptq_reparent(u32 u32Ls, u16 u16Port)
 static int
 tcp_listen_rehook_ready(u32 u32Ls)
 {
-	u32 j;
-	i16 i16Eth = -1;
-	i16 i16Any = -1;
+	i16 i16Ready;
 	i16 i16Hint;
 	u16 u16Port;
 
 	if (u32Ls >= TCP_MAX || g_aT[u32Ls].u8Used == 0u ||
-	    g_aT[u32Ls].u8Listening == 0u || g_aT[u32Ls].u8ShutRd != 0u) {
+	    g_aT[u32Ls].u8ShutRd != 0u) {
+		return 0;
+	}
+	if (!tcp_slot_is_listener(u32Ls)) {
 		return 0;
 	}
 	u16Port = g_aT[u32Ls].u16Lport;
 	/*
 	 * Oldest first (lowest slot index = earliest mint). Eth (non-loop)
 	 * preferred for product sshd :22 over stack so loop soft does not
-	 * starve host handshake. Soft!=product.
+	 * starve host handshake. Prefer !u8Listening, then leftover
+	 * u8Listening on AcceptQ ESTABLISHED (poll_mask POLLIN already).
+	 * Soft!=product.
 	 */
-	for (j = 0; j < TCP_MAX; j++) {
-		if (j == u32Ls) {
-			continue;
-		}
-		if (g_aT[j].u8Used == 0u || g_aT[j].u8Listening != 0u ||
-		    g_aT[j].u8AcceptQ == 0u || g_aT[j].u16Lport != u16Port ||
-		    g_aT[j].u8State != ST_ESTABLISHED) {
-			continue;
-		}
-		if (g_aT[j].u8IsLoop == 0u && i16Eth < 0) {
-			i16Eth = (i16)j;
-		}
-		if (i16Any < 0) {
-			i16Any = (i16)j;
-		}
-		/* Oldest eth + oldest any both known -> done (lowest indices). */
-		if (i16Eth >= 0 && i16Any >= 0) {
-			break;
-		}
+	i16Ready = tcp_acceptq_estab_child(u32Ls, u16Port, 0);
+	if (i16Ready < 0) {
+		i16Ready = tcp_acceptq_estab_child(u32Ls, u16Port, 1);
 	}
-	if (i16Eth >= 0) {
-		if (g_aT[u32Ls].i16Peer != i16Eth) {
-			g_aT[u32Ls].i16Peer = i16Eth;
-			tcp_soft_bump(&g_soft.u64AcceptQRehook);
-		}
-		return 1;
-	}
-	if (i16Any >= 0) {
-		if (g_aT[u32Ls].i16Peer != i16Any) {
-			g_aT[u32Ls].i16Peer = i16Any;
+	if (i16Ready >= 0) {
+		if (g_aT[u32Ls].i16Peer != i16Ready) {
+			g_aT[u32Ls].i16Peer = i16Ready;
 			tcp_soft_bump(&g_soft.u64AcceptQRehook);
 		}
 		return 1;
@@ -2012,11 +2728,215 @@ tcp_listen_rehook_ready(u32 u32Ls)
 	if (i16Hint >= 0 && (u32)i16Hint < TCP_MAX &&
 	    g_aT[(u32)i16Hint].u8Used != 0u &&
 	    g_aT[(u32)i16Hint].u8AcceptQ != 0u &&
+	    g_aT[(u32)i16Hint].u8Taken == 0u &&
 	    g_aT[(u32)i16Hint].u16Lport == u16Port) {
 		return 0;
 	}
 	g_aT[u32Ls].i16Peer = -1;
 	return 0;
+}
+
+/*
+ * Leftover-listen / product :22 park fd. Not an AcceptQ child and not a
+ * connected peer. lport 0 + LISTEN is sshd after a bind-shadow miss.
+ * Dual DoD B OPEN.
+ */
+static int
+tcp_slot_listen22(u32 u32S)
+{
+	u8 u8St;
+
+	if (u32S >= TCP_MAX || g_aT[u32S].u8Used == 0u ||
+	    g_aT[u32S].u8ShutRd != 0u || g_aT[u32S].u8AcceptQ != 0u) {
+		return 0;
+	}
+	u8St = g_aT[u32S].u8State;
+	if (u8St == ST_ESTABLISHED || u8St == ST_CLOSE_WAIT ||
+	    u8St == ST_FIN_WAIT1 || u8St == ST_FIN_WAIT2 ||
+	    u8St == ST_LAST_ACK || u8St == ST_TIME_WAIT ||
+	    u8St == ST_SYN_RCVD) {
+		return 0;
+	}
+	if (g_aT[u32S].u16Lport == (u16)TCP_SOFT_SSH_PORT) {
+		if (g_aT[u32S].u8Listening != 0u || u8St == ST_LISTEN) {
+			return 1;
+		}
+		/* Bound :22, not yet listen; RST'd peer has rport. */
+		if (u8St == ST_CLOSED && g_aT[u32S].u16Rport == 0u) {
+			return 1;
+		}
+		return 0;
+	}
+	if (g_aT[u32S].u16Lport == 0u &&
+	    (g_aT[u32S].u8Listening != 0u || u8St == ST_LISTEN)) {
+		return 1;
+	}
+	return 0;
+}
+
+/*
+ * Leftover :22 ESTAB-class TCB: not AcceptQ, not the listen park.
+ * Reclaim on new SYN after RST or peer FIN only. Dual DoD B OPEN.
+ */
+static int
+tcp_slot_reclaim22(u32 u32S)
+{
+	u8 u8St;
+
+	if (u32S >= TCP_MAX || g_aT[u32S].u8Used == 0u) {
+		return 0;
+	}
+	if (g_aT[u32S].u8AcceptQ != 0u || g_aT[u32S].u8Listening != 0u ||
+	    g_aT[u32S].u16Lport != (u16)TCP_SOFT_SSH_PORT) {
+		return 0;
+	}
+	u8St = g_aT[u32S].u8State;
+	if (u8St == ST_LISTEN || u8St == ST_SYN_RCVD ||
+	    tcp_slot_listen22(u32S)) {
+		return 0;
+	}
+	if (g_aT[u32S].u8RstSeen != 0u) {
+		return 1;
+	}
+	if (u8St == ST_CLOSE_WAIT || u8St == ST_CLOSED ||
+	    u8St == ST_TIME_WAIT) {
+		return 1;
+	}
+	return 0;
+}
+
+/*
+ * Real listen TCB (any port). Leftover u8Listening on ESTAB / SYN_RCVD /
+ * taken AcceptQ is not a listener. Dual DoD B OPEN.
+ */
+static int
+tcp_slot_is_listener(u32 u32S)
+{
+	u8 u8St;
+
+	if (u32S >= TCP_MAX || g_aT[u32S].u8Used == 0u ||
+	    g_aT[u32S].u8ShutRd != 0u || g_aT[u32S].u8AcceptQ != 0u ||
+	    g_aT[u32S].u8Taken != 0u) {
+		return 0;
+	}
+	if (tcp_slot_listen22(u32S)) {
+		return 1;
+	}
+	u8St = g_aT[u32S].u8State;
+	if (u8St == ST_ESTABLISHED || u8St == ST_CLOSE_WAIT ||
+	    u8St == ST_FIN_WAIT1 || u8St == ST_FIN_WAIT2 ||
+	    u8St == ST_LAST_ACK || u8St == ST_TIME_WAIT ||
+	    u8St == ST_SYN_RCVD) {
+		return 0;
+	}
+	return (g_aT[u32S].u8Listening != 0u || u8St == ST_LISTEN) ? 1 : 0;
+}
+
+/*
+ * Leftover ESTAB :22 after accept: drop listen-bit and AcceptQ so
+ * acceptq_estab22 / listen POLLIN stay empty while keepalives live.
+ * Does not free LISTEN :22. Dual DoD B OPEN.
+ */
+static void
+tcp_heal_leftover_estab22(void)
+{
+	u32 i;
+	int fCh = 0;
+
+	for (i = 0; i < TCP_MAX; i++) {
+		u8 u8St;
+
+		if (g_aT[i].u8Used == 0u) {
+			continue;
+		}
+		u8St = g_aT[i].u8State;
+		if (u8St != ST_ESTABLISHED && u8St != ST_CLOSE_WAIT &&
+		    u8St != ST_FIN_WAIT1 && u8St != ST_FIN_WAIT2 &&
+		    u8St != ST_LAST_ACK && u8St != ST_TIME_WAIT) {
+			continue;
+		}
+		if (g_aT[i].u8Listening != 0u) {
+			g_aT[i].u8Listening = 0;
+			fCh = 1;
+		}
+		if (g_aT[i].u8Taken != 0u && g_aT[i].u8AcceptQ != 0u) {
+			g_aT[i].u8AcceptQ = 0;
+			fCh = 1;
+		}
+	}
+	if (fCh == 0) {
+		return;
+	}
+	for (i = 0; i < TCP_MAX; i++) {
+		u16 u16Port;
+
+		if (!tcp_slot_is_listener(i)) {
+			continue;
+		}
+		u16Port = tcp_slot_listen22(i) ? (u16)TCP_SOFT_SSH_PORT
+					      : g_aT[i].u16Lport;
+		(void)tcp_acceptq_reparent(i, u16Port);
+		(void)tcp_listen_rehook_ready(i);
+	}
+}
+
+/* Oldest ESTAB AcceptQ :22, leftover u8Listening allowed on the second pass. */
+static i16
+tcp_accept_take_estab22(u32 u32Ls)
+{
+	i16 i16Peer;
+
+	i16Peer = tcp_acceptq_estab_child(u32Ls, (u16)TCP_SOFT_SSH_PORT, 0);
+	if (i16Peer < 0) {
+		i16Peer = tcp_acceptq_estab_child(u32Ls, (u16)TCP_SOFT_SSH_PORT,
+						  1);
+	}
+	return i16Peer;
+}
+
+/*
+ * Drop leftover kernel :22 mint. i32Keep is the product listen slot, or
+ * -1 when sshd has not listen()ed (no fake SYN-ACK). Dual DoD B OPEN.
+ */
+static void
+tcp_drop_soft_mint22(i32 i32Keep)
+{
+	u32 i;
+
+	for (i = 0; i < TCP_MAX; i++) {
+		u8 u8Xfer;
+
+		if (g_aT[i].u8Used == 0u || g_aT[i].u8SoftMint == 0u ||
+		    g_aT[i].u16Lport != (u16)TCP_SOFT_SSH_PORT) {
+			continue;
+		}
+		if (i32Keep >= 0 && i == (u32)i32Keep) {
+			continue;
+		}
+		if (i32Keep >= 0 && (u32)i32Keep < TCP_MAX &&
+		    g_aT[(u32)i32Keep].u8Used != 0u) {
+			u8Xfer = g_aT[i].u8Pending;
+			if (u8Xfer > 0u) {
+				u32 u32Sum =
+				    (u32)g_aT[(u32)i32Keep].u8Pending +
+				    (u32)u8Xfer;
+
+				g_aT[(u32)i32Keep].u8Pending =
+				    (u8)(u32Sum > 255u ? 255u : u32Sum);
+			}
+			if (g_aT[(u32)i32Keep].i16Peer < 0 &&
+			    g_aT[i].i16Peer >= 0) {
+				g_aT[(u32)i32Keep].i16Peer = g_aT[i].i16Peer;
+			}
+		}
+		if (g_i32SoftListen22 == (i32)i) {
+			g_i32SoftListen22 = -1;
+		}
+		memset(&g_aT[i], 0, sizeof(g_aT[i]));
+	}
+	if (i32Keep < 0) {
+		g_i32SoftListen22 = -1;
+	}
 }
 
 /*
@@ -2042,7 +2962,7 @@ tcp_drop_syn_rcvd(u32 s)
 	u8WasAq = g_aT[s].u8AcceptQ;
 
 	for (i = 0; i < TCP_MAX; i++) {
-		if (!g_aT[i].u8Used || !g_aT[i].u8Listening) {
+		if (!tcp_slot_is_listener(i)) {
 			continue;
 		}
 		if (g_aT[i].i16Peer == (i16)s) {
@@ -2059,7 +2979,7 @@ tcp_drop_syn_rcvd(u32 s)
 	 */
 	if (u8WasAq && fDec == 0) {
 		for (i = 0; i < TCP_MAX; i++) {
-			if (g_aT[i].u8Used && g_aT[i].u8Listening &&
+			if (tcp_slot_is_listener(i) &&
 			    g_aT[i].u16Lport == u16Port &&
 			    g_aT[i].u8Pending > 0) {
 				g_aT[i].u8Pending--;
@@ -2073,14 +2993,15 @@ tcp_drop_syn_rcvd(u32 s)
 		if (j == s) {
 			continue;
 		}
-		if (g_aT[j].u8Used && !g_aT[j].u8Listening &&
-		    g_aT[j].u8AcceptQ && g_aT[j].u16Lport == u16Port) {
+		if (g_aT[j].u8Used && g_aT[j].u8AcceptQ &&
+		    g_aT[j].u8Taken == 0u && g_aT[j].u16Lport == u16Port &&
+		    !tcp_slot_is_listener(j)) {
 			i16Alt = (i16)j;
 		}
 	}
 	if (i16Alt >= 0) {
 		for (i = 0; i < TCP_MAX; i++) {
-			if (g_aT[i].u8Used && g_aT[i].u8Listening &&
+			if (tcp_slot_is_listener(i) &&
 			    g_aT[i].u16Lport == u16Port &&
 			    g_aT[i].i16Peer < 0) {
 				g_aT[i].i16Peer = i16Alt;
@@ -2094,6 +3015,7 @@ void
 net_tcp_init(void)
 {
 	memset(g_aT, 0, sizeof(g_aT));
+	gj_spin_init(&g_lockT);
 	memset(&g_soft, 0, sizeof(g_soft));
 	g_u32Accepts = 0;
 	g_u32Segs = 0;
@@ -2119,7 +3041,7 @@ net_tcp_init(void)
 	 */
 	tcp_soft_ensure_listen22();
 	/* Grep: net_tcp: soft init - ONE line (no twin / no version stamp). H2 once. */
-	kprintf("net_tcp: soft init max=%u fd_base=%u mss=%u bulk=3000 "
+	kprintf_inv("net_tcp: soft init max=%u fd_base=%u mss=%u bulk=3000 "
 		"areas=%u log_max=%u event_max=%u class=C1 "
 		"dual_dod_b=OPEN product_sshd_tcp22=OPEN until_DUT=1 "
 		"wire_handoff+tcp22=1 stack=eth|tcp|door|:22 "
@@ -2136,7 +3058,7 @@ net_tcp_init(void)
 	 * FORBIDDEN: freestanding rtl R0 residual deepen; no wave stamp.
 	 * denser wire22 :22 listen/accept path honesty; H2 once.
 	 */
-	kprintf("net_tcp: soft socket path residual "
+	kprintf_inv("net_tcp: soft socket path residual "
 		"listen=1 accept=1 shutdown=1 getsockname=1 getpeername=1 "
 		"half_close=1 fin_rtx=1 rtx=1 rst_pollerr=1 "
 		"acceptq_xfer=1 acceptq_reparent=1 acceptq_close_rel=1 "
@@ -2173,7 +3095,7 @@ net_tcp_socket(void)
 		tcp_soft_bump(&g_soft.u64SockFail);
 		/* Grep: net_tcp: soft emfile - ONE line (no twin / no wave). */
 		if (tcp_soft_event_ok()) {
-			kprintf("net_tcp: soft emfile max=%u ops=%llu "
+			kprintf_inv("net_tcp: soft emfile max=%u ops=%llu "
 				"used_hwm=%llu (Soft!=product)\n",
 				(unsigned)TCP_MAX,
 				(unsigned long long)g_soft.u64Ops,
@@ -2197,6 +3119,17 @@ net_tcp_fd_ok(i64 fd)
 	u32 s;
 
 	return fd_to_slot(fd, &s) == 0;
+}
+
+int
+net_tcp_is_listen(i64 fd)
+{
+	u32 s;
+
+	if (fd_to_slot(fd, &s) != 0) {
+		return 0;
+	}
+	return tcp_slot_listen22(s);
 }
 
 /*
@@ -2228,19 +3161,20 @@ net_tcp_poll_mask(i64 i64Fd, u32 u32Want)
 	struct tcp_sock *pSock;
 	static u8 g_u8PollMaskOnce;
 
+	tcp_lock();
 	if (fd_to_slot(i64Fd, &u32Slot) != 0) {
+		tcp_unlock();
 		return 0;
 	}
 	pSock = &g_aT[u32Slot];
+	tcp_heal_leftover_estab22();
 
 	/*
-	 * Product listen is fd 97 (TCP_FD_BASE+1 = slot 1). QEMU45/46:
-	 * eth_estab AcceptQ on slots 0/2 while poll_mask(97) stayed 0
-	 * if slot 1 lost u8Listening. ESTABLISHED AcceptQ on :22 is
-	 * POLLIN for the :22 listen slot anyway. Dual DoD B OPEN.
+	 * Leftover-listen / any :22 park fd: POLLIN when ESTABLISHED
+	 * AcceptQ :22 exists (lost u8Listening / lport 0 included).
+	 * Taken leftover ESTAB is not AcceptQ. Dual DoD B OPEN.
 	 */
-	if (pSock->u8ShutRd == 0u &&
-	    (pSock->u16Lport == (u16)TCP_SOFT_SSH_PORT || u32Slot == 1u)) {
+	if (tcp_slot_listen22(u32Slot)) {
 		u32 j;
 
 		for (j = 0; j < TCP_MAX; j++) {
@@ -2249,6 +3183,7 @@ net_tcp_poll_mask(i64 i64Fd, u32 u32Want)
 			}
 			if (g_aT[j].u8Used != 0u &&
 			    g_aT[j].u8AcceptQ != 0u &&
+			    g_aT[j].u8Taken == 0u &&
 			    g_aT[j].u8State == ST_ESTABLISHED &&
 			    g_aT[j].u16Lport == (u16)TCP_SOFT_SSH_PORT) {
 				u32Got |= TCP_POLLIN;
@@ -2263,8 +3198,10 @@ net_tcp_poll_mask(i64 i64Fd, u32 u32Want)
 	 * Functional residual (sshd :22 product path): heal pending via
 	 * reparent on :22, then rehook i16Peer to oldest ESTABLISHED AcceptQ
 	 * (eth prefer) so poll/accept share one ready child. Soft!=product.
+	 * Lost u8Listening on :22 ST_LISTEN still parks as a listen fd.
+	 * Leftover ESTAB (keepalives) is not a listen fd.
 	 */
-	if (pSock->u8Listening) {
+	if (tcp_slot_is_listener(u32Slot)) {
 		/*
 		 * SHUT_RD on listener: no accept readiness (stop residual).
 		 * Soft!=product.
@@ -2274,25 +3211,25 @@ net_tcp_poll_mask(i64 i64Fd, u32 u32Want)
 		 * greppable: poll_mask_heal
 		 */
 		if (pSock->u8ShutRd == 0u) {
-			if (pSock->u16Lport == (u16)TCP_SOFT_SSH_PORT) {
-				(void)tcp_acceptq_reparent(u32Slot,
-							   pSock->u16Lport);
+			u16 u16PortM = pSock->u16Lport;
+
+			if (tcp_slot_listen22(u32Slot)) {
+				u16PortM = (u16)TCP_SOFT_SSH_PORT;
+			}
+			if (u16PortM == (u16)TCP_SOFT_SSH_PORT) {
+				(void)tcp_acceptq_reparent(u32Slot, u16PortM);
 			}
 			if (tcp_listen_rehook_ready(u32Slot) != 0) {
 				u32Got |= TCP_POLLIN;
-			} else if (pSock->u16Lport ==
-				   (u16)TCP_SOFT_SSH_PORT) {
+			} else if (u16PortM == (u16)TCP_SOFT_SSH_PORT) {
 				u32 u32Li;
-				u16 u16PortM = pSock->u16Lport;
 
 				/* Grep: soft listen :22 ensure on poll_mask heal */
 				tcp_soft_ensure_listen22();
 				for (u32Li = 0; u32Li < TCP_MAX; u32Li++) {
 					if (g_aT[u32Li].u8Used == 0u ||
-					    g_aT[u32Li].u8Listening == 0u ||
 					    g_aT[u32Li].u8ShutRd != 0u ||
-					    g_aT[u32Li].u16Lport !=
-						u16PortM) {
+					    !tcp_slot_listen22(u32Li)) {
 						continue;
 					}
 					(void)tcp_acceptq_reparent(u32Li,
@@ -2319,8 +3256,8 @@ net_tcp_poll_mask(i64 i64Fd, u32 u32Want)
 					}
 					if (g_aT[j].u8Used == 0u ||
 					    g_aT[j].u8AcceptQ == 0u ||
-					    g_aT[j].u16Lport !=
-						pSock->u16Lport ||
+					    g_aT[j].u8Taken != 0u ||
+					    g_aT[j].u16Lport != u16PortM ||
 					    g_aT[j].u8State !=
 						ST_ESTABLISHED) {
 						continue;
@@ -2355,12 +3292,64 @@ net_tcp_poll_mask(i64 i64Fd, u32 u32Want)
 		/*
 		 * Writeable when send path accepts data (ESTABLISHED|CLOSE_WAIT)
 		 * and we have not emitted local FIN / SHUT_WR. Soft!=product.
+		 * Eth :22 ESTAB: drop POLLOUT at door cap, same-write leftover,
+		 * or unique next-seq that would EAGAIN a 500–900 B send
+		 * (last-seg RtxLen>=MSS). Unique-small send policy unchanged.
+		 * Do not probe 0. Dual DoD B OPEN.
 		 */
 		if ((pSock->u8State == ST_ESTABLISHED ||
 		     pSock->u8State == ST_CLOSE_WAIT) &&
 		    !pSock->u8FinSent && pSock->u8ShutWr == 0u &&
 		    pSock->u8RstSeen == 0u) {
 			u32Got |= TCP_POLLOUT;
+			if (pSock->u8IsLoop == 0u &&
+			    pSock->u16Lport == (u16)TCP_SOFT_SSH_PORT &&
+			    pSock->u8State == ST_ESTABLISHED) {
+				u32 u32Una = pSock->u32SndNxt - pSock->u32SndUna;
+				u32 u32Sent = pSock->u32SndNxt -
+					(0x1000u + u32Slot * 0x100u);
+				/*
+				 * After the server send passes userauth,
+				 * the channel confirm is queued and ppoll
+				 * asks for POLLOUT once. Clearing it here
+				 * left that write until the client gave
+				 * up. The signature is before this bit.
+				 * A full TX ring still clears. Dual DoD B OPEN.
+				 */
+				int fLate = (u32Sent > 2900u && u32Una <= 512u) ? 1 : 0;
+				int fPost = (pSock->u8PostAuth != 0u) ? 1 : 0;
+
+				/*
+				 * Hostkeys already ACKed can still
+				 * fill the door. POLLOUT stays off
+				 * and the channel confirm waits.
+				 * Dual DoD B OPEN.
+				 */
+				if (fPost != 0) {
+					net_door_udx_tx_drop_covered(
+						pSock->u16Lport,
+						pSock->u16Rport,
+						pSock->u32SndUna);
+				}
+				/*
+				 * Caught up after userauth: the
+				 * channel confirm is the next write.
+				 * A full door must not hide POLLOUT.
+				 * In-flight data still clears it, so
+				 * the signature poll does not spin.
+				 * Dual DoD B OPEN.
+				 */
+				if (!(fPost != 0 &&
+				      pSock->u32SndUna >= pSock->u32SndNxt) &&
+				    (tcp_udx_tx_full() != 0 ||
+				     (fPost == 0 &&
+				      fLate == 0 &&
+				      tcp_udx_l2_live() != 0 &&
+				      pSock->u32SndNxt != pSock->u32SndUna &&
+				      tcp_udx22_pollout_tiny(u32Slot) == 0))) {
+					u32Got &= ~(u32)TCP_POLLOUT;
+				}
+			}
 		}
 
 		/*
@@ -2395,7 +3384,7 @@ net_tcp_poll_mask(i64 i64Fd, u32 u32Want)
 	/* Grep: net_tcp: soft poll_mask (once) */
 	if (!g_u8PollMaskOnce) {
 		g_u8PollMaskOnce = 1;
-		kprintf("net_tcp: soft poll_mask ready=0x%x fd=%lld want=0x%x "
+		kprintf_inv("net_tcp: soft poll_mask ready=0x%x fd=%lld want=0x%x "
 			"state=%u rx=%u pend=%u shut=0x%x rst=%u "
 			"(Soft!=product)\n",
 			(unsigned)u32Got, (long long)i64Fd, (unsigned)u32Want,
@@ -2408,9 +3397,33 @@ net_tcp_poll_mask(i64 i64Fd, u32 u32Want)
 
 	/* ERR/HUP always surface; IN/OUT only if requested (or want==0). */
 	if (u32Want == 0) {
+		tcp_unlock();
 		return u32Got;
 	}
-	return (u32Got & (TCP_POLLERR | TCP_POLLHUP)) | (u32Got & u32Want);
+	u32Got = (u32Got & (TCP_POLLERR | TCP_POLLHUP)) | (u32Got & u32Want);
+	tcp_unlock();
+	return u32Got;
+}
+
+int
+net_tcp_estab22_rx_pending(void)
+{
+	u32 j;
+	int fHit;
+
+	fHit = 0;
+	tcp_lock();
+	for (j = 0; j < TCP_MAX; j++) {
+		if (g_aT[j].u8Used != 0u && g_aT[j].u8IsLoop == 0u &&
+		    g_aT[j].u8State == ST_ESTABLISHED &&
+		    g_aT[j].u16Lport == (u16)TCP_SOFT_SSH_PORT &&
+		    g_aT[j].u32RxLen > 0u) {
+			fHit = 1;
+			break;
+		}
+	}
+	tcp_unlock();
+	return fHit;
 }
 
 int
@@ -2418,10 +3431,38 @@ net_tcp_acceptq_estab22(void)
 {
 	u32 j;
 
+	tcp_heal_leftover_estab22();
 	for (j = 0; j < TCP_MAX; j++) {
 		if (g_aT[j].u8Used != 0u && g_aT[j].u8AcceptQ != 0u &&
+		    g_aT[j].u8Taken == 0u && g_aT[j].u8IsLoop == 0u &&
 		    g_aT[j].u8State == ST_ESTABLISHED &&
 		    g_aT[j].u16Lport == (u16)TCP_SOFT_SSH_PORT) {
+			return 1;
+		}
+	}
+	return 0;
+}
+
+int
+net_tcp_ident22_owed(void)
+{
+	u32 i;
+
+	for (i = 0; i < TCP_MAX; i++) {
+		if (tcp_slot_ident22_never_enq(i) != 0) {
+			return 1;
+		}
+	}
+	return 0;
+}
+
+int
+net_tcp_ident22_waiting_any(void)
+{
+	u32 i;
+
+	for (i = 0; i < TCP_MAX; i++) {
+		if (tcp_slot_ident22_waiting(i) != 0) {
 			return 1;
 		}
 	}
@@ -2454,7 +3495,7 @@ net_tcp_bind(i64 fd, u16 port)
 	if (net_l2_backend() == GJ_NET_L2_RTL8168 || tcp_udx_l2_live() != 0 ||
 	    tcp_ip_is_lab(g_aOurIp) != 0) {
 		if (tcp_soft_event_ok()) {
-			kprintf("net_tcp: soft bind port=%u "
+			kprintf_inv("net_tcp: soft bind port=%u "
 				"lab_ip=%u.%u.%u.%u backend=%s fd=%lld "
 				"product_net_owns_wire=%u (Soft!=product)\n",
 				(unsigned)port, g_aOurIp[0], g_aOurIp[1],
@@ -2508,37 +3549,12 @@ net_tcp_listen(i64 fd, int backlog)
 	g_aT[s].u8IsLoop = 0;
 	/* Product listen on :22 is not soft-mint (demux prefers it). Soft!=product. */
 	g_aT[s].u8SoftMint = 0;
-	/*
-	 * Product :22 listen supersedes soft-ensure slot: transfer AcceptQ
-	 * ownership (pending + i16Peer hint) then free soft mint so eth
-	 * demux/accept share one backlog. Soft!=product · sshd over stack.
-	 */
-	if (g_aT[s].u16Lport == (u16)TCP_SOFT_SSH_PORT) {
-		u32 u32I;
-
-		for (u32I = 0; u32I < TCP_MAX; u32I++) {
-			u8 u8Xfer;
-
-			if (u32I == s || g_aT[u32I].u8Used == 0u ||
-			    g_aT[u32I].u8SoftMint == 0u ||
-			    g_aT[u32I].u16Lport != (u16)TCP_SOFT_SSH_PORT) {
-				continue;
-			}
-			u8Xfer = g_aT[u32I].u8Pending;
-			if (u8Xfer > 0u) {
-				u32 u32Sum =
-				    (u32)g_aT[s].u8Pending + (u32)u8Xfer;
-
-				g_aT[s].u8Pending =
-				    (u8)(u32Sum > 255u ? 255u : u32Sum);
-			}
-			if (g_aT[s].i16Peer < 0 &&
-			    g_aT[u32I].i16Peer >= 0) {
-				g_aT[s].i16Peer = g_aT[u32I].i16Peer;
-			}
-			memset(&g_aT[u32I], 0, sizeof(g_aT[u32I]));
+	/* Product :22 listen: drop twin kernel mint; AcceptQ stays. */
+	if (tcp_slot_listen22(s)) {
+		if (g_aT[s].u16Lport == 0u) {
+			g_aT[s].u16Lport = (u16)TCP_SOFT_SSH_PORT;
 		}
-		g_i32SoftListen22 = -1;
+		tcp_drop_soft_mint22((i32)s);
 	}
 	/*
 	 * AcceptQ reparent residual: after soft xfer (or soft already closed
@@ -2553,12 +3569,15 @@ net_tcp_listen(i64 fd, int backlog)
 		static u8 g_u8AqReparentListenOnce;
 		int fReady;
 
-		u8Pend = tcp_acceptq_reparent(s, g_aT[s].u16Lport);
+		u8Pend = tcp_acceptq_reparent(s,
+					      tcp_slot_listen22(s)
+						  ? (u16)TCP_SOFT_SSH_PORT
+						  : g_aT[s].u16Lport);
 		fReady = tcp_listen_rehook_ready(s);
 		if (u8Pend > 0u && g_u8AqReparentListenOnce == 0u &&
 		    tcp_soft_event_ok()) {
 			g_u8AqReparentListenOnce = 1;
-			kprintf("net_tcp: soft acceptq reparent "
+			kprintf_inv("net_tcp: soft acceptq reparent "
 				"listen_fd=%lld port=%u pending=%u peer=%d "
 				"ready=%d "
 				"(Soft!=product; soft->product AcceptQ; "
@@ -2586,7 +3605,7 @@ net_tcp_listen(i64 fd, int backlog)
 		}
 		fLabIp = tcp_ip_is_lab(g_aOurIp);
 		/* Grep: net_tcp: soft listen :22 (product; Soft!=product) */
-		kprintf("net_tcp: soft listen :22 fd=%lld backlog=%u "
+		kprintf_inv("net_tcp: soft listen :22 fd=%lld backlog=%u "
 			"ip=%u.%u.%u.%u lab_ip=%d backend=%s soft_mint=0 "
 			"ready=%d listen=:22 product_net_owns_wire=%u "
 			"soft_listen_ne_host_banner=1 "
@@ -2616,7 +3635,7 @@ net_tcp_listen(i64 fd, int backlog)
 
 			if (g_u8ListenHonestyOnce == 0u) {
 				g_u8ListenHonestyOnce = 1;
-				kprintf("net_tcp: soft honesty "
+				kprintf_inv("net_tcp: soft honesty "
 					"listen_not_banner port=22 "
 					"listen=:22 product_net_owns_wire=%u "
 					"soft_listen_ne_host_banner=1 "
@@ -2636,7 +3655,7 @@ net_tcp_listen(i64 fd, int backlog)
 			}
 		}
 	} else if (tcp_soft_event_ok()) {
-		kprintf("net_tcp: soft listen fd=%lld port=%u backlog=%u "
+		kprintf_inv("net_tcp: soft listen fd=%lld port=%u backlog=%u "
 			"pending=%u (Soft!=product)\n",
 			(long long)fd, (unsigned)g_aT[s].u16Lport,
 			(unsigned)g_aT[s].u8Backlog,
@@ -2658,7 +3677,7 @@ net_tcp_connect(i64 fd, u16 port)
 		return -9;
 	}
 	for (i = 0; i < TCP_MAX; i++) {
-		if (i != s && g_aT[i].u8Used && g_aT[i].u8Listening &&
+		if (i != s && tcp_slot_is_listener(i) &&
 		    g_aT[i].u16Lport == port) {
 			int ns;
 
@@ -2705,7 +3724,7 @@ net_tcp_connect(i64 fd, u16 port)
 			tcp_soft_bump(&g_soft.u64ConnOk);
 			/* Grep: net_tcp: soft connect - ONE line (no twin/wave). */
 			if (tcp_soft_event_ok()) {
-				kprintf("net_tcp: soft connect fd=%lld "
+				kprintf_inv("net_tcp: soft connect fd=%lld "
 					"port=%u peer=%d loop=1 "
 					"listen_pending=%u (Soft!=product)\n",
 					(long long)fd, (unsigned)port, ns,
@@ -2724,18 +3743,12 @@ i64
 net_tcp_accept(i64 fd)
 {
 	u32 s;
-	u32 i;
 	i16 peer;
 
 	if (fd_to_slot(fd, &s) != 0) {
 		tcp_soft_bump(&g_soft.u64AcceptFail);
 		tcp_soft_maybe_log(0);
 		return -9;
-	}
-	if (!g_aT[s].u8Listening) {
-		tcp_soft_bump(&g_soft.u64AcceptFail);
-		tcp_soft_maybe_log(0);
-		return -22;
 	}
 	/*
 	 * Listener SHUT_RD/RDWR: no further accept (Linux-shaped stop).
@@ -2746,7 +3759,25 @@ net_tcp_accept(i64 fd)
 		tcp_soft_maybe_log(0);
 		return -22; /* EINVAL-shaped after shut */
 	}
+	/*
+	 * Leftover-listen / lost u8Listening :22: still take ESTAB AcceptQ.
+	 * Leftover ESTAB (keepalives) is not the parent. Dual DoD B OPEN.
+	 */
+	if (!tcp_slot_is_listener(s)) {
+		tcp_soft_bump(&g_soft.u64AcceptFail);
+		tcp_soft_maybe_log(0);
+		return -22;
+	}
 	peer = g_aT[s].i16Peer;
+	if (tcp_slot_listen22(s)) {
+		i16 i16Est;
+
+		i16Est = tcp_accept_take_estab22(s);
+		if (i16Est >= 0) {
+			peer = i16Est;
+			g_aT[s].i16Peer = i16Est;
+		}
+	}
 	/*
 	 * Accept queue for eth sessions (Dual DoD B):
 	 *  - i16Peer is a soft hint (newest child); may still be SYN_RCVD.
@@ -2763,7 +3794,7 @@ net_tcp_accept(i64 fd)
 		g_aT[s].i16Peer = -1;
 		peer = -1;
 	}
-	if (peer < 0 || !g_aT[peer].u8AcceptQ ||
+	if (peer < 0 || !g_aT[peer].u8AcceptQ || g_aT[peer].u8Taken != 0u ||
 	    g_aT[peer].u8State != ST_ESTABLISHED) {
 		i16 i16Hint = peer;
 		u32 u32Heal;
@@ -2775,29 +3806,22 @@ net_tcp_accept(i64 fd)
 		 * Soft!=product · functional thrash-strip (not multi-heal).
 		 */
 		for (u32Heal = 0; u32Heal < 2u; u32Heal++) {
+			u16 u16PortH = g_aT[s].u16Lport;
+
+			if (tcp_slot_listen22(s)) {
+				u16PortH = (u16)TCP_SOFT_SSH_PORT;
+			}
 			if (u32Heal != 0u) {
 				u32 u32Li;
-				u16 u16PortH;
 
-				if (g_aT[s].u16Lport !=
-				    (u16)TCP_SOFT_SSH_PORT) {
+				if (u16PortH != (u16)TCP_SOFT_SSH_PORT) {
 					break;
 				}
-				/* Grep: soft listen :22 ensure on accept heal */
 				tcp_soft_ensure_listen22();
-				/*
-				 * Multi-listener :22 heal: soft mint + product
-				 * may both hold same-port children; reparent
-				 * + rehook every live listener so AcceptQ is
-				 * visible on the fd sshd parks. Soft!=product.
-				 */
-				u16PortH = g_aT[s].u16Lport;
 				for (u32Li = 0; u32Li < TCP_MAX; u32Li++) {
 					if (g_aT[u32Li].u8Used == 0u ||
-					    g_aT[u32Li].u8Listening == 0u ||
 					    g_aT[u32Li].u8ShutRd != 0u ||
-					    g_aT[u32Li].u16Lport !=
-						u16PortH) {
+					    !tcp_slot_listen22(u32Li)) {
 						continue;
 					}
 					(void)tcp_acceptq_reparent(u32Li,
@@ -2805,29 +3829,10 @@ net_tcp_accept(i64 fd)
 					(void)tcp_listen_rehook_ready(u32Li);
 				}
 			}
-			/* Prefer non-loop AcceptQ ESTABLISHED (eth :22). */
-			for (i = 0; i < TCP_MAX; i++) {
-				if (g_aT[i].u8Used && !g_aT[i].u8Listening &&
-				    g_aT[i].u8AcceptQ && !g_aT[i].u8IsLoop &&
-				    g_aT[i].u16Lport == g_aT[s].u16Lport &&
-				    g_aT[i].u8State == ST_ESTABLISHED) {
-					peer = (i16)i;
-					break; /* oldest mint */
-				}
-			}
+			/* Leftover-listen take: ESTAB :22 (leftover bit ok). */
+			peer = tcp_acceptq_estab_child(s, u16PortH, 0);
 			if (peer < 0) {
-				for (i = 0; i < TCP_MAX; i++) {
-					if (g_aT[i].u8Used &&
-					    !g_aT[i].u8Listening &&
-					    g_aT[i].u8AcceptQ &&
-					    g_aT[i].u16Lport ==
-						g_aT[s].u16Lport &&
-					    g_aT[i].u8State ==
-						ST_ESTABLISHED) {
-						peer = (i16)i;
-						break;
-					}
-				}
+				peer = tcp_acceptq_estab_child(s, u16PortH, 1);
 			}
 			if (peer >= 0) {
 				/* Keep listen hint on taken ready child. */
@@ -2838,11 +3843,12 @@ net_tcp_accept(i64 fd)
 		if (peer < 0) {
 			/* Keep i16Peer if still a live AcceptQ half-open. */
 			if (i16Hint >= 0 && (u32)i16Hint < TCP_MAX &&
-			    g_aT[i16Hint].u8Used && g_aT[i16Hint].u8AcceptQ) {
+			    g_aT[i16Hint].u8Used && g_aT[i16Hint].u8AcceptQ &&
+			    g_aT[i16Hint].u8Taken == 0u) {
 				g_aT[s].i16Peer = i16Hint;
-			} else if (g_aT[s].u16Lport ==
-				   (u16)TCP_SOFT_SSH_PORT) {
-				(void)tcp_acceptq_reparent(s, g_aT[s].u16Lport);
+			} else if (tcp_slot_listen22(s)) {
+				(void)tcp_acceptq_reparent(s,
+							   (u16)TCP_SOFT_SSH_PORT);
 				(void)tcp_listen_rehook_ready(s);
 			}
 			tcp_soft_bump(&g_soft.u64AcceptAgain);
@@ -2861,6 +3867,15 @@ net_tcp_accept(i64 fd)
 		return -11;
 	}
 	/*
+	 * Taken child is not a listener. Leftover u8Listening on AcceptQ
+	 * ESTABLISHED would otherwise keep it looking like ST_LISTEN.
+	 * Sticky u8Taken so leftover ESTAB cannot count as AcceptQ after
+	 * parent close consumes u8Hold. Dual DoD B OPEN.
+	 */
+	g_aT[peer].u8Listening = 0;
+	g_aT[peer].u8Taken = 1;
+	tcp_soft_bump(&g_soft.u64AcceptTake);
+	/*
 	 * Release accept-queue membership for this peer first, then heal
 	 * pending + rehook via reparent/rehook_ready so multi-listener :22
 	 * (soft residual + product) share honest backlog. Soft!=product.
@@ -2869,12 +3884,12 @@ net_tcp_accept(i64 fd)
 	 */
 	{
 		u32 u32Li;
-		u16 u16Port = g_aT[s].u16Lport;
+		u16 u16Port = tcp_slot_listen22(s) ? (u16)TCP_SOFT_SSH_PORT
+						  : g_aT[s].u16Lport;
 
 		/* Drop hint pointers at this peer before AcceptQ clear. */
 		for (u32Li = 0; u32Li < TCP_MAX; u32Li++) {
-			if (g_aT[u32Li].u8Used != 0u &&
-			    g_aT[u32Li].u8Listening != 0u &&
+			if (tcp_slot_is_listener(u32Li) &&
 			    g_aT[u32Li].i16Peer == peer) {
 				g_aT[u32Li].i16Peer = -1;
 			}
@@ -2885,10 +3900,15 @@ net_tcp_accept(i64 fd)
 		 * (eth prefer) on every same-port live listener. Soft!=product.
 		 */
 		for (u32Li = 0; u32Li < TCP_MAX; u32Li++) {
-			if (g_aT[u32Li].u8Used == 0u ||
-			    g_aT[u32Li].u8Listening == 0u ||
-			    g_aT[u32Li].u8ShutRd != 0u ||
-			    g_aT[u32Li].u16Lport != u16Port) {
+			u16 u16LiPort;
+
+			if (!tcp_slot_is_listener(u32Li)) {
+				continue;
+			}
+			u16LiPort = tcp_slot_listen22(u32Li)
+					? (u16)TCP_SOFT_SSH_PORT
+					: g_aT[u32Li].u16Lport;
+			if (u16LiPort != u16Port) {
 				continue;
 			}
 			(void)tcp_acceptq_reparent(u32Li, u16Port);
@@ -2906,6 +3926,22 @@ net_tcp_accept(i64 fd)
 	/* Recycled ESTABLISHED child: leftover SHUT_* is not a peer FIN. */
 	g_aT[peer].u8ShutRd = 0;
 	g_aT[peer].u8ShutWr = 0;
+	g_aT[peer].u8FinSent = 0;
+	if (g_aT[peer].u8RtxSyn != 0u) {
+		g_aT[peer].u8RtxValid = 0;
+		g_aT[peer].u8RtxSyn = 0;
+		g_aT[peer].u8RtxBusy = 0;
+	}
+	/*
+	 * Global TCB (fd 96..111) is not a per-process file. OpenSSH
+	 * parent close(newsock) must not FIN while the fork child still
+	 * holds the slot. One extra hold, consumed only if no payload
+	 * has gone out yet. Dual DoD B OPEN.
+	 */
+	if (g_aT[peer].u8IsLoop == 0u &&
+	    g_aT[peer].u16Lport == (u16)TCP_SOFT_SSH_PORT) {
+		g_aT[peer].u8Hold = 1;
+	}
 	/* Accepted child is product-owned (not soft-mint listener). Soft!=product. */
 	g_aT[peer].u8SoftMint = 0;
 	tcp_soft_bump(&g_soft.u64AcceptOk);
@@ -2913,7 +3949,7 @@ net_tcp_accept(i64 fd)
 	 * Always greppable on accept (lab DoD B) - not rate-capped.
 	 * Grep: net_tcp: soft accept / net: tcp soft accept
 	 */
-	kprintf("net_tcp: soft accept listen_fd=%lld new_fd=%u peer_slot=%d "
+	kprintf_inv("net_tcp: soft accept listen_fd=%lld new_fd=%u peer_slot=%d "
 		"lport=%u rport=%u loop=%u pending=%u "
 		"(Soft!=product; name-ready)\n",
 		(long long)fd, (unsigned)(TCP_FD_BASE + (u32)peer),
@@ -2931,7 +3967,7 @@ net_tcp_accept(i64 fd)
 	 */
 	if (!g_aT[peer].u8IsLoop &&
 	    g_aT[peer].u16Lport == (u16)TCP_SOFT_SSH_PORT) {
-		kprintf("net_tcp: soft accept residual taken "
+		kprintf_inv("net_tcp: soft accept residual taken "
 			"new_fd=%u slot=%d sport=%u "
 			"rip=%u.%u.%u.%u "
 			"listen_accept_path_honesty=1 "
@@ -2953,6 +3989,82 @@ net_tcp_accept(i64 fd)
 	return slot_to_fd((u32)peer);
 }
 
+/*
+ * Post-confirm :22 keeps. Armed on the 72-byte send.
+ * poll/ack lines only after that. Cap is the flood stop.
+ * Dual DoD B OPEN.
+ */
+static u8 s_u8Trace72Armed;
+static u8 s_u8Trace72Send;
+static u8 s_u8Trace72Poll;
+static u8 s_u8Trace72Ack;
+static u32 s_u32Trace72Keeps;
+
+static void
+trace72_send(u32 s, i64 n, u32 cSegs)
+{
+	u32 u32Keeps;
+
+	if (s >= TCP_MAX || g_aT[s].u8PostAuth == 0u) {
+		return;
+	}
+	if (n < 32 || n > 128) {
+		return;
+	}
+	if (n != 72 && s_u8Trace72Send >= 8u) {
+		return;
+	}
+	if (n == 72 && s_u8Trace72Armed != 0u) {
+		return;
+	}
+	s_u8Trace72Send++;
+	if (n == 72) {
+		s_u8Trace72Armed = 1u;
+	}
+	u32Keeps = net_door_udx_tx_pending();
+	s_u32Trace72Keeps = u32Keeps;
+	kprintf("trace72: send n=%lld segs=%u keeps=%u nxt=%u\n",
+	    (long long)n, (unsigned)cSegs, (unsigned)u32Keeps,
+	    (unsigned)g_aT[s].u32SndNxt);
+	if (n == 44) {
+		net_door_udx_tx_trace_arm();
+	}
+}
+
+static void
+trace72_poll(void)
+{
+	u32 u32Keeps;
+
+	if (s_u8Trace72Armed == 0u || s_u8Trace72Poll >= 8u) {
+		return;
+	}
+	u32Keeps = net_door_udx_tx_pending();
+	if (s_u8Trace72Poll != 0u && u32Keeps == s_u32Trace72Keeps) {
+		return;
+	}
+	s_u8Trace72Poll++;
+	s_u32Trace72Keeps = u32Keeps;
+	kprintf("trace72: poll keeps=%u\n", (unsigned)u32Keeps);
+}
+
+static void
+trace72_ack(u32 s)
+{
+	u32 u32Keeps;
+
+	if (s_u8Trace72Armed == 0u || s >= TCP_MAX) {
+		return;
+	}
+	if (g_aT[s].u8PostAuth == 0u || s_u8Trace72Ack >= 6u) {
+		return;
+	}
+	u32Keeps = net_door_udx_tx_pending();
+	s_u8Trace72Ack++;
+	kprintf("trace72: ack keeps=%u rcv=%u\n",
+	    (unsigned)u32Keeps, (unsigned)g_aT[s].u32RcvNxt);
+}
+
 i64
 net_tcp_send(i64 fd, const void *pBuf, size_t cb)
 {
@@ -2962,13 +4074,29 @@ net_tcp_send(i64 fd, const void *pBuf, size_t cb)
 	u32 cSegs = 0;
 	const u8 *p = (const u8 *)pBuf;
 
-	if (fd_to_slot(fd, &s) != 0 || pBuf == NULL) {
+	if (pBuf == NULL) {
 		tcp_soft_bump(&g_soft.u64SendFail);
 		tcp_soft_maybe_log(0);
 		return -9;
 	}
 	if (cb == 0) {
 		return 0;
+	}
+	tcp_lock();
+	if (fd_to_slot(fd, &s) != 0) {
+		tcp_soft_bump(&g_soft.u64SendFail);
+		tcp_soft_maybe_log(0);
+		tcp_unlock();
+		return -9;
+	}
+	if (g_aT[s].u16Lport == (u16)TCP_SOFT_SSH_PORT) {
+		static u8 s_u8Send22Enter;
+
+		if (s_u8Send22Enter == 0u) {
+			s_u8Send22Enter = 1u;
+			kprintf("net_tcp: send22 enter fd=%lld cb=%u\n",
+			    (long long)fd, (unsigned)cb);
+		}
 	}
 	/*
 	 * Soft: send allowed in ESTABLISHED and CLOSE_WAIT (half-close write
@@ -2978,17 +4106,20 @@ net_tcp_send(i64 fd, const void *pBuf, size_t cb)
 	if (g_aT[s].u8ShutWr != 0u || g_aT[s].u8RstSeen != 0u) {
 		tcp_soft_bump(&g_soft.u64SendFail);
 		tcp_soft_maybe_log(0);
+		tcp_unlock();
 		return -32; /* EPIPE */
 	}
 	if (g_aT[s].u8State != ST_ESTABLISHED &&
 	    g_aT[s].u8State != ST_CLOSE_WAIT) {
 		tcp_soft_bump(&g_soft.u64SendFail);
 		tcp_soft_maybe_log(0);
+		tcp_unlock();
 		return -32;
 	}
 	if (g_aT[s].u8FinSent) {
 		tcp_soft_bump(&g_soft.u64SendFail);
 		tcp_soft_maybe_log(0);
+		tcp_unlock();
 		return -32;
 	}
 	/*
@@ -3001,6 +4132,29 @@ net_tcp_send(i64 fd, const void *pBuf, size_t cb)
 		left = (u32)cb;
 	}
 	/*
+	 * Ident already flushed by poll (same payload, SndNxt past the
+	 * armed seq): do not emit a second SSH-2.0 at a new seq.
+	 */
+	if (g_aT[s].u8IsLoop == 0u &&
+	    g_aT[s].u16Lport == (u16)TCP_SOFT_SSH_PORT &&
+	    g_aT[s].u8RtxValid != 0u && g_aT[s].u8RtxSyn == 0u &&
+	    g_aT[s].u32RtxLen > 0u &&
+	    g_aT[s].u32SndNxt ==
+		g_aT[s].u32RtxSeq + g_aT[s].u32RtxLen &&
+	    left >= g_aT[s].u32RtxLen &&
+	    memcmp(p, g_aT[s].aRtx, g_aT[s].u32RtxLen) == 0) {
+		if (left == g_aT[s].u32RtxLen) {
+			tcp_soft_bump(&g_soft.u64SendOk);
+			tcp_soft_maybe_log(0);
+			tcp_unlock();
+			return (i64)g_aT[s].u32RtxLen;
+		}
+		/* Ident already on wire; unique tail (KEXINIT) may SEND. */
+		p += g_aT[s].u32RtxLen;
+		n += (i64)g_aT[s].u32RtxLen;
+		left -= g_aT[s].u32RtxLen;
+	}
+	/*
 	 * Multi-segment TX: emit MSS-sized chunks (last may be short).
 	 * Soft peer window limits in-flight across chunks; loopback advances
 	 * SndUna per chunk (no real ACK path) so window does not stall bulk.
@@ -3009,6 +4163,52 @@ net_tcp_send(i64 fd, const void *pBuf, size_t cb)
 		u32 chunk = left > TCP_MSS ? TCP_MSS : left;
 		u32 in_flight = g_aT[s].u32SndNxt - g_aT[s].u32SndUna;
 		int r;
+
+		if (tcp_udx_l2_live() != 0 && chunk > tcp_udx_mss_now()) {
+			chunk = tcp_udx_mss_now();
+		}
+
+		/*
+		 * UDX :22: aRtx is one segment. MSS/stream stays one-unacked
+		 * until SndUna (225 GCM). Unique next-seq (SndNxt == landed)
+		 * may enqueue unique-small (≤128) even if last was MSS
+		 * (WINDOW_ADJUST); unique-MSS second
+		 * while last RtxLen>=MSS is 225 leftover. ECDH_REPLY
+		 * waits for KEXINIT ACK. Unique-small plus follow-up past
+		 * ≤2*128 and one extra after 93+99 (98/96/97, or FXP_VERSION)
+		 * when last was not MSS. Else short/EAGAIN so ppoll continues.
+		 * Not past+chunk bulk. Ident waiting after enqueue (SndNxt
+		 * != RtxSeq) does not EAGAIN unique next-seq (KEXINIT).
+		 * Never-enqueued first ident still SEND (waiting is true
+		 * until peer ACK; in_flight / small_second / skip_copy
+		 * must not EAGAIN unique KEXINIT). lastseg_keep owns
+		 * aRtx. T0 virtio/loop bulk is unchanged. Soft!=product.
+		 */
+		if (tcp_udx_l2_live() != 0 &&
+		    g_aT[s].u16Lport == (u16)TCP_SOFT_SSH_PORT &&
+		    g_aT[s].u8IsLoop == 0u) {
+			if (in_flight != 0u &&
+			    tcp_slot_ident22_waiting(s) == 0 &&
+			    tcp_udx22_small_second(s, chunk) == 0 &&
+			    tcp_slot_ident22_never_enq(s) == 0) {
+				if (n > 0) {
+					tcp_soft_bump(&g_soft.u64SendPartial);
+					tcp_soft_bump(&g_soft.u64SendOk);
+					if (cSegs >= 2u) {
+						tcp_soft_bump(
+						    &g_soft.u64SendMulti);
+					}
+					trace72_send(s, n, cSegs);
+					tcp_soft_maybe_log(0);
+					tcp_unlock();
+					return n;
+				}
+				tcp_soft_bump(&g_soft.u64SendAgain);
+				tcp_soft_maybe_log(0);
+				tcp_unlock();
+				return -11; /* EAGAIN */
+			}
+		}
 
 		if (in_flight + chunk > g_aT[s].u16PeerWnd &&
 		    g_aT[s].u16PeerWnd > 0) {
@@ -3028,7 +4228,21 @@ net_tcp_send(i64 fd, const void *pBuf, size_t cb)
 		if (chunk > left) {
 			chunk = left;
 		}
+		if (g_aT[s].u16Lport == (u16)TCP_SOFT_SSH_PORT &&
+		    g_aT[s].u8IsLoop == 0u &&
+		    (chunk < 8u || memcmp(p, "SSH-2.0-", 8) != 0)) {
+			static u8 s_u8Kex22Try;
+
+			if (s_u8Kex22Try == 0u) {
+				s_u8Kex22Try = 1u;
+				kprintf("net_tcp: kex22 try cb=%u\n", chunk);
+			}
+		}
 		r = tcp_tx(s, (u8)(FL_ACK | FL_PSH), p, chunk);
+		/* tcp_tx 0 is a FIN residual, not progress. Do not spin. */
+		if (r == 0) {
+			break;
+		}
 		if (r < 0) {
 			/*
 			 * Freestanding eth TX busy: last unacked data remains
@@ -3047,11 +4261,14 @@ net_tcp_send(i64 fd, const void *pBuf, size_t cb)
 				if (cSegs >= 2u) {
 					tcp_soft_bump(&g_soft.u64SendMulti);
 				}
+				trace72_send(s, n, cSegs);
 				tcp_soft_maybe_log(0);
+				tcp_unlock();
 				return n;
 			}
 			tcp_soft_bump(&g_soft.u64SendAgain);
 			tcp_soft_maybe_log(0);
+			tcp_unlock();
 			return -11;
 		}
 		/* Loopback: peer has no ACK path - advance una immediately. */
@@ -3066,7 +4283,7 @@ net_tcp_send(i64 fd, const void *pBuf, size_t cb)
 			 */
 			if (tcp_soft_event_ok()) {
 				/* ONE line (no twin / no wave). Soft!=product. */
-				kprintf("net_tcp: soft eth_seg fd=%lld "
+				kprintf_inv("net_tcp: soft eth_seg fd=%lld "
 					"bytes=%d port=%u sport=%u segs=%u "
 					"(Soft!=product; segment TX flush)\n",
 					(long long)fd, r,
@@ -3091,7 +4308,7 @@ net_tcp_send(i64 fd, const void *pBuf, size_t cb)
 			tcp_soft_bump(&g_soft.u64SendMulti);
 			/* Grep: net_tcp: soft multi-seg - ONE line (no twin/wave). */
 			if (tcp_soft_event_ok()) {
-				kprintf("net_tcp: soft multi-seg fd=%lld "
+				kprintf_inv("net_tcp: soft multi-seg fd=%lld "
 					"bytes=%lld segs=%u mss=%u loop=%u "
 					"(Soft!=product)\n",
 					(long long)fd, (long long)n,
@@ -3102,7 +4319,17 @@ net_tcp_send(i64 fd, const void *pBuf, size_t cb)
 	} else {
 		tcp_soft_bump(&g_soft.u64SendAgain);
 	}
+	if (n > 0 && g_aT[s].u16Lport == (u16)TCP_SOFT_SSH_PORT) {
+		static u8 s_u8Send22Leave;
+
+		if (s_u8Send22Leave == 0u) {
+			s_u8Send22Leave = 1u;
+			kprintf("net_tcp: send22 leave n=%lld\n", (long long)n);
+		}
+		trace72_send(s, n, cSegs);
+	}
 	tcp_soft_maybe_log(0);
+	tcp_unlock();
 	return n;
 }
 
@@ -3114,13 +4341,20 @@ net_tcp_recv(i64 fd, void *pBuf, size_t cb)
 	u32 i;
 	u8 *p = (u8 *)pBuf;
 
-	if (fd_to_slot(fd, &s) != 0 || pBuf == NULL) {
+	if (pBuf == NULL) {
 		tcp_soft_bump(&g_soft.u64RecvFail);
 		tcp_soft_maybe_log(0);
 		return -9;
 	}
 	if (cb == 0) {
 		return 0;
+	}
+	tcp_lock();
+	if (fd_to_slot(fd, &s) != 0) {
+		tcp_soft_bump(&g_soft.u64RecvFail);
+		tcp_soft_maybe_log(0);
+		tcp_unlock();
+		return -9;
 	}
 	if (g_aT[s].u32RxLen == 0) {
 		/*
@@ -3134,10 +4368,12 @@ net_tcp_recv(i64 fd, void *pBuf, size_t cb)
 		    g_aT[s].u8State == ST_LAST_ACK) {
 			tcp_soft_bump(&g_soft.u64RecvEof);
 			tcp_soft_maybe_log(0);
+			tcp_unlock();
 			return 0;
 		}
 		tcp_soft_bump(&g_soft.u64RecvAgain);
 		tcp_soft_maybe_log(0);
+		tcp_unlock();
 		return -11; /* EAGAIN */
 	}
 	/* Multi-seg drain: short reads OK; cap to ring depth and caller buf. */
@@ -3155,6 +4391,7 @@ net_tcp_recv(i64 fd, void *pBuf, size_t cb)
 	}
 	tcp_soft_bump(&g_soft.u64RecvOk);
 	tcp_soft_maybe_log(0);
+	tcp_unlock();
 	return (i64)n;
 }
 
@@ -3167,19 +4404,49 @@ net_tcp_close(i64 fd)
 	u8 u8WasListen;
 	u8 u8SoftMint;
 
+	tcp_lock();
 	if (fd_to_slot(fd, &s) != 0) {
 		tcp_soft_bump(&g_soft.u64CloseFail);
 		tcp_soft_maybe_log(0);
+		tcp_unlock();
 		return -9;
+	}
+	/* Inherited :22 park: child close is not last-ref. Dual DoD B OPEN. */
+	if (tcp_slot_listen22(s) ||
+	    (g_aT[s].u8State == ST_LISTEN && g_aT[s].u8AcceptQ == 0u &&
+	     g_aT[s].u8Taken == 0u &&
+	     (g_aT[s].u16Lport == (u16)TCP_SOFT_SSH_PORT ||
+	      g_aT[s].u16Lport == 0u))) {
+		tcp_soft_bump(&g_soft.u64CloseOk);
+		tcp_soft_maybe_log(0);
+		tcp_unlock();
+		return 0;
 	}
 	u8WasAq = g_aT[s].u8AcceptQ;
 	u16Port = g_aT[s].u16Lport;
 	u8WasListen = g_aT[s].u8Listening;
 	u8SoftMint = g_aT[s].u8SoftMint;
 	/*
+	 * Parent close of accepted :22 ESTAB is not last-ref while the
+	 * fork child still holds the same global TCB. Consume extra hold
+	 * without FIN even if ident/91 already left so 98 can still TX.
+	 * Last-ref (hold already 0) still FIN|ACK then free.
+	 * Dual DoD B OPEN.
+	 */
+	if (g_aT[s].u8Hold != 0u && g_aT[s].u8FinSent == 0u &&
+	    u8WasListen == 0u && u8WasAq == 0u &&
+	    g_aT[s].u8State == ST_ESTABLISHED &&
+	    g_aT[s].u8RstSeen == 0u) {
+		g_aT[s].u8Hold = 0;
+		tcp_soft_bump(&g_soft.u64CloseOk);
+		tcp_soft_maybe_log(0);
+		tcp_unlock();
+		return 0;
+	}
+	/*
 	 * Soft close: emit FIN on ESTABLISHED / CLOSE_WAIT (virtio + loop).
 	 * Loopback tcp_tx_raw FIN advances peer to CLOSE_WAIT / TIME_WAIT.
-	 * User close always frees the local slot (fd ABI); peer half-close
+	 * Last-ref frees the local slot (fd ABI); peer half-close
 	 * and TIME_WAIT reaping live on remaining sockets / poll.
 	 * AcceptQ child / soft-mint residual: multi-queue pending release +
 	 * FIFO rehook (mirror tcp_drop_syn_rcvd) so backlog does not stick
@@ -3187,6 +4454,11 @@ net_tcp_close(i64 fd)
 	 */
 	if (g_aT[s].u8State == ST_ESTABLISHED ||
 	    g_aT[s].u8State == ST_CLOSE_WAIT) {
+		if (g_aT[s].u8RtxValid != 0u && g_aT[s].u8RtxSyn == 0u &&
+		    g_aT[s].u32RtxLen > 0u &&
+		    g_aT[s].u32SndNxt == g_aT[s].u32RtxSeq) {
+			g_aT[s].u32SndNxt += g_aT[s].u32RtxLen;
+		}
 		(void)tcp_tx(s, (u8)(FL_FIN | FL_ACK), 0, 0);
 	}
 	if (g_aT[s].i16Peer >= 0 && (u32)g_aT[s].i16Peer < TCP_MAX) {
@@ -3215,17 +4487,22 @@ net_tcp_close(i64 fd)
 		 * (eth prefer) on every same-port live listener. Soft!=product.
 		 */
 		for (i = 0; i < TCP_MAX; i++) {
-			if (g_aT[i].u8Used != 0u &&
-			    g_aT[i].u8Listening != 0u &&
+			if (tcp_slot_is_listener(i) &&
 			    g_aT[i].i16Peer == (i16)s) {
 				g_aT[i].i16Peer = -1;
 			}
 		}
 		g_aT[s].u8AcceptQ = 0;
 		for (i = 0; i < TCP_MAX; i++) {
-			if (g_aT[i].u8Used == 0u ||
-			    g_aT[i].u8Listening == 0u ||
-			    g_aT[i].u8ShutRd != 0u ||
+			u16 u16LiPort;
+
+			if (!tcp_slot_is_listener(i)) {
+				continue;
+			}
+			u16LiPort = tcp_slot_listen22(i)
+					? (u16)TCP_SOFT_SSH_PORT
+					: g_aT[i].u16Lport;
+			if (u16LiPort != u16Port &&
 			    g_aT[i].u16Lport != u16Port) {
 				continue;
 			}
@@ -3237,7 +4514,7 @@ net_tcp_close(i64 fd)
 		tcp_soft_bump(&g_soft.u64AcceptQCloseRel);
 		if (g_u8AqCloseOnce == 0u && tcp_soft_event_ok()) {
 			g_u8AqCloseOnce = 1;
-			kprintf("net_tcp: soft acceptq close_rel "
+			kprintf_inv("net_tcp: soft acceptq close_rel "
 				"fd=%lld port=%u peer_alt=%d "
 				"(Soft!=product; AcceptQ pending release; "
 				"acceptq_rehook)\n",
@@ -3249,8 +4526,7 @@ net_tcp_close(i64 fd)
 		u32 i;
 
 		for (i = 0; i < TCP_MAX; i++) {
-			if (g_aT[i].u8Used != 0u &&
-			    g_aT[i].u8Listening != 0u &&
+			if (tcp_slot_is_listener(i) &&
 			    g_aT[i].i16Peer == (i16)s) {
 				g_aT[i].i16Peer = -1;
 			}
@@ -3267,9 +4543,7 @@ net_tcp_close(i64 fd)
 			static u8 g_u8ListenCloseRehookOnce;
 
 			for (i = 0; i < TCP_MAX; i++) {
-				if (i == s || g_aT[i].u8Used == 0u ||
-				    g_aT[i].u8Listening == 0u ||
-				    g_aT[i].u8ShutRd != 0u ||
+				if (i == s || !tcp_slot_is_listener(i) ||
 				    g_aT[i].u16Lport != u16Port) {
 					continue;
 				}
@@ -3280,7 +4554,7 @@ net_tcp_close(i64 fd)
 			    u16Port == (u16)TCP_SOFT_SSH_PORT &&
 			    tcp_soft_event_ok()) {
 				g_u8ListenCloseRehookOnce = 1u;
-				kprintf("net_tcp: soft acceptq listen_close "
+				kprintf_inv("net_tcp: soft acceptq listen_close "
 					"fd=%lld port=%u soft_mint=%u "
 					"(Soft!=product; listen_close_rehook; "
 					"!=host_banner_proof)\n",
@@ -3293,6 +4567,7 @@ net_tcp_close(i64 fd)
 	memset(&g_aT[s], 0, sizeof(g_aT[s]));
 	tcp_soft_bump(&g_soft.u64CloseOk);
 	tcp_soft_maybe_log(0);
+	tcp_unlock();
 	return 0;
 }
 
@@ -3337,14 +4612,17 @@ net_tcp_shutdown(i64 i64Fd, int nHow)
 	static u8 g_u8ShutOnce;
 	int fListen;
 
+	tcp_lock();
 	if (fd_to_slot(i64Fd, &u32Slot) != 0) {
 		tcp_soft_bump(&g_soft.u64ShutFail);
 		tcp_soft_maybe_log(0);
+		tcp_unlock();
 		return -9;
 	}
 	if (nHow < 0 || nHow > 2) {
 		tcp_soft_bump(&g_soft.u64ShutFail);
 		tcp_soft_maybe_log(0);
+		tcp_unlock();
 		return -22; /* EINVAL */
 	}
 	fListen = (g_aT[u32Slot].u8Listening != 0u) ? 1 : 0;
@@ -3408,7 +4686,7 @@ net_tcp_shutdown(i64 i64Fd, int nHow)
 	/* Grep: net_tcp: soft shutdown - once-lamp (no stamp storm). */
 	if (g_u8ShutOnce == 0u) {
 		g_u8ShutOnce = 1;
-		kprintf("net_tcp: soft shutdown fd=%lld how=%d "
+		kprintf_inv("net_tcp: soft shutdown fd=%lld how=%d "
 			"rd=%u wr=%u state=%u fin=%u rtx=%u listen_was=%d "
 			"(Soft!=product; userspace/ABI half-close; fin_rtx)\n",
 			(long long)i64Fd, nHow,
@@ -3419,6 +4697,7 @@ net_tcp_shutdown(i64 i64Fd, int nHow)
 			(unsigned)g_aT[u32Slot].u8RtxValid, fListen);
 	}
 	tcp_soft_maybe_log(0);
+	tcp_unlock();
 	return 0;
 }
 
@@ -3470,7 +4749,7 @@ net_tcp_getsockname(i64 i64Fd, void *pAddr, u32 *pLen)
 	tcp_soft_bump(&g_soft.u64NameOk);
 	if (g_u8NameOnce == 0u) {
 		g_u8NameOnce = 1;
-		kprintf("net_tcp: soft getsockname fd=%lld port=%u "
+		kprintf_inv("net_tcp: soft getsockname fd=%lld port=%u "
 			"ip=%u.%u.%u.%u state=%u listen=%u acceptq=%u "
 			"(Soft!=product; userspace/ABI name residual)\n",
 			(long long)i64Fd, (unsigned)g_aT[u32Slot].u16Lport,
@@ -3551,7 +4830,7 @@ net_tcp_getpeername(i64 i64Fd, void *pAddr, u32 *pLen)
 	tcp_soft_bump(&g_soft.u64PeerOk);
 	if (g_u8PeerOnce == 0u) {
 		g_u8PeerOnce = 1;
-		kprintf("net_tcp: soft getpeername fd=%lld rport=%u "
+		kprintf_inv("net_tcp: soft getpeername fd=%lld rport=%u "
 			"rip=%u.%u.%u.%u state=%u "
 			"(Soft!=product; userspace/ABI name residual)\n",
 			(long long)i64Fd, (unsigned)u16Rport,
@@ -3579,8 +4858,15 @@ net_tcp_input(const u8 *pFrame, u32 cb)
 	u32 i;
 	int ls = -1;
 	int cs = -1;
+	int f22Ack;
 
-	if (pFrame == NULL || cb < 14 + 20 + 20) {
+	/*
+	 * UDX ACK-only often arrives cb=50-52 (FCS stripped twice).
+	 * Flags are at 14+20+14; parse sport/dport/seq/ack/doff/flags
+	 * so :22 ACK is not InputMiss before dest_is_ours / recover.
+	 * Non-:22 still need 14+20+20.
+	 */
+	if (pFrame == NULL || cb < 14 + 20 + 14) {
 		tcp_soft_bump(&g_soft.u64InputMiss);
 		return 0;
 	}
@@ -3590,6 +4876,32 @@ net_tcp_input(const u8 *pFrame, u32 cb)
 	}
 	pIp = pFrame + 14;
 	if ((pIp[0] >> 4) != 4 || pIp[9] != 6) {
+		tcp_soft_bump(&g_soft.u64InputMiss);
+		return 0;
+	}
+	ihl = (u16)((pIp[0] & 0x0f) * 4);
+	if (ihl < 20u || cb < 14u + ihl + 14u) {
+		tcp_soft_bump(&g_soft.u64InputMiss);
+		return 0;
+	}
+	pTcp = pIp + ihl;
+	sport = (u16)((pTcp[0] << 8) | pTcp[1]);
+	dport = (u16)((pTcp[2] << 8) | pTcp[3]);
+	seq = ((u32)pTcp[4] << 24) | ((u32)pTcp[5] << 16) |
+	      ((u32)pTcp[6] << 8) | (u32)pTcp[7];
+	ack = ((u32)pTcp[8] << 24) | ((u32)pTcp[9] << 16) |
+	      ((u32)pTcp[10] << 8) | (u32)pTcp[11];
+	doff = (u32)(pTcp[12] >> 4) * 4u;
+	flags = pTcp[13];
+	wnd = 0;
+	if (cb >= 14u + (u32)ihl + 16u) {
+		wnd = (u16)((pTcp[14] << 8) | pTcp[15]);
+	}
+	f22Ack = (dport == (u16)TCP_SOFT_SSH_PORT &&
+		  (flags & FL_ACK) != 0)
+		     ? 1
+		     : 0;
+	if (cb < 14 + 20 + 20 && f22Ack == 0) {
 		tcp_soft_bump(&g_soft.u64InputMiss);
 		return 0;
 	}
@@ -3607,6 +4919,9 @@ net_tcp_input(const u8 *pFrame, u32 cb)
 		tcp_soft_bump(&g_soft.u64InputMiss);
 		return 0;
 	}
+	if (f22Ack != 0) {
+		tcp_soft_bump(&g_soft.u64InputAck22);
+	}
 	if (tcp_ip_is_lab(pIp + 16) != 0) {
 		tcp_soft_bump(&g_soft.u64InputLabDemux);
 	}
@@ -3614,38 +4929,83 @@ net_tcp_input(const u8 *pFrame, u32 cb)
 	    tcp_ip_is_lab(g_aOurIp) != 0) {
 		tcp_soft_bump(&g_soft.u64InputDemuxForce);
 	}
-	ihl = (u16)((pIp[0] & 0x0f) * 4);
-	if (ihl < 20u || cb < 14u + ihl + 20u) {
-		tcp_soft_bump(&g_soft.u64InputMiss);
-		return 0;
-	}
 	/*
-	 * Payload length from IPv4 total length - NOT eth frame length.
-	 * Short TCP segs (pure ACK/SYN) are padded to 60 on the wire; using
-	 * cb would treat pad as data and corrupt RcvNxt / RX ring.
+	 * Same short :22 ACK: 14+ihl+20 would miss cb=50-52 after the
+	 * early gate even when flags were parsed. pay_len=0; no payload.
 	 */
-	ip_tot = (u16)(((u16)pIp[2] << 8) | (u16)pIp[3]);
-	if (ip_tot < (u16)(ihl + 20u) || (u32)(14u + ip_tot) > cb ||
-	    ip_tot > 1500u) {
-		tcp_soft_bump(&g_soft.u64InputMiss);
-		return 0;
+	if (cb < 14u + ihl + 20u) {
+		if (f22Ack == 0) {
+			tcp_soft_bump(&g_soft.u64InputMiss);
+			return 0;
+		}
+		/* FCS-in-header / truncated :22 ACK: doff may parse 0. */
+		if (doff < 20u || (14u + (u32)ihl + doff) > cb) {
+			doff = 20u;
+		}
+		ip_tot = (u16)(((u16)pIp[2] << 8) | (u16)pIp[3]);
+		pay_off = 14u + (u32)ihl + doff;
+		pay_len = 0u;
+	} else {
+		/*
+		 * Payload length from IPv4 total length - NOT eth frame
+		 * length. Short TCP segs (pure ACK/SYN) are padded to 60
+		 * on the wire; using cb would treat pad as data and
+		 * corrupt RcvNxt / RX ring.
+		 * :22 ACK: ip_tot/cb may disagree on UDX while a TCP
+		 * header still fits. Clamp pay_len from the smaller of
+		 * ip_tot vs cb instead of InputMiss. dest_is_ours already
+		 * applied. Non-:22 stays strict.
+		 */
+		int fTotOver;
+
+		ip_tot = (u16)(((u16)pIp[2] << 8) | (u16)pIp[3]);
+		fTotOver = ((u32)(14u + ip_tot) > cb) ? 1 : 0;
+		if (ip_tot < (u16)(ihl + 20u) || ip_tot > 1500u ||
+		    (fTotOver != 0 && f22Ack == 0)) {
+			tcp_soft_bump(&g_soft.u64InputMiss);
+			return 0;
+		}
+		/*
+		 * f22Ack: doff<20 or header past cb is not InputMiss.
+		 * Treat data offset as 20; handshake ACK has no payload.
+		 */
+		if (f22Ack != 0 &&
+		    (doff < 20u || (14u + (u32)ihl + doff) > cb ||
+		     ((u32)ihl + doff > (u32)ip_tot && fTotOver == 0))) {
+			doff = 20u;
+			pay_off = 14u + (u32)ihl + doff;
+			pay_len = 0u;
+		} else if (doff < 20u ||
+			   ((u32)ihl + doff > (u32)ip_tot &&
+			    (f22Ack == 0 || fTotOver == 0))) {
+			tcp_soft_bump(&g_soft.u64InputMiss);
+			return 0;
+		} else {
+			pay_off = 14u + (u32)ihl + doff;
+			if (f22Ack != 0 && fTotOver != 0) {
+				u32 u32Bound;
+				u32 u32CbPay;
+
+				u32Bound = (u32)ip_tot;
+				if (u32Bound > cb) {
+					u32Bound = cb;
+				}
+				if (pay_off > cb ||
+				    (u32)ihl + doff > u32Bound) {
+					pay_len = 0u;
+				} else {
+					pay_len = u32Bound - (u32)ihl - doff;
+					u32CbPay = cb - pay_off;
+					if (pay_len > u32CbPay) {
+						pay_len = u32CbPay;
+					}
+				}
+			} else {
+				pay_len = (u32)ip_tot - (u32)ihl - doff;
+			}
+		}
 	}
-	pTcp = pIp + ihl;
-	sport = (u16)((pTcp[0] << 8) | pTcp[1]);
-	dport = (u16)((pTcp[2] << 8) | pTcp[3]);
-	seq = ((u32)pTcp[4] << 24) | ((u32)pTcp[5] << 16) |
-	      ((u32)pTcp[6] << 8) | (u32)pTcp[7];
-	ack = ((u32)pTcp[8] << 24) | ((u32)pTcp[9] << 16) |
-	      ((u32)pTcp[10] << 8) | (u32)pTcp[11];
-	doff = (u32)(pTcp[12] >> 4) * 4u;
-	flags = pTcp[13];
-	wnd = (u16)((pTcp[14] << 8) | pTcp[15]);
-	if (doff < 20u || (u32)ihl + doff > (u32)ip_tot) {
-		tcp_soft_bump(&g_soft.u64InputMiss);
-		return 0;
-	}
-	pay_off = 14u + (u32)ihl + doff;
-	pay_len = (u32)ip_tot - (u32)ihl - doff;
+	tcp_lock();
 	g_u32Segs++;
 	tcp_soft_bump(&g_soft.u64InputHit);
 
@@ -3659,6 +5019,7 @@ net_tcp_input(const u8 *pFrame, u32 cb)
 	 * Grep: net_tcp: soft listen :22
 	 */
 	if (dport == (u16)TCP_SOFT_SSH_PORT) {
+		tcp_heal_leftover_estab22();
 		tcp_soft_ensure_listen22();
 		if (net_l2_backend() == GJ_NET_L2_RTL8168 ||
 		    tcp_udx_l2_live() != 0 ||
@@ -3669,7 +5030,7 @@ net_tcp_input(const u8 *pFrame, u32 cb)
 
 	/* Eth 4-tuple: skip loopback pair slots (no aRip / soft only). */
 	for (i = 0; i < TCP_MAX; i++) {
-		if (g_aT[i].u8Used && !g_aT[i].u8Listening &&
+		if (g_aT[i].u8Used && !tcp_slot_is_listener(i) &&
 		    !g_aT[i].u8IsLoop && g_aT[i].u16Lport == dport &&
 		    g_aT[i].u16Rport == sport &&
 		    memcmp(g_aT[i].aRip, pIp + 12, 4) == 0) {
@@ -3680,11 +5041,10 @@ net_tcp_input(const u8 *pFrame, u32 cb)
 	/*
 	 * Prefer product (non-soft-mint) non-loop listeners so eth :22 finds
 	 * sshd park slot. Soft-ensure mint is fallback only. Skip SHUT_RD
-	 * stopped listeners. Soft!=product.
+	 * stopped listeners and leftover ESTAB. Soft!=product.
 	 */
 	for (i = 0; i < TCP_MAX; i++) {
-		if (g_aT[i].u8Used && g_aT[i].u8Listening &&
-		    g_aT[i].u8ShutRd == 0u && !g_aT[i].u8IsLoop &&
+		if (tcp_slot_is_listener(i) && !g_aT[i].u8IsLoop &&
 		    !g_aT[i].u8SoftMint && g_aT[i].u16Lport == dport) {
 			ls = (int)i;
 			break;
@@ -3692,9 +5052,13 @@ net_tcp_input(const u8 *pFrame, u32 cb)
 	}
 	if (ls < 0) {
 		for (i = 0; i < TCP_MAX; i++) {
-			if (g_aT[i].u8Used && g_aT[i].u8Listening &&
-			    g_aT[i].u8ShutRd == 0u && !g_aT[i].u8IsLoop &&
+			if (tcp_slot_is_listener(i) && !g_aT[i].u8IsLoop &&
 			    g_aT[i].u16Lport == dport) {
+				/* Leftover kernel mint: no SYN-ACK without sshd. */
+				if (dport == (u16)TCP_SOFT_SSH_PORT &&
+				    g_aT[i].u8SoftMint != 0u) {
+					continue;
+				}
 				ls = (int)i;
 				break;
 			}
@@ -3702,9 +5066,14 @@ net_tcp_input(const u8 *pFrame, u32 cb)
 	}
 	if (ls < 0) {
 		for (i = 0; i < TCP_MAX; i++) {
-			if (g_aT[i].u8Used && g_aT[i].u8Listening &&
-			    g_aT[i].u8ShutRd == 0u &&
-			    g_aT[i].u16Lport == dport) {
+			if (tcp_slot_is_listener(i) &&
+			    (g_aT[i].u16Lport == dport ||
+			     (dport == (u16)TCP_SOFT_SSH_PORT &&
+			      tcp_slot_listen22(i)))) {
+				if (dport == (u16)TCP_SOFT_SSH_PORT &&
+				    g_aT[i].u8SoftMint != 0u) {
+					continue;
+				}
 				ls = (int)i;
 				break;
 			}
@@ -3724,19 +5093,22 @@ net_tcp_input(const u8 *pFrame, u32 cb)
 			tcp_force_lab_ip();
 		}
 		for (i = 0; i < TCP_MAX; i++) {
-			if (g_aT[i].u8Used && g_aT[i].u8Listening &&
-			    g_aT[i].u8ShutRd == 0u && !g_aT[i].u8IsLoop &&
+			if (tcp_slot_is_listener(i) && !g_aT[i].u8IsLoop &&
 			    !g_aT[i].u8SoftMint &&
-			    g_aT[i].u16Lport == dport) {
+			    (g_aT[i].u16Lport == dport ||
+			     tcp_slot_listen22(i))) {
 				ls = (int)i;
 				break;
 			}
 		}
 		if (ls < 0) {
 			for (i = 0; i < TCP_MAX; i++) {
-				if (g_aT[i].u8Used && g_aT[i].u8Listening &&
-				    g_aT[i].u8ShutRd == 0u &&
-				    g_aT[i].u16Lport == dport) {
+				if (tcp_slot_is_listener(i) &&
+				    (g_aT[i].u16Lport == dport ||
+				     tcp_slot_listen22(i))) {
+					if (g_aT[i].u8SoftMint != 0u) {
+						continue;
+					}
 					ls = (int)i;
 					break;
 				}
@@ -3753,7 +5125,8 @@ net_tcp_input(const u8 *pFrame, u32 cb)
 			 * close (do not free - poll/recv/send honesty). Soft!=product.
 			 * FORBIDDEN: freestanding rtl R0 deepen rabbit hole.
 			 */
-			if (g_aT[cs].u8AcceptQ != 0u ||
+			if ((g_aT[cs].u8AcceptQ != 0u &&
+			     g_aT[cs].u8Taken == 0u) ||
 			    g_aT[cs].u8State == ST_SYN_RCVD) {
 				tcp_drop_syn_rcvd((u32)cs);
 			} else {
@@ -3771,6 +5144,7 @@ net_tcp_input(const u8 *pFrame, u32 cb)
 				tcp_soft_bump(&g_soft.u64RstSticky);
 			}
 		}
+		tcp_unlock();
 		return 1;
 	}
 
@@ -3822,14 +5196,26 @@ net_tcp_input(const u8 *pFrame, u32 cb)
 		 * client SYN rtx (hot demux must stay lean). Soft!=product.
 		 */
 		if (tcp_soft_event_ok()) {
-			kprintf("net_tcp: soft eth_syn rtx port=%u "
+			kprintf_inv("net_tcp: soft eth_syn rtx port=%u "
 				"sport=%u slot=%d seq=%u tx=%d busy=%u "
 				"(Soft!=product)\n",
 				(unsigned)dport, (unsigned)sport, cs,
 				(unsigned)syn_seq, nDup,
 				(unsigned)g_aT[cs].u8RtxBusy);
 		}
+		tcp_unlock();
 		return 1;
+	}
+
+	/*
+	 * Leftover ESTAB :22 (not AcceptQ, not listen) after RST / peer FIN:
+	 * drop the ghost 4-tuple so a new SYN can mint. Live ESTABLISHED
+	 * is KEX — tcp_slot_reclaim22 is 0. Dual DoD B OPEN.
+	 */
+	if ((flags & FL_SYN) && !(flags & FL_ACK) && cs >= 0 &&
+	    tcp_slot_reclaim22((u32)cs) != 0) {
+		memset(&g_aT[cs], 0, sizeof(g_aT[cs]));
+		cs = -1;
 	}
 
 	if ((flags & FL_SYN) && !(flags & FL_ACK) && ls >= 0 && cs < 0) {
@@ -3837,6 +5223,13 @@ net_tcp_input(const u8 *pFrame, u32 cb)
 		int nTx;
 		u32 u32Isn;
 		u32 u32Ack;
+
+		/* Leftover kernel mint: no SYN-ACK while sshd is not listening. */
+		if (dport == (u16)TCP_SOFT_SSH_PORT &&
+		    g_aT[ls].u8SoftMint != 0u) {
+			tcp_unlock();
+			return 1;
+		}
 
 		/* Soft backlog: drop SYN when accept queue is full. */
 		if (g_aT[ls].u8Backlog == 0) {
@@ -3846,13 +5239,14 @@ net_tcp_input(const u8 *pFrame, u32 cb)
 			tcp_soft_bump(&g_soft.u64InputSynDrop);
 			/* Grep: net_tcp: soft syn_drop - ONE line (no wave). */
 			if (tcp_soft_event_ok()) {
-				kprintf("net_tcp: soft syn_drop port=%u "
+				kprintf_inv("net_tcp: soft syn_drop port=%u "
 					"pending=%u backlog=%u reason=full "
 					"(Soft!=product)\n",
 					(unsigned)dport,
 					(unsigned)g_aT[ls].u8Pending,
 					(unsigned)g_aT[ls].u8Backlog);
 			}
+			tcp_unlock();
 			return 1;
 		}
 		/*
@@ -3866,6 +5260,7 @@ net_tcp_input(const u8 *pFrame, u32 cb)
 
 			if ((u32)i16Old >= TCP_MAX || !g_aT[i16Old].u8Used ||
 			    !g_aT[i16Old].u8AcceptQ ||
+			    g_aT[i16Old].u8Taken != 0u ||
 			    (g_aT[i16Old].u8State != ST_SYN_RCVD &&
 			     g_aT[i16Old].u8State != ST_ESTABLISHED &&
 			     g_aT[i16Old].u8State != ST_CLOSE_WAIT)) {
@@ -3879,6 +5274,7 @@ net_tcp_input(const u8 *pFrame, u32 cb)
 		if (ns < 0) {
 			tcp_soft_bump(&g_soft.u64InputSynDrop);
 			tcp_soft_bump(&g_soft.u64SockFail);
+			tcp_unlock();
 			return 1;
 		}
 		g_aT[ns].u8State = ST_SYN_RCVD;
@@ -3888,6 +5284,8 @@ net_tcp_input(const u8 *pFrame, u32 cb)
 		memcpy(g_aT[ns].aRmac, pFrame + 6, 6);
 		/* ACK = client ISN+1; our ISN is SndNxt/SndUna from alloc. */
 		g_aT[ns].u32RcvNxt = seq + 1u;
+		g_aT[ns].u32RxTot = 0u;
+		g_aT[ns].u8RxKick = 0u;
 		g_aT[ns].u16PeerWnd = wnd ? wnd : TCP_WND;
 		g_aT[ns].u8IsLoop = 0;
 		g_aT[ns].u8AcceptQ = 1; /* until net_tcp_accept takes it */
@@ -3972,7 +5370,7 @@ net_tcp_input(const u8 *pFrame, u32 cb)
 			if (s_fUdxSynLamp == 0u) {
 				s_fUdxSynLamp = 1u;
 				/* Grep: net_tcp: soft udx eth_syn */
-				kprintf("net_tcp: soft udx eth_syn "
+				kprintf_inv("net_tcp: soft udx eth_syn "
 					"backend=none path=rtl8168_udx "
 					"port=%u tx=%d dual_dod_b=OPEN_UDX "
 					"ETH_INJECT=1 ETH_TX_PULL=1 "
@@ -3981,10 +5379,113 @@ net_tcp_input(const u8 *pFrame, u32 cb)
 					(unsigned)dport, nTx);
 			}
 		}
+		tcp_unlock();
 		return 1;
 	}
 
+	/*
+	 * 194 glass: SYNACK :22 STATE=2, host Connection established,
+	 * banner timeout. Peer ACK of SYN-ACK must find the AcceptQ
+	 * child even if sport/IP compare lagged the first 4-tuple scan.
+	 * 4-tuple steal: first scan may bind TIME_WAIT / CLOSED-used /
+	 * ESTABLISHED ghost (not ST_SYN_RCVD); recover requires cs<0.
+	 * :22 ACK, no RST: drop the ghost and re-run recover.
+	 */
+	{
+		int nKeep = -1;
+		int fSteal;
+
+		fSteal = (cs >= 0 && g_aT[cs].u8State != ST_SYN_RCVD &&
+			  g_aT[cs].u8State != ST_ESTABLISHED &&
+			  g_aT[cs].u8Taken == 0u &&
+			  (flags & FL_ACK) != 0 && (flags & FL_RST) == 0 &&
+			  dport == (u16)TCP_SOFT_SSH_PORT)
+			     ? 1
+			     : 0;
+		if (fSteal != 0) {
+			nKeep = cs;
+			cs = -1;
+		}
+
+		if (cs < 0 && (flags & FL_ACK) != 0 &&
+		    dport == (u16)TCP_SOFT_SSH_PORT) {
+			int nRip = -1;
+			int nAny = -1;
+
+			for (i = 0; i < TCP_MAX; i++) {
+				if (!g_aT[i].u8Used ||
+				    tcp_slot_is_listener(i) ||
+				    g_aT[i].u8IsLoop != 0u ||
+				    g_aT[i].u8State != ST_SYN_RCVD ||
+				    g_aT[i].u16Lport != dport) {
+					continue;
+				}
+				if (nAny < 0) {
+					nAny = (int)i;
+				}
+				if (memcmp(g_aT[i].aRip, pIp + 12, 4) != 0) {
+					continue;
+				}
+				if (g_aT[i].u16Rport == sport) {
+					cs = (int)i;
+					break;
+				}
+				if (nRip < 0) {
+					nRip = (int)i;
+				}
+			}
+			if (cs < 0) {
+				cs = (nRip >= 0) ? nRip : nAny;
+			}
+		}
+
+		/*
+		 * Last-chance :22 ACK: pending AcceptQ only. Leftover
+		 * ESTAB after accept (u8Taken) is keepalives, not AcceptQ.
+		 * Prefer ST_SYN_RCVD, then pending ESTAB AcceptQ.
+		 */
+		if (cs < 0 && (flags & FL_ACK) != 0 &&
+		    dport == (u16)TCP_SOFT_SSH_PORT) {
+			int nSyn = -1;
+			int nAq = -1;
+
+			for (i = 0; i < TCP_MAX; i++) {
+				if (g_aT[i].u8Used == 0u ||
+				    g_aT[i].u8IsLoop != 0u ||
+				    g_aT[i].u8AcceptQ == 0u ||
+				    g_aT[i].u8Taken != 0u ||
+				    g_aT[i].u16Lport != dport) {
+					continue;
+				}
+				if (g_aT[i].u8State == ST_ESTABLISHED &&
+				    nAq < 0) {
+					nAq = (int)i;
+				}
+				if (g_aT[i].u8State == ST_SYN_RCVD &&
+				    nSyn < 0) {
+					nSyn = (int)i;
+				}
+			}
+			cs = (nSyn >= 0) ? nSyn : nAq;
+		}
+
+		if (fSteal != 0 &&
+		    (cs < 0 || g_aT[cs].u8State != ST_SYN_RCVD)) {
+			cs = nKeep;
+		}
+	}
+
 	if (cs < 0) {
+		if (dport == (u16)TCP_SOFT_SSH_PORT && pay_len > 0u) {
+			static u8 s_u8Rx22NoSlot;
+
+			if (s_u8Rx22NoSlot == 0u) {
+				s_u8Rx22NoSlot = 1u;
+				kprintf("net_tcp: rx22 noslot pay=%u cb=%u seq=%u\n",
+				    pay_len, cb, seq);
+			}
+		}
+		tcp_unlock();
 		return 1;
 	}
 
@@ -4012,15 +5513,39 @@ net_tcp_input(const u8 *pFrame, u32 cb)
 			if (g_aT[cs].u32SndNxt == g_aT[cs].u32RtxSeq) {
 				g_aT[cs].u32SndNxt = ack;
 			}
+		} else if (ack == g_aT[cs].u32SndUna + 1u) {
+			/*
+			 * UDX 194: client ACK of our ISN while SndNxt/Rtx
+			 * lagged (nTx=0 virtio lamps; SYN-ACK still landed).
+			 * Without this, generic ACK can SndUna==SndNxt and
+			 * clear RtxSyn, stuck SYN_RCVD, banner never SEND.
+			 */
+			u32SynOk = 1;
+			if (g_aT[cs].u32SndNxt < ack) {
+				g_aT[cs].u32SndNxt = ack;
+			}
+		} else if ((flags & FL_SYN) == 0 &&
+			   g_aT[cs].u16Lport == (u16)TCP_SOFT_SSH_PORT) {
+			/*
+			 * 195 glass: host Connection established, RTX 3..6,
+			 * no DUT SSH-2.0. Client ACK found the :22 AcceptQ
+			 * child; SndNxt/RtxSeq/SndUna still lagged the wire
+			 * ISN so the three exact compares missed.
+			 */
+			u32SynOk = 1;
+			if (g_aT[cs].u32SndNxt < ack) {
+				g_aT[cs].u32SndNxt = ack;
+			}
 		}
 		if (u32SynOk != 0u) {
 			g_aT[cs].u8State = ST_ESTABLISHED;
 			g_aT[cs].u32SndUna = ack;
-			/* Handshake done - stop SYN-ACK rtx. */
+			/* Handshake done - stop SYN-ACK rtx. Ident is never-landed. */
 			g_aT[cs].u8RtxSyn = 0;
 			g_aT[cs].u8RtxValid = 0;
 			g_aT[cs].u8RtxBusy = 0;
 			g_aT[cs].u8RtxBusyN = 0;
+			g_aT[cs].u32RtxCount = 0;
 			g_u32Accepts++;
 			/*
 			 * One ident writer: sshd SEND owns SSH-2.0-GreenJade_sshd.
@@ -4035,16 +5560,19 @@ net_tcp_input(const u8 *pFrame, u32 cb)
 			 * mid-input without waiting pure POLL. Soft!=product.
 			 * greppable: eth_estab_rehook | acceptq_rehook
 			 */
-			if (g_aT[cs].u8AcceptQ != 0u) {
+			if (g_aT[cs].u8AcceptQ != 0u &&
+			    g_aT[cs].u8Taken == 0u) {
 				u32 u32Li;
 				u16 u16PortE = g_aT[cs].u16Lport;
 
 				for (u32Li = 0; u32Li < TCP_MAX; u32Li++) {
-					if (g_aT[u32Li].u8Used == 0u ||
-					    g_aT[u32Li].u8Listening == 0u ||
-					    g_aT[u32Li].u8ShutRd != 0u ||
-					    g_aT[u32Li].u16Lport !=
-						u16PortE) {
+					if (!tcp_slot_is_listener(u32Li)) {
+						continue;
+					}
+					if (g_aT[u32Li].u16Lport != u16PortE &&
+					    !(u16PortE ==
+						  (u16)TCP_SOFT_SSH_PORT &&
+					      tcp_slot_listen22(u32Li))) {
 						continue;
 					}
 					(void)tcp_acceptq_reparent(u32Li,
@@ -4076,9 +5604,49 @@ net_tcp_input(const u8 *pFrame, u32 cb)
 	}
 
 	if (flags & FL_ACK) {
+		if (g_aT[cs].u8RtxValid != 0u && g_aT[cs].u8RtxSyn == 0u &&
+		    g_aT[cs].u32RtxLen > 0u && ack > g_aT[cs].u32SndNxt &&
+		    ack <= g_aT[cs].u32RtxSeq + g_aT[cs].u32RtxLen) {
+			g_aT[cs].u32SndNxt = ack;
+		}
 		if (ack > g_aT[cs].u32SndUna && ack <= g_aT[cs].u32SndNxt) {
 			g_aT[cs].u32SndUna = ack;
-			if (g_aT[cs].u8RtxValid && g_aT[cs].u8RtxSyn &&
+			/*
+			 * Pure ACK, window caught up. Wake ppoll only
+			 * after the NIC's next turn. Data packets do
+			 * not. Dual DoD B OPEN.
+			 */
+			if (pay_len == 0u &&
+			    g_aT[cs].u16Lport == (u16)TCP_SOFT_SSH_PORT &&
+			    g_aT[cs].u8IsLoop == 0u &&
+			    g_aT[cs].u8State == ST_ESTABLISHED &&
+			    g_aT[cs].u32SndUna >= g_aT[cs].u32SndNxt) {
+				static u8 s_u8AckBoost;
+
+				vfs_ram_poll_kick_after_nic();
+				/*
+				 * The hostkey write is yielded. This
+				 * ACK is what lets the rest go out.
+				 * A flag-2 writer loses to the listener
+				 * until the client FIN. The signature
+				 * is before PostAuth. Dual DoD B OPEN.
+				 */
+				if (g_aT[cs].u8PostAuth != 0u &&
+				    s_u8AckBoost < 4u) {
+					u32 nBoost;
+
+					nBoost = thread_boost_yield_to_data();
+					if (nBoost != 0u) {
+						s_u8AckBoost++;
+						if (s_u8AckBoost == 1u) {
+							kprintf("net_tcp: ack boost n=%u\n",
+							    nBoost);
+						}
+					}
+				}
+			}
+			if (g_aT[cs].u8State == ST_ESTABLISHED &&
+			    g_aT[cs].u8RtxValid && g_aT[cs].u8RtxSyn &&
 			    ack >= g_aT[cs].u32RtxSeq + 1u) {
 				g_aT[cs].u8RtxValid = 0;
 				g_aT[cs].u8RtxSyn = 0;
@@ -4096,6 +5664,19 @@ net_tcp_input(const u8 *pFrame, u32 cb)
 					}
 				} else if (ack >= g_aT[cs].u32RtxSeq +
 						   g_aT[cs].u32RtxLen) {
+					if (g_aT[cs].u16Lport ==
+					    (u16)TCP_SOFT_SSH_PORT) {
+						static u8 s_u8IdentAck;
+
+						if (s_u8IdentAck == 0u &&
+						    g_aT[cs].u32RtxSeq <=
+							(0x1000u + (u32)cs * 0x100u +
+							 1u)) {
+							s_u8IdentAck = 1u;
+							kprintf("net_tcp: ident22 "
+							    "ack una=%u\n", ack);
+						}
+					}
 					g_aT[cs].u8RtxValid = 0;
 				}
 			}
@@ -4107,6 +5688,7 @@ net_tcp_input(const u8 *pFrame, u32 cb)
 				} else if (g_aT[cs].u8State == ST_LAST_ACK) {
 					/* Fully closed - free slot. */
 					memset(&g_aT[cs], 0, sizeof(g_aT[cs]));
+					tcp_unlock();
 					return 1;
 				}
 			}
@@ -4123,6 +5705,17 @@ net_tcp_input(const u8 *pFrame, u32 cb)
 		 * to 1024 then dropped the tail / type 30 as OOO).
 		 * push_rx clamps to ring room. Do not cap RX at TX MSS.
 		 */
+		if (dport == (u16)TCP_SOFT_SSH_PORT && pay_len > 0u) {
+			static u8 s_u8Rx22N;
+
+			if (s_u8Rx22N < 4u) {
+				s_u8Rx22N++;
+				kprintf("net_tcp: rx22 pay=%u cb=%u seq=%u "
+				    "nxt=%u st=%u\n",
+				    pay_len, cb, seq, g_aT[cs].u32RcvNxt,
+				    (unsigned)g_aT[cs].u8State);
+			}
+		}
 		if (pay_len != 0u &&
 		    (g_aT[cs].u8State == ST_ESTABLISHED ||
 		     g_aT[cs].u8State == ST_SYN_RCVD) &&
@@ -4142,8 +5735,37 @@ net_tcp_input(const u8 *pFrame, u32 cb)
 				g_aT[cs].u32RcvNxt += (u32)got;
 				tcp_soft_bump(&g_soft.u64InputData);
 				(void)tcp_tx((u32)cs, FL_ACK, 0, 0);
+				/*
+				 * Set only after the server has
+				 * sent past userauth. The signed
+				 * key is still in flight before
+				 * that, and waking then hid the
+				 * monitor. Dual DoD B OPEN.
+				 */
+				if (dport == (u16)TCP_SOFT_SSH_PORT &&
+				    g_aT[cs].u8PostAuth != 0u) {
+					vfs_ram_poll_kick_after_auth();
+				}
 			} else if (u32Off != 0u) {
 				(void)tcp_tx((u32)cs, FL_ACK, 0, 0);
+			}
+		} else if (pay_len != 0u &&
+			   dport == (u16)TCP_SOFT_SSH_PORT &&
+			   (g_aT[cs].u8State == ST_ESTABLISHED ||
+			    g_aT[cs].u8State == ST_SYN_RCVD) &&
+			   (u32)(g_aT[cs].u32RcvNxt - seq) >= pay_len) {
+			/*
+			 * Duplicate of bytes already taken. The ACK that
+			 * advanced RcvNxt can be dropped if the TX ring is
+			 * busy; the peer then retransmits forever at ack 44.
+			 */
+			static u8 s_u8DupAck22Once;
+
+			(void)tcp_tx((u32)cs, FL_ACK, 0, 0);
+			if (s_u8DupAck22Once == 0u) {
+				s_u8DupAck22Once = 1u;
+				kprintf("net_tcp: dupack22 nxt=%u\n",
+				    g_aT[cs].u32RcvNxt);
 			}
 		}
 		if (flags & FL_FIN) {
@@ -4154,6 +5776,14 @@ net_tcp_input(const u8 *pFrame, u32 cb)
 				if (g_aT[cs].u8State == ST_ESTABLISHED ||
 				    g_aT[cs].u8State == ST_SYN_RCVD) {
 					g_aT[cs].u8State = ST_CLOSE_WAIT;
+					/* Leftover last-seg must not rtx after peer FIN. */
+					if (g_aT[cs].u8RtxValid != 0u &&
+					    g_aT[cs].u8RtxSyn == 0u &&
+					    g_aT[cs].u32RtxLen > 0u) {
+						g_aT[cs].u8RtxValid = 0;
+						g_aT[cs].u8RtxBusy = 0;
+						g_aT[cs].u8RtxBusyN = 0;
+					}
 					(void)tcp_tx((u32)cs, FL_ACK, 0, 0);
 				} else if (g_aT[cs].u8State == ST_FIN_WAIT1) {
 					/* Simultaneous close -> TIME_WAIT soft. */
@@ -4170,28 +5800,21 @@ net_tcp_input(const u8 *pFrame, u32 cb)
 			}
 		}
 	}
+	tcp_unlock();
 	return 1;
 }
 
 /*
- * Soft ensure: after net_l2 ready, a listen socket on :22 always exists for
- * eth accept (Dual DoD B). Mints a soft listener if product sshd has not
- * bound yet; product listen supersedes idle soft mint. Always re-syncs lab
- * IP (10.200.125.50 on rtl / UDX) so demux/SYN-ACK never stick on stale
- * QEMU 10.0.2.15 after L2 ready. backend=none + ETH_UDX_READY is live
- * wire (ETH_INJECT SYN) — not virtio-only. When RX returns after R0,
- * ready-edge + any :22 demux path re-enter here so listen is present
- * before AcceptQ match.
+ * Soft ensure: after net_l2 ready, restore product :22 listen and drop
+ * leftover kernel mint (no fake SYN-ACK while sshd is not listening).
+ * Always re-syncs lab IP (10.200.125.50 on rtl / UDX). Dual DoD B OPEN.
  * Grep: net_tcp: soft listen :22
- * Soft!=product. Lean: one-shot / stamp-capped lamps only (no multi-KiB).
  */
 static void
 tcp_soft_ensure_listen22(void)
 {
 	u32 i;
 	int nLs = -1;
-	int nSoft = -1;
-	int nMint;
 	u32 u32Be;
 	int fReady;
 	int fLabIp;
@@ -4256,7 +5879,7 @@ tcp_soft_ensure_listen22(void)
 		g_u32SoftListen22Ticks++;
 		/* One-shot wait lamp only (multi-ensure from poll must not storm). */
 		if (g_u8SoftListen22Logged == 0 && tcp_soft_poll_stamp_ok()) {
-			kprintf("net_tcp: soft listen :22 wait L2 "
+			kprintf_inv("net_tcp: soft listen :22 wait L2 "
 				"ip=%u.%u.%u.%u lab_ip=%d backend=%s "
 				"ready=0 (Soft!=product; mint after L2 ready)\n",
 				g_aOurIp[0], g_aOurIp[1], g_aOurIp[2],
@@ -4284,7 +5907,7 @@ tcp_soft_ensure_listen22(void)
 		fLabIp = tcp_ip_is_lab(g_aOurIp);
 		/* Grep: net_tcp: soft listen :22 (ready-edge lab_ip; one-shot) */
 		if (tcp_soft_poll_stamp_ok()) {
-			kprintf("net_tcp: soft listen :22 ready-edge "
+			kprintf_inv("net_tcp: soft listen :22 ready-edge "
 				"ip=%u.%u.%u.%u lab_ip=%d backend=%s ready=1 "
 				"(Soft!=product; after L2 ready)\n",
 				g_aOurIp[0], g_aOurIp[1], g_aOurIp[2],
@@ -4309,57 +5932,45 @@ tcp_soft_ensure_listen22(void)
 	}
 
 	for (i = 0; i < TCP_MAX; i++) {
-		if (!g_aT[i].u8Used || !g_aT[i].u8Listening) {
+		if (!g_aT[i].u8Used) {
 			continue;
 		}
 		if (g_aT[i].u8ShutRd != 0u) {
-			continue; /* SHUT_RD stopped - not a live listener */
-		}
-		if (g_aT[i].u16Lport != (u16)TCP_SOFT_SSH_PORT) {
 			continue;
 		}
-		if (g_aT[i].u8SoftMint) {
-			nSoft = (int)i;
-		} else if (nLs < 0) {
-			nLs = (int)i; /* product (or any non-soft) first */
+		if (g_aT[i].u8AcceptQ != 0u) {
+			continue;
+		}
+		if (g_aT[i].u8Listening == 0u &&
+		    g_aT[i].u8SoftMint == 0u &&
+		    g_aT[i].u8State == ST_LISTEN &&
+		    (g_aT[i].u16Lport == (u16)TCP_SOFT_SSH_PORT ||
+		     g_aT[i].u16Lport == 0u)) {
+			g_aT[i].u8Listening = 1;
+			if (g_aT[i].u16Lport == 0u) {
+				g_aT[i].u16Lport = (u16)TCP_SOFT_SSH_PORT;
+			}
+		}
+		if (g_aT[i].u8SoftMint != 0u) {
+			continue;
+		}
+		if (tcp_slot_listen22(i) && nLs < 0) {
+			nLs = (int)i;
 		}
 	}
-	/* Drop stale soft-slot index if table was cleared. */
-	if (g_i32SoftListen22 >= 0) {
-		u32 u32S = (u32)g_i32SoftListen22;
-
-		if (u32S >= TCP_MAX || !g_aT[u32S].u8Used ||
-		    !g_aT[u32S].u8Listening || g_aT[u32S].u8ShutRd != 0u ||
-		    g_aT[u32S].u16Lport != (u16)TCP_SOFT_SSH_PORT) {
-			g_i32SoftListen22 = -1;
-			nSoft = -1;
-		}
-	}
+	tcp_drop_soft_mint22(nLs);
 
 	if (nLs >= 0) {
-		/* Product (or non-soft) :22 present - eth accept path ok. */
-		/*
-		 * Silent multi-listener reparent + rehook: product listen may
-		 * have raced soft close; keep pending honest and i16Peer on
-		 * oldest ESTABLISHED (eth prefer) on every live :22 listener
-		 * so accept/poll_mask do not EAGAIN while AcceptQ is ready
-		 * (product park fd may not be the first nLs slot). Soft!=product
-		 * · functional STRONGER · greppable: ensure_rehook.
-		 */
 		for (i = 0; i < TCP_MAX; i++) {
-			if (g_aT[i].u8Used == 0u || g_aT[i].u8Listening == 0u ||
-			    g_aT[i].u8ShutRd != 0u ||
-			    g_aT[i].u16Lport != (u16)TCP_SOFT_SSH_PORT) {
+			if (!tcp_slot_listen22(i)) {
 				continue;
 			}
 			(void)tcp_acceptq_reparent(i, (u16)TCP_SOFT_SSH_PORT);
 			(void)tcp_listen_rehook_ready(i);
 		}
 		g_u32SoftListen22Ticks++;
-		/* One-shot ok lamp only (multi-ensure from poll is silent). */
 		if (g_u8SoftListen22Logged == 0 && tcp_soft_poll_stamp_ok()) {
-			/* Grep: net_tcp: soft listen :22 */
-			kprintf("net_tcp: soft listen :22 ok fd=%u slot=%d "
+			kprintf_inv("net_tcp: soft listen :22 ok fd=%u slot=%d "
 				"ip=%u.%u.%u.%u lab_ip=%d backend=%s "
 				"soft_mint=0 pending=%u ready=1 "
 				"listen=:22 product_net_owns_wire=%u "
@@ -4367,8 +5978,7 @@ tcp_soft_ensure_listen22(void)
 				"listen_accept_path_honesty=1 "
 				"product_sshd_tcp22=OPEN until_DUT=1 "
 				"wire_handoff+tcp22=1 H2=once "
-				"(Soft!=product; after L2 ready; denser "
-				"wire22 listen/accept path; acceptq_rehook; "
+				"(Soft!=product; after L2 ready; acceptq_rehook; "
 				"ensure_rehook multi)\n",
 				(unsigned)(TCP_FD_BASE + (u32)nLs), nLs,
 				g_aOurIp[0], g_aOurIp[1], g_aOurIp[2],
@@ -4379,90 +5989,7 @@ tcp_soft_ensure_listen22(void)
 		}
 		return;
 	}
-
-	if (nSoft >= 0) {
-		g_i32SoftListen22 = nSoft;
-		/*
-		 * Existing soft mint: silent AcceptQ reparent + rehook so
-		 * orphan ESTABLISHED children from prior soft teardown are
-		 * accept-ready without waiting pure POLL. Soft!=product.
-		 */
-		(void)tcp_acceptq_reparent((u32)nSoft, (u16)TCP_SOFT_SSH_PORT);
-		(void)tcp_listen_rehook_ready((u32)nSoft);
-		g_u32SoftListen22Ticks++;
-		/* One-shot ok lamp only. Soft!=product. */
-		if (g_u8SoftListen22Logged == 0 && tcp_soft_poll_stamp_ok()) {
-			/* Grep: net_tcp: soft listen :22 */
-			kprintf("net_tcp: soft listen :22 ok fd=%u slot=%d "
-				"ip=%u.%u.%u.%u lab_ip=%d backend=%s "
-				"soft_mint=1 pending=%u ready=1 "
-				"listen=:22 product_net_owns_wire=%u "
-				"soft_listen_ne_host_banner=1 "
-				"listen_accept_path_honesty=1 "
-				"product_sshd_tcp22=OPEN until_DUT=1 "
-				"wire_handoff+tcp22=1 H2=once "
-				"(Soft!=product; after L2 ready; denser "
-				"wire22 listen/accept path; acceptq_rehook)\n",
-				(unsigned)(TCP_FD_BASE + (u32)nSoft), nSoft,
-				g_aOurIp[0], g_aOurIp[1], g_aOurIp[2],
-				g_aOurIp[3], fLabIp, net_l2_name(),
-				(unsigned)g_aT[nSoft].u8Pending,
-				(unsigned)tcp_udx_l2_live());
-			g_u8SoftListen22Logged = 1;
-		}
-		return;
-	}
-
-	/* No :22 listener - soft-mint so eth SYN can land. Soft!=product. */
-	nMint = alloc_slot();
-	if (nMint < 0) {
-		if (g_u8SoftListen22Logged == 0 && tcp_soft_poll_stamp_ok()) {
-			kprintf("net_tcp: soft listen :22 FAIL emfile "
-				"backend=%s (Soft!=product)\n",
-				net_l2_name());
-			g_u8SoftListen22Logged = 1;
-		}
-		return;
-	}
-	g_aT[nMint].u16Lport = (u16)TCP_SOFT_SSH_PORT;
-	g_aT[nMint].u8Backlog = 4;
-	g_aT[nMint].u8Pending = 0;
-	g_aT[nMint].u8Listening = 1;
-	g_aT[nMint].u8State = ST_LISTEN;
-	g_aT[nMint].u8SoftMint = 1;
-	g_aT[nMint].u8IsLoop = 0;
-	g_aT[nMint].i16Peer = -1;
-	g_i32SoftListen22 = nMint;
-	/*
-	 * Soft-mint AcceptQ reparent + rehook: prior soft listener may have
-	 * closed leaving orphan ESTABLISHED/SYN_RCVD AcceptQ children on :22.
-	 * Recount pending + rehook oldest ESTAB (eth prefer) so eth accept
-	 * residual survives soft teardown without pure-POLL wait.
-	 * Soft!=product · Dual DoD B · functional STRONGER.
-	 */
-	(void)tcp_acceptq_reparent((u32)nMint, (u16)TCP_SOFT_SSH_PORT);
-	(void)tcp_listen_rehook_ready((u32)nMint);
-	tcp_soft_bump(&g_soft.u64ListenOk);
-	/* Grep: net_tcp: soft listen :22 - ONE line only (no twin/wave). */
-	if (tcp_soft_poll_stamp_ok()) {
-		kprintf("net_tcp: soft listen :22 fd=%u slot=%d backlog=%u "
-			"ip=%u.%u.%u.%u lab_ip=%d backend=%s soft_mint=1 "
-			"pending=%u ready=1 listen=:22 "
-			"product_net_owns_wire=%u "
-			"soft_listen_ne_host_banner=1 "
-			"listen_accept_path_honesty=1 "
-			"product_sshd_tcp22=OPEN until_DUT=1 "
-			"wire_handoff+tcp22=1 H2=once "
-			"(Soft!=product; eth accept ensure after L2; denser "
-			"wire22 listen/accept path; acceptq_reparent; "
-			"acceptq_rehook; !=host_banner_proof)\n",
-			(unsigned)(TCP_FD_BASE + (u32)nMint), nMint,
-			(unsigned)g_aT[nMint].u8Backlog, g_aOurIp[0],
-			g_aOurIp[1], g_aOurIp[2], g_aOurIp[3], fLabIp,
-			net_l2_name(), (unsigned)g_aT[nMint].u8Pending,
-			(unsigned)tcp_udx_l2_live());
-	}
-	g_u8SoftListen22Logged = 1;
+	g_u32SoftListen22Ticks++;
 }
 
 void
@@ -4476,6 +6003,138 @@ net_tcp_ensure_listen22(void)
  * NEVER call from timer IRQ - IRQ stack smash / #PF I=1 class.
  * greppable: net_eth_poll=run_loop_only · Soft!=product · Dual DoD B.
  */
+#define TCP_STATUS_HOLD 9u
+
+static char *
+tcp_hold_put(char *pDst, char *pEnd, const char *szSrc)
+{
+	if (pDst == NULL || pEnd == NULL || szSrc == NULL) {
+		return pDst;
+	}
+	while (*szSrc != '\0' && pDst < pEnd) {
+		*pDst++ = *szSrc++;
+	}
+	return pDst;
+}
+
+static char *
+tcp_hold_u32(char *pDst, char *pEnd, u32 u32Val)
+{
+	char aDig[10];
+	u32 n;
+	u32 u32X;
+
+	if (pDst == NULL || pEnd == NULL) {
+		return pDst;
+	}
+	u32X = u32Val;
+	n = 0;
+	do {
+		if (n >= 10u) {
+			break;
+		}
+		aDig[n++] = (char)('0' + (u32X % 10u));
+		u32X /= 10u;
+	} while (u32X != 0u);
+	while (n > 0u && pDst < pEnd) {
+		n--;
+		*pDst++ = aDig[n];
+	}
+	return pDst;
+}
+
+/*
+ * Hold 9: live :22 handshake glass. Poll/inject cadence only — not the
+ * ACK hot path. syn=SYN_RCVD :22, est=ESTABLISHED AcceptQ :22,
+ * ack=:22 ACK past dest_is_ours, acc=accept() take, rtx=armed SYN_RCVD :22,
+ * id=:22 payload net_l2_tx, sk=ident/FIN rtx skip. Soft!=product Dual DoD B OPEN.
+ */
+static void
+tcp_status_pin(void)
+{
+	static u32 s_u32Syn = 0xffffffffu;
+	static u32 s_u32Est = 0xffffffffu;
+	static u32 s_u32Ack = 0xffffffffu;
+	static u32 s_u32Acc = 0xffffffffu;
+	static u32 s_u32Rtx = 0xffffffffu;
+	static u32 s_u32Id = 0xffffffffu;
+	static u32 s_u32Sk = 0xffffffffu;
+	u32 u32Syn;
+	u32 u32Est;
+	u32 u32Ack;
+	u32 u32Acc;
+	u32 u32Rtx;
+	u32 u32Id;
+	u32 u32Sk;
+	u32 i;
+	char aHold[FB_HOLD_CHARS];
+	char *p;
+	char *pEnd;
+
+	u32Syn = 0u;
+	u32Est = 0u;
+	u32Rtx = 0u;
+	for (i = 0; i < TCP_MAX; i++) {
+		if (g_aT[i].u8Used == 0u ||
+		    g_aT[i].u16Lport != (u16)TCP_SOFT_SSH_PORT) {
+			continue;
+		}
+		if (g_aT[i].u8State == ST_SYN_RCVD) {
+			u32Syn++;
+			if (g_aT[i].u8RtxValid != 0u &&
+			    g_aT[i].u8RtxSyn != 0u) {
+				u32Rtx++;
+			}
+		}
+		if (g_aT[i].u8State == ST_ESTABLISHED &&
+		    g_aT[i].u8AcceptQ != 0u && g_aT[i].u8Taken == 0u) {
+			u32Est++;
+		}
+	}
+	u32Ack = (g_soft.u64InputAck22 > 0xffffffffull)
+		     ? 0xffffffffu
+		     : (u32)g_soft.u64InputAck22;
+	u32Acc = (g_soft.u64AcceptTake > 0xffffffffull)
+		     ? 0xffffffffu
+		     : (u32)g_soft.u64AcceptTake;
+	u32Id = (g_soft.u64IdentTx22 > 0xffffffffull)
+		      ? 0xffffffffu
+		      : (u32)g_soft.u64IdentTx22;
+	u32Sk = (g_soft.u64IdentSkip22 > 0xffffffffull)
+		      ? 0xffffffffu
+		      : (u32)g_soft.u64IdentSkip22;
+	if (u32Syn == s_u32Syn && u32Est == s_u32Est && u32Ack == s_u32Ack &&
+	    u32Acc == s_u32Acc && u32Rtx == s_u32Rtx && u32Id == s_u32Id &&
+	    u32Sk == s_u32Sk) {
+		return;
+	}
+	s_u32Syn = u32Syn;
+	s_u32Est = u32Est;
+	s_u32Ack = u32Ack;
+	s_u32Acc = u32Acc;
+	s_u32Rtx = u32Rtx;
+	s_u32Id = u32Id;
+	s_u32Sk = u32Sk;
+	p = aHold;
+	pEnd = aHold + (sizeof(aHold) - 1u);
+	p = tcp_hold_put(p, pEnd, "TCP22 syn=");
+	p = tcp_hold_u32(p, pEnd, u32Syn);
+	p = tcp_hold_put(p, pEnd, " est=");
+	p = tcp_hold_u32(p, pEnd, u32Est);
+	p = tcp_hold_put(p, pEnd, " ack=");
+	p = tcp_hold_u32(p, pEnd, u32Ack);
+	p = tcp_hold_put(p, pEnd, " acc=");
+	p = tcp_hold_u32(p, pEnd, u32Acc);
+	p = tcp_hold_put(p, pEnd, " rtx=");
+	p = tcp_hold_u32(p, pEnd, u32Rtx);
+	p = tcp_hold_put(p, pEnd, " id=");
+	p = tcp_hold_u32(p, pEnd, u32Id);
+	p = tcp_hold_put(p, pEnd, " sk=");
+	p = tcp_hold_u32(p, pEnd, u32Sk);
+	*p = '\0';
+	fb_console_hold(TCP_STATUS_HOLD, aHold);
+}
+
 void
 net_tcp_poll(void)
 {
@@ -4484,9 +6143,12 @@ net_tcp_poll(void)
 	u32 cRtx = 0;
 	u32 cTw = 0;
 
+	tcp_lock();
+	trace72_poll();
 	tcp_soft_bump(&g_soft.u64PollTicks);
 	/* Fresh per-poll stamp budget (hot residual stays silent regardless). */
 	g_u32SoftPollStampN = 0;
+	tcp_heal_leftover_estab22();
 
 	/*
 	 * Dual DoD B: after net_l2 ready, always keep soft/product listen :22
@@ -4509,9 +6171,7 @@ net_tcp_poll(void)
 		static u8 g_u8FuncLapOnce;
 
 		for (i = 0; i < TCP_MAX; i++) {
-			if (g_aT[i].u8Used == 0u || g_aT[i].u8Listening == 0u ||
-			    g_aT[i].u8ShutRd != 0u ||
-			    g_aT[i].u16Lport != (u16)TCP_SOFT_SSH_PORT) {
+			if (!tcp_slot_listen22(i)) {
 				continue;
 			}
 			(void)tcp_acceptq_reparent(i, (u16)TCP_SOFT_SSH_PORT);
@@ -4521,7 +6181,7 @@ net_tcp_poll(void)
 		if (g_u8FuncLapOnce == 0u) {
 			g_u8FuncLapOnce = 1u;
 			if (tcp_soft_poll_stamp_ok()) {
-				kprintf("net_tcp: soft functional lap "
+				kprintf_inv("net_tcp: soft functional lap "
 					"listen=1 accept=1 poll=1 poll_mask=1 "
 					"acceptq_rehook=1 acceptq_reparent=1 "
 					"accept_eagain_heal=1 poll_mask_heal=1 "
@@ -4574,7 +6234,8 @@ net_tcp_poll(void)
 			 * pure POLL burns TCP_RTX_MAX -> giveup before peer
 			 * ACK. Soft!=product.
 			 */
-			if (g_aT[i].u8AcceptQ && !g_aT[i].u8Listening) {
+			if (g_aT[i].u8AcceptQ && g_aT[i].u8Taken == 0u &&
+			    !g_aT[i].u8Listening) {
 				if (g_aT[i].u8State == ST_ESTABLISHED) {
 					cAq++;
 					if (g_aT[i].u16Lport ==
@@ -4611,7 +6272,9 @@ net_tcp_poll(void)
 			    g_aT[i].u8State == ST_ESTABLISHED &&
 			    g_aT[i].u8RtxValid && !g_aT[i].u8RtxSyn &&
 			    g_aT[i].u32SndNxt > g_aT[i].u32SndUna &&
-			    tcp_rtx22_need_busy(&g_aT[i]) != 0) {
+			    tcp_rtx22_need_busy(&g_aT[i]) != 0 &&
+			    tcp_skip_leftover22_rtx(i) == 0 &&
+			    tcp_udx_ident_copy_skip(i) == 0) {
 				g_aT[i].u8RtxBusy = 1;
 			}
 		}
@@ -4621,7 +6284,7 @@ net_tcp_poll(void)
 			fLog = 1;
 		}
 		if (fLog != 0u && tcp_soft_poll_stamp_ok()) {
-			kprintf("net_tcp: soft accept residual "
+			kprintf_inv("net_tcp: soft accept residual "
 				"estab_q=%u :22_q=%u syn_rcvd_q=%u "
 				"(Soft!=product; accept->banner path)\n",
 				(unsigned)cAq, (unsigned)cAq22,
@@ -4679,15 +6342,16 @@ net_tcp_poll(void)
 				    g_aT[i].u8State == ST_SYN_RCVD) {
 					g_aT[i].u8RtxBusy = 1;
 				} else if (g_aT[i].u8RtxSyn == 0u &&
-					   g_aT[i].u8State == ST_ESTABLISHED &&
-					   g_aT[i].u32SndNxt >
-					       g_aT[i].u32SndUna) {
-					g_aT[i].u8RtxBusy = 1;
-				} else if (g_aT[i].u8RtxSyn == 0u &&
-					   g_aT[i].u32RtxLen == 0u &&
-					   g_aT[i].u8FinSent != 0u) {
-					/* Bare FIN half-close still busy. */
-					g_aT[i].u8RtxBusy = 1;
+					   tcp_skip_leftover22_rtx(i) == 0 &&
+					   tcp_udx_ident_copy_skip(i) == 0) {
+					if (g_aT[i].u8State == ST_ESTABLISHED &&
+					    g_aT[i].u32SndNxt >
+						g_aT[i].u32SndUna) {
+						g_aT[i].u8RtxBusy = 1;
+					} else if (g_aT[i].u32RtxLen == 0u &&
+						   g_aT[i].u8FinSent != 0u) {
+						g_aT[i].u8RtxBusy = 1;
+					}
 				}
 			}
 			/*
@@ -4768,29 +6432,41 @@ net_tcp_poll(void)
 				if (u32Pass != 0u && !g_aT[u32Slot].u8RtxBusy) {
 					continue;
 				}
-				if (g_aT[u32Slot].u32RtxCount >= TCP_RTX_MAX) {
+				if (g_aT[u32Slot].u32RtxCount >= TCP_RTX_MAX &&
+				    tcp_slot_ident22_waiting(u32Slot) == 0) {
 					/*
-					 * SYN_RCVD exhausted: free so new
-					 * external SYNs work.
+					 * :22 AcceptQ SYN_RCVD: keep TCB for
+					 * late ACK ESTAB. Clear busy; keep
+					 * RtxValid/RtxSyn. Unacked ident is not giveup
+					 * (enqueue is not ACK). Else drop.
 					 */
 					if (g_aT[u32Slot].u8RtxSyn &&
 					    g_aT[u32Slot].u8State == ST_SYN_RCVD) {
-						/* Grep: giveup - one-shot stamp only. */
-						if (tcp_soft_poll_stamp_ok()) {
-							kprintf("net_tcp: soft "
-								"eth_syn_ack giveup "
-								"slot=%u port=%u "
-								"sport=%u count=%u "
-								"(Soft!=product)\n",
-								(unsigned)u32Slot,
-								(unsigned)g_aT[u32Slot]
-									.u16Lport,
-								(unsigned)g_aT[u32Slot]
-									.u16Rport,
-								(unsigned)g_aT[u32Slot]
-									.u32RtxCount);
+						if (fIs22 != 0 &&
+						    g_aT[u32Slot].u8AcceptQ !=
+							0u) {
+							g_aT[u32Slot].u8RtxBusy =
+								0;
+							g_aT[u32Slot].u8RtxBusyN =
+								0;
+						} else {
+							/* Grep: giveup - one-shot stamp only. */
+							if (tcp_soft_poll_stamp_ok()) {
+								kprintf_inv("net_tcp: soft "
+									"eth_syn_ack giveup "
+									"slot=%u port=%u "
+									"sport=%u count=%u "
+									"(Soft!=product)\n",
+									(unsigned)u32Slot,
+									(unsigned)g_aT[u32Slot]
+										.u16Lport,
+									(unsigned)g_aT[u32Slot]
+										.u16Rport,
+									(unsigned)g_aT[u32Slot]
+										.u32RtxCount);
+							}
+							tcp_drop_syn_rcvd(u32Slot);
 						}
-						tcp_drop_syn_rcvd(u32Slot);
 					} else {
 						g_aT[u32Slot].u8RtxValid = 0;
 						g_aT[u32Slot].u8RtxSyn = 0;
@@ -4863,12 +6539,32 @@ net_tcp_poll(void)
 					continue;
 				}
 				/*
-				 * Skip rtx only when the UDX door is full.
-				 * pending!=0 is ARP/ICMP (or another arm),
-				 * not "this SYN-ACK already queued".
-				 * Soft!=product Dual DoD B.
+				 * skip_full at cap. Data: leftover skip +
+				 * skip_copy. SYN-ACK: copy_skip after first
+				 * enqueue (no skip_copy lamp). Dual DoD B OPEN.
 				 */
-				if (tcp_udx_tx_full() != 0) {
+				if (tcp_udx_ident_skip_full(u32Slot) != 0) {
+					continue;
+				}
+				if (g_aT[u32Slot].u8RtxSyn == 0u) {
+					if (tcp_skip_leftover22_rtx(u32Slot) !=
+					    0) {
+						tcp_ident22_note(u32Slot,
+						    "skip_left",
+						    g_aT[u32Slot].u32RtxLen,
+						    0);
+						continue;
+					}
+					if (tcp_udx_ident_copy_skip(u32Slot) !=
+					    0) {
+						tcp_ident22_note(u32Slot,
+						    "skip_copy",
+						    g_aT[u32Slot].u32RtxLen,
+						    0);
+						continue;
+					}
+				} else if (tcp_udx_ident_copy_skip(u32Slot) !=
+					   0) {
 					continue;
 				}
 				if (g_aT[u32Slot].u8RtxSyn) {
@@ -5179,17 +6875,8 @@ net_tcp_poll(void)
 					    (u16)TCP_SOFT_SSH_PORT) {
 						continue;
 					}
-					if (g_aT[i].u8RtxBusy != 0u ||
-					    g_aT[i].u8RtxBusyN != 0u ||
-					    (g_aT[i].u8RtxSyn != 0u &&
-					     g_aT[i].u8State == ST_SYN_RCVD &&
-					     g_aT[i].u32RtxCount == 0u) ||
-					    (g_aT[i].u8RtxSyn == 0u &&
-					     g_aT[i].u8State ==
-						 ST_ESTABLISHED &&
-					     g_aT[i].u32SndNxt >
-						 g_aT[i].u32SndUna &&
-					     g_aT[i].u32RtxCount == 0u)) {
+					if (tcp_rtx22_need_busy(&g_aT[i]) !=
+					    0) {
 						f22Need = 1u;
 						break;
 					}
@@ -5214,9 +6901,7 @@ net_tcp_poll(void)
 			tcp_force_lab_ip();
 		}
 		for (i = 0; i < TCP_MAX; i++) {
-			if (g_aT[i].u8Used == 0u || g_aT[i].u8Listening == 0u ||
-			    g_aT[i].u8ShutRd != 0u ||
-			    g_aT[i].u16Lport != (u16)TCP_SOFT_SSH_PORT) {
+			if (!tcp_slot_listen22(i)) {
 				continue;
 			}
 			(void)tcp_acceptq_reparent(i, (u16)TCP_SOFT_SSH_PORT);
@@ -5248,6 +6933,8 @@ net_tcp_poll(void)
 			tcp_soft_bump(&g_soft.u64LogSkip);
 		}
 	}
+	tcp_status_pin();
+	tcp_unlock();
 }
 
 u32

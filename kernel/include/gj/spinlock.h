@@ -33,6 +33,7 @@
  */
 #pragma once
 
+#include <gj/arch.h>
 #include <gj/config.h>
 #include <gj/types.h>
 
@@ -73,13 +74,7 @@ struct gj_spinlock_aligned {
 static inline void
 gj_cpu_relax(void)
 {
-#if defined(__aarch64__)
-    __asm__ volatile ("yield" ::: "memory");
-#elif defined(__x86_64__) || defined(__i386__)
-    __asm__ volatile ("pause" ::: "memory");
-#else
-    __asm__ volatile ("" ::: "memory");
-#endif
+    gj_arch_cpu_relax();
 }
 
 /**
@@ -101,35 +96,14 @@ gj_compiler_barrier(void)
 static inline u64
 gj_irq_save(void)
 {
-    u64 u64Flags;
-
-#if defined(__x86_64__)
-    __asm__ volatile ("pushfq; popq %0; cli" : "=r"(u64Flags) :: "memory", "cc");
-#elif defined(__i386__)
-    __asm__ volatile ("pushfl; popl %0; cli" : "=r"(u64Flags) :: "memory", "cc");
-#elif defined(__aarch64__)
-    __asm__ volatile ("mrs %0, daif" : "=r"(u64Flags));
-    /* I bit: mask IRQs (DAIFSet #2). */
-    __asm__ volatile ("msr daifset, #2" ::: "memory");
-#else
-    u64Flags = 0;
-#endif
-    return u64Flags;
+    return gj_arch_irq_save();
 }
 
 /** Restore IRQ flags from a matching gj_irq_save. */
 static inline void
 gj_irq_restore(u64 u64Flags)
 {
-#if defined(__x86_64__)
-    __asm__ volatile ("pushq %0; popfq" :: "r"(u64Flags) : "memory", "cc");
-#elif defined(__i386__)
-    __asm__ volatile ("pushl %0; popfl" :: "r"(u64Flags) : "memory", "cc");
-#elif defined(__aarch64__)
-    __asm__ volatile ("msr daif, %0" :: "r"(u64Flags) : "memory");
-#else
-    (void)u64Flags;
-#endif
+    gj_arch_irq_restore(u64Flags);
 }
 
 /**
@@ -140,25 +114,7 @@ gj_irq_restore(u64 u64Flags)
 static inline int
 gj_irq_disabled_soft(void)
 {
-#if defined(__x86_64__) || defined(__i386__)
-    u64 u64Flags;
-
-#if defined(__x86_64__)
-    __asm__ volatile ("pushfq; popq %0" : "=r"(u64Flags) :: "memory", "cc");
-#else
-    __asm__ volatile ("pushfl; popl %0" : "=r"(u64Flags) :: "memory", "cc");
-#endif
-    /* RFLAGS/EFLAGS bit 9 = IF (interrupts enabled when set). */
-    return ((u64Flags & (1ull << 9)) == 0ull) ? 1 : 0;
-#elif defined(__aarch64__)
-    u64 u64Daif;
-
-    __asm__ volatile ("mrs %0, daif" : "=r"(u64Daif));
-    /* DAIF I bit is bit 7 of the DAIF field as presented in the register. */
-    return ((u64Daif & (1ull << 7)) != 0ull) ? 1 : 0;
-#else
-    return 0;
-#endif
+    return gj_arch_irq_disabled_soft();
 }
 
 static inline void

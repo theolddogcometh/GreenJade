@@ -364,7 +364,7 @@ kmain_soft_inventory(void)
     }
 
     /* Grep: aarch64: kmain soft inventory */
-    kprintf("aarch64: kmain soft inventory wave=%u phases=%u soft_ok=%u "
+    kprintf_inv("aarch64: kmain soft inventory wave=%u phases=%u soft_ok=%u "
             "soft_fail=%u pmm_free=%u pmm_tot=%u coop_id=%u logs=%u\n",
             (unsigned)KMAIN_SOFT_WAVE,
             (unsigned)g_cSoftPhases, (unsigned)g_cSoftOk,
@@ -628,7 +628,7 @@ kmain_soft_inventory(void)
          * Grep: aarch64: kmain soft residual lean
          * Primary residual line (prefix-stable). Includes Dual DoD OPEN.
          */
-        kprintf("aarch64: kmain soft residual lean %s "
+        kprintf_inv("aarch64: kmain soft residual lean %s "
                 "m0=1 phases=%u soft_ok=%u soft_fail=%u "
                 "bringup=%u/10 shared=%u/3 mem=%u lamps=%u ratio=%u "
                 "pmm_free=%u pmm_tot=%u coop_id=%u logs=%u "
@@ -663,7 +663,7 @@ kmain_soft_inventory(void)
              * Grep: aarch64: kmain soft residual lean PASS
              * Compact once-lamp residual PASS (self-check all green).
              */
-            kprintf("aarch64: kmain soft residual lean PASS "
+            kprintf_inv("aarch64: kmain soft residual lean PASS "
                     "checks=%u ok=%u bringup=%u/10 shared=%u/3 mem=%u "
                     "phases=%u inv_ret=%u dual_dod_a=OPEN dual_dod_b=OPEN "
                     "product_kernel=OPEN soft_ne_product=1 "

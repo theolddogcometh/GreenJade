@@ -6,6 +6,7 @@
  */
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <poll.h>
 #include <sched.h>
 #include <signal.h>
@@ -33,8 +34,9 @@
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
+#include <asm/unistd.h>
 
-/* Linux x86_64 NRs (clean-room public ABI) */
+/* Linux x86_64 NRs (clean-room public ABI; listed slots via asm/unistd.h) */
 #define NR_read            0
 #define NR_write           1
 #define NR_open            2
@@ -43,7 +45,7 @@
 #define NR_pwrite64       18
 #define NR_stat            4
 #define NR_fstat           5
-#define NR_lstat           6
+#define NR_lstat           __NR_lstat
 #define NR_poll            7
 #define NR_select         23
 #define NR_ppoll         271
@@ -66,7 +68,7 @@
 #define NR_madvise        28
 #define NR_rt_sigaction   13
 #define NR_rt_sigprocmask 14
-#define NR_ioctl          16
+#define NR_ioctl          __NR_ioctl
 #define NR_access         21
 #define NR_pipe           22
 #define NR_dup            32
@@ -95,7 +97,7 @@
 #define NR_faccessat2    439
 #define NR_readv          19
 #define NR_writev         20
-#define NR_getcwd         79
+#define NR_getcwd         __NR_getcwd
 #define NR_chdir          80
 #define NR_fchdir         81
 #define NR_getitimer      36
@@ -130,9 +132,9 @@
 #define NR_utimensat     280
 #define NR_chmod          90
 #define NR_fchmod         91
-#define NR_chown          92
-#define NR_fchown         93
-#define NR_lchown         94
+#define NR_chown          __NR_chown
+#define NR_fchown         __NR_fchown
+#define NR_lchown         __NR_lchown
 #define NR_umask          95
 #define NR_statfs        137
 #define NR_fstatfs       138
@@ -166,11 +168,11 @@
 #define NR_setpriority   141
 #define NR_prlimit64     302
 #define NR_times         100
-#define NR_waitid        247
+#define NR_waitid        __NR_waitid
 #define NR_setsid        112
 #define NR_openat        257
 #define NR_mkdirat       258
-#define NR_newfstatat    262
+#define NR_newfstatat    __NR_newfstatat
 #define NR_unlinkat      263
 #define NR_renameat      264
 #define NR_linkat        265
@@ -209,6 +211,26 @@
 #define NR_shmget        29
 #define NR_shmat         30
 #define NR_shmctl        31
+
+#if defined(__x86_64__)
+#if __NR_lstat != 6 || __NR_ioctl != 16 || __NR_getcwd != 79 || \
+    __NR_chown != 92 || __NR_fchown != 93 || __NR_lchown != 94 || \
+    __NR_waitid != 247 || __NR_newfstatat != 262 || \
+    __NR_getrlimit != 97 || NR_getrlimit != 97
+#error "x86_64 __NR_* mismatch vs kernel linux_abi.h"
+#endif
+_Static_assert(O_TRUNC == 0x200, "Linux x86_64 O_TRUNC");
+_Static_assert(O_CREAT == 0100, "Linux x86_64 O_CREAT");
+_Static_assert(O_DIRECTORY == 0x10000, "Linux x86_64 O_DIRECTORY");
+_Static_assert(O_CLOEXEC == 0x80000, "Linux x86_64 O_CLOEXEC");
+_Static_assert(NR_pread64 == 17 && __NR_pread64 == 17, "Linux x86_64 pread64");
+_Static_assert(NR_pwrite64 == 18 && __NR_pwrite64 == 18, "Linux x86_64 pwrite64");
+_Static_assert(NR_getdents64 == 217, "Linux x86_64 getdents64");
+_Static_assert(sizeof(struct stat) == 144, "Linux x86_64 vfs_stat64");
+_Static_assert(__builtin_offsetof(struct stat, st_ino) == 8, "stat.st_ino");
+_Static_assert(__builtin_offsetof(struct stat, st_mode) == 24, "stat.st_mode");
+_Static_assert(__builtin_offsetof(struct stat, st_size) == 48, "stat.st_size");
+#endif
 
 static long
 sys6(long nr, long a0, long a1, long a2, long a3, long a4, long a5)
@@ -1045,6 +1067,10 @@ stat(const char *szPath, struct stat *pSt)
 {
     long r;
 
+    if (szPath == NULL || pSt == NULL) {
+        errno = EINVAL;
+        return -1;
+    }
     r = sys6(NR_newfstatat, AT_FDCWD, (long)(uintptr_t)szPath,
              (long)(uintptr_t)pSt, 0, 0, 0);
     if (r < 0 && r > -4096 && (int)(-r) == ENOSYS) {
@@ -1059,11 +1085,15 @@ lstat(const char *szPath, struct stat *pSt)
 {
     long r;
 
-    r = sys6(NR_newfstatat, AT_FDCWD, (long)(uintptr_t)szPath,
-             (long)(uintptr_t)pSt, AT_SYMLINK_NOFOLLOW, 0, 0);
+    if (szPath == NULL || pSt == NULL) {
+        errno = EINVAL;
+        return -1;
+    }
+    r = sys6(NR_lstat, (long)(uintptr_t)szPath, (long)(uintptr_t)pSt, 0, 0, 0,
+             0);
     if (r < 0 && r > -4096 && (int)(-r) == ENOSYS) {
-        r = sys6(NR_lstat, (long)(uintptr_t)szPath, (long)(uintptr_t)pSt, 0, 0, 0,
-                 0);
+        r = sys6(NR_newfstatat, AT_FDCWD, (long)(uintptr_t)szPath,
+                 (long)(uintptr_t)pSt, AT_SYMLINK_NOFOLLOW, 0, 0);
     }
     return (int)sys_ret(r);
 }
@@ -1316,61 +1346,147 @@ fchownat(int nDfd, const char *szPath, uid_t uid, gid_t gid, int nFlags)
 
 #include <sys/statvfs.h>
 
+/* Linux x86_64 uapi statfs: __kernel_fsid_t is int[2] (120 bytes). */
+struct linux_statfs {
+    long          f_type;
+    long          f_bsize;
+    unsigned long f_blocks;
+    unsigned long f_bfree;
+    unsigned long f_bavail;
+    unsigned long f_files;
+    unsigned long f_ffree;
+    int           f_fsid[2];
+    long          f_namelen;
+    long          f_frsize;
+    long          f_flags;
+    long          f_spare[4];
+};
+_Static_assert(sizeof(struct linux_statfs) == 120, "Linux x86_64 statfs");
+_Static_assert(__builtin_offsetof(struct linux_statfs, f_namelen) == 64,
+               "linux_statfs.f_namelen");
+
+static void
+linux_statfs_to_public(const struct linux_statfs *pK, struct statfs *pBuf)
+{
+    if (pK == NULL || pBuf == NULL) {
+        return;
+    }
+    memset(pBuf, 0, sizeof(*pBuf));
+    pBuf->f_type = pK->f_type;
+    pBuf->f_bsize = pK->f_bsize;
+    pBuf->f_blocks = (long)pK->f_blocks;
+    pBuf->f_bfree = (long)pK->f_bfree;
+    pBuf->f_bavail = (long)pK->f_bavail;
+    pBuf->f_files = (long)pK->f_files;
+    pBuf->f_ffree = (long)pK->f_ffree;
+    pBuf->f_fsid[0] = (long)pK->f_fsid[0];
+    pBuf->f_fsid[1] = (long)pK->f_fsid[1];
+    pBuf->f_namelen = pK->f_namelen;
+    pBuf->f_frsize = pK->f_frsize;
+    pBuf->f_flags = pK->f_flags;
+}
+
+static void
+linux_statfs_to_statvfs(const struct linux_statfs *pK, struct statvfs *pSv)
+{
+    if (pK == NULL || pSv == NULL) {
+        return;
+    }
+    memset(pSv, 0, sizeof(*pSv));
+    pSv->f_bsize = (unsigned long)pK->f_bsize;
+    pSv->f_frsize = (unsigned long)(pK->f_frsize ? pK->f_frsize : pK->f_bsize);
+    pSv->f_blocks = (fsblkcnt_t)pK->f_blocks;
+    pSv->f_bfree = (fsblkcnt_t)pK->f_bfree;
+    pSv->f_bavail = (fsblkcnt_t)pK->f_bavail;
+    pSv->f_files = (fsfilcnt_t)pK->f_files;
+    pSv->f_ffree = (fsfilcnt_t)pK->f_ffree;
+    pSv->f_favail = (fsfilcnt_t)pK->f_ffree;
+    pSv->f_fsid = (unsigned long)(unsigned int)pK->f_fsid[0];
+    pSv->f_flag = (unsigned long)pK->f_flags;
+    pSv->f_namemax = (unsigned long)pK->f_namelen;
+    if (pSv->f_namemax == 0) {
+        pSv->f_namemax = (unsigned long)(unsigned int)pK->f_fsid[0];
+    }
+    if (pSv->f_namemax == 0) {
+        pSv->f_namemax = 255;
+    }
+}
+
 int
 statfs(const char *szPath, struct statfs *pBuf)
 {
-    return (int)sys_ret(sys6(NR_statfs, (long)(uintptr_t)szPath,
-                             (long)(uintptr_t)pBuf, 0, 0, 0, 0));
+    struct linux_statfs kSf;
+    long r;
+
+    if (szPath == NULL || pBuf == NULL) {
+        errno = EFAULT;
+        return -1;
+    }
+    memset(&kSf, 0, sizeof(kSf));
+    r = sys6(NR_statfs, (long)(uintptr_t)szPath, (long)(uintptr_t)&kSf, 0, 0, 0,
+             0);
+    if (r < 0) {
+        return (int)sys_ret(r);
+    }
+    linux_statfs_to_public(&kSf, pBuf);
+    return 0;
 }
 
 int
 fstatfs(int nFd, struct statfs *pBuf)
 {
-    return (int)sys_ret(sys6(NR_fstatfs, nFd, (long)(uintptr_t)pBuf, 0, 0, 0,
-                             0));
-}
+    struct linux_statfs kSf;
+    long r;
 
-static void
-statfs_to_statvfs(const struct statfs *pSf, struct statvfs *pSv)
-{
-    if (pSf == NULL || pSv == NULL) {
-        return;
+    if (pBuf == NULL) {
+        errno = EFAULT;
+        return -1;
     }
-    memset(pSv, 0, sizeof(*pSv));
-    pSv->f_bsize = (unsigned long)pSf->f_bsize;
-    pSv->f_frsize = (unsigned long)(pSf->f_frsize ? pSf->f_frsize : pSf->f_bsize);
-    pSv->f_blocks = (fsblkcnt_t)pSf->f_blocks;
-    pSv->f_bfree = (fsblkcnt_t)pSf->f_bfree;
-    pSv->f_bavail = (fsblkcnt_t)pSf->f_bavail;
-    pSv->f_files = (fsfilcnt_t)pSf->f_files;
-    pSv->f_ffree = (fsfilcnt_t)pSf->f_ffree;
-    pSv->f_favail = (fsfilcnt_t)pSf->f_ffree;
-    pSv->f_fsid = (unsigned long)pSf->f_fsid[0];
-    pSv->f_flag = (unsigned long)pSf->f_flags;
-    pSv->f_namemax = (unsigned long)pSf->f_namelen;
+    memset(&kSf, 0, sizeof(kSf));
+    r = sys6(NR_fstatfs, nFd, (long)(uintptr_t)&kSf, 0, 0, 0, 0);
+    if (r < 0) {
+        return (int)sys_ret(r);
+    }
+    linux_statfs_to_public(&kSf, pBuf);
+    return 0;
 }
 
 int
 statvfs(const char *szPath, struct statvfs *pBuf)
 {
-    struct statfs sf;
+    struct linux_statfs kSf;
+    long r;
 
-    if (statfs(szPath, &sf) != 0) {
+    if (szPath == NULL || pBuf == NULL) {
+        errno = EFAULT;
         return -1;
     }
-    statfs_to_statvfs(&sf, pBuf);
+    memset(&kSf, 0, sizeof(kSf));
+    r = sys6(NR_statfs, (long)(uintptr_t)szPath, (long)(uintptr_t)&kSf, 0, 0, 0,
+             0);
+    if (r < 0) {
+        return (int)sys_ret(r);
+    }
+    linux_statfs_to_statvfs(&kSf, pBuf);
     return 0;
 }
 
 int
 fstatvfs(int nFd, struct statvfs *pBuf)
 {
-    struct statfs sf;
+    struct linux_statfs kSf;
+    long r;
 
-    if (fstatfs(nFd, &sf) != 0) {
+    if (pBuf == NULL) {
+        errno = EFAULT;
         return -1;
     }
-    statfs_to_statvfs(&sf, pBuf);
+    memset(&kSf, 0, sizeof(kSf));
+    r = sys6(NR_fstatfs, nFd, (long)(uintptr_t)&kSf, 0, 0, 0, 0);
+    if (r < 0) {
+        return (int)sys_ret(r);
+    }
+    linux_statfs_to_statvfs(&kSf, pBuf);
     return 0;
 }
 
@@ -1493,14 +1609,28 @@ char *
 getcwd(char *szBuf, size_t cb)
 {
     long r;
+    char *szAlloc = NULL;
 
-    if (szBuf == NULL || cb == 0) {
+    if (szBuf == NULL) {
+        if (cb == 0) {
+            cb = (size_t)PATH_MAX;
+        }
+        szAlloc = (char *)malloc(cb);
+        if (szAlloc == NULL) {
+            errno = ENOMEM;
+            return NULL;
+        }
+        szBuf = szAlloc;
+    } else if (cb == 0) {
         errno = EINVAL;
         return NULL;
     }
     r = sys6(NR_getcwd, (long)(uintptr_t)szBuf, (long)cb, 0, 0, 0, 0);
     if (r < 0 && r > -4096) {
         errno = (int)(-r);
+        if (szAlloc != NULL) {
+            free(szAlloc);
+        }
         return NULL;
     }
     return szBuf;
@@ -1661,6 +1791,14 @@ uname(struct utsname *pBuf)
 
 #include <sys/resource.h>
 #include <sys/sysinfo.h>
+
+#if RLIMIT_NOFILE != 7
+#error "Linux RLIMIT_NOFILE must be 7"
+#endif
+_Static_assert(sizeof(struct rlimit) == 16 && sizeof(rlim_t) == 8 &&
+               __builtin_offsetof(struct rlimit, rlim_cur) == 0 &&
+               __builtin_offsetof(struct rlimit, rlim_max) == 8,
+               "Linux LP64 rlimit is rlim_t cur,max 2xu64");
 
 int
 getrusage(int nWho, struct rusage *pUsage)
@@ -2136,7 +2274,7 @@ _exit(int nCode)
     (void)sys6(NR_exit_group, nCode, 0, 0, 0, 0, 0);
     (void)sys6(NR_exit, nCode, 0, 0, 0, 0, 0);
     for (;;) {
-        __asm__ volatile("hlt");
+        __asm__ volatile("pause" ::: "memory");
     }
 }
 
@@ -2766,6 +2904,10 @@ recv(int nFd, void *pBuf, size_t cb, int nFlags)
 ssize_t
 sendmsg(int nFd, const struct msghdr *pMsg, int nFlags)
 {
+    if (pMsg == NULL) {
+        errno = EFAULT;
+        return -1;
+    }
     return (ssize_t)sys_ret(sys6(NR_sendmsg, nFd, (long)(uintptr_t)pMsg, nFlags,
                                  0, 0, 0));
 }
@@ -2773,6 +2915,10 @@ sendmsg(int nFd, const struct msghdr *pMsg, int nFlags)
 ssize_t
 recvmsg(int nFd, struct msghdr *pMsg, int nFlags)
 {
+    if (pMsg == NULL) {
+        errno = EFAULT;
+        return -1;
+    }
     return (ssize_t)sys_ret(sys6(NR_recvmsg, nFd, (long)(uintptr_t)pMsg, nFlags,
                                  0, 0, 0));
 }
@@ -3018,6 +3164,12 @@ struct linux_dirent64 {
     unsigned char  d_type;
     char           d_name[];
 };
+_Static_assert(__builtin_offsetof(struct linux_dirent64, d_reclen) == 16,
+               "linux_dirent64.d_reclen");
+_Static_assert(__builtin_offsetof(struct linux_dirent64, d_type) == 18,
+               "linux_dirent64.d_type");
+_Static_assert(__builtin_offsetof(struct linux_dirent64, d_name) == 19,
+               "linux_dirent64.d_name");
 
 static long
 getdents64_raw(int nFd, void *pBuf, size_t cb)
@@ -3036,7 +3188,7 @@ opendir(const char *szPath)
         errno = EINVAL;
         return NULL;
     }
-    nFd = open(szPath, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    nFd = openat(AT_FDCWD, szPath, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (nFd < 0) {
         return NULL;
     }
@@ -3058,6 +3210,7 @@ readdir(DIR *pDir)
 {
     struct linux_dirent64 *pK;
     size_t nName;
+    size_t nNameMax;
     long n;
 
     if (pDir == NULL || pDir->nFd < 0) {
@@ -3073,7 +3226,7 @@ readdir(DIR *pDir)
         pDir->nPos = 0;
     }
     pK = (struct linux_dirent64 *)(pDir->aBuf + pDir->nPos);
-    if (pK->d_reclen == 0 ||
+    if (pK->d_reclen < 19 ||
         pDir->nPos + (int)pK->d_reclen > pDir->nEnd) {
         errno = EIO;
         return NULL;
@@ -3082,8 +3235,12 @@ readdir(DIR *pDir)
     pDir->ent.d_off = (off_t)pK->d_off;
     pDir->ent.d_reclen = pK->d_reclen;
     pDir->ent.d_type = pK->d_type;
+    nNameMax = (size_t)pK->d_reclen - 19u;
+    if (nNameMax > sizeof(pDir->ent.d_name) - 1) {
+        nNameMax = sizeof(pDir->ent.d_name) - 1;
+    }
     nName = 0;
-    while (nName + 1 < sizeof(pDir->ent.d_name) && pK->d_name[nName] != '\0') {
+    while (nName < nNameMax && pK->d_name[nName] != '\0') {
         pDir->ent.d_name[nName] = pK->d_name[nName];
         nName++;
     }
@@ -3121,11 +3278,20 @@ DIR *
 fdopendir(int nFd)
 {
     DIR *p;
+    struct stat st;
 
     if (nFd < 0) {
         errno = EBADF;
         return NULL;
     }
+    if (fstat(nFd, &st) != 0) {
+        return NULL;
+    }
+    if (!S_ISDIR(st.st_mode)) {
+        errno = ENOTDIR;
+        return NULL;
+    }
+    (void)fcntl(nFd, F_SETFD, FD_CLOEXEC);
     p = (DIR *)malloc(sizeof(DIR));
     if (p == NULL) {
         errno = ENOMEM;

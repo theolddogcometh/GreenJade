@@ -1,0 +1,37 @@
+GreenJade third-party vendor notice
+===================================
+
+Package:          OpenBSD ls(1)
+Role:             /bin/ls — not product MIT/Apache-2.0
+Upstream:         https://github.com/openbsd/src (CVS mirror of OpenBSD src)
+Path:             bin/ls
+Commit:           403a44ea860fc597cc0fefaa6c5a962aa69a0668
+Commit date:      2026-08-28T04:43:27Z
+Fetched:          2026-08-28
+Vendor date:      2026-08-28
+
+Raw base:
+  https://raw.githubusercontent.com/openbsd/src/403a44ea860fc597cc0fefaa6c5a962aa69a0668/bin/ls
+
+License:          BSD-3-Clause (UCB Regents; per-file headers). utf8.c is ISC
+                  (Ingo Schwarze). main.c is public domain.
+SPDX (imported):  BSD-3-Clause AND ISC AND LicenseRef-PD-OpenBSD-main
+
+VENDOR_STATUS:    OK — file snapshot at the commit above; no GPL files in bin/ls
+
+File SHA-256 (this snapshot):
+  cmp.c     3f4066c05622a522a636d5c10ac36bb05bd22fedf692aeb8b6cf4bf10ee8ad03
+  extern.h  bcea5fe5bab3d545312ded4d0759bd936ba4d3ed7a90a7fc4f5dd14984ef54f4
+  ls.1      9a7bd10a09d5047745c7b204148f8dfcdca3fef326d3690e52c71d510ae5314a
+  ls.c      94b9da609323412573f7a04d3385b58fe6676937612886ecefa0b54ec4fae566
+  ls.h      6bd50b8d930c9069da44f85f0e84ca4ccf147f425b5bc56817af8ca7ddc5cf5b
+  main.c    c2033ce2a166c84e6ba02b0c2408b68f2d3b218510ec02de9caedf8b7b8153e4
+  Makefile  cef3dc24d8fc77192c915c4ddaf9828f3bb19a61df9097b5e1742416f7e6c8c1
+  print.c   2f397186f802a7a82a518c1ee8a64dd8811f9bc1526eaaa9bb487d16eb279517
+  utf8.c    b6ed972e7f3edc2acece1253d1d43766dc1b4f3cbfb6d175e595ca4aba3b0ec6
+  util.c    9de48001d2d7c847bf6a383d4d45006c0902a4f33dfbe19f2d22b0c5b4ccaa35
+
+Omitted: none (bin/ls has no Autoconf / GPL helpers).
+
+This is not product kernel/user glue. Glue lives in user/ls/ (MIT OR Apache-2.0).
+No GPL. Soft≠product. Dual DoD A/B OPEN.

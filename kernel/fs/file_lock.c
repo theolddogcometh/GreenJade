@@ -38,6 +38,7 @@
 #include <gj/spinlock.h>
 #include <gj/string.h>
 #include <gj/thread.h>
+#include <gj/vfs_ram.h>
 
 #define GJ_FLOCK_MAX         32
 #define GJ_FLOCK_MAX_WAITERS 8
@@ -428,14 +429,14 @@ soft_inventory_log(void)
     gj_spin_unlock(&g_lkLock);
 
     /* Grep: file_lock: soft held= */
-    kprintf("file_lock: soft held=%u free=%u peak=%u waiters=%u gen=%u\n",
+    kprintf_inv("file_lock: soft held=%u free=%u peak=%u waiters=%u gen=%u\n",
             u32Held, u32Free, u32Peak, u32Wait, u32Gen);
     /* Grep: file_lock: soft deny= */
-    kprintf("file_lock: soft deny=%u eagain=%u deadlk=%u nolck=%u "
+    kprintf_inv("file_lock: soft deny=%u eagain=%u deadlk=%u nolck=%u "
             "set_ok=%u unlk_ok=%u\n",
             u32Deny, u32Eagain, u32Deadlk, u32Nolck, u32SetOk, u32UnlkOk);
     /* Grep: file_lock: soft get= */
-    kprintf("file_lock: soft get=%u get_hit=%u block=%u wake=%u wake_n=%u "
+    kprintf_inv("file_lock: soft get=%u get_hit=%u block=%u wake=%u wake_n=%u "
             "rel_fd=%u rel_pid=%u\n",
             u32Get, u32GetHit, u32Block, u32Wake, u32WakeN, u32RelFd,
             u32RelPid);
@@ -446,7 +447,7 @@ soft_inventory_log(void)
      * Advisory soft inventory only; not product flock complete.
      * greppable: FLOCK_COALESCE_MULTI | FLOCK_REL_FD_WAIT_OBS | FLOCK_REL_FD_ORPHAN_WAKE
      */
-    kprintf("file_lock: soft residual lean "
+    kprintf_inv("file_lock: soft residual lean "
             "slots=%u waiters_max=%u wake_budget=%u deadlk_depth=%u "
             "held=%u free=%u peak=%u waiters=%u wait_free=%u wait_peak=%u "
             "rd=%u wr=%u eof=%u set_ok=%u unlk_ok=%u deny=%u get=%u "
@@ -672,7 +673,7 @@ soft_residual_lean_once(void)
      * Grep: file_lock: soft residual lean
      * Functional residual once - Soft!=product dual license; no version stamp.
      */
-    kprintf("file_lock: soft residual lean "
+    kprintf_inv("file_lock: soft residual lean "
             "func=types|conflict|range|cap|live|lic "
             "types=%u conflict=%u range=%u cap=%u live=%u lic=%u "
             "ok=%u/%u lean_runs=%u lean_ok=%u "
@@ -691,14 +692,14 @@ soft_residual_lean_once(void)
 
     /* Grep: file_lock: soft residual lean PASS | FAIL */
     if (u32Ok == u32Checks) {
-        kprintf("file_lock: soft residual lean PASS "
+        kprintf_inv("file_lock: soft residual lean PASS "
                 "ok=%u/%u types=%u conflict=%u range=%u cap=%u live=%u lic=%u "
                 "soft_ne_product=1 dual=MIT_OR_Apache-2.0 Dual_DoD=OPEN G-AC-1=1 "
                 "(Soft!=product; no version stamp; C0 functional residual)\n",
                 u32Ok, u32Checks, u32Types, u32Conflict, u32Range, u32Cap,
                 u32Live, u32Lic);
     } else {
-        kprintf("file_lock: soft residual lean FAIL "
+        kprintf_inv("file_lock: soft residual lean FAIL "
                 "ok=%u/%u types=%u conflict=%u range=%u cap=%u live=%u lic=%u "
                 "(soft residual only; not product gate; Soft!=product; "
                 "Dual DoD OPEN)\n",
@@ -1085,28 +1086,68 @@ soft_deadlock(u32 u32SelfPid, u32 u32BlockerPid)
     return 0;
 }
 
+/**
+ * Byte origin for l_whence. SEEK_CUR is tell (off+=0). SEEK_END samples
+ * size then restores the fd offset so SETLK does not move the cursor.
+ */
+static i64
+flock_base_off(i64 i64Fd, i16 i16Whence)
+{
+    i64 i64Base;
+    i64 i64Saved;
+
+    if (i16Whence == GJ_SEEK_SET) {
+        return 0;
+    }
+    if (i16Whence == LINUX_SEEK_CUR) {
+        return vfs_ram_lseek(i64Fd, 0, LINUX_SEEK_CUR);
+    }
+    if (i16Whence != LINUX_SEEK_END) {
+        return -LINUX_EINVAL;
+    }
+    i64Saved = vfs_ram_lseek(i64Fd, 0, LINUX_SEEK_CUR);
+    if (i64Saved < 0) {
+        return i64Saved;
+    }
+    i64Base = vfs_ram_lseek(i64Fd, 0, LINUX_SEEK_END);
+    (void)vfs_ram_lseek(i64Fd, i64Saved, GJ_SEEK_SET);
+    return i64Base;
+}
+
 static i64
 flock_validate(i64 i64Fd, const struct gj_flock *pFl, i64 *pi64Start,
                i64 *pi64End, u32 *pu32Pid)
 {
     i64 i64Start;
     i64 i64End;
+    i64 i64Base;
     u32 u32Pid;
 
     if (pFl == NULL || pi64Start == NULL || pi64End == NULL ||
         pu32Pid == NULL) {
         return -LINUX_EINVAL;
     }
-    if (i64Fd < 0) {
+    if (!vfs_ram_fd_ok(i64Fd)) {
         return -LINUX_EBADF;
     }
-    if (pFl->i16Whence != GJ_SEEK_SET) {
-        return -LINUX_EINVAL;
+    i64Base = flock_base_off(i64Fd, pFl->i16Whence);
+    if (i64Base < 0) {
+        return i64Base;
     }
     u32Pid = pFl->u32Pid ? pFl->u32Pid : 1u;
     i64Start = pFl->i64Start;
-    if (i64Start < 0) {
-        i64Start = 0;
+    if (pFl->i16Whence == GJ_SEEK_SET) {
+        if (i64Start < 0) {
+            i64Start = 0;
+        }
+    } else {
+        if (i64Start > 0 && i64Base > 0x7fffffffffffffffLL - i64Start) {
+            return -LINUX_EINVAL;
+        }
+        i64Start = i64Base + i64Start;
+        if (i64Start < 0) {
+            return -LINUX_EINVAL;
+        }
     }
     if (pFl->i64Len < 0) {
         return -LINUX_EINVAL;

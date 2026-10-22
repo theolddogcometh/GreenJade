@@ -149,8 +149,15 @@
  * Never clobber hold0/2/6/14/15. Never Enable Slot / RS=1 /
  * doorbell write / BOT/MSC / MSI-X invent.
  * MAP miss or DMA alloc fail → SKIP (never invent silicon).
- * After PASS or SKIP (once): pin STATUS hold3 via udx_dma_panel_hold
- * (PLATFORM_INFO op11) so G752 glass (often no COM1) sees Dual DoD A
+ * If the freestanding ELF reaches _start/main, pin hold3 immediately
+ * ("UDX xhci rs=0" — never claim PASS here) via udx_dma_panel_hold
+ * (PLATFORM_INFO op11) so G752 glass sees UDX panel_hold even when
+ * bind/probe/MSC SKIP/FAIL (product is UDX; MSC skip is OK; Dual DoD A
+ * stays OPEN). Product program PASS/SKIP overwrites that row (once).
+ * Reach the PASS/SKIP pin before any early return from
+ * freestanding_register. Park via YIELD 484 (never gj_exit; never
+ * NOTIFY_WAIT busy-spin — this DRIVER competes with rtl l2_poll).
+ * After PASS or SKIP (once): pin STATUS hold3 so glass sees Dual DoD A
  * residual + stick presence. Short one-row:
  * "UDX xhci PASS rs=0 iman=N irq=WORD ccs=N" or
  * "UDX xhci SKIP reason=...". Never hold0 title / hold2 TE+trap RIP /
@@ -168,7 +175,7 @@
 #include <udx/udx.h>
 
 #if !defined(UDX_HOST_LIBC)
-/* Freestanding product host: gj_exit / gj_yield (user.ld ENTRY(_start)). */
+/* LINUX UDX: YIELD 484. Never gj_exit. Never NOTIFY_WAIT busy-spin. */
 #include <gj/syscalls.h>
 #endif
 
@@ -794,6 +801,7 @@ static void xhci_udx_product_portsc_try(struct xhci_udx_soft *pSoft);
 static void xhci_udx_product_status_hold_once(const struct xhci_udx_soft *pSoft,
                                              int fPass,
                                              const char *szReason);
+static void xhci_udx_product_status_hold_boot(void);
 
 static struct xhci_udx_soft s_soft;
 
@@ -3429,6 +3437,7 @@ xhci_udx_soft_dma_ring_residual(struct xhci_udx_soft *pSoft)
  *   8) After PASS (RS=0): once-read PORTSC[1..MaxPorts] CCS only.
  *      Never write PORTSC. Op/port OOR → reason=portsc_oor, continue.
  *      Then once-pin hold3 with ccs=0|1|? (glass; SKIP string unchanged).
+ *      ELF-entry already pinned "UDX xhci rs=0" (no PASS); this overwrites.
  *
  * MAP miss, DMA alloc fail, running/CNR, or readback miss → SKIP.
  * Halt timeout (still RS=1 or HCH=0) → SKIP controller_running.
@@ -4342,6 +4351,10 @@ xhci_udx_product_iman_try(struct xhci_udx_soft *pSoft, u64 u64Rt,
 
 /* Once-only STATUS pin (no stamp storms). Soft!=product Dual DoD A OPEN. */
 static u8 g_fProductStatusHoldOnce;
+/* 1 after a product-program PASS pin (do not clobber with later SKIP). */
+static u8 g_fProductStatusHoldPass;
+/* 1 after ELF-entry boot pin (panel_hold proof; PASS/SKIP may overwrite). */
+static u8 g_fProductStatusHoldBoot;
 
 static void
 xhci_udx_hold_cat(char *szDst, u32 cbDst, u32 *pOff, const char *szSrc)
@@ -4395,6 +4408,7 @@ xhci_udx_hold_cat_u32(char *szDst, u32 cbDst, u32 *pOff, u32 uVal)
  * PASS: "UDX xhci PASS rs=0 iman=0|1 irq=WORD ccs=0|1|?"
  *       ccs=1 any PORTSC CCS; ccs=0 none; ccs=? observe miss.
  * SKIP: "UDX xhci SKIP reason=..." (unchanged; no ccs=).
+ * PASS overwrites a prior boot pin or SKIP. SKIP overwrites boot only.
  * Doorbell stays serial-only — do not clobber this row.
  * Never USBCMD.RS=1. Dual DoD A stays OPEN (need=usbcmd_rs).
  * greppable: xhci_udx: product program status hold
@@ -4414,10 +4428,16 @@ xhci_udx_product_status_hold_once(const struct xhci_udx_soft *pSoft,
     const char *szIrq;
     const char *szWhy;
 
-    if (g_fProductStatusHoldOnce != 0u) {
+    if (g_fProductStatusHoldPass != 0u) {
+        return;
+    }
+    if (g_fProductStatusHoldOnce != 0u && fPass == 0) {
         return;
     }
     g_fProductStatusHoldOnce = 1u;
+    if (fPass != 0) {
+        g_fProductStatusHoldPass = 1u;
+    }
 
     szHold[0] = '\0';
     u32Off = 0u;
@@ -4470,6 +4490,40 @@ xhci_udx_product_status_hold_once(const struct xhci_udx_soft *pSoft,
     (void)udx_dma_panel_hold(XHCI_PROD_STATUS_HOLD, szHold);
     udx_printk("xhci_udx: product program status hold "
                "hold3=\"%s\" once=1 rs=0 never_rs=1 "
+               "need=usbcmd_rs doorbell=OPEN Soft!=product "
+               "dual_dod_a=OPEN freestanding_msc=SKIP "
+               "G-AC-1 agent_ne_close=1\n",
+               szHold);
+}
+
+/**
+ * ELF-entry hold3 pin (G752 no-COM1). Prove PLATFORM_INFO op11 / UDX
+ * panel_hold as soon as this process runs — before bind, probe, or MSC.
+ * Do not claim PASS here (bind may still fail). String is
+ * "UDX xhci rs=0" only. RS stays 0 (never USBCMD.RS=1). Dual DoD A
+ * stays OPEN. Product program PASS/SKIP overwrites this row.
+ * Never hold0/2/4/6/14/15.
+ * greppable: xhci_udx: product program status hold
+ */
+static void
+xhci_udx_product_status_hold_boot(void)
+{
+    char szHold[32];
+    u32 u32Off;
+
+    if (g_fProductStatusHoldOnce != 0u ||
+        g_fProductStatusHoldPass != 0u ||
+        g_fProductStatusHoldBoot != 0u) {
+        return;
+    }
+    g_fProductStatusHoldBoot = 1u;
+    szHold[0] = '\0';
+    u32Off = 0u;
+    xhci_udx_hold_cat(szHold, (u32)sizeof(szHold), &u32Off,
+                      "UDX xhci rs=0");
+    (void)udx_dma_panel_hold(XHCI_PROD_STATUS_HOLD, szHold);
+    udx_printk("xhci_udx: product program status hold "
+               "hold3=\"%s\" once=0 boot=1 rs=0 never_rs=1 "
                "need=usbcmd_rs doorbell=OPEN Soft!=product "
                "dual_dod_a=OPEN freestanding_msc=SKIP "
                "G-AC-1 agent_ne_close=1\n",
@@ -7689,6 +7743,7 @@ main(int argc, char **argv)
 
     (void)argc;
     (void)argv;
+    xhci_udx_product_status_hold_boot();
     fPass = 0;
     fInjected = 0;
     pPdev = NULL;
@@ -8030,6 +8085,7 @@ xhci_udx_freestanding_register(void)
     struct xhci_udx_soft *pSoft;
 
     if (udx_init() != UDX_OK) {
+        xhci_udx_product_status_hold_once(NULL, 0, "init");
         return UDX_ERR_IO;
     }
     /* Soft DDI host surface notes (observation only; Soft!=product). */
@@ -8046,6 +8102,7 @@ xhci_udx_freestanding_register(void)
     st = udx_pci_register_driver(&xhci_udx_driver);
     if (st != UDX_OK) {
         udx_printk("xhci_udx: soft SKIP (register %d)\n", (int)st);
+        xhci_udx_product_status_hold_once(NULL, 0, "register");
         return st;
     }
 
@@ -8083,6 +8140,7 @@ xhci_udx_freestanding_register(void)
                        "gj_sys_ddi=%u "
                        "inject 8086:a12f on host path soft!=product\n",
                        (int)st, (unsigned)GJ_SYS_DDI);
+            xhci_udx_product_status_hold_once(NULL, 0, "bind");
             return st;
         }
         /*
@@ -8097,6 +8155,7 @@ xhci_udx_freestanding_register(void)
                        "open_map=OPEN prefer_real_ddi=1 real_ddi=0 "
                        "bind_path=none gj_sys_ddi=%u\n",
                        (unsigned)GJ_SYS_DDI);
+            xhci_udx_product_status_hold_once(NULL, 0, "nodrv");
             return UDX_ERR_IO;
         }
         pSoft = (struct xhci_udx_soft *)udx_get_drvdata(pPdev->pDev);
@@ -8109,6 +8168,11 @@ xhci_udx_freestanding_register(void)
                        "prefer_real_ddi=1 real_ddi=0 "
                        "bind_path=none gj_sys_ddi=%u\n",
                        (unsigned)GJ_SYS_DDI);
+            if (pSoft != NULL) {
+                pSoft->u32FRealDdi = XHCI_SOFT_REAL_DDI_BIND;
+                xhci_udx_keep_ddi_handle(pSoft);
+            }
+            (void)xhci_udx_product_program_try(pSoft);
             return UDX_ERR_IO;
         }
         /*
@@ -8230,6 +8294,7 @@ xhci_udx_freestanding_register(void)
                "userspace_udx=1 freestanding_msc=SKIP product=UDX+ABI "
                "need=DDI_caps not=inject_only_product\n",
                (unsigned)GJ_SYS_DDI);
+    xhci_udx_product_status_hold_once(NULL, 0, "nosys");
     return UDX_ERR_NOSYS;
 }
 
@@ -8238,6 +8303,36 @@ int
 xhci_udx_freestanding_start(void)
 {
     return xhci_udx_freestanding_register();
+}
+
+/*
+ * keep_live park tick. USBCMD.RS stays 0 (fail-closed halt only).
+ * GJ_SYS_YIELD 484 twice: even-gen DRIVER self-pick is a no-op; odd-gen
+ * longest-wait lets rtl l2_poll. Never NOTIFY_WAIT (block skip-returns 0
+ * and busy-spins this DRIVER vs rtl). Never USBCMD.RS=1.
+ */
+static void
+xhci_udx_keep_live_park_once(void)
+{
+    u64 u64Op;
+    u32 u32Cmd;
+    u32 u32Sts;
+
+    gj_yield();
+    if (s_soft.pCap != NULL && s_soft.u8CapLen != 0u &&
+        udx_mmio_is_mapped(s_soft.pCap)) {
+        u64Op = (u64)s_soft.u8CapLen;
+        if (udx_mmio_in_range(s_soft.pCap, u64Op + XHCI_OP_USBCMD, 4ull) &&
+            udx_mmio_in_range(s_soft.pCap, u64Op + XHCI_OP_USBSTS, 4ull)) {
+            u32Cmd = udx_readl(s_soft.pCap, u64Op + XHCI_OP_USBCMD);
+            u32Sts = udx_readl(s_soft.pCap, u64Op + XHCI_OP_USBSTS);
+            if ((u32Cmd & XHCI_USBCMD_RS) != 0u) {
+                (void)xhci_udx_product_halt_try(&s_soft, u64Op,
+                                                &u32Cmd, &u32Sts);
+            }
+        }
+    }
+    gj_yield();
 }
 
 /**
@@ -8262,6 +8357,12 @@ main(int argc, char **argv)
 
     (void)argc;
     (void)argv;
+    /*
+     * Pin hold3 before bind/probe/MSC so glass sees UDX panel_hold even
+     * if later work SKIP/FAIL/hangs. MSC skip is OK (product is UDX).
+     * Never USBCMD.RS=1. Dual DoD A stays OPEN.
+     */
+    xhci_udx_product_status_hold_boot();
     udx_printk("xhci_udx: freestanding main option3=1 "
                "prefer_real_ddi=1 product=UDX+ABI id=8086:a12f "
                "chain=SCAN,GET,OPEN,MAP_BAR dual_dod_a=OPEN "
@@ -8273,7 +8374,8 @@ main(int argc, char **argv)
                "never_portsc_write=1\n",
                (int)st, xhci_udx_irq_bind_word(&s_soft));
     if (st != UDX_OK) {
-        return 1;
+        xhci_udx_product_status_hold_once(&s_soft, 0, "start");
+        /* keep_live: do not gj_exit; hold3 already pinned rs=0. Dual DoD A OPEN. */
     }
 
     /*
@@ -8293,49 +8395,26 @@ main(int argc, char **argv)
                "Soft!=product G-AC-1 freestanding_msc=SKIP\n",
                xhci_udx_irq_bind_word(&s_soft));
     for (;;) {
-        static u32 s_u32ParkTick;
-        u64 u64Op;
-        u32 u32Cmd;
-        u32 u32Sts;
-
-        /*
-         * Dual DoD A park: if USBCMD.RS latches on, fail-closed RS=0
-         * only (never set RS=1). Soft!=product. need=usbcmd_rs.
-         */
-        s_u32ParkTick++;
-        if ((s_u32ParkTick & 0x1ffu) == 0u && s_soft.pCap != NULL &&
-            s_soft.u8CapLen != 0u && udx_mmio_is_mapped(s_soft.pCap)) {
-            u64Op = (u64)s_soft.u8CapLen;
-            if (udx_mmio_in_range(s_soft.pCap, u64Op + XHCI_OP_USBCMD,
-                                  4ull) &&
-                udx_mmio_in_range(s_soft.pCap, u64Op + XHCI_OP_USBSTS,
-                                  4ull)) {
-                u32Cmd = udx_readl(s_soft.pCap, u64Op + XHCI_OP_USBCMD);
-                u32Sts = udx_readl(s_soft.pCap, u64Op + XHCI_OP_USBSTS);
-                if ((u32Cmd & XHCI_USBCMD_RS) != 0u) {
-                    (void)xhci_udx_product_halt_try(&s_soft, u64Op,
-                                                    &u32Cmd, &u32Sts);
-                }
-            }
-        }
-        gj_yield();
+        xhci_udx_keep_live_park_once();
     }
     /* not reached */
     return 0;
 }
 
 /*
- * user.ld ENTRY(_start). Freestanding native process (no host crt0).
- * Success: main parks (keep_live); failure: gj_exit(nonzero).
+ * Called from crt0.S (_start). LINUX UDX (no host crt0).
+ * Pin hold3 "UDX xhci rs=0" (never PASS) then main keep_live parks.
+ * If main returns, park on YIELD 484 — never gj_exit.
  */
 void
-_start(void)
+xhci_udx_c_entry(void)
 {
-    int n;
-
-    n = main(0, (char **)0);
-    /* Only failure paths return from main. */
-    gj_exit(n);
+    /* ELF ran: pin hold3 before any bind/MSC work (panel_hold proof). */
+    xhci_udx_product_status_hold_boot();
+    (void)main(0, (char **)0);
+    for (;;) {
+        xhci_udx_keep_live_park_once();
+    }
 }
 
 #endif /* UDX_HOST_LIBC */

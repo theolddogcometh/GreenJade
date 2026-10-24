@@ -344,6 +344,14 @@ u32 thread_boost_yield_to_data(void);
 void thread_note_pipe_data_self(void);
 
 /**
+ * A runnable thread of this process has a queued :22
+ * write and is not the current CPU. One slice, so a
+ * PTY slave blocked on the master can be read.
+ * Door-pending stays NIC. Dual DoD B OPEN.
+ */
+void thread_note_pipe_data_proc(struct gj_process *pProc);
+
+/**
  * Current thread must run again without waiting for a NIC pick.
  * Established :22 otherwise keeps a nanosleep off the CPU.
  * Door-pending still runs the NIC. Dual DoD B OPEN.

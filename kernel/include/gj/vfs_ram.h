@@ -203,6 +203,8 @@ void vfs_ram_poll_park(void);
  */
 void vfs_ram_poll_kick_after_nic(void);
 void vfs_ram_poll_kick_after_auth(void);
+/** 1 if a Unix98 PTY slot is allocated. Auth has none. */
+int vfs_ram_pty_in_use(void);
 /** Non-zero if fd is a pipe or eventfd (parkable for poll -1). */
 int vfs_ram_fd_poll_parkable(i64 i64Fd);
 

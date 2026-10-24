@@ -500,6 +500,12 @@ struct gj_process *process_linux_live_user_child(u64 u64Rip, u64 u64Rsp);
 /** Look up wait-table pid for a process pointer (0 if unregistered). */
 u32 process_wait_pid_of(struct gj_process *pProc);
 
+/**
+ * Flag 3 on runnable wait-children of pParent (ppid or pParent link).
+ * Returns how many were marked. Dual DoD B OPEN.
+ */
+int process_note_runnable_children(struct gj_process *pParent);
+
 #ifndef GJ_WAIT_SLOTS
 #define GJ_WAIT_SLOTS 64u
 #endif

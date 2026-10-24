@@ -75,8 +75,10 @@
 #include <gj/net_l2.h>
 #include <gj/net_lo.h>
 #include <gj/net_tcp.h>
+#include <gj/process.h>
 #include <gj/string.h>
 #include <gj/thread.h>
+#include <gj/vfs_ram.h>
 #include <gj/types.h>
 #include <gj/user_access.h>
 
@@ -2531,10 +2533,51 @@ lcn_tcp_send_pull_yield(void)
 	 * lets rtl8168_udx pull a queued :22 frame.
 	 * Flag 3 resumes this writer once the door is
 	 * empty. Signature is before PostAuth.
-	 * Dual DoD B OPEN.
+	 * 0.1.437 dropped this yield and both boots
+	 * stuck in monitor poll after the 165-byte
+	 * key-verify write. Dual DoD B OPEN.
 	 */
 	if (net_tcp_ssh_post_auth() == 0 ||
 	    net_door_udx_tx_pending() == 0u) {
+		return;
+	}
+	/*
+	 * A PTY exists only after auth. 0.1.440 skipped
+	 * this yield for any live child and both boots
+	 * stuck in monitor poll. Skip only once a PTY
+	 * is allocated, so the window-adjust write
+	 * returns and server_loop can read the slave.
+	 * Dual DoD B OPEN.
+	 */
+	if (vfs_ram_pty_in_use() != 0) {
+		/*
+		 * One slice to a live child, then return.
+		 * 0.1.453 fell through into the NIC yield
+		 * and both boots died at the 165-byte
+		 * monitor read, before this branch runs.
+		 * Dual DoD B OPEN.
+		 */
+		struct gj_process *pChild;
+
+		pChild = process_linux_live_user_child(0, 0);
+		if (pChild != NULL) {
+			static u8 s_u8PtyChild;
+
+			thread_note_pipe_data_proc(pChild);
+			thread_note_pipe_data_self();
+			/*
+			 * The first slice pulls the confirm.
+			 * The next one, on the shell's 44-byte
+			 * send, never returned (0.1.452). Do not
+			 * yield again. Do not fall through.
+			 * Dual DoD B OPEN.
+			 */
+			if (s_u8PtyChild == 0u) {
+				s_u8PtyChild = 1u;
+				kprintf("lcn: pty child\n");
+				thread_yield();
+			}
+		}
 		return;
 	}
 	thread_note_pipe_data_self();

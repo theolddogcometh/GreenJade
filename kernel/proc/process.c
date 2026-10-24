@@ -4535,6 +4535,51 @@ process_wait_pid_registered(u32 u32Pid)
     return 0;
 }
 
+int
+process_note_runnable_children(struct gj_process *pParent)
+{
+    u32 i;
+    u32 u32Pid;
+    int n = 0;
+
+    if (pParent == NULL) {
+        return 0;
+    }
+    u32Pid = process_wait_pid_of(pParent);
+    for (i = 0; i < GJ_WAIT_SLOTS; i++) {
+        struct gj_process *pCh;
+        struct gj_thread *pThr;
+        int fRun = 0;
+
+        if (!g_aWait[i].u8Used || g_aWait[i].u8Reaped ||
+            g_aWait[i].u8Zombie) {
+            continue;
+        }
+        pCh = g_aWait[i].pProc;
+        if (pCh == NULL || pCh == pParent) {
+            continue;
+        }
+        if (pCh->pParent != pParent &&
+            (u32Pid == 0u || g_aWait[i].u32Ppid != u32Pid)) {
+            continue;
+        }
+        pThr = pCh->pUserThr;
+        if (pThr != NULL && pThr->u32State == GJ_THR_RUNNABLE) {
+            fRun = 1;
+        } else if (pCh->u32StartThr != 0u &&
+                   thread_get_state(pCh->u32StartThr) ==
+                   (u32)GJ_THR_RUNNABLE) {
+            fRun = 1;
+        }
+        if (fRun == 0) {
+            continue;
+        }
+        thread_note_pipe_data_proc(pCh);
+        n++;
+    }
+    return n;
+}
+
 u32
 process_wait_pid_of(struct gj_process *pProc)
 {

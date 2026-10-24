@@ -40,10 +40,11 @@
  * greppable: GJ_IMAGE_VERSION | test what you fly | v0.1. | 0.2.0
  */
 #ifndef GJ_IMAGE_VERSION
-/* Fly cut: operator debug. start_xmit
- * log is in the napi poll object.
- * Not a .ko. Dual DoD A/B OPEN. */
-#define GJ_IMAGE_VERSION  "0.1.428"
+/* Fly cut: operator debug. After the
+ * channel bytes, empty-door picks
+ * alternate sshd and the NIC.
+ * Dual DoD A/B OPEN. */
+#define GJ_IMAGE_VERSION  "0.1.479"
 #endif
 
 /*

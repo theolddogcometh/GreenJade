@@ -271,6 +271,19 @@ static struct gj_process *g_pFdInhFrom;
 static struct vfs_pipe_pair g_aPipes[VFS_MAX_PIPES];
 static struct vfs_pipe_scm_q g_aPipeScm[VFS_MAX_PIPES];
 static struct vfs_pty  g_aPty[VFS_MAX_PTY];
+
+int
+vfs_ram_pty_in_use(void)
+{
+    u32 i;
+
+    for (i = 0; i < VFS_MAX_PTY; i++) {
+        if (g_aPty[i].u8Used != 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
 static i32             g_i32CttyPty = -1; /* TIOCSCTTY; /dev/tty slave */
 static struct vfs_symlink g_aSym[VFS_MAX_SYMLINKS];
 static u64             g_aEventCnt[VFS_MAX_EVENTFD];
@@ -3002,6 +3015,36 @@ pty_write(struct vfs_fd *pFd, const void *pBuf, u32 u32Cb)
         (void)thread_wake(&g_aPipes[u32Pipe], VFS_PIPE_TAG_RD, 8u);
         vfs_ram_poll_kick();
     }
+    /*
+     * Slave output stays in ring 1 until the master
+     * reads it. Returning let dash exit while the
+     * session was still inside the TCP send yield,
+     * so ppoll never saw GJHELLO (0.1.436). Block
+     * until that ring drains. Master read wakes
+     * VFS_PIPE_TAG_WR. Dual DoD B OPEN.
+     */
+    if (pFd->u8End != 0 && u32Done > 0 &&
+        (pFd->u8Fl & VFS_FD_FL_NONBLOCK) == 0u &&
+        thread_current() != NULL && g_fVfsParkOk != 0u) {
+        while (u32Pipe < VFS_MAX_PIPES &&
+               g_aPipes[u32Pipe].u8Used != 0 &&
+               g_aPipes[u32Pipe].u8Open[0] != 0 &&
+               g_aPipes[u32Pipe].u32Len[1] != 0u) {
+            struct gj_thread *pSlave = thread_current();
+
+            /*
+             * 0.1.438 blocked here and the session
+             * stayed inside the TCP send yield.
+             * Flag 3 on that runnable parent.
+             * Dual DoD B OPEN.
+             */
+            if (pSlave != NULL && pSlave->pProc != NULL) {
+                thread_note_pipe_data_proc(pSlave->pProc->pParent);
+            }
+            thread_block(&g_aPipes[u32Pipe], VFS_PIPE_TAG_WR);
+            schedule();
+        }
+    }
     return (i64)u32Done;
 }
 
@@ -3536,7 +3579,12 @@ vfs_ram_open_flags(const char *szPath, int nFlags)
             file_touch(pTr);
         }
     }
-    for (iFd = 3; iFd < VFS_MAX_FDS; iFd++) {
+    /*
+     * Lowest free fd, including 0. mm_answer_pty closes 0
+     * then open("/dev/null") and requires that fd. Starting
+     * at 3 returned 10. Dual DoD B OPEN.
+     */
+    for (iFd = 0; iFd < VFS_MAX_FDS; iFd++) {
         if (!g_aFds[iFd].u8Used) {
             g_aFds[iFd].u8Used = 1;
             g_aFds[iFd].u8Kind = g_aFiles[iFile].u8Kind;
@@ -6808,14 +6856,25 @@ vfs_ram_write(i64 i64Fd, const void *pBuf, size_t cb)
         if (u32Done != 0u) {
             /*
              * KEYVERIFY is a 5-byte header plus a 421-byte
-             * body. Flag 3 on the 256-byte chunk left the
-             * monitor poll blocked on 0.1.422. Flag 1 woke
-             * that same poll for the 71-byte KEYALLOWED
-             * request. No yield in this write.
-             * Door-pending stays NIC. Dual DoD B OPEN.
+             * body. The header wakes the poller to flag 1.
+             * The 256-byte body must raise that same
+             * runnable waiter. No yield in this write.
+             * Dual DoD B OPEN.
              */
             (void)thread_wake_pipe(pPair, VFS_PIPE_TAG_RD, 8u);
-            (void)thread_wake_pipe(&g_u32PollWait, VFS_POLL_TAG, 8u);
+            if (u32Done >= 160u && pPair->u32Len[u8To] >= 400u) {
+                /* Full KEYVERIFY body is in the pipe. Run the
+                 * poller before this write returns. A shorter
+                 * chunk must not schedule: the reader would
+                 * block for the rest. Dual DoD B OPEN. */
+                (void)thread_wake_pipe_data_run(&g_u32PollWait,
+                                                VFS_POLL_TAG, 8u);
+            } else if (u32Done >= 160u) {
+                (void)thread_wake_pipe_data(&g_u32PollWait,
+                                            VFS_POLL_TAG, 8u);
+            } else {
+                (void)thread_wake_pipe(&g_u32PollWait, VFS_POLL_TAG, 8u);
+            }
         }
         return vfs_rw_out(&g_u32SoftWriteOk, &g_u32SoftWriteFail, &g_u64SoftBytesWrite, (i64)u32Done);
     }

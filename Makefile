@@ -917,11 +917,12 @@ $(DASH_GEN)/syntax.o: $(DASH_GEN)/syntax.c $(DASH_GEN_HDRS)
 
 # Do not list libcgj.a as a make prereq — that rebuilds the 90k-TU continuum.
 # Link the existing archive (make libcgj to refresh).
-$(DASH_ELF): $(DASH_OBJS) user/init/user.ld
+$(DASH_ELF): $(DASH_OBJS) user/dash/dash.ld
 	@mkdir -p $(dir $@)
 	@test -f $(BUILD)/user/libcgj.a || \
 		(echo "dash: need $(BUILD)/user/libcgj.a (make libcgj)" >&2; exit 1)
-	$(CC) -nostdlib -static -T user/init/user.ld -z max-page-size=0x1000 \
+	$(CC) -nostdlib -static -T user/dash/dash.ld -z max-page-size=0x1000 \
+		-Wl,--allow-multiple-definition \
 		-o $@ $(DASH_OBJS) $(BUILD)/user/libcgj.a -lgcc
 	@echo "built $@"
 

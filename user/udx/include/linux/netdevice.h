@@ -392,59 +392,13 @@ static inline int netif_carrier_ok(const struct net_device *pDev)
     return pDev != NULL && pDev->carrier_on != 0;
 }
 
+/* Defined in linux_host.c so the log is in the napi poll object. */
+void udx_linux_tx_service(struct net_device *dev);
+
 /* Frames the stack queued are pulled and handed to ndo_start_xmit. */
 static inline void gj_linux_tx_service(struct net_device *dev)
 {
-    u8 aFrame[ETH_FRAME_LEN];
-    long nLen;
-
-    if (dev == NULL || dev->netdev_ops == NULL ||
-        dev->netdev_ops->ndo_start_xmit == NULL) {
-        return;
-    }
-    while (!netif_queue_stopped(dev)) {
-        struct sk_buff *skb;
-        netdev_tx_t tx;
-        static unsigned s_uXmitN;
-
-        nLen = udx_netdev_tx_pull(aFrame, sizeof aFrame);
-        if (nLen <= 0) {
-            break;
-        }
-        /*
-         * Every start_xmit. Prefix is linux: r8169: so
-         * udx_printk emits it. Cap 512. Log only.
-         * Dual DoD B OPEN.
-         */
-        skb = napi_alloc_skb(NULL, (unsigned int)nLen);
-        if (skb == NULL) {
-            if (s_uXmitN < 512u) {
-                s_uXmitN++;
-                udx_printk("linux: r8169: tx xmit noskb len=%ld\n", nLen);
-            }
-            break;
-        }
-        memcpy(skb->data, aFrame, (size_t)nLen);
-        skb->len = (unsigned int)nLen;
-        skb->tail = skb->data + nLen;
-        skb->dev = dev;
-        (void)eth_type_trans(skb, dev);
-        /*
-         * Do not set CHECKSUM_PARTIAL. r8169 then sets
-         * TD1_IPv4_CS and TD1_TCP_CS, and the banner
-         * never left the chip. Software checksum stays
-         * in the frame. Dual DoD B OPEN.
-         */
-        tx = dev->netdev_ops->ndo_start_xmit(skb, dev);
-        if (s_uXmitN < 512u) {
-            s_uXmitN++;
-            udx_printk("linux: r8169: tx xmit len=%ld st=%d\n", nLen, (int)tx);
-        }
-        if (tx != NETDEV_TX_OK) {
-            udx_skb_free(skb);
-            break;
-        }
-    }
+    udx_linux_tx_service(dev);
 }
 static inline void netif_napi_add(struct net_device *dev, struct napi_struct *napi,
                                   int (*poll)(struct napi_struct *, int))

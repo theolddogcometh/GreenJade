@@ -797,6 +797,34 @@ protonrt_ppoll_yield_rtl(void)
 }
 
 /*
+ * 1 if a runnable child of the caller should take one slice.
+ * The session ppoll(-1) was yielding to the NIC, so dash
+ * never exec'd until the client timed out and disconnected.
+ * A blocked child is skipped. No PTY means auth is unchanged.
+ * Dual DoD B OPEN.
+ */
+static int
+protonrt_ppoll_pty_child(void)
+{
+    struct gj_thread *pSelf;
+
+    if (vfs_ram_pty_in_use() == 0) {
+        return 0;
+    }
+    pSelf = thread_current();
+    if (pSelf == NULL || pSelf->pProc == NULL) {
+        return 0;
+    }
+    /*
+     * 0.1.447 matched pParent only. Fork's wait ppid
+     * is the session pid; the PCB link can miss it,
+     * so dash stayed runnable and the ppoll waited
+     * until the client disconnect. Dual DoD B OPEN.
+     */
+    return process_note_runnable_children(pSelf->pProc);
+}
+
+/*
  * 1 = call protonrt_ppoll_yield_rtl. Local POLLIN drain wins.
  * Leftover ESTAB POLLOUT is not drain. Dual DoD B OPEN.
  */
@@ -3669,7 +3697,7 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
 
             szErrTag = (pErrThr != NULL) ?
                 thread_soft_tag_get(pErrThr->u32Id) : NULL;
-            if (s_u8SshdErr2 < 6u && szErrTag != NULL &&
+            if (s_u8SshdErr2 < 24u && szErrTag != NULL &&
                 szErrTag[0] == 's' && szErrTag[1] == 's' &&
                 szErrTag[2] == 'h' && szErrTag[3] == 'd' &&
                 (szErrTag[4] == '\0' || szErrTag[4] == '-')) {
@@ -4045,6 +4073,7 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
         u32 ready = 0;
         i64 i64TimeoutMs = 0;
         u32 u32SpinLeft = 0;
+        u32 u32PtyYield = 0;
         u64 u64J0;
         u64 u64WaitMask = 0;
         u32 u32Pass;
@@ -4392,9 +4421,12 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
             }
 
             /*
-             * SIGCHLD after the walk. EINTR when ready: waitpid must
-             * run; POLLIN alone never reaps (exec true leaves READY=1).
-             * MASK=0 is unblocked. Dual DoD B OPEN.
+             * SIGCHLD after the walk. Empty walk returns EINTR
+             * so waitpid runs. Ready fds stay: OpenSSH drops
+             * revents on EINTR and then exit-status goes out
+             * before the child's 8 bytes (0.1.441 printf).
+             * The handler still runs. MASK=0 is unblocked.
+             * Dual DoD B OPEN.
              */
             pProc = protonrt_calling_user_proc();
             if (pProc != NULL) {
@@ -4424,7 +4456,16 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
                 }
                 if (u32PidW != 0u && (u32Z != 0u || fPend != 0) &&
                     fMask == 0) {
-                    if (protonrt_sigchld_enter_handler(pProc) != 0) {
+                    if (protonrt_sigchld_enter_handler(pProc) != 0 &&
+                        (ready == 0 || fPipePollin == 0 ||
+                         pRegs->u64Nr != LINUX_NR_ppoll)) {
+                        /*
+                         * 0.1.443 kept every ready ppoll and
+                         * both boots lost key-verify. Only a
+                         * ppoll whose pipe already has bytes
+                         * skips EINTR, so dash's 8 bytes are
+                         * read before exit-status. Dual DoD B OPEN.
+                         */
                         return -LINUX_EINTR;
                     }
                 }
@@ -4453,6 +4494,25 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
             }
             if (i64TimeoutMs < 0) {
                 /*
+                 * A forked PTY child is runnable and the ring
+                 * is still empty. Yielding only to the NIC left
+                 * this ppoll parked until the client disconnect
+                 * (0.1.446 -tt). One slice, then walk again.
+                 * Cap 8 so a child that never writes still
+                 * reaches the NIC yield. Dual DoD B OPEN.
+                 */
+                if (pRegs->u64Nr == LINUX_NR_ppoll &&
+                    u32PtyYield < 8u &&
+                    protonrt_ppoll_pty_child() != 0) {
+                    u32PtyYield++;
+                    if (u32PtyYield == 1u) {
+                        kprintf("protonrt: pty poll\n");
+                    }
+                    thread_yield();
+                    (void)u32Pass;
+                    continue;
+                }
+                /*
                  * Pipe-only poll(-1): park then rtl yield. Yield-before-park
                  * lost the FXP_INIT kick (pin[1] write while sftp had no
                  * waiter). Park with no rtl leaves UDX :22 ACKs unrun so
@@ -4466,6 +4526,19 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
                      * this poll never sees the bytes. The OpenSSH
                      * monitor is this path. Dual DoD B OPEN.
                      */
+                    vfs_ram_poll_park();
+                    (void)u32Pass;
+                    continue;
+                }
+                /*
+                 * Post-auth bytes are kicked onto the poll
+                 * object. A yield leaves this thread runnable
+                 * and the NIC keeps the vCPU until the client
+                 * FIN (0.1.456-458). Park so that kick runs us.
+                 * The signature is before PostAuth.
+                 * Dual DoD B OPEN.
+                 */
+                if (ready == 0 && net_tcp_ssh_post_auth() != 0) {
                     vfs_ram_poll_park();
                     (void)u32Pass;
                     continue;

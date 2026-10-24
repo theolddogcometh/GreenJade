@@ -4321,6 +4321,15 @@ net_door_udx_tx_soft(const void *pFrame, u32 cb)
     if (g_fUdxReady == 0u) {
         return -1;
     }
+    /*
+     * 0.1.466 sent one ACKed KEXINIT again
+     * (seq 23:871) until the client FIN.
+     * A pulled :22 payload is on the wire.
+     * SYN/FIN/RST stay retryable. Dual DoD B OPEN.
+     */
+    if (net_door_udx_tx_keep_pulled(pFrame, cb) != 0) {
+        return 0;
+    }
     /* Ethernet min 60 excl. FCS; runt ARP/SYN-ACK would miss the host. */
     cbOut = cb;
     if (cbOut < 60u) {

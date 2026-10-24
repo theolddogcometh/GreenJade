@@ -45,7 +45,7 @@ Specs: [Architecture](GREENJADE_KERNEL_SPEC.md) · [Design complete](DESIGN_SPEC
 | **Freestanding USB** | **SKIP** default (`GJ_XHCI_MSC_PROBE=0`) — not Dual DoD **A** · tree in `./abandoned` |
 | **Soft `.ko` init** | Abandoned in-kernel linux_*_soft → `./abandoned` — **G-AC-1** |
 | **Dual DoD A** | **OPEN** — `xhci_udx` RS-off (177 host `PASS rs=0`); USB path OPEN |
-| **Dual DoD B** | **OPEN** for **interactive login** — fly **0.1.303** packed (extracted KERNEL MATCH); last DUT host **0.1.262** (both `true` KEXINIT RX + type 30 then ECDH_REPLY timeout **rc=255**; L3 died after ssh2; 261: L3 died after ssh1; 260: ping-after 3/3; 257: NEWKEYS; 255: Exit 0) ≠ login / get / put |
+| **Dual DoD B** | **OPEN** for **interactive login**. **0.1.479** VFIO host (not a flash): scripted login shell (`shell request accepted`, `#` prompt, `GJHELLO`, exit 0, 0.4 s) and sftp/scp put+get hash match (7 B and 4096 B; scp get was a second SSH). First transfer boot missed `Authenticated`. USB write not run. ≠ Dual DoD B close ≠ **0.2.0** |
 | **T0 product net** | **virtio-net** on QEMU; laptop 8168 BAR unprogrammed until a userspace NIC ELF |
 | **Bar3** | [STEAM_BAR3_STATUS.md](STEAM_BAR3_STATUS.md) only (**OPEN**) |
 | **Next stamp** | **Do not invent next N** — bump only on real flashable cut · **0.2.0** reserved until Linux-ABI net + SSH shell login + file transfer + USB write (not this cut) |

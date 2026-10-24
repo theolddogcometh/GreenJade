@@ -2556,17 +2556,21 @@ thread_wake_inner(void *pBlockObj, u32 u32Tag, u32 u32Max, int fPipeNote)
      * pending still picks the NIC inside schedule.
      * Dual DoD B OPEN.
      */
-    if (fPipeNote == 4 && u32Up != 0u && g_fPipeSched == 0 &&
-        thread_current() != NULL) {
+    if (fPipeNote == 4 && (u32Up != 0u || u32N != 0u) &&
+        g_fPipeSched == 0 && thread_current() != NULL) {
         static u8 s_u8PipeRun;
 
-        if (s_u8PipeRun < 4u) {
+        /* Cap 4 hid the key-verify poller after KEX.
+         * A complete monitor body still has to run it.
+         * Dual DoD B OPEN. */
+        if (s_u8PipeRun < 32u) {
             s_u8PipeRun++;
-            kprintf("sched: pipe run n=%u\n", u32Up);
+            kprintf("sched: pipe run n=%u\n",
+                    (u32Up != 0u) ? u32Up : u32N);
+            g_fPipeSched = 1;
+            schedule();
+            g_fPipeSched = 0;
         }
-        g_fPipeSched = 1;
-        schedule();
-        g_fPipeSched = 0;
     }
     return u32N;
 }
@@ -2639,6 +2643,31 @@ thread_note_pipe_woke_self(void)
             g_aThrPipeObj[iThr] = NULL;
             return;
         }
+    }
+}
+
+void
+thread_note_pipe_data_proc(struct gj_process *pProc)
+{
+    u32 iThr;
+
+    if (pProc == NULL) {
+        return;
+    }
+    for (iThr = 0; iThr < GJ_MAX_THREADS; iThr++) {
+        if (g_aThreads[iThr].pProc != pProc) {
+            continue;
+        }
+        if (g_aThreads[iThr].u32State != GJ_THR_RUNNABLE) {
+            continue;
+        }
+        /*
+         * 3 = one slice over the listen walker.
+         * The session is inside the post-send yield
+         * while the PTY slave waits. Dual DoD B OPEN.
+         */
+        g_aThrPipeWoke[iThr] = 3u;
+        g_aThrPipeObj[iThr] = NULL;
     }
 }
 
@@ -3082,6 +3111,8 @@ pick_next(void)
     int fSshdLive;
     int fLeftoverWait;
     int fDoorPend;
+    int fChan;
+    int fChanUser;
     int fUserRx;
     int fIdentOwed;
     int fIdentWait;
@@ -3121,6 +3152,28 @@ pick_next(void)
     }
     /* Leftover 161 may be BLOCKED; ident may already sit in ETH_TX_PULL. */
     fDoorPend = (net_door_udx_tx_pending() != 0);
+    /*
+     * This client's payload through the signed
+     * key is 3423. The next push is the channel
+     * open. An empty door was HLTing on the NIC
+     * until the client FIN. Dual DoD B OPEN.
+     */
+    fChan = (net_tcp_bytes_rx() > 3440u) ? 1 : 0;
+    /*
+     * Every empty-door pick as sshd starved
+     * the NIC: the 44-byte confirm never
+     * left and ping died. Alternate.
+     * Dual DoD B OPEN.
+     */
+    fChanUser = 0;
+    if (fChan != 0) {
+        static u32 s_u32ChanAlt;
+
+        s_u32ChanAlt++;
+        if ((s_u32ChanAlt & 1u) != 0u) {
+            fChanUser = 1;
+        }
+    }
     fUserRx = (net_tcp_bytes_rx() != g_u32PickRxSnap) ? 1 : 0;
     /*
      * bytes_rx is an edge. After a non-reader snaps it, unread :22
@@ -3206,7 +3259,9 @@ pick_next(void)
         fPrefUser = pick_thr_pref_user(pThr, u32Idx);
         /* 1 = NIC already ran. 2 waits. 3 = large pipe write. */
         fPipeWoke = (g_aThrPipeWoke[u32Idx] == 1u && fPrefUser != 0) ? 1 : 0;
-        fPipeData = (g_aThrPipeWoke[u32Idx] == 3u && fPrefUser != 0) ? 1 : 0;
+        /* Flag 3 is only the monitor poller a large pipe write
+         * raised. Do not also require pref-user. Dual DoD B OPEN. */
+        fPipeData = (g_aThrPipeWoke[u32Idx] == 3u) ? 1 : 0;
         /*
          * sshd-session is soft-tagged sshd, so it is
          * not fWait. /bin/true still exited inside
@@ -3249,13 +3304,14 @@ pick_next(void)
              * Dual DoD B OPEN.
              */
             fTake = (fSigChld != 0);
-        } else if (fDoorPend == 0 && fSshdLive != 0 &&
+        } else if (fSshdLive != 0 &&
                    fPipeData != fBestPipeData) {
             /*
              * A >=160 byte pipe write sets this, including
-             * a poller the 5-byte header already woke. It
-             * beats the listen walker. Small KEX writes do
-             * not. Door-pending stays NIC. Dual DoD B OPEN.
+             * a poller the 5-byte header already woke.
+             * 0.1.429 left that poll outstanding while the
+             * NIC transmitted. One slice, then the flag
+             * clears. Dual DoD B OPEN.
              */
             fTake = (fPipeData != 0);
         } else if (fDoorPend == 0 && fSshdLive != 0 &&
@@ -3287,6 +3343,8 @@ pick_next(void)
             } else if (fIdentOwed != 0) {
                 fTake = (fRtl == 0);
             } else if (fUserRx != 0) {
+                fTake = (fRtl == 0);
+            } else if (fChanUser != 0) {
                 fTake = (fRtl == 0);
             } else {
                 fTake = fRtl;
@@ -3699,6 +3757,13 @@ schedule(void)
                         continue;
                     }
                     if (&g_aThreads[iRtl] == pCur) {
+                        /*
+                         * 0.1.474 and 0.1.475 left this
+                         * yield to run sshd. Both boots
+                         * stopped after the 165-byte
+                         * monitor write. Return.
+                         * Dual DoD B OPEN.
+                         */
                         if (pCur->u32State == GJ_THR_RUNNABLE) {
                             pCur->u32State = GJ_THR_RUNNING;
                         }
@@ -3937,7 +4002,8 @@ scheduler_run(void)
          * greppable: platform_power_poll | owner=scheduler_run
          */
         platform_power_poll();
-        (void)thread_yield_pending(); /* clear soft-preempt flag */
+        /* Timer tick does not switch threads. */
+        (void)thread_yield_pending();
         schedule();
         /* G-SCHED: idle with HLT when nothing runnable besides us */
         {

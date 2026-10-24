@@ -1937,4 +1937,14 @@ udx_linux_writeb(const volatile void *pAddr, u8 u8Val)
         return;
     }
     udx_writeb(pIo, u64Off, u8Val);
+    /*
+     * r8169's TxPoll doorbell is one posted byte.
+     * With no further MMIO read, the 108-byte
+     * channel frame stayed off the wire until
+     * the client FIN. Drain 0x38. ChipCmd 0x37
+     * is not this offset. Dual DoD B OPEN.
+     */
+    if (u64Off == 0x38ull) {
+        udx_mmio_posted_flush(pIo, u64Off);
+    }
 }

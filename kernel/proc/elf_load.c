@@ -3432,77 +3432,6 @@ elf_seed_exit_stubs(void)
 }
 
 static int
-elf_path_is_sh(const char *szPath)
-{
-    const char *szBase;
-
-    if (szPath == NULL || szPath[0] == '\0') {
-        return 0;
-    }
-    szBase = elf_soft_basename(szPath);
-    return (strcmp(szBase, "sh") == 0) ? 1 : 0;
-}
-
-static int
-elf_cmd_is_ws(char ch)
-{
-    return (ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r') ? 1 : 0;
-}
-
-/* 0 = true, 1 = false, -1 = not a lone true/false token. */
-static int
-elf_cmd_true_false(const char *szCmd)
-{
-    u32 i;
-    u32 n;
-    char aBuf[8];
-
-    if (szCmd == NULL) {
-        return -1;
-    }
-    i = 0;
-    while (szCmd[i] != '\0' && elf_cmd_is_ws(szCmd[i]) != 0) {
-        i++;
-    }
-    n = 0;
-    while (szCmd[i] != '\0' && elf_cmd_is_ws(szCmd[i]) == 0 &&
-           n + 1u < (u32)sizeof(aBuf)) {
-        aBuf[n++] = szCmd[i++];
-    }
-    aBuf[n] = '\0';
-    while (szCmd[i] != '\0' && elf_cmd_is_ws(szCmd[i]) != 0) {
-        i++;
-    }
-    if (szCmd[i] != '\0' || n == 0u) {
-        return -1;
-    }
-    if (strcmp(aBuf, "true") == 0) {
-        return 0;
-    }
-    if (strcmp(aBuf, "false") == 0) {
-        return 1;
-    }
-    return -1;
-}
-
-/* OpenSSH do_child: argv = {shell0, "-c", command}. */
-static int
-elf_argv_sh_c_true_false(char aStr[][GJ_ELF_ARG_STR], u32 cArg)
-{
-    u32 i;
-
-    if (aStr == NULL || cArg < 2u) {
-        return -1;
-    }
-    for (i = 1; i + 1u < cArg && i + 1u < GJ_ELF_ARG_MAX; i++) {
-        if (aStr[i][0] == '-' && aStr[i][1] == 'c' && aStr[i][2] == '\0') {
-            return elf_cmd_true_false(aStr[i + 1u]);
-        }
-    }
-    return -1;
-}
-
-static int
 elf_info_is_exit_stub(const struct gj_elf_info *pInfo)
 {
     if (pInfo == NULL) {
@@ -3610,32 +3539,6 @@ elf_exit_stub_install(struct gj_process *pProc, u32 u32Code)
     }
     cpu_load_cr3(u64Saved);
     return fOk;
-}
-
-static void
-elf_info_set_exit_stub(struct gj_elf_info *pInfo, u32 u32Code)
-{
-    if (pInfo == NULL) {
-        return;
-    }
-    g_u32ExitStubCode = u32Code;
-    (void)elf_exit_stub_take(u32Code);
-    pInfo->u16Type = ET_EXEC;
-    pInfo->u64Entry = GJ_ELF_EXIT_STUB_VA + (u64)GJ_ELF_EXIT_STUB_OFF;
-    pInfo->u64LoadMin = GJ_ELF_EXIT_STUB_VA;
-    pInfo->u64LoadMax = GJ_ELF_EXIT_STUB_VA + (u64)GJ_ELF_EXIT_STUB_CB;
-    pInfo->u64Bias = 0;
-    pInfo->u64Base = GJ_ELF_EXIT_STUB_VA;
-    pInfo->u64Phoff = (u64)sizeof(struct elf64_ehdr);
-    pInfo->u64PhdrVa = GJ_ELF_EXIT_STUB_VA + (u64)sizeof(struct elf64_ehdr);
-    pInfo->u64DynVa = 0;
-    pInfo->u16Phentsize = (u16)sizeof(struct elf64_phdr);
-    pInfo->u16Phnum = 1u;
-    pInfo->u16Needed = 0;
-    pInfo->u32Phdrs = 1u;
-    pInfo->u32Flags &= ~(GJ_ELF_INFO_HAS_INTERP | GJ_ELF_INFO_INTERP_SOFT |
-                         GJ_ELF_INFO_IS_DYN);
-    pInfo->szInterp[0] = '\0';
 }
 
 gj_status_t
@@ -4854,28 +4757,12 @@ elf_publish_handoff_argv(struct gj_process *pProc, const char *szPath,
         elf_snap_ensure_rexec_r(aArgStr, &cArgSnap, szUsePath);
         elf_snap_sshd_auth_argv(aArgStr, &cArgSnap, szUsePath);
         elf_snap_ensure_openssl_env(aEnvStr, &cEnvSnap, szUsePath);
-        if (elf_path_is_sh(szUsePath) != 0) {
-            struct gj_elf_info *pMut;
-            int nExit;
-
-            pMut = (struct gj_elf_info *)pMain;
-            nExit = elf_argv_sh_c_true_false(aArgStr, cArgSnap);
-            if (nExit >= 0) {
-                elf_info_set_exit_stub(pMut, (u32)nExit);
-                ho.u64Entry = pMut->u64Entry;
-                ho.u64Interp = 0;
-                ho.u64Base = 0;
-                ho.u64Phdr = pMut->u64PhdrVa;
-                ho.u64Phent = pMut->u16Phentsize;
-                ho.u64Phnum = pMut->u16Phnum;
-                ho.u32Flags = pMut->u32Flags;
-                ho.szInterp[0] = '\0';
-                path_copy_n(pProc->szExecPath, sizeof(pProc->szExecPath),
-                            (nExit == 0) ? "/bin/true" : "/bin/false");
-                path_copy_n(ho.szPath, sizeof(ho.szPath), pProc->szExecPath);
-                (void)elf_exit_stub_install(pProc, (u32)nExit);
-            }
-        }
+        /*
+         * OpenSSH do_child runs /bin/sh -c <command>. That image
+         * is the dash embed, not the /bin/true exit stub.
+         * Direct exec of true/false still uses the stub.
+         * Dual DoD B OPEN.
+         */
         cpu_load_cr3(vmm_kernel_cr3());
         pKHo = elf_kva_from_pa(pa);
         pKStack = elf_kva_from_pa(paStack);

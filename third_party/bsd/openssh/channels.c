@@ -985,6 +985,25 @@ channel_still_open(struct ssh *ssh)
 	return 0;
 }
 
+/* Server PTY: isatty is set in channel_set_fds. client_tty is not. */
+int
+channel_server_tty_open(struct ssh *ssh)
+{
+	u_int i;
+	Channel *c;
+
+	if (ssh == NULL || ssh->chanctxt == NULL)
+		return 0;
+	for (i = 0; i < ssh->chanctxt->channels_alloc; i++) {
+		c = ssh->chanctxt->channels[i];
+		if (c == NULL || c->type != SSH_CHANNEL_OPEN)
+			continue;
+		if (c->isatty && c->rfd >= 0)
+			return 1;
+	}
+	return 0;
+}
+
 /* Returns true if a channel with a TTY is open. */
 int
 channel_tty_open(struct ssh *ssh)

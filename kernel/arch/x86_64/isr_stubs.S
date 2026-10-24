@@ -162,7 +162,7 @@ IRQ_STUB irq_stub_0, irq_timer_handler
  */
 IRQ_STUB irq_stub_pic_spurious, irq_pic_spurious_handler
 
-/* Local APIC timer (vector 48) */
+/* Local APIC timer (vector 48). EOI and the tick. No thread switch. */
 IRQ_STUB irq_stub_apic_timer, apic_timer_irq
 
 /* Reschedule / wake IPI (vector 49) — EOI only, wakes HLT */

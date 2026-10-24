@@ -90,6 +90,7 @@ static volatile sig_atomic_t siginfo_received = 0;
 
 /* prototypes */
 static void server_init_dispatch(struct ssh *);
+static void server_push_tty(struct ssh *);
 
 /* requested tunnel forwarding interface(s), shared with session.c */
 char *tun_fwd_ifnames = NULL;
@@ -222,6 +223,15 @@ wait_until_can_do_something(struct ssh *ssh,
 	if (child_terminated && ssh_packet_not_very_much_data_to_write(ssh))
 		ptimeout_deadline_ms(&timeout, 100);
 
+	/*
+	 * GJ: slave write does not wake this ppoll. Dash
+	 * stayed in write(1) until the client FIN, and the
+	 * 44-byte push was RST (0.1.455). Wake and push.
+	 * No tty during auth. Dual DoD B OPEN.
+	 */
+	if (channel_server_tty_open(ssh))
+		ptimeout_deadline_ms(&timeout, 50);
+
 	/* Wait for something to happen, or the timeout to expire. */
 	ret = ppoll(*pfdp, *npfd_activep, ptimeout_get_tsp(&timeout), sigsetp);
 
@@ -330,6 +340,40 @@ collect_children(struct ssh *ssh)
 	}
 }
 
+/*
+ * Read a ready PTY master and flush channel data.
+ * Called with a tty already open. Dual DoD B OPEN.
+ */
+static void
+server_push_tty(struct ssh *ssh)
+{
+	struct timespec ts;
+	struct pollfd *pfd = NULL;
+	u_int alloc = 0, active = 0;
+	int ret;
+	static int logged;
+
+	if (!channel_server_tty_open(ssh))
+		return;
+	memset(&ts, 0, sizeof(ts));
+	channel_prepare_poll(ssh, &pfd, &alloc, &active, 0, &ts);
+	if (active == 0 || pfd == NULL) {
+		free(pfd);
+		return;
+	}
+	ret = ppoll(pfd, active, &ts, NULL);
+	if (ret > 0)
+		channel_after_poll(ssh, pfd, active);
+	free(pfd);
+	if (channel_output_poll(ssh) == 0)
+		return;
+	if (!logged) {
+		logged = 1;
+		logit("session tty push");
+	}
+	ssh_packet_write_poll(ssh);
+}
+
 void
 server_loop2(struct ssh *ssh, Authctxt *authctxt)
 {
@@ -357,6 +401,13 @@ server_loop2(struct ssh *ssh, Authctxt *authctxt)
 	server_init_dispatch(ssh);
 
 	for (;;) {
+		/*
+		 * GJ: dash can fill the PTY during the previous
+		 * write. Send that before a buffered disconnect
+		 * drops the channel. No tty during auth.
+		 * Dual DoD B OPEN.
+		 */
+		server_push_tty(ssh);
 		process_buffered_input_packets(ssh);
 
 		if (!ssh_packet_is_rekeying(ssh) &&
@@ -375,6 +426,21 @@ server_loop2(struct ssh *ssh, Authctxt *authctxt)
 			siginfo_received = 0;
 			channel_report_open(ssh, SYSLOG_LEVEL_INFO);
 		}
+		/*
+		 * GJ: session_set_fds queues WINDOW_ADJUST and
+		 * returns. ppoll was blocking with that still
+		 * buffered, so the client sat at rwindow 0
+		 * until it disconnected (0.1.448). Flush first.
+		 * The slave runs during that write; push its
+		 * bytes before the wait. No tty during auth.
+		 * Reading the socket here first (0.1.450) left
+		 * both boots at the 165-byte monitor read.
+		 * Dual DoD B OPEN.
+		 */
+		if (channel_server_tty_open(ssh) &&
+		    ssh_packet_have_data_to_write(ssh))
+			ssh_packet_write_poll(ssh);
+		server_push_tty(ssh);
 		wait_until_can_do_something(ssh, connection_in, connection_out,
 		    &pfd, &npfd_alloc, &npfd_active, &osigset,
 		    &conn_in_ready, &conn_out_ready);
@@ -382,6 +448,13 @@ server_loop2(struct ssh *ssh, Authctxt *authctxt)
 			error_f("osigset sigprocmask: %s", strerror(errno));
 
 		channel_after_poll(ssh, pfd, npfd_active);
+		/*
+		 * GJ: bytes just read from the slave must leave
+		 * before the next dispatch. Dual DoD B OPEN.
+		 */
+		if (channel_server_tty_open(ssh) &&
+		    channel_output_poll(ssh) != 0)
+			ssh_packet_write_poll(ssh);
 		if (conn_in_ready &&
 		    process_input(ssh, connection_in) < 0)
 			break;
@@ -596,8 +669,15 @@ server_request_session(struct ssh *ssh)
 	 * SSH_CHANNEL_LARVAL.  Additionally, a callback for handling all
 	 * CHANNEL_REQUEST messages is registered.
 	 */
+	/*
+	 * GJ: upstream advertises 0 here and fixes it with
+	 * a later WINDOW_ADJUST. The client logs this
+	 * confirm (rwindow 0) and never parses the adjust
+	 * (0.1.451). Put the session window in the confirm
+	 * it already accepts. Dual DoD B OPEN.
+	 */
 	c = channel_new(ssh, "session", SSH_CHANNEL_LARVAL,
-	    -1, -1, -1, /*window size*/0, CHAN_SES_PACKET_DEFAULT,
+	    -1, -1, -1, CHAN_SES_WINDOW_DEFAULT, CHAN_SES_PACKET_DEFAULT,
 	    0, "server-session", 1);
 	if (session_open(the_authctxt, c->self) != 1) {
 		debug("session open failed, free channel %d", c->self);

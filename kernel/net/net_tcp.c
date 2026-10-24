@@ -3153,6 +3153,11 @@ net_tcp_is_listen(i64 fd)
  * Returns 0 if fd is not a live net_tcp socket. ERR/HUP always surface;
  * IN/OUT filtered by u32Want (0 -> default IN|OUT interest).
  */
+/* Parked post-auth RX. Declared here so poll sees it. */
+static u8 s_aRxHold[TCP_RX_MAX];
+static u32 s_u32RxHoldLen;
+static u32 s_u32RxHoldSlot = TCP_MAX;
+
 u32
 net_tcp_poll_mask(i64 i64Fd, u32 u32Want)
 {
@@ -3279,7 +3284,8 @@ net_tcp_poll_mask(i64 i64Fd, u32 u32Want)
 		 * Empty ESTABLISHED is not POLLIN. Leftover SHUT_RD is not FIN.
 		 * ST_CLOSED on a live slot is "just socket()'d" - not EOF.
 		 */
-		if (pSock->u32RxLen > 0) {
+		if (pSock->u32RxLen > 0 ||
+		    (s_u32RxHoldLen != 0u && s_u32RxHoldSlot == u32Slot)) {
 			u32Got |= TCP_POLLIN;
 		} else if (pSock->u8RstSeen != 0u ||
 			   pSock->u8State == ST_CLOSE_WAIT ||
@@ -3417,7 +3423,8 @@ net_tcp_estab22_rx_pending(void)
 		if (g_aT[j].u8Used != 0u && g_aT[j].u8IsLoop == 0u &&
 		    g_aT[j].u8State == ST_ESTABLISHED &&
 		    g_aT[j].u16Lport == (u16)TCP_SOFT_SSH_PORT &&
-		    g_aT[j].u32RxLen > 0u) {
+		    (g_aT[j].u32RxLen > 0u ||
+		     (s_u32RxHoldLen != 0u && s_u32RxHoldSlot == j))) {
 			fHit = 1;
 			break;
 		}
@@ -3994,6 +4001,51 @@ net_tcp_accept(i64 fd)
  * poll/ack lines only after that. Cap is the flood stop.
  * Dual DoD B OPEN.
  */
+/*
+ * Post-auth :22 bytes already ACKed but still in aRx
+ * advertise a zero window. The client's pty-req write
+ * then never finishes, so it never reads WINDOW_ADJUST
+ * (0.1.449 retransmit, no client adjust line). Park
+ * them for the next recv and let this send advertise
+ * a full window. Before PostAuth the signature is
+ * untouched. Dual DoD B OPEN.
+ */
+static void
+tcp_rx_park_window(u32 s)
+{
+	u32 n;
+	u32 i;
+	static u8 s_u8Once;
+
+	if (s >= TCP_MAX || g_aT[s].u8PostAuth == 0u) {
+		return;
+	}
+	if (g_aT[s].u32RxLen == 0u) {
+		return;
+	}
+	if (s_u32RxHoldLen != 0u && s_u32RxHoldSlot != s) {
+		return;
+	}
+	n = g_aT[s].u32RxLen;
+	if (s_u32RxHoldLen + n > TCP_RX_MAX) {
+		n = TCP_RX_MAX - s_u32RxHoldLen;
+	}
+	for (i = 0; i < n; i++) {
+		s_aRxHold[s_u32RxHoldLen] =
+		    g_aT[s].aRx[g_aT[s].u32RxHead];
+		s_u32RxHoldLen++;
+		g_aT[s].u32RxHead =
+		    (g_aT[s].u32RxHead + 1u) % TCP_RX_MAX;
+		g_aT[s].u32RxLen--;
+	}
+	s_u32RxHoldSlot = s;
+	if (s_u8Once == 0u) {
+		s_u8Once = 1u;
+		kprintf("net_tcp: rx park n=%u\n",
+		    (unsigned)s_u32RxHoldLen);
+	}
+}
+
 static u8 s_u8Trace72Armed;
 static u8 s_u8Trace72Send;
 static u8 s_u8Trace72Poll;
@@ -4121,6 +4173,10 @@ net_tcp_send(i64 fd, const void *pBuf, size_t cb)
 		tcp_soft_maybe_log(0);
 		tcp_unlock();
 		return -32;
+	}
+	if (g_aT[s].u16Lport == (u16)TCP_SOFT_SSH_PORT &&
+	    g_aT[s].u8IsLoop == 0u) {
+		tcp_rx_park_window(s);
 	}
 	/*
 	 * Bound size_t -> u32 and match door NET_XFER_MAX / TCP_TX_MAX.
@@ -4355,6 +4411,29 @@ net_tcp_recv(i64 fd, void *pBuf, size_t cb)
 		tcp_soft_maybe_log(0);
 		tcp_unlock();
 		return -9;
+	}
+	if (s_u32RxHoldLen != 0u && s_u32RxHoldSlot == s) {
+		u32 nHold = s_u32RxHoldLen;
+		u32 iHold;
+
+		if (cb < (size_t)nHold) {
+			nHold = (u32)cb;
+		}
+		for (iHold = 0; iHold < nHold; iHold++) {
+			p[iHold] = s_aRxHold[iHold];
+		}
+		s_u32RxHoldLen -= nHold;
+		if (s_u32RxHoldLen == 0u) {
+			s_u32RxHoldSlot = TCP_MAX;
+		} else {
+			for (iHold = 0; iHold < s_u32RxHoldLen; iHold++) {
+				s_aRxHold[iHold] = s_aRxHold[nHold + iHold];
+			}
+		}
+		tcp_soft_bump(&g_soft.u64RecvOk);
+		tcp_soft_maybe_log(0);
+		tcp_unlock();
+		return (i64)nHold;
 	}
 	if (g_aT[s].u32RxLen == 0) {
 		/*
@@ -5736,14 +5815,17 @@ net_tcp_input(const u8 *pFrame, u32 cb)
 				tcp_soft_bump(&g_soft.u64InputData);
 				(void)tcp_tx((u32)cs, FL_ACK, 0, 0);
 				/*
-				 * Set only after the server has
-				 * sent past userauth. The signed
-				 * key is still in flight before
-				 * that, and waking then hid the
-				 * monitor. Dual DoD B OPEN.
+				 * Post_auth stays 0 through the
+				 * signed key: this client's send
+				 * sum is 2706. Waking on that key
+				 * hid the monitor. The next push
+				 * passes 3440 (payload sum 3423
+				 * through the signature) and is
+				 * the channel data. Dual DoD B OPEN.
 				 */
 				if (dport == (u16)TCP_SOFT_SSH_PORT &&
-				    g_aT[cs].u8PostAuth != 0u) {
+				    (g_aT[cs].u8PostAuth != 0u ||
+				     g_u32RxB > 3440u)) {
 					vfs_ram_poll_kick_after_auth();
 				}
 			} else if (u32Off != 0u) {

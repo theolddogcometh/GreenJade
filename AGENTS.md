@@ -21,7 +21,7 @@ in chat.
 | **Dual DoD A** | USB via `xhci_udx`. **OPEN** until host USB path. Scratchpad ≠ close. Never `USBCMD.RS=1` unless the operator named that experiment. |
 | **Dual DoD B** | NIC + stack + sshd. **OPEN** until host **interactive SSH login**. Banner / ARP / ping / PK_OK / SUCCESS are proven-class, not close. |
 | **0.2.0** | Reserved. Do not ship. Operator close (2026-09-09): **Linux-ABI net** + **SSH shell login** + **file transfer** + **USB drive write**. Not live dash, GPU, Steam, or bar3. |
-| **Fly stamp** | `GJ_IMAGE_VERSION` in `kernel/include/gj/config.h`. Do **not invent the next N**. Bump only on a real flashable cut the operator asked for. |
+| **Fly stamp** | `GJ_IMAGE_VERSION` in `kernel/include/gj/config.h`. Do **not invent the next N**. Bump only on a real flashable cut the operator asked for. Bump ⇒ FLYLOG entry (`--prestamp` heading if the early hook is live) BEFORE make; packer is sole FLYLOG writer; one commit `fly <stamp>: ...` after the honesty audit. |
 | **Vendor source** | Non-dual licenses live **only** under `third_party/<license>/`. Do not mix into `kernel/`, `user/`, `scripts/`, or `abandoned/`. Table: [PROVENANCE.md](third_party/PROVENANCE.md). Gate: `make license`. |
 
 **Never claim:** Dual DoD A/B close, bar3 / Deck Top 50, Steam client, live dash, interactive SSH login — unless the operator has host evidence on **that** stamp.
@@ -86,12 +86,17 @@ make assurance-check      # L1 only — not Dual DoD close
 make drivers-udx dash
 make hwtest-img           # build/greenjade-hwtest.img
 ./scripts/gj-image-version.sh --report
+make flylog-check           # every stamp 0.1.482..current has a real docs/FLYLOG.md entry
+./scripts/gj-flylog.sh --score "..." --status "..."   # record this stamp (PACKING pre-build, --revise after prove)
 ```
 
 **Pack proof is extracted media, not `build/esp`.** Mount or `mcopy` from
 `build/greenjade-hwtest.img` ESP (GPT p1, byte offset 1 MiB) and SHA-256
 `KERNEL.ELF` / `drivers/rtl8168_udx` / `drivers/xhci_udx` /
 `rootfs-full/bin/sh` against `build/`. A stale `build/esp` is not evidence.
+Fly proof additionally = the `docs/FLYLOG.md` entry + evidence under
+`media/fly/<stamp>/`; photos left only in `~/Pictures` are not evidence, and
+`media/fly/` is never pr material.
 
 ## Forbidden without an explicit operator sentence this turn
 
@@ -182,7 +187,7 @@ Playbook: [docs/OVERNIGHT.md](docs/OVERNIGHT.md). Persona: `overnight`.
 | **Hang cap 2** | Two consecutive boots, same hang line, no `271 ret=` after listen → **stop writers**. VFIO wire class is the same cap: `own=` + `rok=0`, serial frozen, no host ping — see **Swarm and fly**. |
 | **One scheduler** | At most one durable coordinator. Prompt must name the **live** hole. STOP at the operator Chicago deadline. |
 | **DUT** | Do not relink `build/openssh-dut` unless the operator named it. Entry **0x4000000**. |
-| **Scoreboard** | End the cycle in 12 lines. Dual DoD B stays OPEN. |
+| **Scoreboard** | End the cycle in 12 lines. Dual DoD B stays OPEN. The score line lands in `docs/FLYLOG.md` via the packer writer (`./scripts/gj-flylog.sh`); the persona writes no files. |
 
 ## Plan vs pack
 

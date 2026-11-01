@@ -177,6 +177,9 @@ gj_spin_assert_unlocked(const struct gj_spinlock *pLock)
 #endif
 }
 
+void cpu_preempt_inc(void);
+void cpu_preempt_dec(void);
+
 static inline void
 gj_spin_lock(struct gj_spinlock *pLock)
 {
@@ -187,6 +190,8 @@ gj_spin_lock(struct gj_spinlock *pLock)
     if (pLock == NULL) {
         return;
     }
+    /* Held across the critical section. The quantum waits until unlock. */
+    cpu_preempt_inc();
     for (;;) {
         /* greppable: SPIN_TAS */
         u32Expect = 0u;
@@ -218,11 +223,13 @@ gj_spin_trylock(struct gj_spinlock *pLock)
         return 0;
     }
     u32Expect = 0u;
+    cpu_preempt_inc();
     if (__atomic_compare_exchange_n(&pLock->u32Locked, &u32Expect, 1u, 0,
                                     __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
         gj_compiler_barrier();
         return 1;
     }
+    cpu_preempt_dec();
     return 0;
 }
 
@@ -232,6 +239,7 @@ gj_spin_unlock(struct gj_spinlock *pLock)
     if (pLock != NULL) {
         gj_compiler_barrier();
         __atomic_store_n(&pLock->u32Locked, 0u, __ATOMIC_RELEASE);
+        cpu_preempt_dec();
     }
 }
 

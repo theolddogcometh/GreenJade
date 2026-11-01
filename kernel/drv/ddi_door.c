@@ -183,6 +183,7 @@
 #include <gj/error.h>
 #include <gj/iommu.h>
 #include <gj/irq_msix.h>
+#include <gj/fb_console.h>
 #include <gj/klog.h>
 #include <gj/process.h>
 #include <gj/string.h>
@@ -5025,6 +5026,37 @@ ddi_door_syscall(u32 u32Op, u64 u64Arg1, u64 u64Arg2, u64 u64Arg3)
                                 (unsigned)(u32CmdRb & 0xffffu),
                                 (unsigned)((u32CmdRb & DDI_PCI_CMD_MEM) != 0u),
                                 (unsigned)((u32CmdRb & DDI_PCI_CMD_MASTER) != 0u));
+                        {
+                            char szHold[32];
+                            unsigned uCmd;
+                            unsigned i;
+                            static const char hexd[] = "0123456789abcdef";
+
+                            uCmd = (unsigned)(u32CmdRb & 0xffffu);
+                            szHold[0] = 'B';
+                            szHold[1] = 'M';
+                            szHold[2] = 'E';
+                            szHold[3] = '=';
+                            szHold[4] = ((u32CmdRb & DDI_PCI_CMD_MASTER) != 0u)
+                                            ? '1' : '0';
+                            szHold[5] = ' ';
+                            szHold[6] = 'M';
+                            szHold[7] = 'S';
+                            szHold[8] = 'E';
+                            szHold[9] = '=';
+                            szHold[10] = ((u32CmdRb & DDI_PCI_CMD_MEM) != 0u)
+                                             ? '1' : '0';
+                            szHold[11] = ' ';
+                            szHold[12] = 'C';
+                            szHold[13] = 'M';
+                            szHold[14] = 'D';
+                            szHold[15] = '=';
+                            for (i = 0; i < 4u; i++) {
+                                szHold[16u + i] = hexd[(uCmd >> ((3u - i) * 4u)) & 0xfu];
+                            }
+                            szHold[20] = '\0';
+                            fb_console_hold(5u, szHold);
+                        }
                     }
                 }
             }

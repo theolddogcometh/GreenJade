@@ -22,6 +22,9 @@
     (((n) >= 64) ? (~0ULL) : ((1ULL << (n)) - 1ULL))
 
 static inline void dma_wmb(void) { __sync_synchronize(); }
+/* Descriptor OWN is written after dma_wmb. The G752 NIC
+ * reads DRAM, not the CPU cache. Dual DoD B OPEN. */
+void udx_dma_clflush_range(void *pVa, size_t cb);
 static inline void dma_rmb(void) { __sync_synchronize(); }
 static inline void smp_wmb(void) { __sync_synchronize(); }
 static inline void smp_rmb(void) { __sync_synchronize(); }

@@ -33,7 +33,8 @@
  * tss_use_irq_rsp0 after any temporary RSP0 retarget.
  *
  * AP load order: gdt_load_ap() before idt_load_ap() - IRQ gates use kernel CS.
- * Shared TSS is BSP-only (AP LTR is not performed by gdt_load_ap).
+ * Each AP has its own GDT copy, TSS, and RSP0 stack, then LTR. A TSS
+ * descriptor is busy on only one CPU, so the boot TSS is not shared.
  *
  * greppable: gdt: user soft
  * greppable: GJ_GDT_USER_ CS32 LAR TSS.RSP0
@@ -76,10 +77,14 @@ int gdt_user_cs32_is_compat(void);
 int gdt_user_cs32_lar_ok(u32 *pOutAr);
 
 /**
- * Load kernel GDT + reload CS/DS on an AP (no LTR - shared TSS is BSP-only).
+ * Load this AP's GDT copy and its own TSS (LTR).
  * Required before AP enables IDT IRQs (gate selectors are kernel CS).
+ * u32CpuSlot is the inventory slot (1..GJ_CPU_STATIC_MAX-1).
  */
-void gdt_load_ap(void);
+void gdt_load_ap(u32 u32CpuSlot);
+
+/** 1 after this CPU has executed LTR on its own TSS. Slot 0 is the boot CPU. */
+int gdt_cpu_tss_ready(u32 u32CpuSlot);
 
 /** Update TSS.RSP0 (ring-3 interrupt stack). */
 void tss_set_rsp0(u64 u64Rsp0);

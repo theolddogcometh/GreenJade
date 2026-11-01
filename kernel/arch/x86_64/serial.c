@@ -777,7 +777,8 @@ console_putchar(char chOut)
      * COM1, hold4 TX=0). Holds still paint via fb_console_hold. Panel
      * DUT with dead THRE keeps GOP log. Dual DoD B OPEN.
      */
-    if (serial_thre_dead() != 0u) {
+    if ((GJ_FB_LOG_ALWAYS != 0 && fb_console_log_armed() != 0) ||
+        serial_thre_dead() != 0u) {
         fb_console_putchar(chOut);
     }
 }
@@ -786,7 +787,8 @@ void
 console_write(const char *szText)
 {
     serial_write(szText);
-    if (serial_thre_dead() != 0u) {
+    if ((GJ_FB_LOG_ALWAYS != 0 && fb_console_log_armed() != 0) ||
+        serial_thre_dead() != 0u) {
         fb_console_write(szText);
     }
 }

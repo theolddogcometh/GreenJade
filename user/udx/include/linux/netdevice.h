@@ -270,6 +270,8 @@ static inline __be16 eth_type_trans(struct sk_buff *skb, struct net_device *dev)
  * SET_MAC only. ETH_UDX_READY is process-global; the class-owner ELF
  * calls udx_netdev_ready itself. register must not steal the wire.
  */
+void udx_linux_netdev_note(struct net_device *dev);
+
 static inline int
 register_netdev(struct net_device *pDev)
 {
@@ -296,6 +298,7 @@ register_netdev(struct net_device *pDev)
     if (udx_netdev_set_mac(aMac) < 0) {
         return -EIO;
     }
+    udx_linux_netdev_note(pDev);
     udx_printk("linux: register_netdev ready=0 Dual_DoD_B=OPEN\n");
     if (pDev->netdev_ops != NULL && pDev->netdev_ops->ndo_open != NULL) {
         int nOpen;
@@ -393,6 +396,7 @@ static inline int netif_carrier_ok(const struct net_device *pDev)
 }
 
 /* Defined in linux_host.c so the log is in the napi poll object. */
+void udx_linux_link_poll(void);
 void udx_linux_tx_service(struct net_device *dev);
 
 /* Frames the stack queued are pulled and handed to ndo_start_xmit. */

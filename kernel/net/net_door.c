@@ -101,6 +101,7 @@
  *   greppable: denser_sock_sub | denser_h1_sub | thr-only_door_eth_poll
  */
 #include <gj/error.h>
+#include <gj/iommu.h>
 #include <gj/klog.h>
 #include <gj/net_door.h>
 #include <gj/net_eth.h>
@@ -3058,6 +3059,17 @@ net_door_call(u32 u32Op, u64 u64Arg1, u64 u64Arg2, u64 u64Arg3)
         if (g_fUdxReady == 0u) {
             return net_door_soft_done(0);
         }
+        /*
+         * 0.1.495 read FSTS from net_eth_poll.
+         * scheduler_run stays inside schedule
+         * once r8169 is current, so hold 2
+         * stayed fsts=?. This pull is the
+         * syscall after the doorbell, including
+         * the empty pull that ends the burst.
+         * PPF sticks until software clears it.
+         * Dual DoD B OPEN.
+         */
+        iommu_vtd_fault_sample();
         u32Max = (u32)u64Arg2;
         /* Sticky GARP / first-PULL announce; apply_l2 once-flag lives in net_eth. */
         if (g_u32UdxTxN == 0u) {

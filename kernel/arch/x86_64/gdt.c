@@ -73,6 +73,8 @@
  * greppable: gdt: soft residual lean
  * greppable: gdt: soft residual lean pe32
  */
+#include <gj/config.h>
+#include <gj/cpu.h>
 #include <gj/gdt.h>
 #include <gj/klog.h>
 #include <gj/string.h>
@@ -128,8 +130,21 @@ static struct gdt_ptr   g_GdtPtr;
 static struct tss64     g_Tss;
 static u8               g_aIstStack[8192] __attribute__((aligned(16)));
 static u8               g_aRsp0Stack[8192] __attribute__((aligned(16)));
-/* Immutable top of g_aRsp0Stack - ring-3 IRQs always land here (see #UD). */
+/* Immutable top of g_aRsp0Stack - boot CPU ring-3 IRQs land here. */
 static u64              g_u64IrqRsp0;
+/*
+ * One TSS and one IRQ stack per AP. LTR marks a TSS descriptor busy in
+ * that CPU's GDT, so each AP gets a copy of the segment table.
+ */
+static struct tss64     g_aApTss[GJ_CPU_STATIC_MAX];
+static struct gdt_entry g_aApGdt[GJ_CPU_STATIC_MAX][8];
+static struct gdt_ptr   g_aApGdtPtr[GJ_CPU_STATIC_MAX];
+static u8               g_aApIrqStack[GJ_CPU_STATIC_MAX][8192]
+    __attribute__((aligned(16)));
+static u8               g_aApIstStack[GJ_CPU_STATIC_MAX][4096]
+    __attribute__((aligned(16)));
+static u64              g_aApIrqRsp0[GJ_CPU_STATIC_MAX];
+static u8               g_aTssLive[GJ_CPU_STATIC_MAX];
 
 /* Soft GDT user-segment observability (monotonic; no locks). */
 static volatile u32 g_u32SoftInits;
@@ -227,9 +242,9 @@ gdt_set(int nIdx, u32 u32Base, u32 u32Limit, u8 u8Access, u8 u8Gran)
 }
 
 static void
-gdt_set_tss(int nIdx, u64 u64Base, u32 u32Limit)
+gdt_set_tss_at(struct gdt_entry *pSlot, u64 u64Base, u32 u32Limit)
 {
-    struct gdt_tss_entry *p = (struct gdt_tss_entry *)&g_aGdt[nIdx];
+    struct gdt_tss_entry *p = (struct gdt_tss_entry *)pSlot;
 
     p->u16LimitLo = (u16)(u32Limit & 0xffff);
     p->u16BaseLo = (u16)(u64Base & 0xffff);
@@ -239,6 +254,32 @@ gdt_set_tss(int nIdx, u64 u64Base, u32 u32Limit)
     p->u8BaseHi = (u8)((u64Base >> 24) & 0xff);
     p->u32BaseHi32 = (u32)(u64Base >> 32);
     p->u32Reserved = 0;
+}
+
+static void
+gdt_set_tss(int nIdx, u64 u64Base, u32 u32Limit)
+{
+    gdt_set_tss_at(&g_aGdt[nIdx], u64Base, u32Limit);
+}
+
+static struct tss64 *
+gdt_tss_for_cpu(u32 u32Cpu)
+{
+    if (u32Cpu == 0u || u32Cpu >= GJ_CPU_STATIC_MAX ||
+        g_aTssLive[u32Cpu] == 0u) {
+        return &g_Tss;
+    }
+    return &g_aApTss[u32Cpu];
+}
+
+static u64
+gdt_irq_rsp0_for_cpu(u32 u32Cpu)
+{
+    if (u32Cpu == 0u || u32Cpu >= GJ_CPU_STATIC_MAX ||
+        g_aApIrqRsp0[u32Cpu] == 0ull) {
+        return g_u64IrqRsp0;
+    }
+    return g_aApIrqRsp0[u32Cpu];
 }
 
 /**
@@ -951,33 +992,47 @@ gdt_soft_inventory(void)
 void
 tss_set_rsp0(u64 u64Rsp0)
 {
+    struct tss64 *pTss;
+
     gdt_soft_inc(&g_u32SoftRsp0Set);
-    g_Tss.u64Rsp0 = u64Rsp0;
+    pTss = gdt_tss_for_cpu(cpu_id());
+    pTss->u64Rsp0 = u64Rsp0;
 }
 
 u64
 tss_get_rsp0(void)
 {
     gdt_soft_inc(&g_u32SoftRsp0Get);
-    return g_Tss.u64Rsp0;
+    return gdt_tss_for_cpu(cpu_id())->u64Rsp0;
 }
 
 u64
 tss_irq_rsp0(void)
 {
     gdt_soft_inc(&g_u32SoftIrqRsp0Q);
-    return g_u64IrqRsp0;
+    return gdt_irq_rsp0_for_cpu(cpu_id());
 }
 
 void
 tss_use_irq_rsp0(void)
 {
-    if (g_u64IrqRsp0 != 0) {
-        g_Tss.u64Rsp0 = g_u64IrqRsp0;
+    u64 u64Rsp0 = gdt_irq_rsp0_for_cpu(cpu_id());
+
+    if (u64Rsp0 != 0ull) {
+        gdt_tss_for_cpu(cpu_id())->u64Rsp0 = u64Rsp0;
         gdt_soft_inc(&g_u32SoftRsp0UseIrq);
     } else {
         gdt_soft_inc(&g_u32SoftRsp0UseSkip);
     }
+}
+
+int
+gdt_cpu_tss_ready(u32 u32CpuSlot)
+{
+    if (u32CpuSlot >= GJ_CPU_STATIC_MAX) {
+        return 0;
+    }
+    return g_aTssLive[u32CpuSlot] != 0u ? 1 : 0;
 }
 
 void
@@ -1030,6 +1085,7 @@ gdt_init(void)
         : "m"(g_GdtPtr), "r"((u16)GJ_GDT_TSS_SEL_LOCAL)
         : "rax", "memory"
     );
+    g_aTssLive[0] = 1u;
 
     gdt_soft_inc(&g_u32SoftInits);
     gdt_user_soft_refresh();
@@ -1162,12 +1218,36 @@ gdt_user_cs32_lar_ok(u32 *pOutAr)
 }
 
 void
-gdt_load_ap(void)
+gdt_load_ap(u32 u32CpuSlot)
 {
+    struct tss64 *pTss;
+    u64 u64Irq;
+    u64 u64Ist;
+
+    gdt_soft_inc(&g_u32SoftApLoads);
+    if (u32CpuSlot == 0u || u32CpuSlot >= GJ_CPU_STATIC_MAX) {
+        return;
+    }
     /*
-     * Reload the BSP kernel GDT on an AP. Skip LTR: a 64-bit TSS may be
-     * busy on only one CPU; APs stay ring-0 until per-CPU TSS exists.
+     * Copy the segment table, then point this CPU's TSS descriptor at
+     * its own TSS. LTR marks that descriptor busy only in this copy.
      */
+    memcpy(g_aApGdt[u32CpuSlot], g_aGdt, sizeof(g_aGdt));
+    pTss = &g_aApTss[u32CpuSlot];
+    memset(pTss, 0, sizeof(*pTss));
+    u64Irq = ((u64)(gj_vaddr_t)&g_aApIrqStack[u32CpuSlot]
+              [sizeof(g_aApIrqStack[u32CpuSlot])]) & ~0xfull;
+    u64Ist = ((u64)(gj_vaddr_t)&g_aApIstStack[u32CpuSlot]
+              [sizeof(g_aApIstStack[u32CpuSlot])]) & ~0xfull;
+    pTss->u64Rsp0 = u64Irq;
+    pTss->u64Ist1 = u64Ist;
+    pTss->u16IomapBase = (u16)sizeof(*pTss);
+    g_aApIrqRsp0[u32CpuSlot] = u64Irq;
+    gdt_set_tss_at(&g_aApGdt[u32CpuSlot][6], (u64)(gj_vaddr_t)pTss,
+                   (u32)sizeof(*pTss) - 1u);
+    g_aApGdtPtr[u32CpuSlot].u16Limit = (u16)(sizeof(g_aApGdt[u32CpuSlot]) - 1u);
+    g_aApGdtPtr[u32CpuSlot].u64Base =
+        (u64)(gj_vaddr_t)&g_aApGdt[u32CpuSlot][0];
     __asm__ volatile (
         "lgdt %0\n\t"
         "mov $0x10, %%ax\n\t"
@@ -1181,15 +1261,15 @@ gdt_load_ap(void)
         "pushq %%rax\n\t"
         "lretq\n\t"
         "1:\n\t"
+        "mov %1, %%ax\n\t"
+        "ltr %%ax\n\t"
         :
-        : "m"(g_GdtPtr)
+        : "m"(g_aApGdtPtr[u32CpuSlot]), "r"((u16)GJ_GDT_TSS_SEL_LOCAL)
         : "rax", "memory"
     );
-    gdt_soft_inc(&g_u32SoftApLoads);
-    /* Soft: AP sees same user segments (shared GDT). */
-    if (g_fSoftSnapLive) {
-        gdt_user_soft_refresh();
-    }
+    g_aTssLive[u32CpuSlot] = 1u;
+    kprintf("gdt: ap tss cpu=%u rsp0=0x%lx\n", u32CpuSlot,
+            (unsigned long)u64Irq);
 }
 
 /* ---- Soft GDT user-segment observability API ----------------------- */

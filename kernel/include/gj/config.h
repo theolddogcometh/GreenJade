@@ -40,11 +40,26 @@
  * greppable: GJ_IMAGE_VERSION | test what you fly | v0.1. | 0.2.0
  */
 #ifndef GJ_IMAGE_VERSION
-/* Fly cut: operator debug. After the
- * channel bytes, empty-door picks
- * alternate sshd and the NIC.
+/* Fly cut: MAC link fills speed
+ * before the link notify. No
+ * speed bit means no notify.
+ * NIC stays on the boot CPU.
  * Dual DoD A/B OPEN. */
-#define GJ_IMAGE_VERSION  "0.1.479"
+#define GJ_IMAGE_VERSION  "0.1.519"
+
+/* 1: GOP fast log keeps linux: r8169 /
+ * register_netdev / exec. Other soft
+ * flood stays dropped. */
+#ifndef GJ_FB_LOG_R8169
+#define GJ_FB_LOG_R8169  1
+#endif
+
+/* 1: mirror kprintf onto the fast pane
+ * even if COM1 raises THRE. 0.1.482
+ * left the pane blank on the G752. */
+#ifndef GJ_FB_LOG_ALWAYS
+#define GJ_FB_LOG_ALWAYS  1
+#endif
 #endif
 
 /*

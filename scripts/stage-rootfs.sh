@@ -125,6 +125,13 @@ fi
 if [ -f "$root/third_party/apache-2.0/openssl/NOTICE" ]; then
 	cp -f "$root/third_party/apache-2.0/openssl/NOTICE" "$lic/openssl/NOTICE"
 fi
+# Less License: binary redistributions carry the copyright notice.
+if [ -f "$root/third_party/bsd/openbsd-less/LICENSE" ]; then
+	mkdir -p "$lic/less" "$out/usr/share/misc"
+	cp -f "$root/third_party/bsd/openbsd-less/LICENSE" "$lic/less/LICENSE"
+	cp -f "$root/third_party/bsd/openbsd-less/less.hlp" "$out/usr/share/misc/less.help"
+	cp -f "$root/third_party/bsd/openbsd-less/more.hlp" "$out/usr/share/misc/more.help"
+fi
 # Host-libc OpenSSH only (build/openssh/ssh-keygen). Not DUT ssh-keygen.
 # Packed HostKey != Dual DoD B close.
 if [ -x build/openssh/ssh-keygen ] && \

@@ -81,6 +81,7 @@
  */
 #include <gj/fb_console.h>
 #include <gj/klog.h>
+#include <gj/iommu.h>
 #include <gj/net_door.h>
 #include <gj/net_eth.h>
 #include <gj/net_l2.h>
@@ -3252,12 +3253,15 @@ net_eth_input_frame(const void *pFrame, u32 cb)
     /*
      * Hold UDP :9 klog inject TX. Unsolicited ARP (not who-has-for-us)
      * may wait. ICMP echo and ARP who-has replies are not held (L3).
-     * Flush :9 after net_tcp_poll when no live :22 unique small is
-     * waiting. TCP ACK RX is not held. Soft!=product Dual DoD B OPEN.
+     * r8169 does not reach net_eth_poll, so drain one :9 window here.
+     * Two flushes: first drops a stale g_fUdp9WaitTcp, second TX.
+     * TCP ACK RX is not held. Soft!=product Dual DoD B OPEN.
      */
     if (net_eth_l2_is_udp9(pL2, cbL2) != 0) {
         (void)net_eth_udp9_hold_push(pL2, cbL2);
         net_tcp_poll();
+        net_eth_hold_flush_after_tcp(0u);
+        net_eth_hold_flush_after_tcp(0u);
         return 1;
     }
     if (net_eth_l2_is_arp(pL2, cbL2) != 0) {
@@ -3362,6 +3366,14 @@ net_eth_poll(void)
     (void)NET_ETH_PRODUCT_HO;
     (void)NET_ETH_TCP22_STACK;
     (void)NET_ETH_TCP22_DEMUX;
+    if (net_door_udx_ready() != 0) {
+        static u32 s_u32FaultN;
+
+        s_u32FaultN++;
+        if ((s_u32FaultN & 63u) == 1u) {
+            iommu_vtd_fault_sample();
+        }
+    }
     (void)NET_ETH_SSH_PORT;
     (void)NET_ETH_WIRE22_DENSE;
     (void)NET_ETH_WIRE22_DENSE_ARMS;

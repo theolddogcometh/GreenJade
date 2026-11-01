@@ -38,6 +38,7 @@
 #include <gj/apic.h>
 #include <gj/config.h>
 #include <gj/cpu.h>
+#include <gj/cpu_sys.h>
 #include <gj/gdt.h>
 #include <gj/idt.h>
 #include <gj/klog.h>
@@ -80,6 +81,9 @@ static volatile u32 g_u32ApReady;
 /* Slot -> APIC id for online inventory (indices < smp_bringup_cap only). */
 static u32 g_aSlotApicId[GJ_CPU_STATIC_MAX];
 static volatile u8 g_aApSchedReady[GJ_CPU_STATIC_MAX];
+/* Proved sibling waits here until the core count is known. */
+static volatile u8 g_aSiblingHold[GJ_CPU_STATIC_MAX];
+static volatile u8 g_aSiblingGo[GJ_CPU_STATIC_MAX];
 /* MADT + online inventory (published before AP helpers run). */
 static struct gj_smp_info g_Smp;
 
@@ -245,10 +249,442 @@ smp_cpu_online(u32 u32CpuSlot)
     if (u32CpuSlot == 0) {
         return 1;
     }
+    if (smp_topo_parked(u32CpuSlot) != 0) {
+        return 0;
+    }
     if (u32CpuSlot >= g_Smp.u32NOnline || u32CpuSlot >= smp_bringup_cap()) {
         return 0;
     }
     return 1;
+}
+
+/* Package / core / SMT from CPUID leaf 0xB, sampled on that CPU. */
+struct gj_smp_cpu_topo {
+    u32 u32Apic;
+    u32 u32Pkg;
+    u32 u32Core;
+    u32 u32Smt;
+    u8 u8Proved;
+    volatile u8 u8Parked;
+};
+
+static struct gj_smp_cpu_topo g_aTopo[GJ_CPU_STATIC_MAX];
+
+static void
+smp_cpuid(u32 u32Leaf, u32 u32Sub, u32 *pEax, u32 *pEbx, u32 *pEcx, u32 *pEdx)
+{
+    u32 u32Eax;
+    u32 u32Ebx;
+    u32 u32Ecx;
+    u32 u32Edx;
+
+    __asm__ volatile ("cpuid"
+                      : "=a"(u32Eax), "=b"(u32Ebx), "=c"(u32Ecx), "=d"(u32Edx)
+                      : "a"(u32Leaf), "c"(u32Sub));
+    if (pEax != NULL) {
+        *pEax = u32Eax;
+    }
+    if (pEbx != NULL) {
+        *pEbx = u32Ebx;
+    }
+    if (pEcx != NULL) {
+        *pEcx = u32Ecx;
+    }
+    if (pEdx != NULL) {
+        *pEdx = u32Edx;
+    }
+}
+
+/* 1 if leaf 0xB named an SMT level and a core level with a sane shift. */
+static int
+smp_topo_leaf_b(u32 *pApic, u32 *pPkg, u32 *pCore, u32 *pSmt)
+{
+    u32 u32Max;
+    u32 u32Level;
+    u32 u32Eax;
+    u32 u32Ebx;
+    u32 u32Ecx;
+    u32 u32Edx;
+    u32 u32SmtShift;
+    u32 u32CoreShift;
+    u32 u32Apic;
+    int fSmt;
+    int fCore;
+
+    smp_cpuid(0, 0, &u32Max, NULL, NULL, NULL);
+    if (u32Max < 0xBu) {
+        return 0;
+    }
+    u32SmtShift = 0;
+    u32CoreShift = 0;
+    u32Apic = 0;
+    fSmt = 0;
+    fCore = 0;
+    for (u32Level = 0; u32Level < 8u; u32Level++) {
+        u32 u32Type;
+        u32 u32Shift;
+
+        smp_cpuid(0xBu, u32Level, &u32Eax, &u32Ebx, &u32Ecx, &u32Edx);
+        u32Type = (u32Ecx >> 8) & 0xffu;
+        if (u32Type == 0u) {
+            break;
+        }
+        u32Shift = u32Eax & 0x1fu;
+        u32Apic = u32Edx;
+        if (u32Type == 1u) {
+            u32SmtShift = u32Shift;
+            fSmt = 1;
+        } else if (u32Type == 2u) {
+            u32CoreShift = u32Shift;
+            fCore = 1;
+        }
+    }
+    if (fCore == 0 || u32CoreShift < u32SmtShift || u32CoreShift >= 32u) {
+        return 0;
+    }
+    *pApic = u32Apic;
+    *pSmt = u32Apic & ((u32SmtShift == 0u) ? 0u : ((1u << u32SmtShift) - 1u));
+    *pCore = (u32Apic >> u32SmtShift) &
+             ((1u << (u32CoreShift - u32SmtShift)) - 1u);
+    *pPkg = u32Apic >> u32CoreShift;
+    (void)fSmt;
+    return 1;
+}
+
+static void
+smp_topo_sample(u32 u32Slot)
+{
+    struct gj_smp_cpu_topo *pTopo;
+    u32 u32Apic;
+    u32 u32Pkg;
+    u32 u32Core;
+    u32 u32Smt;
+
+    if (u32Slot >= GJ_CPU_STATIC_MAX) {
+        return;
+    }
+    pTopo = &g_aTopo[u32Slot];
+    pTopo->u8Proved = 0;
+    pTopo->u8Parked = 0;
+    if (smp_topo_leaf_b(&u32Apic, &u32Pkg, &u32Core, &u32Smt) == 0) {
+        return;
+    }
+    pTopo->u32Apic = u32Apic;
+    pTopo->u32Pkg = u32Pkg;
+    pTopo->u32Core = u32Core;
+    pTopo->u32Smt = u32Smt;
+    pTopo->u8Proved = 1;
+}
+
+/*
+ * Park when the sibling map is not proved, or two slots claim the same
+ * SMT id on one core. A proved sibling stays up. It inherits the core's
+ * trust domain in smp_core_rank. The boot slot never parks.
+ */
+static void
+smp_topo_decide(u32 u32Slot)
+{
+    struct gj_smp_cpu_topo *pTopo;
+    u32 i;
+
+    if (u32Slot == 0 || u32Slot >= GJ_CPU_STATIC_MAX) {
+        return;
+    }
+    pTopo = &g_aTopo[u32Slot];
+    if (pTopo->u8Proved == 0 || g_aTopo[0].u8Proved == 0) {
+        pTopo->u8Parked = 1;
+        return;
+    }
+    for (i = 0; i < u32Slot; i++) {
+        if (g_aTopo[i].u8Proved == 0) {
+            continue;
+        }
+        if (g_aTopo[i].u32Pkg != pTopo->u32Pkg ||
+            g_aTopo[i].u32Core != pTopo->u32Core) {
+            continue;
+        }
+        /* Same SMT id on one core is not a map. Do not guess the index. */
+        if (g_aTopo[i].u32Smt == pTopo->u32Smt) {
+            pTopo->u8Parked = 1;
+        }
+        return;
+    }
+}
+
+static void
+smp_topo_log(void)
+{
+    u32 i;
+    u32 u32Cores;
+    u32 u32Parked;
+    u32 u32Live;
+
+    u32Cores = 0;
+    u32Parked = 0;
+    u32Live = 0;
+    for (i = 0; i < GJ_CPU_STATIC_MAX && i < g_Smp.u32NOnline; i++) {
+        u32 j;
+        int fSeen;
+
+        if (g_aTopo[i].u8Parked != 0) {
+            u32Parked++;
+            continue;
+        }
+        if (g_aTopo[i].u8Proved == 0) {
+            continue;
+        }
+        fSeen = 0;
+        for (j = 0; j < i; j++) {
+            if (g_aTopo[j].u8Proved == 0 || g_aTopo[j].u8Parked != 0) {
+                continue;
+            }
+            if (g_aTopo[j].u32Pkg == g_aTopo[i].u32Pkg &&
+                g_aTopo[j].u32Core == g_aTopo[i].u32Core) {
+                fSeen = 1;
+                break;
+            }
+        }
+        if (fSeen == 0) {
+            u32Cores++;
+        } else {
+            u32Live++;
+            kprintf("smp: sibling slot=%u pkg=%u core=%u smt=%u domain=%s\n",
+                    i, g_aTopo[i].u32Pkg, g_aTopo[i].u32Core,
+                    g_aTopo[i].u32Smt,
+                    smp_slot_is_kernel(i) != 0 ? "kernel" : "user");
+        }
+    }
+    kprintf("smp: topo proved=%u cores=%u siblings_parked=%u "
+            "siblings_live=%u bsp_pkg=%u bsp_core=%u bsp_smt=%u\n",
+            (unsigned)g_aTopo[0].u8Proved, u32Cores, u32Parked, u32Live,
+            g_aTopo[0].u32Pkg, g_aTopo[0].u32Core, g_aTopo[0].u32Smt);
+}
+
+/* 1 when a lower slot already proved this package and core. */
+static int
+smp_topo_is_sibling(u32 u32Slot)
+{
+    u32 i;
+
+    if (u32Slot == 0 || u32Slot >= GJ_CPU_STATIC_MAX) {
+        return 0;
+    }
+    if (g_aTopo[u32Slot].u8Proved == 0 || g_aTopo[u32Slot].u8Parked != 0) {
+        return 0;
+    }
+    for (i = 0; i < u32Slot; i++) {
+        if (g_aTopo[i].u8Proved == 0) {
+            continue;
+        }
+        if (g_aTopo[i].u32Pkg == g_aTopo[u32Slot].u32Pkg &&
+            g_aTopo[i].u32Core == g_aTopo[u32Slot].u32Core &&
+            g_aTopo[i].u32Smt != g_aTopo[u32Slot].u32Smt) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int
+smp_topo_parked(u32 u32CpuSlot)
+{
+    if (u32CpuSlot == 0 || u32CpuSlot >= GJ_CPU_STATIC_MAX) {
+        return 0;
+    }
+    return g_aTopo[u32CpuSlot].u8Parked != 0 ? 1 : 0;
+}
+
+u32
+smp_topo_core_count(void)
+{
+    u32 i;
+    u32 u32Cores;
+
+    u32Cores = 0;
+    for (i = 0; i < GJ_CPU_STATIC_MAX && i < g_Smp.u32NOnline; i++) {
+        u32 j;
+        int fSeen;
+
+        if (g_aTopo[i].u8Proved == 0 || g_aTopo[i].u8Parked != 0) {
+            continue;
+        }
+        fSeen = 0;
+        for (j = 0; j < i; j++) {
+            if (g_aTopo[j].u8Proved == 0 || g_aTopo[j].u8Parked != 0) {
+                continue;
+            }
+            if (g_aTopo[j].u32Pkg == g_aTopo[i].u32Pkg &&
+                g_aTopo[j].u32Core == g_aTopo[i].u32Core) {
+                fSeen = 1;
+                break;
+            }
+        }
+        if (fSeen == 0) {
+            u32Cores++;
+        }
+    }
+    return u32Cores;
+}
+
+static u32 g_u32KernelActive = 1;
+
+u32
+smp_kernel_min_hold(void)
+{
+    u32 u32Cores;
+
+    u32Cores = smp_topo_core_count();
+    if (u32Cores <= 5u) {
+        return 1u;
+    }
+    if (u32Cores <= 15u) {
+        return 3u;
+    }
+    if (u32Cores <= 23u) {
+        return 4u;
+    }
+    if (u32Cores <= 31u) {
+        return 6u;
+    }
+    return 8u + ((u32Cores - 32u) / 8u) * 2u;
+}
+
+u32
+smp_kernel_ceiling(void)
+{
+    u32 u32Cores;
+
+    u32Cores = smp_topo_core_count();
+    if (u32Cores <= 1u) {
+        return 1u;
+    }
+    return u32Cores - 1u;
+}
+
+void
+smp_kernel_set_active(u32 u32Active)
+{
+    u32 u32Min;
+    u32 u32Cap;
+
+    u32Min = smp_kernel_min_hold();
+    u32Cap = smp_kernel_ceiling();
+    if (u32Active < u32Min) {
+        u32Active = u32Min;
+    }
+    if (u32Active > u32Cap) {
+        u32Active = u32Cap;
+    }
+    if (u32Active == g_u32KernelActive) {
+        return;
+    }
+    g_u32KernelActive = u32Active;
+    kprintf("smp: hold min=%u active=%u ceiling=%u cores=%u\n",
+            u32Min, u32Active, u32Cap, smp_topo_core_count());
+}
+
+/* Order of this slot's core among proved cores. 0xffffffff if not a core.
+ * A proved sibling returns the boot thread's rank, so both stay one domain. */
+static u32
+smp_core_rank(u32 u32Slot)
+{
+    u32 i;
+    u32 u32Rank;
+
+    if (u32Slot >= GJ_CPU_STATIC_MAX || g_aTopo[u32Slot].u8Proved == 0 ||
+        g_aTopo[u32Slot].u8Parked != 0) {
+        return 0xffffffffu;
+    }
+    for (i = 0; i < u32Slot; i++) {
+        if (g_aTopo[i].u8Proved == 0 || g_aTopo[i].u8Parked != 0) {
+            continue;
+        }
+        if (g_aTopo[i].u32Pkg == g_aTopo[u32Slot].u32Pkg &&
+            g_aTopo[i].u32Core == g_aTopo[u32Slot].u32Core) {
+            return smp_core_rank(i);
+        }
+    }
+    u32Rank = 0;
+    for (i = 0; i < u32Slot; i++) {
+        u32 j;
+        int fNew;
+
+        if (g_aTopo[i].u8Proved == 0 || g_aTopo[i].u8Parked != 0) {
+            continue;
+        }
+        fNew = 1;
+        for (j = 0; j < i; j++) {
+            if (g_aTopo[j].u8Proved == 0 || g_aTopo[j].u8Parked != 0) {
+                continue;
+            }
+            if (g_aTopo[j].u32Pkg == g_aTopo[i].u32Pkg &&
+                g_aTopo[j].u32Core == g_aTopo[i].u32Core) {
+                fNew = 0;
+                break;
+            }
+        }
+        if (fNew != 0) {
+            u32Rank++;
+        }
+    }
+    return u32Rank;
+}
+
+int
+smp_slot_is_kernel(u32 u32CpuSlot)
+{
+    u32 u32Rank;
+
+    if (u32CpuSlot == 0) {
+        return 1;
+    }
+    u32Rank = smp_core_rank(u32CpuSlot);
+    if (u32Rank == 0xffffffffu) {
+        return 0;
+    }
+    return u32Rank < g_u32KernelActive ? 1 : 0;
+}
+
+u32
+smp_user_slot(void)
+{
+    u32 i;
+    u32 u32N;
+
+    u32N = g_Smp.u32NOnline;
+    if (u32N > GJ_CPU_STATIC_MAX) {
+        u32N = GJ_CPU_STATIC_MAX;
+    }
+    for (i = 0; i < u32N; i++) {
+        if (g_aTopo[i].u8Proved == 0 || g_aTopo[i].u8Parked != 0) {
+            continue;
+        }
+        if (smp_slot_is_kernel(i) == 0) {
+            return i;
+        }
+    }
+    return 0;
+}
+
+u32
+smp_topo_sibling(u32 u32CpuSlot)
+{
+    u32 i;
+
+    if (u32CpuSlot >= GJ_CPU_STATIC_MAX || g_aTopo[u32CpuSlot].u8Proved == 0) {
+        return 0xffffffffu;
+    }
+    for (i = 0; i < GJ_CPU_STATIC_MAX && i < g_Smp.u32NOnline; i++) {
+        if (i == u32CpuSlot || g_aTopo[i].u8Proved == 0) {
+            continue;
+        }
+        if (g_aTopo[i].u32Pkg == g_aTopo[u32CpuSlot].u32Pkg &&
+            g_aTopo[i].u32Core == g_aTopo[u32CpuSlot].u32Core &&
+            g_aTopo[i].u32Smt != g_aTopo[u32CpuSlot].u32Smt) {
+            return i;
+        }
+    }
+    return 0xffffffffu;
 }
 
 void
@@ -263,8 +699,50 @@ smp_ap_c_entry(u32 u32CpuIndex)
     smp_soft_phase_set(u32CpuIndex, (u8)GJ_SMP_AP_PHASE_ENTRY);
 
     /* Kernel GDT+IDT before IRQs (trampoline used a private GDT). */
-    gdt_load_ap();
+    gdt_load_ap(u32CpuIndex);
     idt_load_ap();
+    /* STAR/LSTAR/SFMASK/SCE are per CPU. BSP programmed them earlier. */
+    cpu_syscall_init();
+    /*
+     * Unproved leaf, or a repeated SMT id, HLT parks. A proved sibling
+     * continues and keeps this core's trust domain.
+     */
+    smp_topo_sample(u32CpuIndex);
+    smp_topo_decide(u32CpuIndex);
+    if (smp_topo_parked(u32CpuIndex) != 0) {
+        if (u32CpuIndex < GJ_CPU_STATIC_MAX) {
+            g_aSoftSlotStatus[u32CpuIndex] = (u8)GJ_SMP_SOFT_SLOT_FAIL;
+        }
+        kprintf("smp: topo park slot=%u apic=%u pkg=%u core=%u smt=%u "
+                "proved=%u reason=%s\n",
+                u32CpuIndex, g_aTopo[u32CpuIndex].u32Apic,
+                g_aTopo[u32CpuIndex].u32Pkg, g_aTopo[u32CpuIndex].u32Core,
+                g_aTopo[u32CpuIndex].u32Smt,
+                (unsigned)g_aTopo[u32CpuIndex].u8Proved,
+                g_aTopo[u32CpuIndex].u8Proved == 0 ? "unproved" : "smt");
+        g_u32ApReady = 1;
+        for (;;) {
+            __asm__ volatile ("hlt");
+        }
+    }
+    /*
+     * A proved sibling stays out of the scheduler until the BSP has
+     * sampled every core. One core parks it. Two or more release it
+     * into that core's trust domain.
+     */
+    if (smp_topo_is_sibling(u32CpuIndex) != 0) {
+        g_aSiblingHold[u32CpuIndex] = 1;
+        g_u32ApReady = 1;
+        while (g_aSiblingGo[u32CpuIndex] == 0 &&
+               g_aTopo[u32CpuIndex].u8Parked == 0) {
+            __asm__ volatile ("pause");
+        }
+        if (g_aTopo[u32CpuIndex].u8Parked != 0) {
+            for (;;) {
+                __asm__ volatile ("cli; hlt" ::: "memory");
+            }
+        }
+    }
     /*
      * Percpu + GS_BASE. Static slots always succeed; dyn slots (id >=
      * GJ_CPU_STATIC_MAX) may return early on PMM OOM - do not trust GS then.
@@ -821,6 +1299,55 @@ smp_ap_run(u32 u32CpuSlot, void (*pfn)(void *), void *pArg)
     return 0;
 }
 
+/*
+ * One physical core runs kernel and user on its boot thread. The extra
+ * SMT thread cannot stay in one trust domain, so it parks. Two or more
+ * proved cores keep their siblings.
+ */
+static void
+smp_sibling_release(void)
+{
+    u32 i;
+
+    for (i = 1; i < GJ_CPU_STATIC_MAX && i < g_Smp.u32NOnline; i++) {
+        u32 u32Spins;
+
+        if (g_aSiblingHold[i] == 0 || g_aTopo[i].u8Parked != 0) {
+            continue;
+        }
+        g_aSiblingGo[i] = 1;
+        for (u32Spins = 0; u32Spins < 50000000u &&
+             g_aApSchedReady[i] == 0; u32Spins++) {
+            __asm__ volatile ("pause");
+        }
+        if (g_aApSchedReady[i] == 0) {
+            kprintf("smp: sibling slot=%u sched timeout\n", i);
+        }
+    }
+}
+
+static void
+smp_topo_finalize(void)
+{
+    u32 i;
+
+    if (smp_topo_core_count() >= 2u) {
+        smp_sibling_release();
+        return;
+    }
+    for (i = 1; i < GJ_CPU_STATIC_MAX && i < g_Smp.u32NOnline; i++) {
+        if (smp_topo_is_sibling(i) == 0) {
+            continue;
+        }
+        g_aTopo[i].u8Parked = 1;
+        kprintf("smp: topo park slot=%u apic=%u pkg=%u core=%u smt=%u "
+                "proved=%u reason=mixed\n",
+                i, g_aTopo[i].u32Apic, g_aTopo[i].u32Pkg,
+                g_aTopo[i].u32Core, g_aTopo[i].u32Smt,
+                (unsigned)g_aTopo[i].u8Proved);
+    }
+}
+
 void
 smp_start_aps(void)
 {
@@ -836,6 +1363,7 @@ smp_start_aps(void)
     u64 u64Cr3;
 
     smp_soft_inc(&g_u32SoftStartEnter);
+    smp_topo_sample(0);
     g_aSlotApicId[0] = u32Bsp;
     g_aSoftSlotStatus[0] = (u8)GJ_SMP_SOFT_SLOT_ONLINE;
     g_aSoftApPhase[0] = (u8)GJ_SMP_AP_PHASE_SCHED;
@@ -1008,8 +1536,10 @@ smp_start_aps(void)
      *   smp: soft ...          (lean soft residual inventory)
      *   smp: bringup soft ...  (legacy soft bring-up lines)
      */
+    smp_topo_finalize();
     kprintf_inv("smp: start_aps tried=%u ok=%u online=%u cpu_online=%u\n",
             u32Tried, u32Ok, g_Smp.u32NOnline, cpu_online_count());
+    smp_topo_log();
     kprintf_inv("smp: inventory detected=%u online=%u bringup_cap=%u "
             "cpu_online=%u dyn_percpu=%u\n",
             smp_cpu_count_detected(), g_Smp.u32NOnline, smp_bringup_cap(),

@@ -48,7 +48,7 @@ Specs: [Architecture](GREENJADE_KERNEL_SPEC.md) · [Design complete](DESIGN_SPEC
 | **Dual DoD B** | **OPEN** for **interactive login**. **0.1.479** VFIO host (not a flash): scripted login shell (`shell request accepted`, `#` prompt, `GJHELLO`, exit 0, 0.4 s) and sftp/scp put+get hash match (7 B and 4096 B; scp get was a second SSH). First transfer boot missed `Authenticated`. USB write not run. ≠ Dual DoD B close ≠ **0.2.0** |
 | **T0 product net** | **virtio-net** on QEMU; laptop 8168 BAR unprogrammed until a userspace NIC ELF |
 | **Bar3** | [STEAM_BAR3_STATUS.md](STEAM_BAR3_STATUS.md) only (**OPEN**) |
-| **Next stamp** | **Do not invent next N** — bump only on real flashable cut · **0.2.0** reserved until Linux-ABI net + SSH shell login + file transfer + USB write (not this cut) |
+| **Next stamp** | Pack stamp **0.1.480** (operator hardware-test cut; not yet host-probed). Do not invent a further N. **0.2.0** reserved until Linux-ABI net + SSH shell login + file transfer + USB write |
 
 ### Product driver model (normative — do not re-litigate)
 

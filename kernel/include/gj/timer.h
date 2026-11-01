@@ -191,6 +191,13 @@ void timer_tick(void);
 void timer_tick_apic(void);
 
 /**
+ * Per-CPU timeshare slice for an application processor.
+ * Does not advance jiffies, futex deadlines, or the mono clock.
+ * H1: never calls net_eth_poll.
+ */
+void timer_tick_local(void);
+
+/**
  * After APIC calibration: drive jiffies/mono from APIC, mask PIT IRQ0.
  * u64NsecPerTick: nanoseconds per APIC period (e.g. 10_000_000 for 100 Hz).
  * No-op if u64NsecPerTick == 0. Increments source-switch soft counter once.

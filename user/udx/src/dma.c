@@ -511,8 +511,20 @@ dma_soft_map_cpu_from_cookie(udx_dma_addr_t dma)
         return NULL;
     }
     for (iSlot = 0; iSlot < UDX_DMA_SOFT_MAP_SLOT_MAX; iSlot++) {
-        if (g_aMapSlot[iSlot].u8Live != 0u && g_aMapSlot[iSlot].dma == dma) {
-            return g_aMapSlot[iSlot].pCpu;
+        udx_dma_addr_t dmaBase;
+        u32 cbSpan;
+
+        if (g_aMapSlot[iSlot].u8Live == 0u) {
+            continue;
+        }
+        dmaBase = g_aMapSlot[iSlot].dma;
+        cbSpan = g_aMapSlot[iSlot].cbSize;
+        if (dmaBase == 0 || cbSpan == 0u || dma < dmaBase) {
+            continue;
+        }
+        if ((dma - dmaBase) < (udx_dma_addr_t)cbSpan) {
+            return (u8 *)g_aMapSlot[iSlot].pCpu +
+                   (size_t)(dma - dmaBase);
         }
     }
     return NULL;
@@ -1805,6 +1817,12 @@ fs_dma_clflush_range(void *pVa, size_t cb)
         pByte += UDX_FS_DMA_CLINE;
     }
     __asm__ volatile("mfence" ::: "memory");
+}
+
+void
+udx_dma_clflush_range(void *pVa, size_t cb)
+{
+    fs_dma_clflush_range(pVa, cb);
 }
 
 static void

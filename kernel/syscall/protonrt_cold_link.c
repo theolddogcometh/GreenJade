@@ -3057,6 +3057,61 @@ soft_mod_load_and_init(const void *pImg, size_t cb, const char *szName)
     return -(i64)LINUX_ENOSYS;
 }
 
+/* Drop "." and ".." so ls of "." opens the cwd, not "/cwd/.". */
+static void
+protonrt_path_dot_clean(char *sz)
+{
+    char aOut[96];
+    size_t i;
+    size_t o;
+    size_t u32Start;
+
+    if (sz == NULL || sz[0] != '/') {
+        return;
+    }
+    o = 0;
+    aOut[o++] = '/';
+    i = 1;
+    while (sz[i] != '\0') {
+        while (sz[i] == '/') {
+            i++;
+        }
+        if (sz[i] == '\0') {
+            break;
+        }
+        u32Start = i;
+        while (sz[i] != '\0' && sz[i] != '/') {
+            i++;
+        }
+        if ((i - u32Start) == 1u && sz[u32Start] == '.') {
+            continue;
+        }
+        if ((i - u32Start) == 2u && sz[u32Start] == '.' &&
+            sz[u32Start + 1u] == '.') {
+            if (o > 1u) {
+                o--;
+                while (o > 1u && aOut[o - 1u] != '/') {
+                    o--;
+                }
+            }
+            continue;
+        }
+        if (o > 1u && o + 1u < sizeof(aOut)) {
+            aOut[o++] = '/';
+        }
+        while (u32Start < i && o + 1u < sizeof(aOut)) {
+            aOut[o++] = sz[u32Start++];
+        }
+    }
+    if (o > 1u && aOut[o - 1u] == '/') {
+        o--;
+    }
+    aOut[o] = '\0';
+    for (i = 0; i <= o; i++) {
+        sz[i] = aOut[i];
+    }
+}
+
 static void
 protonrt_path_join_cwd(char *szOut, size_t cbOut)
 {
@@ -3091,6 +3146,7 @@ protonrt_path_join_cwd(char *szOut, size_t cbOut)
         iR++;
     }
     szOut[iC] = '\0';
+    protonrt_path_dot_clean(szOut);
 }
 
 static void
@@ -3195,6 +3251,7 @@ protonrt_path_join_dirfd(char *szOut, size_t cbOut, i64 i64Dirfd)
         iR++;
     }
     szOut[iD] = '\0';
+    protonrt_path_dot_clean(szOut);
 }
 
 static void
@@ -3218,6 +3275,8 @@ extern const u8 gj_openssh_sshd_elf_blob[];
 extern const u8 gj_openssh_sshd_elf_blob_end[];
 extern const u8 gj_ls_elf_blob[];
 extern const u8 gj_ls_elf_blob_end[];
+extern const u8 gj_less_elf_blob[];
+extern const u8 gj_less_elf_blob_end[];
 
 struct gj_exec_embed_ent {
     const char *szPath;
@@ -3313,6 +3372,10 @@ static const struct gj_exec_embed_ent g_aExecEmbed[] = {
     { "/usr/bin/sshd", gj_openssh_sshd_elf_blob, gj_openssh_sshd_elf_blob_end },
     { "/bin/ls", gj_ls_elf_blob, gj_ls_elf_blob_end },
     { "/usr/bin/ls", gj_ls_elf_blob, gj_ls_elf_blob_end },
+    { "/bin/less", gj_less_elf_blob, gj_less_elf_blob_end },
+    { "/bin/more", gj_less_elf_blob, gj_less_elf_blob_end },
+    { "/usr/bin/less", gj_less_elf_blob, gj_less_elf_blob_end },
+    { "/usr/bin/more", gj_less_elf_blob, gj_less_elf_blob_end },
 };
 
 /*

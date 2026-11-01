@@ -96,7 +96,9 @@ for n in \
     third_party/apache-2.0/openssl/NOTICE \
     third_party/apache-2.0/openssl/LICENSE.txt \
     third_party/public-domain/ed25519/NOTICE \
-    third_party/public-domain/ed25519/ed25519.c
+    third_party/public-domain/ed25519/ed25519.c \
+    third_party/bsd/openbsd-less/NOTICE \
+    third_party/bsd/openbsd-less/LICENSE
 do
     if [ ! -f "$n" ]; then
         echo "REJECT (missing provenance file): $n"
@@ -116,7 +118,8 @@ trap cleanup_tp EXIT INT TERM
 : >"$license_list"
 
 find ./third_party/bsd/dash ./third_party/licenseref-zsh/zsh ./third_party/bsd/tcsh \
-     ./third_party/bsd/openssh ./third_party/apache-2.0/openssl \
+     ./third_party/bsd/openssh ./third_party/bsd/openbsd-less \
+     ./third_party/apache-2.0/openssl \
      ./third_party/public-domain/ed25519 -type f \
     \( -iname '*copying*' -o -iname '*copyright*' -o -iname '*gpl*' \
        -o -iname 'LICENSE*' -o -iname 'LICENCE*' -o -iname '*copyleft*' \) \

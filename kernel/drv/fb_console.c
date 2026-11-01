@@ -7,7 +7,7 @@
  *
  * Panel-path performance (G752, no COM1):
  *  - Direct row stores for glyphs (no per-pixel helper)
- *  - Full-pane clear + wrap instead of pixel-scroll (scroll was O(W*H)/line)
+ *  - Fast log cells live in RAM. Scroll is memmove, then glyph stores.
  *  - Soft-inventory stamp lines dropped on LOG (STATUS holds milestones)
  * Trap detail is pinned on STATUS via fb_console_trap - safe to wrap LOG.
  *
@@ -134,6 +134,17 @@ static char g_aState[FB_STATE_LINES][FB_STATE_CHARS];
 static u32 g_u32StateN;
 static u32 g_u32Cx;
 static u32 g_u32Cy;
+/* 1 = the previous glyph already wrapped to column 0. */
+static u8 g_fLogAtBol;
+
+/*
+ * Fast-log cells. Row 0 is the title and is not stored.
+ * Scroll memmoves these bytes. The GOP is not read.
+ * 160 covers a 4K split pane at 16px cells. Dual DoD B OPEN.
+ */
+#define FB_LOG_CELL_ROWS 160u
+#define FB_LOG_CELL_COLS 160u
+static char g_aLogCell[FB_LOG_CELL_ROWS][FB_LOG_CELL_COLS];
 static int g_fReady;
 
 /*
@@ -142,6 +153,7 @@ static int g_fReady;
  */
 static u64 g_u64MapCr3;
 static int g_fMapOk;
+static int g_fLogArm;
 static int g_fNeedFullRedraw;
 static int g_fGlassInited;
 
@@ -170,6 +182,7 @@ static u8 g_aHoldBright[FB_HOLD_LINES]; /* 1 = headline yellow */
 
 /* Pending LOG line (filter soft inventory before painting). */
 static char g_aLine[FB_LINE_CAP];
+static int g_fDropRest;
 static u32 g_u32LineLen;
 
 /*
@@ -622,7 +635,7 @@ fb_draw_begin(void)
         fPrev = g_fMapOk;
         g_u64MapCr3 = u64Cr3;
         g_fMapOk = fb_span_idmap_ok(u64Cr3 & FB_PTE_ADDR);
-        if (g_fMapOk != 0 && fPrev == 0) {
+        if (g_fMapOk != 0 && fPrev == 0 && g_fGlassInited == 0) {
             g_fNeedFullRedraw = 1;
         }
         return g_fMapOk;
@@ -1091,32 +1104,93 @@ static void
 fb_log_redraw_title(void)
 {
     fb_draw_str(g_u32LogX0 + FB_MARGIN, g_u32LogY0 + 2u, g_u32LogCols,
-                "LOG (fast) - product + xHCI (soft flood filtered)", FB_DIM);
+#if GJ_FB_LOG_R8169
+                "LOG (fast) - r8169 + product (soft flood filtered)",
+#else
+                "LOG (fast) - product + xHCI (soft flood filtered)",
+#endif
+                FB_DIM);
 }
 
-static void
-fb_log_clear_body(void)
-{
-    /* Keep title row; clear text body only. */
-    u32 u32BodyY = g_u32LogY0 + FB_MARGIN + g_u32CellH;
-    u32 u32BodyH;
+static void fb_log_glyph(u32 u32Col, u32 u32Row, char ch);
 
-    if (u32BodyY >= g_u32LogY0 + g_u32LogH) {
-        fb_fill_rect(g_u32LogX0, g_u32LogY0, g_u32LogW, g_u32LogH, FB_BG);
-        fb_log_redraw_title();
-        g_u32Cx = 0;
+static void
+fb_log_cell_put(u32 u32Col, u32 u32Row, char ch)
+{
+    if (u32Row >= FB_LOG_CELL_ROWS || u32Col >= FB_LOG_CELL_COLS) {
+        return;
+    }
+    g_aLogCell[u32Row][u32Col] = ch;
+}
+
+/* Write one stored row. A zero cell paints as a space and erases. */
+static void
+fb_log_paint_row(u32 u32Row)
+{
+    u32 u32Col;
+    u32 u32N;
+    char ch;
+
+    if (u32Row == 0u || u32Row >= g_u32LogRows || g_fMapOk == 0) {
+        return;
+    }
+    u32N = g_u32LogCols;
+    if (u32N > FB_LOG_CELL_COLS) {
+        u32N = FB_LOG_CELL_COLS;
+    }
+    for (u32Col = 0; u32Col < u32N; u32Col++) {
+        ch = g_aLogCell[u32Row][u32Col];
+        if (ch == '\0') {
+            ch = ' ';
+        }
+        fb_log_glyph(u32Col, u32Row, ch);
+    }
+}
+
+/*
+ * Scroll the RAM cells up one text row. Paint the new
+ * bottom row every time. A full repaint is every 16th
+ * scroll: 0.1.501 redrew the whole pane on each line
+ * and ping RTT sat in the hundreds of ms. The
+ * framebuffer is not read. Title row 0 stays put.
+ * Dual DoD B OPEN.
+ */
+static void
+fb_log_scroll_body(void)
+{
+    u32 u32Rows;
+    u32 u32Row;
+    static u32 s_u32ScrollN;
+
+    g_u32Cx = 0;
+    if (g_u32LogRows < 2u) {
         g_u32Cy = 1;
         return;
     }
-    u32BodyH = (g_u32LogY0 + g_u32LogH) - u32BodyY;
-    fb_fill_rect(g_u32LogX0, u32BodyY, g_u32LogW, u32BodyH, FB_BG);
-    g_u32Cx = 0;
-    g_u32Cy = 1;
+    g_u32Cy = g_u32LogRows - 1u;
+    u32Rows = g_u32LogRows;
+    if (u32Rows > FB_LOG_CELL_ROWS) {
+        u32Rows = FB_LOG_CELL_ROWS;
+    }
+    if (u32Rows > 2u) {
+        memmove(&g_aLogCell[1][0], &g_aLogCell[2][0],
+                (size_t)(u32Rows - 2u) * FB_LOG_CELL_COLS);
+        memset(&g_aLogCell[u32Rows - 1u][0], 0, FB_LOG_CELL_COLS);
+    }
+    s_u32ScrollN++;
+    if ((s_u32ScrollN & 15u) == 0u) {
+        for (u32Row = 1u; u32Row < u32Rows; u32Row++) {
+            fb_log_paint_row(u32Row);
+        }
+    } else if (u32Rows > 1u) {
+        fb_log_paint_row(u32Rows - 1u);
+    }
 }
 
 static void
 fb_log_clear(void)
 {
+    memset(g_aLogCell, 0, sizeof g_aLogCell);
     fb_fill_rect(g_u32LogX0, g_u32LogY0, g_u32LogW, g_u32LogH, FB_BG);
     g_u32Cx = 0;
     g_u32Cy = 1;
@@ -1168,6 +1242,45 @@ fb_line_is_soft_noise(const char *sz)
 
     if (sz == NULL || sz[0] == '\0') {
         return 1; /* empty - nothing to paint */
+    }
+#if GJ_FB_LOG_R8169
+    /*
+     * Cold-boot link debug. These were
+     * dropped with every linux: line, so
+     * the fast pane stayed empty while
+     * hold 4 said LNK=1. Soft flood stays
+     * out. Dual DoD B OPEN.
+     */
+    if (fb_prefix_eq(sz, "linux: r8169:") != 0 ||
+        fb_prefix_eq(sz, "linux: register_netdev") != 0 ||
+        fb_prefix_eq(sz, "linux: exec ") != 0) {
+        return 0;
+    }
+#endif
+    if (fb_prefix_eq(sz, "iommu: fsts") != 0 ||
+        fb_prefix_eq(sz, "net_eth: ARP") != 0 ||
+        fb_prefix_eq(sz, "net_eth: who-has") != 0) {
+        return 0;
+    }
+    /*
+     * 0.1.485 showed one 60-byte xmit and
+     * hid the MAC. These two lines name it.
+     * The xHCI program dump filled the pane.
+     * Dual DoD B OPEN.
+     */
+    if (fb_prefix_eq(sz, "net_door: GARP bytes") != 0 ||
+        fb_prefix_eq(sz, "net_door: GARP pull") != 0) {
+        return 0;
+    }
+    if (fb_prefix_eq(sz, "xhci_udx:") != 0) {
+        const char *pFail;
+
+        for (pFail = sz; *pFail != '\0'; pFail++) {
+            if (fb_prefix_eq(pFail, "FAIL") != 0) {
+                return 0;
+            }
+        }
+        return 1;
     }
     /*
      * GOP is the glass photo. Drop residual/abandoned/heartbeat stamps.
@@ -1279,14 +1392,14 @@ fb_line_is_soft_noise(const char *sz)
     return 0;
 }
 
-/* Advance cursor; wrap by clearing body (trap is on STATUS - no scroll cost). */
+/* Advance one row. Past the last row, scroll the body up. */
 static void
 fb_newline(void)
 {
     g_u32Cx = 0;
     g_u32Cy++;
     if (g_u32Cy >= g_u32LogRows) {
-        fb_log_clear_body();
+        fb_log_scroll_body();
     }
 }
 
@@ -1297,11 +1410,13 @@ fb_log_emit_char(char chOut)
         u32 u32Next = (g_u32Cx + 4u) & ~3u;
 
         while (g_u32Cx < u32Next && g_u32Cx < g_u32LogCols) {
+            fb_log_cell_put(g_u32Cx, g_u32Cy, ' ');
             fb_log_glyph(g_u32Cx, g_u32Cy, ' ');
             g_u32Cx++;
         }
         if (g_u32Cx >= g_u32LogCols) {
             fb_newline();
+            g_fLogAtBol = 1;
         }
         return;
     }
@@ -1311,10 +1426,13 @@ fb_log_emit_char(char chOut)
     if (g_u32Cy == 0) {
         g_u32Cy = 1;
     }
+    g_fLogAtBol = 0;
+    fb_log_cell_put(g_u32Cx, g_u32Cy, chOut);
     fb_log_glyph(g_u32Cx, g_u32Cy, chOut);
     g_u32Cx++;
     if (g_u32Cx >= g_u32LogCols) {
         fb_newline();
+        g_fLogAtBol = 1;
     }
 }
 
@@ -1325,11 +1443,19 @@ fb_log_flush_line(void)
 
     g_aLine[g_u32LineLen < FB_LINE_CAP ? g_u32LineLen : (FB_LINE_CAP - 1u)] =
         '\0';
-    if (fb_line_is_soft_noise(g_aLine) == 0) {
+    if (g_fDropRest == 0 && fb_line_is_soft_noise(g_aLine) == 0) {
         for (i = 0; i < g_u32LineLen && i < FB_LINE_CAP; i++) {
             fb_log_emit_char(g_aLine[i]);
         }
-        fb_newline();
+        /*
+         * A line that ended on the last column already
+         * wrapped. A second newline was the blank row
+         * that wiped the pane. Dual DoD B OPEN.
+         */
+        if (g_fLogAtBol == 0) {
+            fb_newline();
+        }
+        g_fLogAtBol = 0;
         fb_gpu_flush();
     }
     g_u32LineLen = 0;
@@ -1741,6 +1867,18 @@ fb_console_ready(void)
 }
 
 void
+fb_console_log_arm(void)
+{
+    g_fLogArm = 1;
+}
+
+int
+fb_console_log_armed(void)
+{
+    return g_fLogArm;
+}
+
+void
 fb_console_putchar(char chOut)
 {
     if (g_fReady == 0) {
@@ -1770,6 +1908,7 @@ fb_console_putchar(char chOut)
     }
     if (chOut == '\n') {
         fb_log_flush_line();
+        g_fDropRest = 0;
         return;
     }
     if ((u8)chOut < 32u && chOut != '\t') {
@@ -1780,6 +1919,9 @@ fb_console_putchar(char chOut)
     } else {
         /* Overlong line: force paint (not stamp) and wrap buffer. */
         g_aLine[FB_LINE_CAP - 1u] = '\0';
+        if (fb_line_is_soft_noise(g_aLine) != 0) {
+            g_fDropRest = 1;
+        }
         fb_log_flush_line();
         if ((u8)chOut >= 32u || chOut == '\t') {
             g_aLine[g_u32LineLen++] = chOut;

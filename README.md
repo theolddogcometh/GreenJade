@@ -101,7 +101,7 @@ Product direction is **ABI-first** (Linux-shaped **userspace** drivers over hot+
 | **Soft module path** | Host-collected `.ko` via ksym (eng) | **Soft ≠ product**; **G-AC-1** no `.ko` product AC |
 | **Freestanding class** | `rtl8168` / `xhci_msc` | **SKIP** default (`GJ_RTL8168_PROBE=0` · `GJ_XHCI_MSC_PROBE=0`) |
 | **T0 product net (QEMU)** | **virtio-net** | QEMU/CI. Laptop wire is **UDX** (`rtl8168_udx`) |
-| **Fly bar** | `GJ_IMAGE_VERSION` | Semver fly stamp — **0.1.479** VFIO host (not a flash). Dual DoD **A** RS-off · **B** OPEN. **0.2.0** reserved |
+| **Fly bar** | `GJ_IMAGE_VERSION` | Semver fly stamp — **0.1.481** hardware-test image, not yet host-probed. **0.1.480** glass was `LNK=0`. Dual DoD **A** RS-off · **B** OPEN. **0.2.0** reserved |
 
 **First DUT:** ASUS ROG **G752VT** — NIC `10ec:8168`, xHCI `8086:a12f`, lab static **10.200.125.50**.
 
@@ -112,7 +112,7 @@ Product direction is **ABI-first** (Linux-shaped **userspace** drivers over hot+
 | **A** | Linux-shaped USB | `xhci_udx` + DDI | **OPEN** — RS-off park (177 host `PASS rs=0`); never `USBCMD.RS=1`; USB path OPEN |
 | **B** | Linux-shaped NIC + stack + sshd | `rtl8168_udx` → kernel `net_tcp` → **OpenSSH 10.5** (Linux ABI) | **OPEN** until host **interactive login**. **0.1.479** VFIO (ELF `757d4865…`, not a flash): login shell took one typed line (`#` prompt, `GJHELLO`, ssh exit 0, client transfer 0.4 s). sftp put+get matched for 7 bytes and 4096 bytes. scp put and a second-connection get matched the 7-byte file (OpenSSH 9.6 SFTP mode). The first boot of each transfer missed `Authenticated`; the relaunch is the score. USB write not run. **0.2.0** reserved. Soft lamps ≠ close |
 
-**Lab status (honest):** Fly **0.1.479** on the G752VT VFIO guest (not flashed). Dual DoD A **OPEN** until a host USB path. Dual DoD B **OPEN** until interactive SSH login. On that stamp a scripted login shell and sftp/scp get/put matched hashes; that is not login close and not **0.2.0**. Soft ≠ product; **G-AC-1**. Backlog: [docs/TODO.md](docs/TODO.md) · [docs/ASSURANCE_LITE.md](docs/ASSURANCE_LITE.md).
+**Lab status (honest):** Pack stamp **0.1.481** (not yet host-probed). **0.1.480** glass showed hold 4 `LNK=0`. VFIO **0.1.479** had a scripted login shell and sftp/scp get/put. That is not login close and not **0.2.0**. Dual DoD A **OPEN** until a host USB path. Dual DoD B **OPEN** until interactive SSH login. Soft ≠ product; **G-AC-1**. Backlog: [docs/TODO.md](docs/TODO.md) · [docs/ASSURANCE_LITE.md](docs/ASSURANCE_LITE.md).
 
 ```sh
 make collect-linux-drivers   # host .ko → build/linux-drivers/ (+ NEEDED-DRIVERS)

@@ -80,6 +80,7 @@
 #include <gj/x2apic.h>
 #include <gj/string.h>
 #include <gj/syscall.h>
+#include <gj/stack_res.h>
 #include <gj/thread.h>
 #include <gj/timer.h>
 #include <gj/types.h>
@@ -5032,6 +5033,11 @@ kernel_after_mmap(struct gj_mem_region *aRegions, size_t cRegions)
     if (vmm_hhdm_init(pmm_max_phys() ? pmm_max_phys() : (1ull << 32)) == GJ_OK) {
         pmm_release_high();
     }
+
+    /* 0.1.484 armed the fast log at the identity CR3
+     * switch and the G752 stayed on UEFI start.
+     * The pane walk needs HHDM. Arm here. */
+    fb_console_log_arm();
     kprintf("pmm: after HHDM free=%lu max_pa=0x%lx total=%lu\n",
             (unsigned long)pmm_free_count(), (unsigned long)pmm_max_phys(),
             (unsigned long)pmm_total_frames());
@@ -7193,7 +7199,6 @@ kernel_after_mmap(struct gj_mem_region *aRegions, size_t cRegions)
     cpu_enable_smep();
     cpu_enable_smap();
     timer_init();
-    timer_set_quantum_ticks(2);
     kprintf("timer: quantum=%u ticks\n", timer_quantum_ticks());
     apic_init();
     x2apic_probe();

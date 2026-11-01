@@ -954,8 +954,8 @@ apic_timer_irq(void)
         g_aCpuTicks[u32Cpu]++;
     }
     /*
-     * Only BSP advances global mono/jiffies. APs only EOI + per-cpu count so
-     * HLT wakes without double-ticking the clock.
+     * Only BSP advances global mono/jiffies. Every other CPU still
+     * expires the thread it is running. No eth poll on this stack.
      */
     if (u32Cpu == 0) {
         g_u64Ticks++;
@@ -965,9 +965,10 @@ apic_timer_irq(void)
             timer_tick_apic();
             apic_soft_inc64(&g_u64SoftTimerMono);
         }
-        /* else: LAPIC armed, mono still PIT - wake only; no eth on IRQ. */
+        /* else: LAPIC armed, mono still PIT. PIT owns this CPU's slice. */
     } else {
         apic_soft_inc64(&g_u64SoftTimerIrqAp);
+        timer_tick_local();
     }
     /* EOI: x2apic_eoi is counter+MSR only (no soft inv); MMIO EOI likewise. */
     if (x2apic_enabled()) {

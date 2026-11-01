@@ -42,6 +42,7 @@ struct mii_bus;
 #define MII_PHYSID2 0x03
 #define BMCR_RESET 0x8000
 #define BMCR_PDOWN 0x0800
+#define BMCR_ISOLATE 0x0400
 #define BMCR_ANENABLE 0x1000
 #define BMCR_ANRESTART 0x0200
 #define BMCR_FULLDPLX 0x0100
@@ -335,57 +336,33 @@ static inline void gj_phy_notify(struct phy_device *phy)
     }
 }
 
-static inline int phy_start_aneg(struct phy_device *phy);
-
-static inline void phy_start(struct phy_device *phy)
+static inline void gj_phy_kick_link(struct phy_device *phy)
 {
-    int i;
-    int prev_link;
-    int prev_speed;
-    int prev_duplex;
-    int bmsr;
     int bmcr;
-    int last;
 
     if (phy == NULL) {
         return;
     }
-    (void)phy_start_aneg(phy);
-    prev_link = phy->link;
-    prev_speed = phy->speed;
-    prev_duplex = phy->duplex;
-    for (i = 0; i < 30; i++) {
-        if (i > 0) {
-            msleep(100);
-        }
-        gj_phy_read_status(phy);
-        last = (i == 29) || (phy->link != 0);
-        if (i == 0 || last ||
-            phy->link != prev_link ||
-            phy->speed != prev_speed ||
-            phy->duplex != prev_duplex) {
-            gj_phy_notify(phy);
-        }
-        prev_link = phy->link;
-        prev_speed = phy->speed;
-        prev_duplex = phy->duplex;
-        if (phy->link != 0) {
-            break;
-        }
+    bmcr = phy_read(phy, MII_BMCR);
+    if (bmcr < 0) {
+        return;
     }
-    if (phy->link == 0) {
-        void udx_printk(const char *szFmt, ...);
+    bmcr &= ~(BMCR_PDOWN | BMCR_ISOLATE);
+    bmcr |= BMCR_ANENABLE | BMCR_ANRESTART;
+    (void)phy_write(phy, MII_BMCR, (u16)bmcr);
+}
 
-        bmsr = phy_read(phy, MII_BMSR);
-        bmcr = phy_read(phy, MII_BMCR);
-        if (bmsr < 0) {
-            bmsr = 0;
-        }
-        if (bmcr < 0) {
-            bmcr = 0;
-        }
-        udx_printk("linux: r8169: phy bmsr=0x%04x bmcr=0x%04x link=0\n",
-                   bmsr, bmcr);
+static inline int phy_start_aneg(struct phy_device *phy);
+
+static inline void phy_start(struct phy_device *phy)
+{
+    if (phy == NULL) {
+        return;
+    }
+    (void)phy_start_aneg(phy);
+    gj_phy_read_status(phy);
+    if (phy->adjust_link != NULL) {
+        gj_phy_notify(phy);
     }
 }
 static inline void phy_stop(struct phy_device *phy) { (void)phy; }

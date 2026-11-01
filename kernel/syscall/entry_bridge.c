@@ -71,6 +71,7 @@
  */
 #include <gj/klog.h>
 #include <gj/syscall.h>
+#include <gj/thread.h>
 #include <gj/types.h>
 
 /* Soft residual surface id (file-local; never product gate). No version stamp. */
@@ -1290,4 +1291,6 @@ gj_syscall_entry_asm_bridge(struct gj_syscall_regs *pRegs)
     entry_bridge_soft_note_surface_ret(g_u64BridgeSoftLastNr, i64Ret);
     entry_bridge_soft_inc(&g_u64BridgeSoftHandoff);
     entry_bridge_soft_residual_handoff_once();
+    /* Quantum may have fired during the call. Slice on this thread stack. */
+    sched_preempt_if_due();
 }

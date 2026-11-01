@@ -154,6 +154,45 @@ void smp_ap_poll_work(void);
 /** APIC id for online CPU slot (0=BSP). Soft 0 if slot unpublished. */
 u32  smp_apic_id_for_cpu(u32 u32CpuSlot);
 
+/**
+ * 1 if this slot must not run. The sibling map was not proved, the SMT
+ * id collided, or this is the extra thread of the only core. A proved
+ * sibling stays runnable in that core's trust domain. Slot 0 never parks.
+ */
+int  smp_topo_parked(u32 u32CpuSlot);
+
+/** Proved physical cores. 0 if the BSP leaf could not be read. */
+u32  smp_topo_core_count(void);
+
+/**
+ * Other online slot that shares this core, or 0xffffffff if none.
+ * Unproved slots return 0xffffffff. Do not guess from the slot index.
+ */
+u32  smp_topo_sibling(u32 u32CpuSlot);
+
+/**
+ * 1 if this slot's physical core is in the kernel set right now.
+ * The set is the minimum hold, plus more cores while the kernel is
+ * busy, and it never includes the last core. A proved SMT sibling
+ * returns the same answer as the boot thread of its core.
+ */
+int  smp_slot_is_kernel(u32 u32CpuSlot);
+
+/** Minimum kernel cores for the proved core count. */
+u32  smp_kernel_min_hold(void);
+
+/** All proved cores except one. One when the machine has a single core. */
+u32  smp_kernel_ceiling(void);
+
+/**
+ * Set how many cores the kernel holds now. Clamped to the minimum
+ * hold and the ceiling. Prints one line when the number changes.
+ */
+void smp_kernel_set_active(u32 u32Active);
+
+/** First proved core outside the kernel set, or 0 when the floor is unmet. */
+u32  smp_user_slot(void);
+
 /* ------------------------------------------------------------------ */
 /* Soft AP bring-up observability (boot telemetry - not hot-path)       */
 /* ------------------------------------------------------------------ */

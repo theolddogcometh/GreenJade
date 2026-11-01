@@ -12,6 +12,7 @@
 #include <gj/string.h>
 #include <gj/syscalls.h>
 #include <linux/module.h>
+#include <linux/netdevice.h>
 #include <udx/host.h>
 #include <udx/netdev.h>
 #include <udx/udx.h>
@@ -156,6 +157,7 @@ r8169_udx_c_entry(void)
     for (;;) {
         udx_run();
         udx_linux_napi_poll();
+        udx_linux_link_poll();
         gj_yield();
     }
 }

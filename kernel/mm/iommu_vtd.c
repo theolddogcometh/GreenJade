@@ -124,11 +124,14 @@
 #define VTD_REG_GSTS   0x1cu
 #define VTD_REG_RTADDR 0x20u
 #define VTD_REG_CCMD   0x28u /* context-command (register-based inv) */
+#define VTD_REG_FSTS   0x34u /* fault status: bit0 PFO, bit1 PPF */
 
 #define VTD_GCMD_TE   (1u << 31)
 #define VTD_GCMD_SRTP (1u << 30)
 #define VTD_GSTS_TES  (1u << 31) /* Translation Enable Status */
 #define VTD_GSTS_RTPS (1u << 30)
+#define VTD_FSTS_PFO  (1u << 0) /* primary fault overflow */
+#define VTD_FSTS_PPF  (1u << 1) /* primary pending fault */
 
 /* Context-cache invalidate (CCMD): ICC + CIRG=global (01b @62:61) */
 #define VTD_CCMD_ICC          (1ull << 63)
@@ -213,6 +216,10 @@ static gj_paddr_t g_paRoot;
 static gj_paddr_t g_paContext;
 static gj_paddr_t g_paPdpt;
 static gj_paddr_t g_paPd0; /* first 1 GiB of 2 MiB pages */
+static gj_paddr_t g_paPml4; /* 4-level root when SAGAW has no 39-bit */
+/* CAP.SAGAW low 5 bits, and the AW we programmed (1=39, 2=48). */
+static u8         g_u8Sagaw;
+static u8         g_u8Aw;
 static u64        g_u64Drhd;
 static u64        g_aDrhdExtra[VTD_DRHD_EXTRA_MAX];
 static u32        g_cDrhdExtra;
@@ -227,6 +234,25 @@ static int        g_nTeMode; /* GJ_IOMMU_TE_* */
  */
 static u8         g_fTeHoldArmOnce;
 static u8         g_fTeHoldDisarmOnce;
+static int        g_fFstsHave;
+static u32        g_u32Fsts;
+static int        g_fFstsForce;
+/*
+ * Held fault record. NIC source-id wins; else the first F-set record.
+ * g_cFrValid is how many F records the walk kept. g_u32FrNfr is CAP NFR.
+ * g_fFrNic is set when that walk saw the G752 NIC. One FSTS clear if not.
+ * Dual DoD B OPEN. Not a wire claim.
+ */
+static int        g_fFrHave;
+static u16        g_u16FrSid;
+static u8         g_u8FrReason;
+static u8         g_u8FrT; /* 0 = write, 1 = read / AtomicOp */
+static u64        g_u64FrLo;
+static u64        g_u64FrHi;
+static u32        g_cFrValid;
+static u32        g_u32FrNfr;
+static u8         g_fFrNic;
+static u8         g_fFrClearOnce;
 static u32        g_u32VtdPages;
 static u32        g_u32CtxDevices;
 
@@ -2115,13 +2141,133 @@ static void
 vtd_ctx_entry_identity(u64 *pE, u32 u32Did)
 {
     u64 u64Slpt;
+    u64 u64Aw;
 
     if (pE == NULL) {
         return;
     }
-    u64Slpt = ((u64)g_paPdpt) & VTD_CTX_SLPT_MASK;
+    /*
+     * AW=2 points at a PML4. AW=1 (and the default before
+     * CAP.SAGAW is read) points at the 3-level PDPT.
+     * Dual DoD B OPEN.
+     */
+    if (g_u8Aw == 2u && g_paPml4 != 0) {
+        u64Slpt = (u64)g_paPml4;
+        u64Aw = VTD_CTX_AW_48;
+    } else {
+        u64Slpt = (u64)g_paPdpt;
+        u64Aw = VTD_CTX_AW_39;
+    }
+    u64Slpt &= VTD_CTX_SLPT_MASK;
     pE[0] = VTD_CTX_P | VTD_CTX_TT_ML | u64Slpt;
-    pE[1] = VTD_CTX_AW_39 | ((u64)u32Did << VTD_CTX_DID_SHIFT);
+    pE[1] = u64Aw | ((u64)u32Did << VTD_CTX_DID_SHIFT);
+}
+
+/*
+ * Push root, context, and page-table pages to DRAM. This IOMMU
+ * read a not-present context entry (0.1.504 fr=02) after the CPU
+ * had written Present. clflush, then mfence. Dual DoD B OPEN.
+ */
+static void
+vtd_clflush_page(gj_paddr_t pa)
+{
+    u8 *pByte;
+    u32 u32Off;
+
+    if (pa == 0) {
+        return;
+    }
+    pByte = (u8 *)vtd_virt(pa);
+    if (pByte == NULL) {
+        return;
+    }
+    for (u32Off = 0; u32Off < 4096u; u32Off += 64u) {
+        __asm__ volatile ("clflush (%0)" : : "r"(pByte + u32Off) : "memory");
+    }
+}
+
+static void
+vtd_clflush_tables(void)
+{
+    vtd_clflush_page(g_paRoot);
+    vtd_clflush_page(g_paContext);
+    vtd_clflush_page(g_paPdpt);
+    vtd_clflush_page(g_paPd0);
+    vtd_clflush_page(g_paPml4);
+    __asm__ volatile ("mfence" ::: "memory");
+}
+
+/*
+ * 0.1.500: NIC read of 0x35382000 faulted fr=03.
+ * That reason is an illegal context entry. CAP.SAGAW
+ * bit1 is 39-bit (3-level). Bit2 is 48-bit (4-level).
+ * Keep 39 when the hardware has it. Otherwise add a
+ * PML4 over the existing PDPT and program AW=48.
+ * Does not clear TES. Dual DoD B OPEN.
+ */
+static gj_vaddr_t vtd_drhd_va(void);
+
+static void
+vtd_ctx_aw_apply(void)
+{
+    gj_vaddr_t va;
+    volatile u32 *pMmio;
+    u64 u64Cap;
+    u32 u32Sagaw;
+    u64 *pPml4;
+    u64 *pCtx;
+    u32 u32Dev;
+
+    if (!g_fVtdReady || g_u64Drhd == 0 || g_paContext == 0 || g_paPdpt == 0) {
+        return;
+    }
+    va = vtd_drhd_va();
+    if (va == 0) {
+        return;
+    }
+    pMmio = (volatile u32 *)va;
+    u64Cap = (u64)pMmio[VTD_REG_CAP / 4u] |
+             ((u64)pMmio[(VTD_REG_CAP + 4u) / 4u] << 32);
+    if (u64Cap == 0 || u64Cap == ~0ull) {
+        return;
+    }
+    u32Sagaw = (u32)((u64Cap >> 8) & 0x1fu);
+    g_u8Sagaw = (u8)u32Sagaw;
+    if ((u32Sagaw & 2u) != 0u) {
+        g_u8Aw = 1u;
+    } else if ((u32Sagaw & 4u) != 0u) {
+        if (g_paPml4 == 0) {
+            g_paPml4 = vtd_alloc_zero();
+            if (g_paPml4 == 0) {
+                g_u8Aw = 1u;
+            } else {
+                pPml4 = (u64 *)vtd_virt(g_paPml4);
+                if (pPml4 == NULL) {
+                    g_u8Aw = 1u;
+                } else {
+                    pPml4[0] = (u64)g_paPdpt | VTD_SL_R | VTD_SL_W;
+                    g_u8Aw = 2u;
+                }
+            }
+        } else {
+            g_u8Aw = 2u;
+        }
+    } else {
+        g_u8Aw = 1u;
+    }
+    pCtx = (u64 *)vtd_virt(g_paContext);
+    if (pCtx == NULL) {
+        return;
+    }
+    for (u32Dev = 0; u32Dev < VTD_CTX_ENTRIES; u32Dev++) {
+        vtd_ctx_entry_identity(&pCtx[u32Dev * 2u], 0u);
+    }
+    vtd_clflush_tables();
+    /* Prefix matches the fast-log allow. Not a wire claim. */
+    kprintf("iommu: fsts sagaw=%02x aw=%u slpt=0x%lx\n",
+            u32Sagaw,
+            (g_u8Aw == 2u) ? 48u : 39u,
+            (unsigned long)((g_u8Aw == 2u) ? g_paPml4 : g_paPdpt));
 }
 
 /**
@@ -2234,6 +2380,257 @@ static gj_vaddr_t
 vtd_drhd_va(void)
 {
     return vtd_drhd_va_at(g_u64Drhd);
+}
+
+/* Source-id is exactly the G752 NIC (bus/slot/func). */
+static int
+vtd_fr_sid_is_nic(u16 u16Sid)
+{
+    u8 u8Bus;
+    u8 u8Slot;
+    u8 u8Func;
+
+    u8Bus = (u8)(u16Sid >> 8);
+    u8Slot = (u8)((u16Sid >> 3) & 0x1fu);
+    u8Func = (u8)(u16Sid & 7u);
+    if (u8Bus == VTD_G752_NIC_BUS && u8Slot == VTD_G752_NIC_SLOT &&
+        u8Func == VTD_G752_NIC_FUNC) {
+        return 1;
+    }
+    return 0;
+}
+
+static void
+vtd_fr_hold(u16 u16Sid, u8 u8Reason, u8 u8T, u64 u64Lo, u64 u64Hi)
+{
+    g_u16FrSid = u16Sid;
+    g_u8FrReason = u8Reason;
+    g_u8FrT = u8T;
+    g_u64FrLo = u64Lo;
+    g_u64FrHi = u64Hi;
+    g_fFrHave = 1;
+}
+
+/*
+ * Walk fault records while FSTS.PPF is set. CAP bits 33:24 = FRO.
+ * Record i is at byte (FRO+i)*16. NFR = (CAP bits 47:40)+1.
+ * Walk i from 0 to NFR-1, cap 32. Skip a record whose offset+16
+ * exceeds VTD_DRHD_MAP_CB. Low qword = fault address. High qword
+ * bit 63 = F, bit 62 = T (0 write, 1 read), bits 39:32 = reason,
+ * bits 15:0 = source-id. The F bit in the dword at record+12 is
+ * bit 31. NIC source-id wins the hold; else the first F record.
+ * This walk does not write MMIO. Dual DoD B OPEN.
+ */
+static void
+vtd_fault_record_load(gj_vaddr_t va, u32 u32Fsts)
+{
+    volatile u32 *pMmio;
+    u64 u64Cap;
+    u32 u32Fro;
+    u32 u32Nfr;
+    u32 u32Lim;
+    u32 iRec;
+
+    g_fFrHave = 0;
+    g_fFrNic = 0;
+    g_cFrValid = 0;
+    g_u32FrNfr = 0;
+    g_u64FrLo = 0;
+    g_u64FrHi = 0;
+    if ((u32Fsts & VTD_FSTS_PPF) == 0u) {
+        return;
+    }
+    pMmio = (volatile u32 *)va;
+    u64Cap = (u64)pMmio[VTD_REG_CAP / 4u] |
+             ((u64)pMmio[(VTD_REG_CAP + 4u) / 4u] << 32);
+    if (u64Cap == 0 || u64Cap == ~0ull) {
+        return;
+    }
+    u32Fro = (u32)((u64Cap >> 24) & 0x3ffu);
+    u32Nfr = (u32)(((u64Cap >> 40) & 0xffu) + 1u);
+    g_u32FrNfr = u32Nfr;
+    u32Lim = u32Nfr;
+    if (u32Lim > 32u) {
+        u32Lim = 32u;
+    }
+    for (iRec = 0; iRec < u32Lim; iRec++) {
+        u32 u32Off;
+        u64 u64Lo;
+        u64 u64Hi;
+        u16 u16Sid;
+        u8 u8Reason;
+        u8 u8T;
+        int fNic;
+
+        u32Off = (u32Fro + iRec) * 16u;
+        if ((u64)u32Off + 16ull > VTD_DRHD_MAP_CB) {
+            continue;
+        }
+        u64Lo = (u64)pMmio[u32Off / 4u] |
+                ((u64)pMmio[(u32Off + 4u) / 4u] << 32);
+        u64Hi = (u64)pMmio[(u32Off + 8u) / 4u] |
+                ((u64)pMmio[(u32Off + 12u) / 4u] << 32);
+        if ((u64Hi & (1ull << 63)) == 0ull) {
+            continue;
+        }
+        u16Sid = (u16)(u64Hi & 0xffffu);
+        u8Reason = (u8)((u64Hi >> 32) & 0xffu);
+        u8T = (u8)((u64Hi >> 62) & 1u);
+        if (g_cFrValid < 0xffffffffu) {
+            g_cFrValid++;
+        }
+        kprintf("iommu: fsts=%08x rec=%u nfr=%u "
+                "sid=%02x:%02x.%x t=%c fr=%02x lo=%lx hi=%lx\n",
+                (unsigned)u32Fsts, (unsigned)iRec, (unsigned)u32Nfr,
+                (unsigned)(u16Sid >> 8),
+                (unsigned)((u16Sid >> 3) & 0x1fu),
+                (unsigned)(u16Sid & 7u),
+                (u8T != 0) ? 'R' : 'W',
+                (unsigned)u8Reason,
+                (unsigned long)u64Lo,
+                (unsigned long)u64Hi);
+        fNic = vtd_fr_sid_is_nic(u16Sid);
+        if (fNic != 0) {
+            if (g_fFrNic == 0) {
+                vtd_fr_hold(u16Sid, u8Reason, u8T, u64Lo, u64Hi);
+                g_fFrNic = 1;
+            }
+        } else if (g_fFrHave == 0) {
+            vtd_fr_hold(u16Sid, u8Reason, u8T, u64Lo, u64Hi);
+        }
+    }
+}
+
+/*
+ * Once per boot, after the sample kprintfs and the hold paint: if no
+ * walked record is the NIC and PPF or PFO is set, store 0x80000000
+ * to each F-set dword at record+12, then store the sampled FSTS at
+ * MMIO 0x34. A NIC record whose reason is 01 (root not present) or
+ * 02 (context not present) is the pre-arm window. 0.1.503 kept
+ * fr=01 and 0.1.504 kept fr=02 in the only slot, so Own stayed 1.
+ * Clear those two. Any other NIC reason stays. No GCMD. No TES
+ * clear. No root or context write. Dual DoD B OPEN.
+ */
+static void
+vtd_fault_clear_once(gj_vaddr_t va, u32 u32Fsts)
+{
+    volatile u32 *pMmio;
+    u64 u64Cap;
+    u32 u32Fro;
+    u32 u32Nfr;
+    u32 u32Lim;
+    u32 u32NfrPrint;
+    u32 iRec;
+
+    if (g_fFrClearOnce != 0 || va == 0) {
+        return;
+    }
+    if (g_fFrNic != 0 && g_u8FrReason != 0x01u && g_u8FrReason != 0x02u) {
+        return;
+    }
+    if ((u32Fsts & (VTD_FSTS_PFO | VTD_FSTS_PPF)) == 0u) {
+        return;
+    }
+    /* One shot even if the unit ignores the stores. Dual DoD B OPEN. */
+    g_fFrClearOnce = 1;
+    pMmio = (volatile u32 *)va;
+    u32NfrPrint = g_u32FrNfr;
+    u64Cap = (u64)pMmio[VTD_REG_CAP / 4u] |
+             ((u64)pMmio[(VTD_REG_CAP + 4u) / 4u] << 32);
+    if (u64Cap != 0ull && u64Cap != ~0ull) {
+        u32Fro = (u32)((u64Cap >> 24) & 0x3ffu);
+        u32Nfr = (u32)(((u64Cap >> 40) & 0xffu) + 1u);
+        u32NfrPrint = u32Nfr;
+        u32Lim = u32Nfr;
+        if (u32Lim > 32u) {
+            u32Lim = 32u;
+        }
+        for (iRec = 0; iRec < u32Lim; iRec++) {
+            u32 u32Off;
+            u32 u32Dw;
+
+            u32Off = (u32Fro + iRec) * 16u;
+            if ((u64)u32Off + 16ull > VTD_DRHD_MAP_CB) {
+                continue;
+            }
+            /* F is bit 31 of the dword at record+12. */
+            u32Dw = pMmio[(u32Off + 12u) / 4u];
+            if ((u32Dw & 0x80000000u) == 0u) {
+                continue;
+            }
+            pMmio[(u32Off + 12u) / 4u] = 0x80000000u;
+        }
+    }
+    pMmio[VTD_REG_FSTS / 4u] = u32Fsts;
+    kprintf("iommu: fsts=%08x clear=1 n=%u nfr=%u\n",
+            (unsigned)u32Fsts, (unsigned)g_cFrValid,
+            (unsigned)u32NfrPrint);
+}
+
+void
+iommu_vtd_fault_sample(void)
+{
+    gj_vaddr_t va;
+    u32 u32Fsts;
+    int fHave;
+    static u32 s_u32Last = 0xffffffffu;
+    static int s_fHaveLast = -1;
+
+    fHave = 0;
+    u32Fsts = 0;
+    va = 0;
+    if (g_u64Drhd != 0) {
+        va = vtd_drhd_va();
+        if (va != 0) {
+            u32Fsts = ((volatile u32 *)va)[VTD_REG_FSTS / 4u];
+            fHave = 1;
+        }
+    }
+    if (fHave == s_fHaveLast && (fHave == 0 || u32Fsts == s_u32Last)) {
+        return;
+    }
+    s_fHaveLast = fHave;
+    s_u32Last = u32Fsts;
+    g_fFstsHave = fHave;
+    g_u32Fsts = u32Fsts;
+    if (fHave != 0 && va != 0) {
+        vtd_fault_record_load(va, u32Fsts);
+    } else {
+        g_fFrHave = 0;
+        g_fFrNic = 0;
+        g_cFrValid = 0;
+        g_u32FrNfr = 0;
+    }
+    g_fFstsForce = 1;
+    vtd_te_status_hold_once(0);
+    g_fFstsForce = 0;
+    if (fHave == 0) {
+        kprintf("iommu: fsts=-------- ppf=?\n");
+    } else if (g_fFrHave == 0 && (u32Fsts & VTD_FSTS_PPF) != 0u) {
+        kprintf("iommu: fsts=%08x ppf=1 lo=%lx hi=%lx frcd=empty\n",
+                (unsigned)u32Fsts,
+                (unsigned long)g_u64FrLo,
+                (unsigned long)g_u64FrHi);
+    } else if ((u32Fsts & VTD_FSTS_PPF) == 0u) {
+        kprintf("iommu: fsts=%08x ppf=0\n", (unsigned)u32Fsts);
+    }
+    /*
+     * Record lines and the hold are done. Clear at most once.
+     * A refilled log can come back as the same FSTS value.
+     * Forget the saved value so the next pull reads it.
+     * Dual DoD B OPEN.
+     */
+    {
+        u8 fWas;
+
+        fWas = g_fFrClearOnce;
+        if (fHave != 0 && va != 0) {
+            vtd_fault_clear_once(va, u32Fsts);
+        }
+        if (fWas == 0 && g_fFrClearOnce != 0) {
+            s_u32Last = 0xffffffffu;
+        }
+    }
 }
 
 /**
@@ -2799,6 +3196,9 @@ iommu_vtd_program_hw(void)
     if (!g_fVtdReady || g_u64Drhd == 0 || g_paRoot == 0) {
         return 0;
     }
+    /* Match context AW to hardware SAGAW before the IOMMU fetches it. */
+    vtd_ctx_aw_apply();
+    vtd_clflush_tables();
     fPrimary = vtd_hw_program_unit(g_u64Drhd, 1);
     if (fPrimary == 0) {
         return 0;
@@ -2945,6 +3345,50 @@ vtd_te_hold_put(char *qDst, char *qEnd, const char *szSrc)
     return qDst;
 }
 
+/* Fixed-width hex into a hold line. Stops at qEnd. */
+static char *
+vtd_hold_hex(char *qDst, char *qEnd, u32 u32Val, u32 u32Nib)
+{
+    static const char hexd[] = "0123456789abcdef";
+    u32 k;
+
+    if (qDst == NULL || qEnd == NULL) {
+        return qDst;
+    }
+    for (k = 0; k < u32Nib; k++) {
+        if (qDst >= qEnd) {
+            return qDst;
+        }
+        *qDst++ = hexd[(u32Val >> ((u32Nib - 1u - k) * 4u)) & 0xfu];
+    }
+    return qDst;
+}
+
+/* Unsigned decimal into a hold line. No snprintf. Stops at qEnd. */
+static char *
+vtd_hold_dec(char *qDst, char *qEnd, u32 u32Val)
+{
+    char aDig[10];
+    u32 cDig;
+    u32 u32N;
+
+    if (qDst == NULL || qEnd == NULL) {
+        return qDst;
+    }
+    u32N = u32Val;
+    cDig = 0;
+    do {
+        aDig[cDig] = (char)('0' + (u32N % 10u));
+        cDig++;
+        u32N /= 10u;
+    } while (u32N != 0u && cDig < 10u);
+    while (cDig > 0u && qDst < qEnd) {
+        cDig--;
+        *qDst++ = aDig[cDig];
+    }
+    return qDst;
+}
+
 /**
  * Once-pin STATUS hold2 with TE/identity snapshot for G752 glass (no COM1).
  * One visual row. Decodes bus3_te pack bits (te|hw|ready|bus3|id1g) plus
@@ -2982,7 +3426,7 @@ vtd_te_status_hold_once(int fDisarm)
         }
         g_fTeHoldDisarmOnce = 1;
     } else {
-        if (g_fTeHoldArmOnce != 0) {
+        if (g_fTeHoldArmOnce != 0 && g_fFstsForce == 0) {
             return;
         }
         g_fTeHoldArmOnce = 1;
@@ -3019,7 +3463,67 @@ vtd_te_status_hold_once(int fDisarm)
 
     qDst = szHold;
     qEnd = szHold + (FB_HOLD_CHARS - 1u);
-    qDst = vtd_te_hold_put(qDst, qEnd, "TE mode=");
+    if (g_u8Sagaw != 0u || g_u8Aw != 0u) {
+        qDst = vtd_te_hold_put(qDst, qEnd, "sg=");
+        qDst = vtd_hold_hex(qDst, qEnd, (u32)g_u8Sagaw, 2u);
+        qDst = vtd_te_hold_put(qDst, qEnd, " aw=");
+        qDst = vtd_hold_dec(qDst, qEnd, (g_u8Aw == 2u) ? 48u : 39u);
+        qDst = vtd_te_hold_put(qDst, qEnd, " ");
+    }
+    /*
+     * ~59 columns. Lead with n=<valid>/<nfr>
+     * then sid, R/W, reason, and the low 32
+     * page address so a clip keeps them
+     * ahead of the "TE mode=" tail.
+     * Dual DoD B OPEN.
+     */
+    if (g_fFrHave != 0) {
+        u32 u32Addr;
+
+        qDst = vtd_te_hold_put(qDst, qEnd, "n=");
+        qDst = vtd_hold_dec(qDst, qEnd, g_cFrValid);
+        qDst = vtd_te_hold_put(qDst, qEnd, "/");
+        qDst = vtd_hold_dec(qDst, qEnd, g_u32FrNfr);
+        qDst = vtd_te_hold_put(qDst, qEnd, " sid=");
+        qDst = vtd_hold_hex(qDst, qEnd, (u32)(g_u16FrSid >> 8), 2u);
+        qDst = vtd_te_hold_put(qDst, qEnd, ":");
+        qDst = vtd_hold_hex(qDst, qEnd,
+                (u32)((g_u16FrSid >> 3) & 0x1fu), 2u);
+        qDst = vtd_te_hold_put(qDst, qEnd, ".");
+        qDst = vtd_hold_hex(qDst, qEnd, (u32)(g_u16FrSid & 7u), 1u);
+        qDst = vtd_te_hold_put(qDst, qEnd,
+                (g_u8FrT != 0) ? " R fr=" : " W fr=");
+        qDst = vtd_hold_hex(qDst, qEnd, (u32)g_u8FrReason, 2u);
+        u32Addr = (u32)(g_u64FrLo & 0xfffff000ull);
+        qDst = vtd_te_hold_put(qDst, qEnd, " a=");
+        qDst = vtd_hold_hex(qDst, qEnd, u32Addr, 8u);
+        qDst = vtd_te_hold_put(qDst, qEnd, " ");
+    }
+    if (g_fFstsHave == 0) {
+        qDst = vtd_te_hold_put(qDst, qEnd, "fsts=?");
+    } else {
+        char aFsts[24];
+        unsigned k;
+        static const char hexd[] = "0123456789abcdef";
+
+        aFsts[0] = 'f';
+        aFsts[1] = 's';
+        aFsts[2] = 't';
+        aFsts[3] = 's';
+        aFsts[4] = '=';
+        for (k = 0; k < 8u; k++) {
+            aFsts[5u + k] = hexd[(g_u32Fsts >> ((7u - k) * 4u)) & 0xfu];
+        }
+        aFsts[13] = ' ';
+        aFsts[14] = 'p';
+        aFsts[15] = 'p';
+        aFsts[16] = 'f';
+        aFsts[17] = '=';
+        aFsts[18] = ((g_u32Fsts & VTD_FSTS_PPF) != 0u) ? '1' : '0';
+        aFsts[19] = '\0';
+        qDst = vtd_te_hold_put(qDst, qEnd, aFsts);
+    }
+    qDst = vtd_te_hold_put(qDst, qEnd, " TE mode=");
     if (nMode == GJ_IOMMU_TE_HW) {
         qDst = vtd_te_hold_put(qDst, qEnd, "hw");
     } else if (nMode == GJ_IOMMU_TE_SOFT) {

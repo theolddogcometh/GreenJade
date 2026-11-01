@@ -16,7 +16,7 @@
 | **Honesty (Wave 111)** | Soft ship / continuum **toward 25300** ≠ product DoD / bar3; product lamps **0**; **no product claim** (23) |
 
 | **Firmware** | **UEFI** (primary); legacy BIOS only as best-effort if ever |
-| **Hardware bar** | **>1 TiB RAM**, **multi-CPU/SMP**, **SAS/SCSI** storage path |
+| **Hardware bar** | **>1 TiB RAM**, **≥2 physical cores**, **SAS/SCSI** storage path |
 | **Heritage** | Microkernel structure inspired by Pink/Taligent *Opus* (*structure only*, not OO culture) |
 | **Security posture** | OpenBSD-grade defaults |
 | **Language** | **Pure C only** (C11/C17) |
@@ -122,7 +122,7 @@ Historical parallel: the original BSD project **rewrote** its way out from under
 | **Product** | **General-purpose desktop / workstation OS** (interactive GUI, local apps, media, development, **game runtime path**) |
 | **Firmware** | **UEFI** boot as **primary** path (x86_64 first; aarch64 UEFI later). Legacy BIOS is not a target. |
 | **RAM** | Correct operation with **≥ 1 TiB** physical RAM (design for multi-TiB; test goal 1 TiB+) |
-| **CPUs** | **SMP required** — multi-socket / multi-core production target, not an afterthought |
+| **CPUs** | **At least two physical cores.** Two single-core packages, or one package with two cores. One core with SMT on does not count. See 5.4. |
 | **Storage** | **SAS and SCSI** (plus NVMe/SATA/virtio) via clean-room userspace stacks |
 | **License** | **MIT OR Apache-2.0** dual |
 | **Games (adoption)** | **Major game support** = **Steam Deck Top 50** (see 0.5.1–0.5.2) via Proton personality |
@@ -386,6 +386,20 @@ Rights: bitmasks (`READ`, `WRITE`, `GRANT`, `MINT`, `MAP`, `DESTROY`, …).
 | Budgeted | Optional RT / latency-sensitive |
 | Idle | Power |
 
+**Product CPU floor** is two physical cores. Security rank 1 forbids counting SMT siblings as that pair. A kernel thread and a user thread on the two siblings of one core share that core's L1, store buffer, and execution ports. That is the cross-hyperthread side channel. Speed does not buy the shape back.
+
+| Shape | Counts |
+|-------|--------|
+| Two single-core CPUs | Two packages, one core each. |
+| One CPU with two cores | One package, two physical cores. SMT may also be on. The cores are what qualify. |
+| One core, SMT on | Does not qualify. Two logical CPUs from one core are one core. |
+
+Efficiency cores are one thread each. Two of them qualify. The firmware core topology is the list, not the raw MADT thread count. Bringing two physical cores online is the requirement. Detecting them and leaving them parked does not count.
+
+When SMT is on, the two siblings of a core stay in one trust domain: both kernel, or both user. A scheduler that cannot prove the sibling map parks the extra thread. It does not guess from logical CPU index. On Skylake-class firmware, logical CPU 0 and 1 are often the two siblings of core 0.
+
+QEMU `-smp 1` remains allowed for bring-up. That boot is not the product floor. QEMU `-smp 2` is two cores. `-smp cores=1,threads=2` is the shape this floor rejects.
+
 **SMP is required for product**, not optional polish:
 
 | Piece | Requirement |
@@ -394,7 +408,7 @@ Rights: bitmasks (`READ`, `WRITE`, `GRANT`, `MINT`, `MAP`, `DESTROY`, …).
 | Scheduler | Per-CPU runqueues or equivalent; load balance |
 | IPI | Reschedule, TLB shootdown, panic stop |
 | Sync | Documented locking model for caps, PMM, IPC (no “add SMP later rewrite”) |
-| Affinity | Optional later; correctness first |
+| Affinity | SMT siblings stay in one trust domain. Kernel and user do not share a core. |
 
 M0 may be UP for bring-up; **architecture and data structures must not assume `GJ_MAX_CPUS == 1` permanently**.
 
@@ -798,7 +812,7 @@ No “must match Linux by importing Linux.”
 | **License** | **MIT OR Apache-2.0** dual; no GPL |
 | **Firmware** | **UEFI** primary |
 | **RAM** | **≥ 1 TiB** design/test bar |
-| **CPU** | **SMP / multi-CPU** required |
+| **CPU** | **≥2 physical cores**. SMT siblings of one core do not count. Siblings stay both kernel or both user. |
 | **Storage** | NVMe/SATA/virtio + **SCSI/SAS** |
 | **IP method** | Clean-room / rewrite-out |
 | **OOP** | **Not a goal** |

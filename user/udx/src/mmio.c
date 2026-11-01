@@ -1938,13 +1938,20 @@ udx_linux_writeb(const volatile void *pAddr, u8 u8Val)
     }
     udx_writeb(pIo, u64Off, u8Val);
     /*
-     * r8169's TxPoll doorbell is one posted byte.
-     * With no further MMIO read, the 108-byte
-     * channel frame stayed off the wire until
-     * the client FIN. Drain 0x38. ChipCmd 0x37
-     * is not this offset. Dual DoD B OPEN.
+     * TxPoll 0x38 is write-only. Reading it
+     * back can clear NPQ before the MAC
+     * samples it. ChipCmd 0x37 hangs on a
+     * read. Drain both through IntrStatus
+     * 0x3E and pulse TxPoll again.
+     * Dual DoD B OPEN.
      */
+    if (u64Off == 0x37ull || u64Off == 0x38ull) {
+        gj_arch_mfence();
+        (void)udx_readl(pIo, 0x3eull);
+    }
     if (u64Off == 0x38ull) {
-        udx_mmio_posted_flush(pIo, u64Off);
+        udx_writeb(pIo, u64Off, u8Val);
+        gj_arch_mfence();
+        (void)udx_readl(pIo, 0x3eull);
     }
 }

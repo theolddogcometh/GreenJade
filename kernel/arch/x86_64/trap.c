@@ -116,6 +116,7 @@
 #include <gj/pmm.h>
 #include <gj/process.h>
 #include <gj/string.h>
+#include <gj/stack_res.h>
 #include <gj/thread.h>
 #include <gj/door.h>
 #include <gj/timer.h>
@@ -1719,6 +1720,29 @@ trap_dispatch(struct gj_trap_frame *pFrame)
     g_u64SoftLastSs = pFrame->u64Ss;
     g_u64SoftLastRflags = pFrame->u64Rflags;
     g_u64SoftLastCr2 = u64Cr2;
+
+    /*
+     * Stack reservation: a not-present page above the guard is demand
+     * growth. The guard kills that thread. The CPU does not halt.
+     */
+    if (u32Vec == 14u && (pFrame->u64Error & 1ull) == 0ull) {
+        if (stack_res_grow(u64Cr2) != 0) {
+            return;
+        }
+        if (fUser != 0 && pThr != NULL && pThr->pProc != NULL &&
+            stack_user_grow(u64Cr2, pThr->pProc->u64ExecStack) != 0) {
+            return;
+        }
+        if (fUser == 0 && stack_res_is_guard(u64Cr2) != 0 && pThr != NULL) {
+            kprintf("stack: guard kill thr=%u\n", u32ThrId);
+            pThr->u32State = GJ_THR_EXITED;
+            pFrame->u64Rip = (u64)(gj_vaddr_t)stack_res_exited;
+            if (pThr->u64KstackTop > 256ull) {
+                pFrame->u64Rsp = (pThr->u64KstackTop - 256ull) & ~0xfull;
+            }
+            return;
+        }
+    }
 
     /*
      * Kernel fault: pin STATUS + compact FAULT detail immediately, then halt.

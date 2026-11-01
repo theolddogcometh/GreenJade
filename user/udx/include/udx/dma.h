@@ -121,8 +121,10 @@ struct udx_device;
 /* Soft DDI DMA_BUF page bound (match ddi_door residual; Soft!=product). */
 #define UDX_DMA_SOFT_DDI_PAGES_MAX   16u
 
-/* Soft stream map-live residual slots (bookkeeping only). */
-#define UDX_DMA_SOFT_MAP_SLOT_MAX    32u
+/* Stream map slots. 32 filled on the 256-entry RX ring,
+ * so later syncs missed the CPU VA (dma sync FAIL len=60).
+ * 512 covers that ring plus TX skbs. Soft!=product. */
+#define UDX_DMA_SOFT_MAP_SLOT_MAX    512u
 
 /*
  * Soft residual mint honesty constants (Soft!=product; always soft today).

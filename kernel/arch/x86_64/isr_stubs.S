@@ -151,8 +151,111 @@ isr_stub_128:
     pushq $128
     jmp isr_common
 
+/*
+ * Timer IRQ. The C handler only sets the quantum flag (H1: no schedule
+ * and no net_eth_poll on the dedicated IRQ stack). A ring-3 hit has
+ * user GS; swapgs, copy the 112-byte frame onto that thread's kernel
+ * stack, then schedule there. The shared IRQ stack is free for the
+ * next tick. A kernel hit is already on that thread's stack.
+ */
+.macro TIMER_STUB name, handler
+.global \name
+.type \name, @function
+.extern \handler
+.extern sched_preempt_if_due
+\name:
+    push %rax
+    push %rcx
+    push %rdx
+    push %rsi
+    push %rdi
+    push %r8
+    push %r9
+    push %r10
+    push %r11
+    cld
+    call \handler
+    /* CS of the interrupted frame sits above the 9 saved GPRs.
+     * 0x2b is GJ_GDT_USER_CS (sysret). GS was swapped there.
+     * 0x1b is 32-bit user via iretq. GS is still the kernel percpu. */
+    mov 80(%rsp), %eax
+    test $3, %al
+    jz 1f
+    cmp $0x2b, %ax
+    jne 4f
+    swapgs
+4:
+    mov %gs:0, %rax
+    test %rax, %rax
+    jz 3f
+    /* Bits 63:47 must be all 0 or all 1. Anything else #GPs the store. */
+    mov %rax, %rdi
+    shr $47, %rdi
+    jz 8f
+    cmp $0x1ffff, %rdi
+    jne 3f
+8:
+    /* Reservation or boot image, and the destination page is mapped. */
+    push %rax
+    mov %rax, %rdi
+    call stack_res_kstack_ok
+    test %eax, %eax
+    pop %rax
+    jz 3f
+5:
+    /* 14 qwords. A mov loop, not rep movs: compat ES/DS can #GP rep. */
+    sub $120, %rax
+    and $-16, %rax
+    add $8, %rax
+    mov %rsp, %rsi
+    mov %rax, %rdi
+    mov $14, %ecx
+6:
+    mov (%rsi), %rdx
+    mov %rdx, (%rdi)
+    add $8, %rsi
+    add $8, %rdi
+    dec %ecx
+    jnz 6b
+    mov %rdi, %rsp
+    sub $112, %rsp
+    call sched_preempt_if_due
+    pop %r11
+    pop %r10
+    pop %r9
+    pop %r8
+    pop %rdi
+    pop %rsi
+    pop %rdx
+    pop %rcx
+    pop %rax
+    cmpw $0x2b, 8(%rsp)
+    jne 7f
+    swapgs
+7:
+    iretq
+3:
+    cmpw $0x2b, 80(%rsp)
+    jne 2f
+    swapgs
+    jmp 2f
+1:
+    call sched_preempt_if_due
+2:
+    pop %r11
+    pop %r10
+    pop %r9
+    pop %r8
+    pop %rdi
+    pop %rsi
+    pop %rdx
+    pop %rcx
+    pop %rax
+    iretq
+.endm
+
 /* IRQ0 timer (legacy PIT path) — no error code; EOI in C handler */
-IRQ_STUB irq_stub_0, irq_timer_handler
+TIMER_STUB irq_stub_0, irq_timer_handler
 
 /*
  * Unhandled PIC IRQs (vectors 33–47). Real hardware often delivers a
@@ -162,8 +265,8 @@ IRQ_STUB irq_stub_0, irq_timer_handler
  */
 IRQ_STUB irq_stub_pic_spurious, irq_pic_spurious_handler
 
-/* Local APIC timer (vector 48). EOI and the tick. No thread switch. */
-IRQ_STUB irq_stub_apic_timer, apic_timer_irq
+/* Local APIC timer (vector 48). EOI and the tick. Slice on the thread stack. */
+TIMER_STUB irq_stub_apic_timer, apic_timer_irq
 
 /* Reschedule / wake IPI (vector 49) — EOI only, wakes HLT */
 IRQ_STUB irq_stub_ipi_resched, apic_ipi_resched_irq

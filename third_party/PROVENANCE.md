@@ -27,6 +27,7 @@ This is not legal advice. Dual DoD A/B stay **OPEN**.
 | DUT OpenSSH trio | `third_party/bsd/openssh` + `user/openssh` glue + `third_party/apache-2.0/openssl` libcrypto | OpenSSH **BSD/ISC**; OpenSSL **Apache-2.0**; glue **MIT OR Apache-2.0** | yes (`make openssh-dut`; embeds) |
 | Product `/bin/sh` | `third_party/bsd/dash` + `user/dash` glue (`crt0`, headers, `signames.c`) | dash **BSD-3-Clause**; glue **MIT OR Apache-2.0** | yes (`make dash`) |
 | Product `/bin/ls` | `third_party/bsd/openbsd-ls` + `user/ls` glue | OpenBSD ls **BSD-3-Clause**/ISC; glue **MIT OR Apache-2.0** | yes (`make ls`; embed) |
+| Product `/bin/less` and `/bin/more` | `third_party/bsd/openbsd-less` + `user/less` glue | **Less License** (BSD-2-Clause shape; GPL offer not taken); glue **MIT OR Apache-2.0** | yes (`make less`; one ELF, both names) |
 | zsh / tcsh | `third_party/licenseref-zsh/zsh`, `third_party/bsd/tcsh` | LicenseRef-zsh / BSD-3-Clause | **no** (vendor only; not in `C_SRCS`) |
 | `sshd_gj` | `abandoned/user/sshd/` (GJ dual only) | MIT OR Apache-2.0 | **no** (abandoned, not linked) |
 | Abandoned Ed25519 | `third_party/public-domain/ed25519/` | Public Domain | **no** (not next to GJ dual sources) |
@@ -35,7 +36,8 @@ This is not legal advice. Dual DoD A/B stay **OPEN**.
 
 Packed rootfs must carry vendor texts under `/usr/share/licenses/`
 (`scripts/stage-rootfs.sh`): `greenjade/LICENSE`, `dash/COPYING`,
-`openssh/LICENCE`, `openssl/LICENSE.txt` (+ GJ `openssl/NOTICE`).
+`openssh/LICENCE`, `openssl/LICENSE.txt` (+ GJ `openssl/NOTICE`),
+`less/LICENSE`.
 
 ## Vendor trees
 
@@ -43,6 +45,7 @@ Packed rootfs must carry vendor texts under `/usr/share/licenses/`
 |------|----------|---------|---------------|------|-------|
 | `third_party/bsd/dash/` | http://gondor.apana.org.au/~herbert/dash/files/dash-0.5.13.5.tar.gz | BSD-3-Clause | 0.5.13.5 (2026-08-14) | sha256 `40090101a2a491f13e901d3d48e90414f26634628b9bfff35ff540363c227a7d` (tarball) | Official Herbert Xu release. Omitted GPL: `compile`, `depcomp`, `missing`, `src/mksignames.c`. Product `/bin/sh`. GJ `user/dash/signames.c` replaces mksignames (original table, not bash). |
 | `third_party/bsd/openbsd-ls/` | https://github.com/openbsd/src `bin/ls` @ `403a44ea860fc597cc0fefaa6c5a962aa69a0668` | BSD-3-Clause AND ISC | 2026-08-28 commit | see `NOTICE` per-file SHA-256 | Official OpenBSD `ls`. No GPL in `bin/ls`. Product `/bin/ls`. Glue: `user/ls/`. |
+| `third_party/bsd/openbsd-less/` | https://github.com/openbsd/src `usr.bin/less` @ `a3806324923cf52fdb417332f863db258eb03153` | Less License (Mark Nudelman). Source also offers GPL; shipped under the Less License only | 2026-10-27 snapshot | tree sha256 `9fb7bad019bf634dc8f06af9bb33b79510789595adb3ddb4f5d528179602afa0` (NOTICE excluded) | Official OpenBSD `less`. `more` is the same binary (`LINKS`). `lesskey` vendored, not linked. Glue: `user/less/`. |
 | `third_party/licenseref-zsh/zsh/` | https://www.zsh.org/pub/zsh-5.9.2.tar.xz | LicenseRef-zsh (MIT-like; `LICENCE`) | 5.9.2 / tag `zsh-5.9.2` (2026-08-14) | sha256 `36fa734374b44783582cec09bcd67822e2f992c779ec1624ab5596df078d2f81` (tarball; matches zsh.org SHA256SUM) | Official zsh.org. Omitted GPL completions / `config.guess` / `config.sub`. **Not linked.** |
 | `third_party/bsd/tcsh/` | https://astron.com/pub/tcsh/tcsh-6.24.16.tar.gz | BSD-3-Clause | 6.24.16 / tag `TCSH6_24_16` (2026-08-14) | sha256 `4208cf4630fb64d91d81987f854f9570a5a0e8a001a92827def37d0ed8f37364` (tarball) | Official astron.com. Omitted GPL: `acaux/config.guess`, `acaux/config.sub`, `nls/pl/`. **Not linked.** |
 | `third_party/bsd/openssh/` | https://cdn.openbsd.org/pub/OpenBSD/OpenSSH/portable/openssh-10.5p1.tar.gz | BSD/ISC (`LICENCE`; “OpenSSH contains no GPL code.”) | 10.5p1 (2026-08-21) | sha256 `d44d28a839ea9daf969cc69150fde59910b2b39361dad81a3bd6cbd19218db11` (tarball) | Official portable. Omitted GPL Autoconf: `config.guess`, `config.sub`. Product SSH on Linux ABI. libcrypto = `third_party/apache-2.0/openssl`. |
@@ -65,6 +68,8 @@ The path `thirdparty` is a symlink alias to `third_party/`.
 |------|------|---------|
 | `user/openssh/` | DUT crt0, `config.h`, include overlays | MIT OR Apache-2.0 |
 | `user/dash/` | DUT crt0, headers, `signames.c` | MIT OR Apache-2.0 |
+| `user/ls/` | DUT crt0, `pledge` / `fmt_scaled` | MIT OR Apache-2.0 |
+| `user/less/` | DUT crt0, `pledge`, ANSI terminfo stand-in | MIT OR Apache-2.0 |
 | `scripts/openssl-gj-perl/` | EL9 Configure stand-ins (`FindBin`, `IPC::Cmd`, `Time::Piece`) | MIT OR Apache-2.0 — **not** CPAN Perl (Artistic/GPL) |
 | `scripts/openssl-gj-configure.sh` / `openssl-libcgj-configure.sh` | out-of-tree OpenSSL Configure | MIT OR Apache-2.0 |
 
@@ -91,6 +96,11 @@ and are not linked.
 If a fetch had failed, the tree would be a stub plus `LICENSE-FAIL`. None failed.
 
 ## Import checklist
+
+When the import is an application, prefer the OpenBSD userland program.
+Security is rank 1 in [docs/GREENJADE_KERNEL_SPEC.md](../docs/GREENJADE_KERNEL_SPEC.md)
+§0. The same license rules still apply. Do not take a GPL program because
+it is more famous.
 
 1. Confirm license is MIT, Apache-2.0, BSD, ISC, CC0/public domain, or zsh’s MIT-like licence
 2. Record URL + version + content hash in this file and the subtree `NOTICE`

@@ -201,6 +201,14 @@ u32  cpu_soft_oom_count(void);
 /** Soft: highest published online cpu id (0 when only BSP). */
 u32  cpu_soft_max_online_id(void);
 
+/**
+ * Preempt depth for this CPU. A non-zero depth keeps the quantum from
+ * slicing the current thread. Spinlocks raise it for the hold.
+ */
+void cpu_preempt_inc(void);
+void cpu_preempt_dec(void);
+u32  cpu_preempt_depth(void);
+
 /** Soft: kstack top (u64KernelRsp) for published slot, or 0. */
 u64  cpu_soft_kstack_top(u32 u32CpuId);
 

@@ -17,6 +17,7 @@ in chat.
 | **Soft≠product** | Soft lamps, catalogs, ksym, L1 `assurance-check` **PASS** ≠ product close. |
 | **Freestanding class** | `GJ_RTL8168_PROBE=0` · `GJ_XHCI_MSC_PROBE=0`. Tree in `./abandoned` is not linked. |
 | **T0 net** | **virtio-net** on QEMU. Laptop wire is **`rtl8168_udx`**. |
+| **CPU floor** | At least two physical cores: two single-core packages, or one package with two cores. One core with SMT on does not count (cross-hyperthread side channel; security rank 1). SMT siblings stay both kernel or both user. QEMU `-smp 1` is bring-up only. |
 | **Dual DoD A** | USB via `xhci_udx`. **OPEN** until host USB path. Scratchpad ≠ close. Never `USBCMD.RS=1` unless the operator named that experiment. |
 | **Dual DoD B** | NIC + stack + sshd. **OPEN** until host **interactive SSH login**. Banner / ARP / ping / PK_OK / SUCCESS are proven-class, not close. |
 | **0.2.0** | Reserved. Do not ship. Operator close (2026-09-09): **Linux-ABI net** + **SSH shell login** + **file transfer** + **USB drive write**. Not live dash, GPU, Steam, or bar3. |

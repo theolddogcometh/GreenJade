@@ -279,6 +279,27 @@ u32 thread_get_state(u32 u32Id);
 void thread_yield(void);
 /** Soft preemption: set flag; next schedule/idle path yields. */
 void thread_yield_request(void);
+
+/**
+ * If the quantum flag is set and this CPU's preempt depth is 0, schedule.
+ * Call only from a thread stack, never from the dedicated IRQ stack.
+ */
+void sched_preempt_if_due(void);
+
+/**
+ * One 10 ms tick of timeshare on the mono clock. Drops a hog a level,
+ * raises a starved thread, and requests a slice when a quantum ends.
+ * Returns 1 if the current thread's quantum ended.
+ * Never called from the IRQ stack's poll path.
+ */
+int thread_ts_tick(void);
+
+/**
+ * Per-CPU slice only. The application processor's timer calls this.
+ * It does not advance the starved-thread scan. Returns 1 if this CPU's
+ * current thread ended a quantum.
+ */
+int thread_ts_tick_local(void);
 /** Consume pending yield request; returns 1 if yield was requested. */
 int  thread_yield_pending(void);
 /** Current thread -> EXITED and schedule away (does not return). */
@@ -369,6 +390,8 @@ struct gj_thread *thread_current(void);
  * under spinlock).
  */
 void schedule(void);
+/* A fault exit did not pass through schedule. Mark other CPU-0 RUNNING threads runnable. */
+void thread_ready_bsp(void);
 
 /**
  * Point per-CPU SYSCALL stack (u64KernelRsp) at pThr->u64KstackTop and

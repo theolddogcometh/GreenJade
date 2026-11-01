@@ -80,6 +80,42 @@ static u32 g_u32SoftZeroPages;     /* defensive cPages==0 rejects */
 static u32 g_u32SoftDynReuse;      /* dyn slot pointer present, was offline */
 static u32 g_u32SoftNullVa;        /* null-VA guard trips after PMM map */
 static u32 g_u32SoftIdMatchFail;   /* published slot with u32CpuId != index */
+static u32 g_aPreemptDepth[GJ_CPU_STATIC_MAX];
+
+void
+cpu_preempt_inc(void)
+{
+    u32 u32Cpu = cpu_id();
+
+    if (u32Cpu >= GJ_CPU_STATIC_MAX) {
+        u32Cpu = 0;
+    }
+    g_aPreemptDepth[u32Cpu]++;
+}
+
+void
+cpu_preempt_dec(void)
+{
+    u32 u32Cpu = cpu_id();
+
+    if (u32Cpu >= GJ_CPU_STATIC_MAX) {
+        return;
+    }
+    if (g_aPreemptDepth[u32Cpu] > 0u) {
+        g_aPreemptDepth[u32Cpu]--;
+    }
+}
+
+u32
+cpu_preempt_depth(void)
+{
+    u32 u32Cpu = cpu_id();
+
+    if (u32Cpu >= GJ_CPU_STATIC_MAX) {
+        return 1u;
+    }
+    return g_aPreemptDepth[u32Cpu];
+}
 
 static u64
 rdmsr(u32 u32Msr)

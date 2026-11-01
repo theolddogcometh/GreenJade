@@ -1,0 +1,37 @@
+GreenJade third-party vendor notice
+===================================
+
+Package:          OpenBSD less(1)
+Role:             /bin/less and /bin/more — not product MIT/Apache-2.0
+Upstream:         https://github.com/openbsd/src (CVS mirror of OpenBSD src)
+Path:             usr.bin/less
+Commit:           a3806324923cf52fdb417332f863db258eb03153
+Commit date:      2026-10-27T14:59:27Z
+Fetched:          2026-10-27
+Vendor date:      2026-10-27
+
+Raw base:
+  https://github.com/openbsd/src/tree/a3806324923cf52fdb417332f863db258eb03153/usr.bin/less
+
+License:          Less License (Mark Nudelman, 1984-2012). Two conditions,
+                  no advertising clause. BSD-2-Clause shape.
+                  Source comments also offer the GNU GPL. This tree is
+                  distributed under the Less License only. No GPL license
+                  text is included.
+SPDX (imported):  LicenseRef-Less
+
+VENDOR_STATUS:    OK — file snapshot at the commit above
+
+Tree content hash (upstream files only; this NOTICE excluded).
+sha256 of `find . -type f ! -name NOTICE -print0 | sort -z | xargs -0 sha256sum`:
+  9fb7bad019bf634dc8f06af9bb33b79510789595adb3ddb4f5d528179602afa0
+
+Names:            OpenBSD less/Makefile sets
+                  LINKS=${BINDIR}/less ${BINDIR}/more
+                  One program. argv[0] basename "more" selects more mode.
+                  lesskey is in this snapshot and is not a product binary.
+
+Omitted:          none (usr.bin/less has no Autoconf / GPL helpers).
+
+This is not product kernel/user glue. Glue lives in user/less/ (MIT OR Apache-2.0).
+No GPL. Soft!=product. Dual DoD A/B OPEN.

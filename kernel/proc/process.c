@@ -143,6 +143,7 @@
 #include <gj/linux_cold_net.h>
 #include <gj/memobj.h>
 #include <gj/process.h>
+#include <gj/stack_res.h>
 #include <gj/string.h>
 #include <gj/thread.h>
 #include <gj/user_access.h>
@@ -3341,6 +3342,9 @@ process_thr_kstack_self(const struct gj_thread *pThr)
 
     if (pThr == NULL) {
         return 0;
+    }
+    if (stack_res_owns(pThr->u64KstackTop) != 0) {
+        return 1;
     }
     u64Expect = ((u64)(gj_vaddr_t)&pThr->aKstack[GJ_THR_KSTACK_SIZE]) &
                 ~0xfull;

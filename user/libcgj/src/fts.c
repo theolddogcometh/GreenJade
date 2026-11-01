@@ -315,6 +315,8 @@ fts_read(FTS *pFts)
 
             if (p->iRoot >= p->cRoots) {
                 p->fDone = 1;
+                /* Normal end. A prior ioctl ENOSYS must not fail ls. */
+                errno = 0;
                 return NULL;
             }
             if (push_path(p, p->ppRoots[p->iRoot], 0, fFollowRoot) != 0) {

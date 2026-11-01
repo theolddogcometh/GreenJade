@@ -125,6 +125,23 @@ gj_syscall_entry:
 
     mov %gs:CPU_USER_RIP, %rcx
     mov %gs:CPU_USER_RFLAGS, %r11
+    /*
+     * 0.1.502 halted at this sysretq, vec=6.
+     * #UD means EFER.SCE was clear on that CPU.
+     * Re-assert SCE here. Still on the kernel
+     * stack, kernel GS. RAX is the return value.
+     * Dual DoD B OPEN.
+     */
+    push %rax
+    push %rcx
+    push %rdx
+    mov $0xC0000080, %ecx
+    rdmsr
+    or $1, %eax
+    wrmsr
+    pop %rdx
+    pop %rcx
+    pop %rax
     mov %gs:CPU_USER_RSP, %rsp
     swapgs
     sysretq

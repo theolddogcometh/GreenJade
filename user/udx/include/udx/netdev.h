@@ -26,6 +26,9 @@ long udx_netdev_ready(int fArm);
 /** ETH_SET_MAC (31): 6-byte station MAC. Host libc: -1. */
 long udx_netdev_set_mac(const u8 *pMac6);
 
+/* Hold 4: count a received frame. No-op on host libc. */
+void udx_linux_rx_note(const void *pFrame, unsigned cb);
+
 /* void *: the NAPI object type lives in linux/netdevice.h, which includes this. */
 void udx_linux_napi_note(void *pNapi);
 void udx_linux_napi_poll(void);

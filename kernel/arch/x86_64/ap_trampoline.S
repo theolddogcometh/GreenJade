@@ -64,6 +64,7 @@
 .set AP_TRAMP_PA,    0x8000
 
 #define EFER_MSR     0xC0000080
+#define EFER_SCE     (1 << 0)
 #define EFER_LME     (1 << 8)
 #define EFER_NXE     (1 << 11)
 #define CR4_PAE      (1 << 5)
@@ -112,10 +113,10 @@ ap_trampoline_prot32:
     mov AP_BOOT_BASE + AP_OFF_CR3, %eax
     mov %eax, %cr3
 
-    /* EFER.LME | EFER.NXE — match BSP W^X page tables (see file header). */
+    /* EFER.SCE|LME|NXE. SCE or sysretq is #UD (0.1.502). */
     mov $EFER_MSR, %ecx
     rdmsr
-    or $(EFER_LME | EFER_NXE), %eax
+    or $(EFER_SCE | EFER_LME | EFER_NXE), %eax
     wrmsr
 
     /* CR0.PG + PE → activate long mode (compatibility, then far jump). */

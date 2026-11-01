@@ -1,6 +1,25 @@
 # Hardware test — operator pack
 
-## Fly this cut — **v0.1.303** · debug · hardware debug pack (login OPEN)
+## Fly this cut — **v0.1.481** · PHY poll after cold autoneg (not host-probed)
+
+**0.1.481.** **0.1.480** glass (`~/Pictures/20261023_232444929.JPG`) was `STATUS (STATIC) V0.1.480` with hold 4 `UDX INJ=0 TX=0 LNK=0` and TCP counters at zero. That line is the spawn placeholder. r8169 waited about 3 s for autoneg and then stopped reading the PHY. This cut keeps reading it and rewrites hold 4 `lnk=` when the bit changes. Dual DoD **A/B OPEN**. Never `USBCMD.RS=1`. **0.2.0** reserved. ESP `drivers/rtl8168_udx` stays **SKIP**. NIC object is `drivers/r8169_udx`. Pack proof = extracted ESP GPT p1 @ 1 MiB. Flash is human. Tester `10.200.125.214` had no route while this image was built (the laptop is on GreenJade).
+
+**0.1.481 pack** (`build/greenjade-hwtest.img` 2.0 GiB). Extracted ESP **MATCH** vs `build/`:
+
+| Object | SHA-256 |
+|--------|---------|
+| `KERNEL.ELF` / `build/greenjade.elf` | `eb25e29feb77914b3788b3bc54ea193dccc59eff0065e7ea17f8a07310ad1a24` |
+| `drivers/r8169_udx` | `9fc78b24c811be33565d2837d0d14a731e73b0049a8e91276ee36af777963158` |
+| `drivers/xhci_udx` | `5b94a4edab7a2368c034f5f871a4b28856b91a6d273891bfac257e513123ab3c` |
+| `rootfs-full/bin/sh` / `dash.elf` | `b14d6820886ad5b57a8f59c4123f8c184dc9eaeb95f3f55b267c0d56de6f622a` |
+
+Panel `STATUS (static) v0.1.481`. **Not DUT flash.** Score hold 4 for `lnk=1`. `lnk=0` after a minute with the cable in is still no link. Dual DoD **A/B OPEN**.
+
+## Prior fly — **v0.1.480** · hardware-test image (glass LNK=0)
+
+Panel `STATUS (STATIC) V0.1.480`. Hold 4 `UDX INJ=0 TX=0 LNK=0`. TCP22 all zero. xHCI `RS=0`. Dual DoD **A/B OPEN**. Kernel `e8f2a6d6…`.
+
+## Prior fly — **v0.1.303** · debug · hardware debug pack (login OPEN)
 
 **0.1.303.** Operator-named hardware debug pack of the 0.1.302 tree: kmain skip `rtl8168_udx` (`GJ_RTL8168_UDX_LAUNCH=0`), Linux-named UDX headers, libudx netdev wrap. 8168 BAR unprogrammed. T0 virtio-net. `linux_cold_net.c` NO-EDIT. Dual DoD **A/B OPEN**. Never `USBCMD.RS=1`. **0.2.0** reserved. Pack proof = extracted ESP GPT p1 @ 1 MiB, not `build/esp`. Flash is human. Skip `nc` on `:22`. Score after flash: glass `v0.1.303` / `main: rtl8168_udx skip` / `sshd: live` `0x4000000` / ping **10.200.125.50** only if linkok. skip/sshd/pack ≠ login.
 

@@ -169,7 +169,7 @@ static int          g_fApicSource;
 static u64          g_u64NsecPerTick;
 
 /* Quantum / soft-preempt */
-static u32          g_u32Quantum = 5; /* ticks; ~GJ_TIMER_HZ/20 @ 100 Hz */
+static u32          g_u32Quantum = 10; /* 100 ms at GJ_TIMER_HZ 100 */
 static u32          g_u32SliceLeft = 5;
 static u64          g_u64Preempts;
 static u64          g_u64YieldRequests;
@@ -255,19 +255,20 @@ extern void irq_stub_pic_spurious(void);
 static volatile u64 g_u64SoftPicSpurious;
 
 static void
+quantum_note(int fEnded)
+{
+    (void)__atomic_fetch_add(&g_u64QuantumTicks, 1ull, __ATOMIC_RELAXED);
+    if (fEnded != 0) {
+        (void)__atomic_fetch_add(&g_u64Preempts, 1ull, __ATOMIC_RELAXED);
+        (void)__atomic_fetch_add(&g_u64YieldRequests, 1ull, __ATOMIC_RELAXED);
+    }
+}
+
+static void
 quantum_tick(void)
 {
-    g_u64QuantumTicks++;
-    if (g_u32SliceLeft > 0) {
-        g_u32SliceLeft--;
-    }
-    if (g_u32SliceLeft == 0) {
-        g_u64Preempts++;
-        g_u64YieldRequests++;
-        g_u32SliceLeft = g_u32Quantum ? g_u32Quantum : 1;
-        /* Soft preempt: request yield at the next safe point */
-        thread_yield_request();
-    }
+    /* Mono clock. Slice plus the starved-thread scan. */
+    quantum_note(thread_ts_tick());
 }
 
 static void
@@ -328,6 +329,16 @@ timer_tick_apic(void)
     quantum_tick();
     revoke_hygiene_tick();
     /* H1: net_eth_poll never - run-loop only (see timer_tick Dual DoD B). */
+}
+
+void
+timer_tick_local(void)
+{
+    /*
+     * Application-processor slice. Jiffies and futex stay on the mono
+     * tick so the clock is not counted once per CPU. H1: no eth poll.
+     */
+    quantum_note(thread_ts_tick_local());
 }
 
 void
@@ -498,8 +509,8 @@ timer_init(void)
     g_u64SoftLogCalls = 0;
     /* Preserve init call tally across re-init soft reset. */
     g_u64SoftFutexCoupled = 0;
-    g_u32Quantum = 5;
-    g_u32SliceLeft = 5;
+    g_u32Quantum = 10;
+    g_u32SliceLeft = 10;
     /*
      * Program PIC+PIT with IRQ0 masked and IF left clear. Do NOT sti here.
      * G752: any early sti in timer_init raced IRQ0 -> kernel fault halt

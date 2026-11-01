@@ -10,7 +10,9 @@
 #endif
 #include <linux/firmware.h>
 #include <linux/netdevice.h>
+#include <linux/phy.h>
 #include <linux/types.h>
+#include <udx/dma.h>
 #if defined(UDX_HOST_LIBC)
 #include <fcntl.h>
 #include <time.h>
@@ -26,6 +28,166 @@ static struct firmware g_Fw;
 static int g_fFwLive;
 /* One process-wide NAPI. A header static would be a separate copy per .c. */
 static struct napi_struct *g_pNapi;
+static struct net_device *g_pLinuxDev;
+static unsigned g_uTxN;
+static unsigned g_uRxN;
+static unsigned g_uEt = 0xffffu;
+static int g_fArp;
+static int g_nLinkShown = -1;
+static int g_nTxSt;
+
+static char
+gj_hold_hex(unsigned uNibble)
+{
+    uNibble &= 0xfu;
+    if (uNibble < 10u) {
+        return (char)('0' + uNibble);
+    }
+    return (char)('a' + (uNibble - 10u));
+}
+
+static void
+gj_hold4_paint(int nLink)
+{
+    char aPin[48];
+    unsigned uTx;
+    unsigned uRx;
+    unsigned uEt;
+    unsigned i;
+
+    uTx = g_uTxN;
+    uRx = g_uRxN;
+    if (uTx > 99u) {
+        uTx = 99u;
+    }
+    if (uRx > 99u) {
+        uRx = 99u;
+    }
+    uEt = g_uEt;
+    i = 0;
+    aPin[i++] = 'L';
+    aPin[i++] = 'N';
+    aPin[i++] = 'K';
+    aPin[i++] = '=';
+    aPin[i++] = (nLink != 0) ? '1' : '0';
+    aPin[i++] = ' ';
+    aPin[i++] = 'T';
+    aPin[i++] = 'X';
+    aPin[i++] = '=';
+    aPin[i++] = (char)('0' + (uTx / 10u));
+    aPin[i++] = (char)('0' + (uTx % 10u));
+    aPin[i++] = ' ';
+    aPin[i++] = 'E';
+    aPin[i++] = 'T';
+    aPin[i++] = '=';
+    if (uEt == 0xffffu) {
+        aPin[i++] = '-';
+        aPin[i++] = '-';
+        aPin[i++] = '-';
+        aPin[i++] = '-';
+    } else {
+        aPin[i++] = gj_hold_hex(uEt >> 12);
+        aPin[i++] = gj_hold_hex(uEt >> 8);
+        aPin[i++] = gj_hold_hex(uEt >> 4);
+        aPin[i++] = gj_hold_hex(uEt);
+    }
+    aPin[i++] = ' ';
+    aPin[i++] = 'R';
+    aPin[i++] = 'X';
+    aPin[i++] = '=';
+    aPin[i++] = (char)('0' + (uRx / 10u));
+    aPin[i++] = (char)('0' + (uRx % 10u));
+    aPin[i++] = ' ';
+    aPin[i++] = 'A';
+    aPin[i++] = 'R';
+    aPin[i++] = 'P';
+    aPin[i++] = '=';
+    aPin[i++] = (g_fArp != 0) ? '1' : '0';
+    aPin[i++] = ' ';
+    aPin[i++] = 'S';
+    aPin[i++] = 'T';
+    aPin[i++] = '=';
+    aPin[i++] = (char)('0' + (g_nTxSt < 0 ? 0 : (g_nTxSt % 10)));
+    aPin[i] = '\0';
+    (void)udx_dma_panel_hold(4u, aPin);
+}
+
+void
+udx_linux_rx_note(const void *pFrame, unsigned cb)
+{
+    const unsigned char *p = (const unsigned char *)pFrame;
+    unsigned uEt;
+
+    if (p == NULL || cb < 14u) {
+        return;
+    }
+    if (g_uRxN < 99u) {
+        g_uRxN++;
+    }
+    uEt = ((unsigned)p[12] << 8) | (unsigned)p[13];
+    g_uEt = uEt;
+    if (uEt == 0x0806u) {
+        g_fArp = 1;
+    }
+    gj_hold4_paint(g_nLinkShown < 0 ? 0 : g_nLinkShown);
+}
+
+void
+udx_linux_netdev_note(struct net_device *dev)
+{
+    g_pLinuxDev = dev;
+}
+
+void
+udx_linux_link_poll(void)
+{
+    static u32 s_u32N;
+    static int s_nLast = -1;
+    static u32 s_u32Kick;
+    struct phy_device *pPhy;
+    int nLink;
+    int nMac;
+
+    if (g_pLinuxDev == NULL || g_pLinuxDev->phydev == NULL) {
+        return;
+    }
+    s_u32N++;
+    if (s_nLast >= 0 && (s_u32N & 31u) != 0u) {
+        return;
+    }
+    pPhy = g_pLinuxDev->phydev;
+    gj_phy_read_status(pPhy);
+    nLink = (pPhy->link != 0) ? 1 : 0;
+    nMac = 0;
+    if (nLink == 0) {
+        extern int gj_mac_link_apply(struct phy_device *, struct net_device *)
+            __attribute__((weak));
+
+        if (gj_mac_link_apply != NULL) {
+            nMac = gj_mac_link_apply(pPhy, g_pLinuxDev);
+            if (nMac > 0) {
+                nLink = 1;
+            } else if (nMac == 0 && s_u32Kick < 4u) {
+                s_u32Kick++;
+                gj_phy_kick_link(pPhy);
+            }
+        } else if (s_u32Kick < 4u) {
+            s_u32Kick++;
+            gj_phy_kick_link(pPhy);
+        }
+    }
+    g_nLinkShown = nLink;
+    /* mac < 0: MAC link, no speed bit. Do not kick and do not notify. */
+    if (nMac < 0) {
+        s_nLast = nLink;
+    } else if (nLink != s_nLast) {
+        s_nLast = nLink;
+        gj_phy_notify(pPhy);
+        udx_printk("linux: r8169: phy link=%d\n", nLink);
+    }
+    /* Hold 4 is the live TX/RX/ethertype row. */
+    gj_hold4_paint(nLink);
+}
 
 void
 udx_linux_usleep(unsigned long uSec)
@@ -232,6 +394,18 @@ udx_linux_tx_service(struct net_device *dev)
         if (nLen <= 0) {
             break;
         }
+        if (nLen >= 14) {
+            unsigned uEt;
+
+            uEt = ((unsigned)aFrame[12] << 8) | (unsigned)aFrame[13];
+            g_uEt = uEt;
+            if (uEt == 0x0806u) {
+                g_fArp = 1;
+            }
+        }
+        if (g_uTxN < 99u) {
+            g_uTxN++;
+        }
         if (s_uN < 512u) {
             s_uN++;
             udx_printk("linux: r8169: tx pull len=%ld\n", nLen);
@@ -261,6 +435,8 @@ udx_linux_tx_service(struct net_device *dev)
             udx_printk("linux: r8169: tx xmit len=%ld st=%d\n", nLen,
                        (int)tx);
         }
+        g_nTxSt = (int)tx;
+        gj_hold4_paint(g_nLinkShown < 0 ? 0 : g_nLinkShown);
         if (tx != NETDEV_TX_OK) {
             udx_skb_free(skb);
             break;

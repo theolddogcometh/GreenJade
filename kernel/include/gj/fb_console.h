@@ -106,6 +106,10 @@ int fb_console_ready(void);
 
 /** One character to the flying scroll pane (CRLF for '\\n'). */
 void fb_console_putchar(char chOut);
+/* After the UEFI identity CR3 is live. Before that, GOP
+ * kprintf stalls the CR3 switch on the G752. */
+void fb_console_log_arm(void);
+int fb_console_log_armed(void);
 
 /** NUL-terminated string to the scroll pane. */
 void fb_console_write(const char *szText);

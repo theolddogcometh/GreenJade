@@ -19,7 +19,15 @@ udx_netdev_inject(const void *pFrame, size_t cb)
     (void)cb;
     return -1;
 #else
-    return gj_net_eth_inject(pFrame, cb);
+    {
+        long n;
+
+        n = gj_net_eth_inject(pFrame, cb);
+        if (n >= 0 && pFrame != NULL && cb >= 14u) {
+            udx_linux_rx_note(pFrame, (unsigned)cb);
+        }
+        return n;
+    }
 #endif
 }
 

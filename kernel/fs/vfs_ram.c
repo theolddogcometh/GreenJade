@@ -2093,6 +2093,19 @@ vfs_ram_init(void)
     seed_dir("/usr/libexec", 0755u);
     seed_dir("/usr/sbin", 0755u);
     seed_dir("/usr/bin", 0755u);
+    seed_dir("/usr/share", 0755u);
+    seed_dir("/usr/share/misc", 0755u);
+    seed_dir("/usr/share/licenses", 0755u);
+    seed_dir("/usr/share/licenses/less", 0755u);
+    {
+        extern const char gj_less_help[];
+        extern const char gj_more_help[];
+        extern const char gj_less_license[];
+
+        seed_file("/usr/share/misc/less.help", gj_less_help);
+        seed_file("/usr/share/misc/more.help", gj_more_help);
+        seed_file("/usr/share/licenses/less/LICENSE", gj_less_license);
+    }
     /* Keep Port 22 / AddressFamily inet / ListenAddress 0.0.0.0. No UsePAM. */
     seed_file("/etc/ssh/sshd_config",
               "Port 22\n"
@@ -2130,6 +2143,10 @@ vfs_ram_init(void)
     seed_file("/usr/sbin/nologin", "\n");
     seed_file("/bin/sh", "\n");
     seed_file("/bin/ls", "\n");
+    seed_file("/bin/less", "\n");
+    seed_file("/bin/more", "\n");
+    seed_file("/usr/bin/less", "\n");
+    seed_file("/usr/bin/more", "\n");
     seed_file("/bin/true", "\n");
     seed_file("/usr/bin/true", "\n");
     seed_file("/bin/false", "\n");
@@ -2137,6 +2154,10 @@ vfs_ram_init(void)
     seed_set_mode("/usr/sbin/nologin", 0100755u);
     seed_set_mode("/bin/sh", 0100755u);
     seed_set_mode("/bin/ls", 0100755u);
+    seed_set_mode("/bin/less", 0100755u);
+    seed_set_mode("/bin/more", 0100755u);
+    seed_set_mode("/usr/bin/less", 0100755u);
+    seed_set_mode("/usr/bin/more", 0100755u);
     seed_set_mode("/bin/true", 0100755u);
     seed_set_mode("/usr/bin/true", 0100755u);
     seed_set_mode("/bin/false", 0100755u);

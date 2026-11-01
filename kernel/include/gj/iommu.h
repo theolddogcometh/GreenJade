@@ -158,6 +158,9 @@ u64  iommu_vtd_root_pa(void);
 /** Non-zero when identity tables are ready. */
 int  iommu_vtd_ready(void);
 
+/** Read VT-d FSTS and paint hold 10. Safe to call from the net poll. */
+void iommu_vtd_fault_sample(void);
+
 /** Pages allocated for root/context/SLPT construct (stats). */
 u32  iommu_vtd_pages(void);
 

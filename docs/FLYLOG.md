@@ -1,9 +1,10 @@
 # GreenJade flylog — one record per fly stamp (append-only history)
 
 Stamp identity is only ever GJ_IMAGE_VERSION (kernel/include/gj/config.h).
-Records are facts scored at pack/flash time. Soft!=product: a score
-line is not a Dual DoD close. Past entries are never edited; only the
-current stamp entry may be rewritten with --revise before its fly closes.
+Records may be stubs or pre-pack scores, not only pack/flash facts.
+Soft!=product: a score line is not a Dual DoD close. Past entries are
+never edited; only the current stamp entry may be rewritten with
+--revise before its fly closes.
 
 ## 0.1.482
 date: unknown

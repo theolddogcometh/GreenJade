@@ -17,7 +17,7 @@ DENY_RES = (
     re.compile(r"\bof=/dev/(sd[a-z]|hd[a-z]|vd[a-z]|nvme\d|mmcblk\d)", re.I),
     re.compile(r"install-hwtest-usb\.sh", re.I),
     re.compile(r"install-linux-hwtest", re.I),
-    re.compile(r"(^|[\s;&|])\./scripts/install-usb\.sh\b", re.I),
+    re.compile(r"install-usb\.sh", re.I),
     re.compile(r"\bmake\b[^\n]*\binstall-hwtest-usb\b", re.I),
     re.compile(r"\bmake\b[^\n]*\binstall-linux-hwtest\b", re.I),
     re.compile(r"\bmake\b[^\n]*\binstall-usb\b", re.I),
@@ -71,6 +71,8 @@ def main() -> int:
         return allow("GJ_FLASH_ALLOW=1")
 
     blob = collect_text(ev.get("toolInput"))
+    if not blob:
+        blob = collect_text(ev.get("tool_input"))
     if not blob:
         return allow()
 

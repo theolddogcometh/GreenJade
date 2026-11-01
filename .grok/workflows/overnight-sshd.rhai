@@ -11,7 +11,7 @@ let meta = #{
 };
 
 let harvest_schema = #{
-    "type": "object", "required": ["listen", "ret271", "accept", "fork_user", "ssh20", "hang_line", "notes"],
+    "type": "object",    "required": ["listen", "ret271", "accept", "fork_user", "ssh20", "hang_line", "identical_hang", "notes"],
     "properties": #{
         "listen": #{ "type": "boolean" },
         "ret271": #{ "type": "boolean" },
@@ -19,6 +19,7 @@ let harvest_schema = #{
         "fork_user": #{ "type": "boolean" },
         "ssh20": #{ "type": "boolean" },
         "hang_line": #{ "type": "string" },
+        "identical_hang": #{ "type": "boolean" },
         "notes": #{ "type": "string" },
     },
 };
@@ -67,6 +68,9 @@ if args != () {
 if hole == "" {
     pause("verification", "Pass args.hole — the single current Dual DoD B hole (one sentence). Optional: writer_file, write=true, baseline_log, newest_log.");
 }
+if writer_file == "kernel/include/gj/config.h" || writer_file == "docs/FLYLOG.md" {
+    pause("verification", "writer_file must not be the stamp header or docs/FLYLOG.md. Packer is the only FLYLOG writer. Parent owns the stamp.");
+}
 if do_write && writer_file == "" {
     pause("verification", "args.write=true requires args.writer_file — exactly one product path.");
 }
@@ -87,9 +91,10 @@ if newest_log != "" {
 } else {
     lock_p += "Newest log: ls -t /tmp/gj-overnight-sshd*.log | head -1\n";
 }
-lock_p += "Confirm: GJ_IMAGE_VERSION 0.1.184; DUT build/openssh-dut/sshd entry 0x4000000 size ~7967144; no user/sshd; Dual DoD A/B OPEN.\n";
+lock_p += "Read kernel/include/gj/config.h for GJ_IMAGE_VERSION. Do not assume a frozen stamp or a DUT byte size. no user/sshd; Dual DoD A/B OPEN.\n";
 lock_p += "After last 'Server listening' in baseline AND newest, set booleans: listen, ret271 (271 ret= not ret_later), accept (sys nr=43 ret=), fork_user (linux_fork user child), ssh20 (SSH-2.0).\n";
 lock_p += "hang_line = last greppable serial line after Server listening (truncate to 160 chars). notes = facts only.\n";
+lock_p += "If the newest log hang_line matches the previous two QEMU logs and there is no 271 ret after Server listening, set identical_hang=true. Otherwise identical_hang=false.\n";
 lock_p += "Reject as current hole: 0x1000000, sshd_gj, listen-not-working, PTY, vfork, dash, Dual DoD close.\n";
 let harvested = agent(lock_p, #{
     label: "lock-harvest",
@@ -101,6 +106,10 @@ let h = output_map(harvested);
 let hang_line = "";
 if h != () && h.hang_line != () { hang_line = trimmed(h.hang_line); }
 log("lock hang_line=" + hang_line);
+if do_write && h != () && h.identical_hang == true {
+    log("write skipped: identical hang cap already fired");
+    do_write = false;
+}
 
 phase("Write");
 let wrote = false;
@@ -118,6 +127,7 @@ if do_write {
     wp += "ok=true only if you edited that one file. file= the path. notes=short.\n";
     let wr = agent(wp, #{
         label: "one-writer",
+        agent_type: "overnight-writer",
         capability_mode: "read-write",
         output_schema: write_schema,
     });

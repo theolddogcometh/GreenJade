@@ -13,7 +13,7 @@ Prefer **`/workflow overnight-sshd`** over ad-hoc STOP-loop swarms.
 
 Keep a hashed **QEMU51-class** kernel ELF (listen + `271 ret=1` + accept + USER fork).
 Log: `/tmp/gj-overnight-sshd51.log` (2026-08-22). DUT `build/openssh-dut/sshd`
-entry **0x4000000**, size **7967144**, mtime **02:46** — do not relink.
+entry **0x4000000**. The 2026-08-22 size note (**7967144**, mtime **02:46**) is historical, not a live fingerprint — do not relink unless the operator named it.
 
 After last `Server listening` a passing T0 boot must still show:
 

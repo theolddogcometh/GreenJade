@@ -96,10 +96,10 @@ phase("Build");
 let build_prompt = "";
 build_prompt += "You are GreenJade hwtest-packer. Read AGENTS.md. Use tools. Do not flash. ";
 build_prompt += "Do not bump GJ_IMAGE_VERSION. Do not edit product sources.\n";
-build_prompt += "First run: ./scripts/gj-flylog.sh --score 'pending build' --status 'PACKING' (exits 0 if the entry already exists). Then make hwtest-img — its flylog-check prereq needs that entry.\n";
+build_prompt += "First run: ./scripts/gj-flylog.sh --score 'pending build' --status 'PACKING'. A missing entry is written; a keyless prestamp heading is filled; a finished entry is left alone (exit 0). Then make hwtest-img — its flylog-check prereq needs a real entry, not a heading.\n";
 build_prompt += "Working stamp: " + stamp + "\n";
 build_prompt += "If build/greenjade-hwtest.img already matches this tree and ";
-build_prompt += "./scripts/gj-image-version.sh --report equals that stamp, set ok=true and say so.\n";
+build_prompt += "./scripts/gj-image-version.sh --report equals that stamp, still run ./scripts/check-flylog.sh. ok=true only if that gate exits 0. Do not skip the gate.\n";
 build_prompt += "Otherwise run, in order, and stop on first hard fail:\n";
 build_prompt += "  make drivers-udx\n  make dash\n  make\n  make hwtest-img\n";
 build_prompt += "  make assurance-check\n";
@@ -149,8 +149,11 @@ fly_prompt += "You are GreenJade hwtest-packer. Read AGENTS.md and docs/FLYLOG.m
 fly_prompt += "prove_ok=" + (if prove_ok { "true" } else { "false" }) + "\n";
 fly_prompt += "If prove_ok=true, run:\n";
 fly_prompt += "  ./scripts/gj-flylog.sh --revise --score '<one line of packed facts>' --status 'PACKED-NOT-FLASHED · DOD A=OPEN B=OPEN'\n";
-fly_prompt += "Do not commit (commit happens after Honesty). Do not flash. Do not bump GJ_IMAGE_VERSION.\n";
-fly_prompt += "Return JSON with ok=true only if the revise ran; stamp=\"" + stamp + "\"; notes=one line.\n";
+fly_prompt += "If prove_ok=false, run:\n";
+fly_prompt += "  ./scripts/gj-flylog.sh --revise --score '<one line: prove failed>' --status 'PROVE-FAILED · DOD A=OPEN B=OPEN'\n";
+fly_prompt += "Do not leave status PACKING. Then run ./scripts/check-flylog.sh.\n";
+fly_prompt += "Do not commit in this phase. Do not flash. Do not bump GJ_IMAGE_VERSION.\n";
+fly_prompt += "Return JSON with ok=true only if the revise ran and check-flylog.sh exited 0; stamp=\"" + stamp + "\"; notes=one line.\n";
 let flown = agent(fly_prompt, #{
     label: "flylog",
     agent_type: "hwtest-packer",
@@ -158,7 +161,7 @@ let flown = agent(fly_prompt, #{
     output_schema: pack_schema,
 });
 let flown_out = output_map(flown);
-let fly_ok = flown_out != () && get(flown_out, "ok") == true;
+let fly_ok = flown_out != () && flown_out.ok == true;
 if fly_ok { log("flylog revised"); } else { log("flylog not revised"); }
 
 phase("Honesty");
@@ -202,9 +205,29 @@ for r in hon_results {
 }
 log(findings.len().to_string() + " honesty findings");
 
+phase("Commit");
+let commit_ok = false;
+if findings.len() == 0 && prove_ok && fly_ok {
+    let commit_prompt = "";
+    commit_prompt += "You are GreenJade hwtest-packer. Read AGENTS.md.\n";
+    commit_prompt += "Honesty returned no findings. Commit only docs/FLYLOG.md.\n";
+    commit_prompt += "git add docs/FLYLOG.md && git commit -m 'fly " + stamp + ": packed'\n";
+    commit_prompt += "Do not git add -A. Do not stage kernel/include/gj/config.h. Do not flash. Do not bump GJ_IMAGE_VERSION.\n";
+    commit_prompt += "ok=true only if that commit succeeded. notes=the commit subject.\n";
+    let committed = agent(commit_prompt, #{
+        label: "fly-commit",
+        agent_type: "hwtest-packer",
+        capability_mode: "execute",
+        output_schema: pack_schema,
+    });
+    let committed_out = output_map(committed);
+    if committed_out != () && committed_out.ok == true { commit_ok = true; }
+}
+if commit_ok { log("fly commit ok"); } else { log("fly commit skipped or not ok"); }
+
 phase("Report");
 let ready = false;
-if build_ok && prove_ok { ready = true; }
+if build_ok && prove_ok && fly_ok && findings.len() == 0 && commit_ok { ready = true; }
 let report = "";
 report += "# hwtest-pack\n\n";
 report += "- stamp: " + stamp + "\n";

@@ -112,7 +112,7 @@ Product direction is **ABI-first** (Linux-shaped **userspace** drivers over hot+
 | **A** | Linux-shaped USB | `xhci_udx` + DDI | **OPEN** — RS-off park (177 host `PASS rs=0`); never `USBCMD.RS=1`; USB path OPEN |
 | **B** | Linux-shaped NIC + stack + sshd | `rtl8168_udx` → kernel `net_tcp` → **OpenSSH 10.5** (Linux ABI) | **OPEN** until host **interactive login**. **0.1.479** VFIO (ELF `757d4865…`, not a flash): login shell took one typed line (`#` prompt, `GJHELLO`, ssh exit 0, client transfer 0.4 s). sftp put+get matched for 7 bytes and 4096 bytes. scp put and a second-connection get matched the 7-byte file (OpenSSH 9.6 SFTP mode). The first boot of each transfer missed `Authenticated`; the relaunch is the score. USB write not run. **0.2.0** reserved. Soft lamps ≠ close |
 
-**Lab status (honest):** Pack stamp **0.1.481** (not yet host-probed). **0.1.480** glass showed hold 4 `LNK=0`. VFIO **0.1.479** had a scripted login shell and sftp/scp get/put. That is not login close and not **0.2.0**. Dual DoD A **OPEN** until a host USB path. Dual DoD B **OPEN** until interactive SSH login. Soft ≠ product; **G-AC-1**. Backlog: [docs/TODO.md](docs/TODO.md) · [docs/ASSURANCE_LITE.md](docs/ASSURANCE_LITE.md).
+**Lab status (honest):** Current stamp is `GJ_IMAGE_VERSION`, recorded in [docs/FLYLOG.md](docs/FLYLOG.md). Do not treat a baked N as the fly bar. **0.1.481** and **0.1.480** are archived pack notes. VFIO **0.1.479** had a scripted login shell and sftp/scp get/put. That is not login close and not **0.2.0**. Dual DoD A **OPEN** until a host USB path. Dual DoD B **OPEN** until interactive SSH login. Soft ≠ product; **G-AC-1**. Backlog: [docs/TODO.md](docs/TODO.md) · [docs/ASSURANCE_LITE.md](docs/ASSURANCE_LITE.md).
 
 ```sh
 make collect-linux-drivers   # host .ko → build/linux-drivers/ (+ NEEDED-DRIVERS)
@@ -125,7 +125,7 @@ On boot, GOP **left pane** is split: top **STATUS (static)** holds, bottom **STA
 
 | Hold | Example |
 |------|---------|
-| title | `STATUS (static) v0.1.184` |
+| title | `STATUS (static) v${GJ_IMAGE_VERSION}` |
 | 1 | `M0 OK dash SKIP isolate` |
 | 2 | `TE mode=… tes= tt=ML slpt=` |
 | 3 | `UDX xhci PASS rs=0 … ccs=1` (Dual DoD A **OPEN**; RS-off ≠ USB path) |

@@ -69,9 +69,21 @@ write_entry() { # $1=stamp — appends one block (v1 bug: this must REDIRECT)
   } >> "$fl"
 }
 
-drop_entry() { # delete matching heading blocks (--revise on current only)
+drop_entry() { # delete matching heading blocks (current stamp only)
   awk -v want="## 0.1.$cur" '$0==want{skip=1;next} /^## /{skip=0} !skip{print}' "$fl" > "$fl.tmp"
   mv "$fl.tmp" "$fl"
+}
+
+# 1 if the current heading already has the four keys the gate requires.
+# A --prestamp heading is not an entry: the pre-build write must fill it.
+entry_real() {
+  awk -v want="## 0.1.$cur" '
+    $0==want{f=1;next} f&&/^## /{exit}
+    f && index($0,"date:")==1 {d=1}
+    f && index($0,"commit:")==1 {c=1}
+    f && index($0,"score:")==1 {s=1}
+    f && index($0,"status:")==1 {t=1}
+    END{print (d && c && s && t) ? 1 : 0}' "$fl"
 }
 
 if [ -n "$stub" ]; then
@@ -96,8 +108,12 @@ elif [ "$revise" = 1 ]; then
 else
   s="0.1.$cur"
   if grep -q "^## $s\$" "$fl"; then
-    echo "gj-flylog: entry for $s exists — use --revise to replace it before its fly closes" >&2
-    exit 0
+    if [ "$(entry_real)" = 1 ]; then
+      echo "gj-flylog: entry for $s exists — use --revise to replace it before its fly closes" >&2
+      exit 0
+    fi
+    echo "gj-flylog: heading for $s is not an entry — filling it" >&2
+    drop_entry
   fi
   write_entry "$s"
 fi

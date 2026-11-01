@@ -27,7 +27,7 @@ Specs: [Architecture](GREENJADE_KERNEL_SPEC.md) · [Design complete](DESIGN_SPEC
 
 ---
 
-## Current track — 2026-08-21 · **microkernel + Linux ABI in userspace** · flash bar **v0.1.303**
+## Current track — microkernel + Linux ABI in userspace · current stamp is [FLYLOG.md](FLYLOG.md) · do not invent N
 
 **Product goal:** pure C11 microkernel TCB · clean-room Linux ABI · Linux **apps and drivers in userspace** · then Steam/Proton. Design order: [DESIGN_SPEC_COMPLETE.md](DESIGN_SPEC_COMPLETE.md) §12–13. Ladder: [AGENTS.md](../AGENTS.md) Product path.  
 **Operator direction (2026-08-06):** **Stop freestanding rtl8168 rabbit hole.** Remove freestanding NIC from product the **same as freestanding USB**. Product drivers = **hot + cold ABI + DDI/UDX** (userspace). Soft ≠ product. Dual **MIT OR Apache-2.0**. **Bar3** only [STEAM_BAR3_STATUS.md](STEAM_BAR3_STATUS.md).  
@@ -41,7 +41,7 @@ Specs: [Architecture](GREENJADE_KERNEL_SPEC.md) · [Design complete](DESIGN_SPEC
 
 | Item | DUT / fly status |
 |------|------------------|
-| **Flash bar / STATUS title** | **STATUS (static) v0.1.303** — hardware debug pack; kmain skip `rtl8168_udx` (`GJ_RTL8168_UDX_LAUNCH=0`). **login OPEN** |
+| **Flash bar / STATUS title** | Current stamp is [FLYLOG.md](FLYLOG.md) / `GJ_IMAGE_VERSION`. Do not treat a baked N as the fly bar. **login OPEN** |
 | **Soft ≠ product** | Soft lamps / soft bridges / soft ksym **≠** product close |
 | **G-AC-1** | No Linux `.ko` runs **in kernel** as product |
 | **Freestanding rtl** | **SKIP** default (`GJ_RTL8168_PROBE=0`) — not Dual DoD **B** · tree in `./abandoned` |
@@ -51,7 +51,7 @@ Specs: [Architecture](GREENJADE_KERNEL_SPEC.md) · [Design complete](DESIGN_SPEC
 | **Dual DoD B** | **OPEN** for **interactive login**. **0.1.479** VFIO host (not a flash): scripted login shell (`shell request accepted`, `#` prompt, `GJHELLO`, exit 0, 0.4 s) and sftp/scp put+get hash match (7 B and 4096 B; scp get was a second SSH). First transfer boot missed `Authenticated`. USB write not run. ≠ Dual DoD B close ≠ **0.2.0** |
 | **T0 product net** | **virtio-net** on QEMU; laptop 8168 BAR unprogrammed until a userspace NIC ELF |
 | **Bar3** | [STEAM_BAR3_STATUS.md](STEAM_BAR3_STATUS.md) only (**OPEN**) |
-| **Next stamp** | Pack stamp **0.1.480** (operator hardware-test cut; not yet host-probed). Do not invent a further N. **0.2.0** reserved until Linux-ABI net + SSH shell login + file transfer + USB write |
+| **Next stamp** | Do not invent a further N. Current record is [FLYLOG.md](FLYLOG.md). **0.2.0** reserved until Linux-ABI net + SSH shell login + file transfer + USB write |
 
 ### Product driver model (normative — do not re-litigate)
 
@@ -70,7 +70,7 @@ Specs: [Architecture](GREENJADE_KERNEL_SPEC.md) · [Design complete](DESIGN_SPEC
 | # | DoD | Class | Status | Close when |
 |---|-----|-------|--------|------------|
 | **A** | **Linux-shaped USB** (laptop) | C1/C2 UDX | **OPEN** (xhci **RS-off**; scratchpad SKIP ≠ close) | Close when host **USB path** on the DUT. Scratchpad / clamp / RS-off ≠ close. Never `USBCMD.RS=1` unless the operator named that experiment. **Not** freestanding MSC. **Not** `usb_storage.ko` init in kernel. |
-| **B** | **Linux-shaped NIC** (laptop) | C1/C2 UDX | **OPEN** (fly **0.1.303** packed; last DUT **0.1.262** KEXINIT + type 30 then ECDH_REPLY timeout **rc=255**; L3 died after ssh2; **login OPEN**) | Close when host **interactive SSH login** on lab **10.200.125.50**. Banner / KEX / NEWKEYS / ACCEPT / continue-list / PK_OK / SUCCESS / `true` exit 0 / sftp Connected / pwd ≠ login. UDP klog ≠ login. In-tree `rtl8168_udx` **not launched** (`GJ_RTL8168_UDX_LAUNCH=0`); 8168 BAR unprogrammed until a userspace NIC ELF. **Not** freestanding rtl. **Not** in-kernel `r8169.ko`. Soft lamps alone ≠ close. |
+| **B** | **Linux-shaped NIC** (laptop) | C1/C2 UDX | **OPEN** (interactive login OPEN; see DUT STATUS row for the latest host note) | Close when host **interactive SSH login** on lab **10.200.125.50**. Banner / KEX / NEWKEYS / ACCEPT / continue-list / PK_OK / SUCCESS / `true` exit 0 / sftp Connected / pwd ≠ login. UDP klog ≠ login. In-tree `rtl8168_udx` **not launched** (`GJ_RTL8168_UDX_LAUNCH=0`); 8168 BAR unprogrammed until a userspace NIC ELF. **Not** freestanding rtl. **Not** in-kernel `r8169.ko`. Soft lamps alone ≠ close. |
 
 **Defaults (honesty):**
 - `GJ_XHCI_MSC_PROBE=0` · **`GJ_RTL8168_PROBE=0`** — freestanding class SKIP.
@@ -88,10 +88,10 @@ Specs: [Architecture](GREENJADE_KERNEL_SPEC.md) · [Design complete](DESIGN_SPEC
 | **5** | Soft ksym / module path | **Leftover** | Soft≠product; **G-AC-1**; do not resume as product |
 | **6** | virtio-net T0 | Product default (QEMU) | Until UDX owns real HW |
 | **7** | **`openssl-gj` / `openssh-gj` glue** | **LANDED (DUT ELF)** | Product SSH = **OpenSSH-portable 10.5p1** + **OpenSSL 3.5.7 LTS libcrypto**. DUT `build/openssh-dut/sshd` **7967144 B** entry **0x4000000** (mtime 02:46). Compile / embed ≠ Dual DoD B close |
-| **8** | **Linux ABI for OpenSSH** | **BLOCKING · DoD B** | T0 QEMU51 (2026-08-22): listen + `271 ret=1` + accept 99 + USER fork 156; parent last-ref `close(99)`; **no `SSH-2.0`**. Next: keep those keys, then LCN inherit, then `execve` sshd-session. **Not** PTY/vfork/dash as current. `sshd_gj` **abandoned**. Dual DoD **A/B OPEN**. Playbook [OVERNIGHT.md](OVERNIGHT.md). |
+| **8** | **Linux ABI for OpenSSH** | **BLOCKING · DoD B** | **0.1.479** VFIO host (not a flash): scripted login shell and sftp/scp put+get hash match. Interactive login still **OPEN**. Do not restate the 2026-08-22 listen/accept/fork hole as current. `sshd_gj` **abandoned**. Dual DoD **A/B OPEN**. Playbook [OVERNIGHT.md](OVERNIGHT.md). |
 | **9** | **OpenPAM + sudo + sudoers** | **DEFERRED · WAIT** | End-user PAM/sudoers. **Not** Dual DoD A/B. **Not** needed to read logs (host serial + root scp). Keep `USE_PAM` unset / `UsePAM no` until named. Plan below. |
 
-**Blocking now:** Product SSH is OpenSSH-portable LINUX @ **0x4000000**. `sshd_gj` is in [`abandoned/user/sshd/`](../abandoned/user/sshd/) (**not linked**). QEMU51 proved listen/accept/fork; Dual DoD **B** still needs host **interactive login**. Soft ≠ product · **G-AC-1**. No stamp invent.
+**Blocking now:** Product SSH is OpenSSH-portable LINUX @ **0x4000000**. `sshd_gj` is in [`abandoned/user/sshd/`](../abandoned/user/sshd/) (**not linked**). **0.1.479** showed a scripted shell and file transfer on VFIO, not a flash. Dual DoD **B** still needs host **interactive login**. Soft ≠ product · **G-AC-1**. No stamp invent.
 
 ### DEFERRED — OpenPAM + sudo + sudoers (wait; not Dual DoD)
 

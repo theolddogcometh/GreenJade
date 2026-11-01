@@ -2,9 +2,9 @@
 name: pr-post
 description: >
   Draft Patreon and X only for GreenJade major milestones (Dual DoD A/B
-  close, live dash, named 0.2.0). Do not use for routine fly cuts, glass
-  photos, or hardware-test pack notes unless the user says treat this as
-  a major milestone. Draft only — never publish.
+  close, live dash). Do not draft because 0.2.0 was merely named. Do not
+  use for routine fly cuts, glass photos, or hardware-test pack notes unless
+  the user says treat this as a major milestone. Draft only — never publish.
 disable-model-invocation: true
 ---
 
@@ -25,7 +25,7 @@ Do not reprint M0 OK or laptop L3 unless asked.
 
 ## After the gate
 
-1. Read `GJ_IMAGE_VERSION` and `docs/HWTEST_TOMORROW.md` fly-this-cut.
+1. Read `GJ_IMAGE_VERSION`. Do not treat `docs/HWTEST_TOMORROW.md` fly-this-cut as the current bar. Which file replaces that read is unresolved.
 2. Evidence list + **will not claim** list.
 3. **Media** (required):
    - Read `media/README.md` and list `media/`.

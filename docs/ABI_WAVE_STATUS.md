@@ -2,7 +2,7 @@
 
 | Field | Value |
 |-------|--------|
-| **As of** | 2026-08-21 · fly **v0.1.184** packed, not host-probed · Dual DoD ([TODO.md](TODO.md) Current track): **A** **OPEN** (RS-off park) · **B** **OPEN** until host **interactive SSH login** — 177 **PK_OK**; 178 **SUCCESS wait**; **0.1.183** host FAIL (`Sending command: true` **PASS**; exec 124) historical; GOP isolate; banner / ARP / ping / PK_OK / SUCCESS ≠ close; freestanding class **SKIP** default; Soft ≠ product · **G-AC-1** · **0.2.0** reserved |
+| **As of** | Current stamp is `GJ_IMAGE_VERSION`, recorded in [FLYLOG.md](FLYLOG.md). Dual DoD ([TODO.md](TODO.md) Current track): **A** **OPEN** (RS-off park) · **B** **OPEN** until host **interactive SSH login**. **v0.1.184** is historical, not the live bar. Banner / ARP / ping / PK_OK / SUCCESS ≠ close. Freestanding class **SKIP** default. Soft ≠ product · **G-AC-1** · **0.2.0** reserved |
 | **Law** | Dual **MIT OR Apache-2.0** only; **no GPL** in tree; **G-AC-1** — **not** Linux `.ko`; **Linux-SHAPED UDX** only |
 | **Normative pivot** | [ABI_FIRST_PIVOT.md](ABI_FIRST_PIVOT.md) |
 | **Coding backlog** | [TODO.md](TODO.md) § *Current track* |
@@ -14,7 +14,7 @@
 | **Module path** | [LINUX_MODULE_PATH.md](LINUX_MODULE_PATH.md) — soft loader / staged `.ko`; **not** product AC |
 | **pci_dev plan** | [PCI_DEV_SOFT_LAYOUT.md](PCI_DEV_SOFT_LAYOUT.md) — hostish **0xb40** Strategy A (real probe soft PASS) |
 
-**Honesty rule:** greppable soft PASS / scaffold / soft bridge ≠ product DoD. Dual laptop DoD **A** (USB UDX) stays **OPEN**. Dual DoD **B** (NIC UDX) has **L3 ARP + ping proven** (2026-08-14) and stays **OPEN** until host **interactive SSH login**. Soft lamps do not close either. Bar3: [STEAM_BAR3_STATUS.md](STEAM_BAR3_STATUS.md). T0 product net on QEMU = **virtio**; laptop wire = **UDX**. Freestanding `xhci_msc` / `rtl8168` = **SKIP default**. Soft listen **:22** ≠ host banner. Banner / PK_OK / SUCCESS ≠ login. **G-AC-1.** **Soft ≠ product.** No test-panel photo IDs in public docs. Fly now **v0.1.184** packed, not host-probed. **0.1.183** host FAIL (`Sending command: true` **PASS**; exec 124) historical.
+**Honesty rule:** greppable soft PASS / scaffold / soft bridge ≠ product DoD. Dual laptop DoD **A** (USB UDX) stays **OPEN**. Dual DoD **B** (NIC UDX) has **L3 ARP + ping proven** (2026-08-14) and stays **OPEN** until host **interactive SSH login**. Soft lamps do not close either. Bar3: [STEAM_BAR3_STATUS.md](STEAM_BAR3_STATUS.md). T0 product net on QEMU = **virtio**; laptop wire = **UDX**. Freestanding `xhci_msc` / `rtl8168` = **SKIP default**. Soft listen **:22** ≠ host banner. Banner / PK_OK / SUCCESS ≠ login. **G-AC-1.** **Soft ≠ product.** No test-panel photo IDs in public docs. Current stamp is `GJ_IMAGE_VERSION` / [FLYLOG.md](FLYLOG.md). **v0.1.184** is historical.
 
 **G-AC-1 restated (2026-08-06):** **No Linux `.ko` binary runs in the kernel** as product. Product drivers = **userspace** Linux-shaped hosts over **hot + cold** ABI / DDI·UDX. Soft kernel path with **`freestanding_no_exec`** = eng residual (no in-kernel `.ko` init), **not** “never use Linux drivers.” In-kernel “r8169 owns the wire” is **not** product AC. Freestanding rtl/USB are **demoted** (default **SKIP**) — Dual DoD **B** is **not** freestanding net climb; close only via host **interactive SSH login** on UDX NIC wire. Bind/wire/banner ≠ login. See [TODO.md](TODO.md) · [ABI_FIRST_PIVOT.md](ABI_FIRST_PIVOT.md).
 
@@ -30,18 +30,18 @@
 
 | Item | Fact |
 |------|------|
-| **STATUS title / flash bar** | **STATUS (static) v0.1.136** (historical ARP/ping cut; fly now **v0.1.184** packed, not host-probed) |
+| **STATUS title / flash bar** | **STATUS (static) v0.1.136** is a historical ARP/ping cut. Current stamp is `GJ_IMAGE_VERSION` / [FLYLOG.md](FLYLOG.md). |
 | **Prior soft-land stamp** | **v0.1.98** page-align · **v0.1.97** ROK clflush · earlier soft SKIP exec — eng residual notes below |
 | **Macro** | `GJ_IMAGE_VERSION` in `kernel/include/gj/config.h` (override at build if needed) |
 | **Serial** | `main: image version=…` |
 | **Operator use** | Confirm DUT flash matches the expected cut before claiming lamps or DoD progress |
-| **Next stamp** | **0.2.0** reserved (do not ship). Dual DoD **B** close = host **interactive SSH login**, not :22/banner. Bump 0.1.N only on real flashable cuts. Fly now **v0.1.184** packed, not host-probed. |
+| **Next stamp** | **0.2.0** reserved (do not ship). Dual DoD **B** close = host **interactive SSH login**, not :22/banner. Bump 0.1.N only on a real flashable cut the operator asked for. Do not invent N. Current record is [FLYLOG.md](FLYLOG.md). |
 
-### DUT STATUS (historical **v0.1.136** ARP/ping cut — fly now **v0.1.184** packed, not host-probed; aligns [TODO.md](TODO.md) Current track)
+### DUT STATUS (historical **v0.1.136** ARP/ping cut — current stamp is `GJ_IMAGE_VERSION` / [FLYLOG.md](FLYLOG.md); aligns [TODO.md](TODO.md) Current track)
 
 | Item | DUT / fly status |
 |------|------------------|
-| **Flash bar** | historical **STATUS (static) v0.1.136** · fly now **v0.1.184** packed, not host-probed |
+| **Flash bar** | historical **STATUS (static) v0.1.136** · current stamp is `GJ_IMAGE_VERSION` / [FLYLOG.md](FLYLOG.md) |
 | **Soft ≠ product** | Soft lamps ≠ product close |
 | **G-AC-1** | No Linux `.ko` in-kernel as product |
 | **Freestanding rtl** | **SKIP** (`GJ_RTL8168_PROBE=0`) — not Dual DoD **B** |
@@ -52,7 +52,7 @@
 | **T0 product net** | **virtio-net** on QEMU; laptop wire is **UDX** |
 | **Bar3** | [STEAM_BAR3_STATUS.md](STEAM_BAR3_STATUS.md) only (**OPEN**) |
 
-### Stamp **v2026.08.04.16** (prior soft-land cut; historical fly **v0.1.97**; fly now **v0.1.184** packed, not host-probed)
+### Stamp **v2026.08.04.16** (prior soft-land cut; historical fly **v0.1.97**; current stamp is `GJ_IMAGE_VERSION` / [FLYLOG.md](FLYLOG.md))
 
 | Item | Fact |
 |------|------|

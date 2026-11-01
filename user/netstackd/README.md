@@ -1,7 +1,7 @@
 # netstackd (leftover smoke)
 
 Userspace network-door smoke for GreenJade — freestanding live daemon + host
-UDP-echo. **Not** Dual DoD **B** mid-hop. Fly **v0.1.184** (packed, not host-probed; Dual DoD **A/B OPEN**; **0.2.0** reserved) product `:22` is:
+UDP-echo. **Not** Dual DoD **B** mid-hop. Current stamp is `GJ_IMAGE_VERSION` ([docs/FLYLOG.md](../../docs/FLYLOG.md); Dual DoD **A/B OPEN**; **0.2.0** reserved). Product `:22` is:
 
 ```text
 rtl8168_udx → kernel net_tcp → OpenSSH :22

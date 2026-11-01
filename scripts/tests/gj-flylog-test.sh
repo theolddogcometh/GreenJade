@@ -69,5 +69,24 @@ printf '\n## 0.1.482\ndate: unknown\ncommit: unknown\nelf-sha256: none\nscore: U
 # 9 GJ_FLYLOG_ALLOW=1 -> 0 (still in the failing dir of case 8)
 GJ_FLYLOG_ALLOW=1 ./scripts/check-flylog.sh >/dev/null 2>&1; expect 0 $? "allow override skips"
 
+# 10 prestamp heading is not an entry: bump, then a plain write fills it
+d=$(mkfix 0.1.482) || exit 3; cd "$d"
+./scripts/gj-flylog.sh --score 'real' --status 'PACKED' >/dev/null
+./scripts/gj-flylog.sh --prestamp 0.1.483 >/dev/null
+printf '#define GJ_IMAGE_VERSION  "%s"\n' 0.1.483 > kernel/include/gj/config.h
+./scripts/gj-flylog.sh --score 'pending build' --status 'PACKING' >/dev/null; w=$?
+expect 0 "$w" "prestamp heading is filled, not skipped"
+./scripts/check-flylog.sh >/dev/null 2>&1; expect 0 $? "gate passes after filling prestamp"
+if [ "$(grep -c '^## 0\.1\.483$' docs/FLYLOG.md)" = 1 ]; then echo "ok   prestamp single heading"; else echo "FAIL prestamp duplicated heading"; fails=$((fails+1)); fi
+count "prestamp single heading"
+if grep -q '^prestamp:' docs/FLYLOG.md; then echo "FAIL prestamp line survived the fill"; fails=$((fails+1)); else echo "ok   prestamp line replaced"; fi
+count "prestamp line replaced"
+
+# 11 a finished entry is left alone (still in the filled dir of case 10)
+./scripts/gj-flylog.sh --score 'other' --status 'OTHER' >/dev/null; w=$?
+expect 0 "$w" "finished entry exits 0"
+if grep -q '^score: pending build$' docs/FLYLOG.md && ! grep -q '^score: other$' docs/FLYLOG.md; then echo "ok   finished entry kept"; else echo "FAIL finished entry overwritten"; fails=$((fails+1)); fi
+count "finished entry kept"
+
 echo "gj-flylog-test: $((runs-fails))/$runs"
 [ "$fails" = 0 ]

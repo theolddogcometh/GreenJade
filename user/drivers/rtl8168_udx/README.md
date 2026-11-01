@@ -8,7 +8,7 @@
 | **Role** | Userspace **Dual DoD B** product residual host vs [libudx](../../udx/) |
 | **QEMU T0 net** | **virtio-net** on QEMU/CI. Laptop wire is this UDX host |
 | **Dual DoD B** | **OPEN** until host **interactive SSH login**. Banner / :22 / ARP / ping / PK_OK / SUCCESS ≠ close. **L3 ARP + ping proven** (2026-08-14) on lab **10.200.125.50** |
-| **Fly bar** | Match kernel `GJ_IMAGE_VERSION` (**STATUS (static) v0.1.184**; packed, not host-probed). Dual DoD **A/B OPEN**. **0.2.0** reserved |
+| **Fly bar** | Match kernel `GJ_IMAGE_VERSION`. Current record is [docs/FLYLOG.md](../../../docs/FLYLOG.md). Dual DoD **A/B OPEN**. **0.2.0** reserved |
 
 ## Honesty (read first)
 

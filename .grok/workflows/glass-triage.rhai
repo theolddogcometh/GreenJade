@@ -77,7 +77,7 @@ if probes != "" {
     host_p += "No args.probes. Search the session/workspace for ping/arping/nc/ssh paste. ";
     host_p += "If none, every host check is OPEN.\n";
 }
-host_p += "Rows for: arping, ping, nc banner SSH-2.0-GreenJade_sshd, ssh -v KEX/hostkey, PK_OK, SUCCESS (not login).\n";
+host_p += "Rows for: arping, ping, nc banner (not the abandoned sshd_gj banner), ssh -v KEX/hostkey, PK_OK, SUCCESS (not login).\n";
 host_p += "result PASS/FAIL/OPEN. Banner / PK_OK / SUCCESS are not interactive login. Do not edit.\n";
 
 let open_p = "";
@@ -87,7 +87,7 @@ open_p += fly_stamp;
 open_p += " boot even if glass and banner look good.\n";
 open_p += "Read AGENTS.md and docs/TODO.md current track. Rows {check, result, evidence} ";
 open_p += "for Dual DoD A, Dual DoD B interactive login, live dash, 0.2.0, bar3.\n";
-open_p += "result should be OPEN unless host interactive login or USB path was proven in args.probes. ";
+open_p += "result stays OPEN. Probe paste cannot close Dual DoD A or B. ";
 open_p += "Do not close from lamps. Do not edit. Do not densify.\n";
 
 let jobs = [];

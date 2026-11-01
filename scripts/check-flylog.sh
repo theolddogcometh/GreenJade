@@ -4,13 +4,13 @@
 # The CURRENT entry must carry real date/commit/score/status keys and must
 # NOT contain stub words (unknown / UNDOCUMENTED). Past stub entries pass:
 # they are honest "no record at the time" markers.
-# Operator override: GJ_FLYLOG_ALLOW=1 (weaker than flash — see plan Risks).
+# Operator override: GJ_FLYLOG_ALLOW=1. Not an agent shortcut.
 set -eu
 root="$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)"
 cd "$root"
 
 if [ "${GJ_FLYLOG_ALLOW:-0}" = "1" ]; then
-  echo "check-flylog: OVERRIDE GJ_FLYLOG_ALLOW=1 — AGENTS.md fly law: this is an operator (parent-shell) decision, not an agent shortcut"
+  echo "check-flylog: OVERRIDE GJ_FLYLOG_ALLOW=1 — operator decision, not an agent shortcut"
   exit 0
 fi
 

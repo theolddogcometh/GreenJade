@@ -3,7 +3,7 @@
 > ARCHIVE (2026-11-01): fly records for 0.1.482 onward live in docs/FLYLOG.md.
 > Do not append new fly sections here. make flylog-check enforces the new law.
 
-## Fly this cut — **v0.1.481** · PHY poll after cold autoneg (not host-probed)
+## Archived cut — **v0.1.481** · PHY poll after cold autoneg (not the current fly)
 
 **0.1.481.** **0.1.480** glass (`~/Pictures/20261023_232444929.JPG`) was `STATUS (STATIC) V0.1.480` with hold 4 `UDX INJ=0 TX=0 LNK=0` and TCP counters at zero. That line is the spawn placeholder. r8169 waited about 3 s for autoneg and then stopped reading the PHY. This cut keeps reading it and rewrites hold 4 `lnk=` when the bit changes. Dual DoD **A/B OPEN**. Never `USBCMD.RS=1`. **0.2.0** reserved. ESP `drivers/rtl8168_udx` stays **SKIP**. NIC object is `drivers/r8169_udx`. Pack proof = extracted ESP GPT p1 @ 1 MiB. Flash is human. Tester `10.200.125.214` had no route while this image was built (the laptop is on GreenJade).
 

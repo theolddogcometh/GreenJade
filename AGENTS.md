@@ -21,7 +21,7 @@ in chat.
 | **Dual DoD A** | USB via `xhci_udx`. **OPEN** until host USB path. Scratchpad ≠ close. Never `USBCMD.RS=1` unless the operator named that experiment. |
 | **Dual DoD B** | NIC + stack + sshd. **OPEN** until host **interactive SSH login**. Banner / ARP / ping / PK_OK / SUCCESS are proven-class, not close. |
 | **0.2.0** | Reserved. Do not ship. Operator close (2026-09-09): **Linux-ABI net** + **SSH shell login** + **file transfer** + **USB drive write**. Not live dash, GPU, Steam, or bar3. |
-| **Fly stamp** | `GJ_IMAGE_VERSION` in `kernel/include/gj/config.h`. Do **not invent the next N**. Bump only on a real flashable cut the operator asked for. Bump ⇒ FLYLOG entry (`--prestamp` heading if the early hook is live) BEFORE make; packer is sole FLYLOG writer; one commit `fly <stamp>: ...` after the honesty audit. |
+| **Fly stamp** | `GJ_IMAGE_VERSION` in `kernel/include/gj/config.h`. Do **not invent the next N**. Bump only on a real flashable cut the operator asked for. Bump ⇒ FLYLOG entry (`--prestamp` heading if the early hook is live) BEFORE `make hwtest-img`; packer is sole FLYLOG writer; one commit `fly <stamp>: ...` after the honesty audit. |
 | **Vendor source** | Non-dual licenses live **only** under `third_party/<license>/`. Do not mix into `kernel/`, `user/`, `scripts/`, or `abandoned/`. Table: [PROVENANCE.md](third_party/PROVENANCE.md). Gate: `make license`. |
 
 **Never claim:** Dual DoD A/B close, bar3 / Deck Top 50, Steam client, live dash, interactive SSH login — unless the operator has host evidence on **that** stamp.
@@ -86,7 +86,7 @@ make assurance-check      # L1 only — not Dual DoD close
 make drivers-udx dash
 make hwtest-img           # build/greenjade-hwtest.img
 ./scripts/gj-image-version.sh --report
-make flylog-check           # every stamp 0.1.482..current has a real docs/FLYLOG.md entry
+make flylog-check           # heading for every stamp 0.1.482..current; four keys and no stub words on the current entry only
 ./scripts/gj-flylog.sh --score "..." --status "..."   # record this stamp (PACKING pre-build, --revise after prove)
 ```
 

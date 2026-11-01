@@ -14,7 +14,7 @@ Hard rules:
 - New vendor: matching license folder + NOTICE + PROVENANCE row.
 - Packed binaries need /usr/share/licenses/ texts (stage-rootfs.sh).
 - Gate: make license. Leak of ed25519.c or vendor COPYING/LICENCE into
-  kernel/user/abandoned/scripts is FAIL.
+  kernel/user/abandoned/scripts/.grok is FAIL.
 - Do not close Dual DoD from a license PASS.
 """
 default_capability_mode = "read-only"

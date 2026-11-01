@@ -133,7 +133,7 @@ for sh in shards {
     pr += " -- <those prefixes> and read the files. ";
     if sh.id == "pack-proof" {
         pr += "If build/greenjade-hwtest.img exists, extract ESP at offset 1048576 and hash KERNEL vs build/greenjade.elf. ";
-        pr += "build/esp is not evidence. Do not flash. Run make assurance-check if cheap; do not rebuild the 2GiB image unless it is missing.\n";
+        pr += "build/esp is not evidence. Do not flash. Do not run make. Do not rebuild the image.\n";
     }
     pr += "Report at most 8 concrete {file, issue} bugs, claim errors, or pack-proof gaps. ";
     pr += "Empty findings is valid only after you inspected the assigned prefixes. ";

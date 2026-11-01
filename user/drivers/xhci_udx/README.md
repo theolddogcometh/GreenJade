@@ -8,7 +8,7 @@
 | **Runtime** | Links **libudx** (`user/udx/`) - Linux-shaped `probe` / `quiesce` / `remove` |
 | **Dual DoD A** | **OPEN** — RS-off product program; BOT/MSC stick **not** closed |
 | **Scratchpad clamp** | `XHCI_PROD_SPAD_PAGES_CLAMP` **64** (a12f typically 31). **USBCMD.RS=0**. Dual DoD A **OPEN** (`need=usbcmd_rs`). |
-| **Fly bar** | Match kernel `GJ_IMAGE_VERSION` (**STATUS (static) v0.1.184**; packed, not host-probed). Dual DoD **A/B OPEN**. Never `USBCMD.RS=1`. **0.2.0** reserved |
+| **Fly bar** | Match kernel `GJ_IMAGE_VERSION`. Current record is [docs/FLYLOG.md](../../../docs/FLYLOG.md). Dual DoD **A/B OPEN**. Never `USBCMD.RS=1`. **0.2.0** reserved |
 | **Program** | real_ddi+gate: halt if RS/HCH running, public xECP walk + USBLEGSUP OS handshake (missing → `usblegsup=0` continue; timeout → SKIP), then scratchpad DCBAA[0] + once RS-off `CONFIG`/`DCBAAP`/`CRCR`/`ERST*` + `IMAN.IE` IR0 + post-IMAN IRQ_BIND + command-ring doorbell name/fail-close + once-read public PORTSC CCS (`product program PASS`); never set `USBCMD.RS`; never ring doorbell while halted; never write PORTSC; `doorbell=OPEN` · `need=usbcmd_rs` |
 | **Freestanding MSC** | **SKIP** default (`GJ_XHCI_MSC_PROBE=0`) — not product |
 

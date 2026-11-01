@@ -3,7 +3,7 @@
 | Field | Value |
 |-------|--------|
 | **Status** | Living process notes (not a certification claim) |
-| **As of** | 2026-08-21 · fly **v0.1.184** packed, not host-probed (exec TX drain after 183 Sending command **PASS** / exec 124; not login; GOP isolate; Dual DoD A/B OPEN; **0.2.0** reserved) |
+| **As of** | 2026-08-21 note is historical (fly **v0.1.184** packed, not host-probed). Current identity is `GJ_IMAGE_VERSION` in `kernel/include/gj/config.h`, recorded in [FLYLOG.md](FLYLOG.md). Do not bake a new N here. Dual DoD A/B OPEN. **0.2.0** reserved. |
 | **Law** | Dual **MIT OR Apache-2.0** for product; **no GPL** in the product core. Vendor only under [`third_party/<license>/`](../third_party/PROVENANCE.md). |
 | **Lawful use** | **You** must not use this project where illegal — [LEGAL_DISCLAIMER.md](LEGAL_DISCLAIMER.md) (not legal advice; not DO-178C) |
 | **Inspiration** | **DO-178C** habits (objectives, evidence, independence, config identity) + **Richard Hipp / SQLite** reliability lessons (test what you fly, do not trust compilers alone, design for testability) — **not** DO-178C compliance or “we are SQLite” |
@@ -22,7 +22,7 @@ make assurance-check          # scripts/gj-assurance-check.sh — H1/H3 + SKIP +
 make image-version            # stamp report; not Dual DoD close
 ```
 
-Soft≠product: `assurance-check` **PASS** ≠ Dual DoD **A/B** close (still needs stamped flash + host USB path for **A** + host **interactive SSH login** for **B**). Banner / `nc` Connected / arping / ping / a one-shot `ssh … true` **exit 0** are proven-class, not B close. Fly **0.1.184** packed, not host-probed. **0.1.183** host: `Sending command: true` **PASS**; exec 124. **L1 alone never closes Dual DoD.**
+Soft≠product: `assurance-check` **PASS** ≠ Dual DoD **A/B** close (still needs stamped flash + host USB path for **A** + host **interactive SSH login** for **B**). Banner / `nc` Connected / arping / ping / a one-shot `ssh … true` **exit 0** are proven-class, not B close. Current identity is `GJ_IMAGE_VERSION` in [FLYLOG.md](FLYLOG.md). **0.1.184** and **0.1.183** are historical. **L1 alone never closes Dual DoD.**
 
 ### L1 check surfaces (`gj-assurance-check.sh`)
 
@@ -37,7 +37,7 @@ Soft≠product: `assurance-check` **PASS** ≠ Dual DoD **A/B** close (still nee
 | **UDX deepen** | Missing surface headers (ddi/pci/host/…) · runtime src · `xhci_udx` README parity · thin host `.c` Soft!=product / freestanding SKIP honesty | Headers/src/hosts ≠ product AC; Soft residual |
 | **Soft≠product / L1 honesty** | Docs/script claim Dual DoD close from L1, or drop L3 interactive-login close rule | **PASS ≠ Dual DoD close** |
 | **Stamp / dual license** | Missing `GJ_IMAGE_VERSION` or thin dual MIT/Apache greps | Identity only; not product PASS |
-| **Flash bar** | Stamp shape not `0.N.N` (current fly **v0.1.184**) or historical `YYYY.MM.DD.N` | **Test what you fly**; L3 needs this stamp on media |
+| **Flash bar** | Stamp shape not `0.N.N` (identity is `GJ_IMAGE_VERSION`; **v0.1.184** is a historical example, not the current fly) or historical `YYYY.MM.DD.N` | **Test what you fly**; L3 needs this stamp on media |
 | **H2 heuristic** | (warn only) high `kprintf` count in virtio_net | Stamp-storm class watch |
 
 Greppable L1 tokens: `gj-assurance-check` · `assurance: lite` · `Soft!=product` · `freestanding_no_exec` · `freestanding SKIP` · `GJ_RTL8168_PROBE` · `GJ_XHCI_MSC_PROBE` · `UDX` · `G-AC-1` · `product=UDX+ABI` · `test what you fly`
@@ -127,7 +127,7 @@ DO-178C-style plan *roles*, not certification binders.
 |-------|--------|--------------|
 | Compile | `make build/greenjade.elf` (and unit objects) | Syntax / Werror only — **not** correctness |
 | Soft residual | Greppable serial lamps | **Not** DoD close |
-| Lab flash | `make hwtest-img` · `install-hwtest-usb` | Config baseline |
+| Lab flash | `make hwtest-img` packs. `install-hwtest-usb` is **operator-only** (real shell). Agents do not flash. | Config baseline |
 | Lab panel | STATUS title + NET/R counters | Supporting only — **not** host reachability |
 | Lab DoD **B** | Host **interactive SSH login** against **stamped guest**. arping/ping/`nc` are proven-class | **Required independent** to close |
 | FAULT | No `STATUS FAULT PINNED`; run loop continues | DUT photo / serial |
@@ -147,7 +147,7 @@ DO-178C-style plan *roles*, not certification binders.
 | Host `gj-image-version.sh` | Pre-flash identity check |
 
 **Rules:**
-1. Dual DoD evidence **must name the stamp** (e.g. current fly flash bar `v0.1.184`; **v0.1.178** historical SUCCESS proven, not live bar).
+1. Dual DoD evidence **must name the stamp** (`GJ_IMAGE_VERSION` on that boot). **v0.1.184** and **v0.1.178** are historical examples, not the live bar.
 2. Tree residual after pack is **not** on DUT until re-image.
 3. Do not close DoD against “latest workspace” without a flash bar.
 4. **Test what you fly:** host probes exercise the **flashed** image, not an unstamped ELF left in `build/`.
@@ -439,7 +439,7 @@ This document does **not** make GreenJade airborne software, DO-178C-compliant, 
 **Canonical product driver law:** [ABI_FIRST_PIVOT.md](ABI_FIRST_PIVOT.md).  
 **Canonical bar3:** [STEAM_BAR3_STATUS.md](STEAM_BAR3_STATUS.md).  
 **Tree L1 check:** `make assurance-check` · `scripts/gj-assurance-check.sh` (H1/H3 · freestanding SKIP deepen · freestanding_no_exec · UDX deepen · Soft≠product · flash bar stamp shape).  
-**Image identity:** `make image-version` · `scripts/gj-image-version.sh --report` (stamp ≠ product PASS; current fly flash bar e.g. `v0.1.184`; **v0.1.178** historical SUCCESS, not live bar).
+**Image identity:** `make image-version` · `scripts/gj-image-version.sh --report` (stamp ≠ product PASS; identity is `GJ_IMAGE_VERSION`; **v0.1.184** / **v0.1.178** are historical, not the live bar).
 
 ---
 

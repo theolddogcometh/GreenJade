@@ -6,7 +6,7 @@
 
 | Field | Value |
 |-------|--------|
-| **Date** | 2026-08-03 (wave diary; fly now **v0.1.184** packed, not host-probed) |
+| **Date** | Wave diary. Current stamp is `GJ_IMAGE_VERSION` / [FLYLOG.md](FLYLOG.md). **v0.1.184** is historical, not the live bar. |
 | **Wave** | GreenJade ABI-first + module-path (honesty refresh) |
 | **Bar3** | **OPEN** — NOT-TRIED × 50. Dual DoD A/B are **not** bar3. |
 | **Deck Top 50** | **NOT-TRIED × 50** (no title PASS) |

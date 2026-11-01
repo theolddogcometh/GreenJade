@@ -46,6 +46,7 @@ C_SRCS := \
 	kernel/mm/user_copy.c \
 	kernel/mm/smep_maps.c \
 	kernel/mm/fault.c \
+	kernel/mm/stack_res.c \
 	kernel/arch/x86_64/timer.c \
 	kernel/arch/x86_64/apic.c \
 	kernel/arch/x86_64/x2apic.c \
@@ -129,6 +130,8 @@ S_SRCS := \
 	kernel/proc/vfsd_embed.S \
 	kernel/proc/shell_embed.S \
 	kernel/proc/ls_embed.S \
+	kernel/proc/less_embed.S \
+	kernel/proc/less_help.S \
 	user/protonrt-server/server.S
 
 C_OBJS := $(patsubst %.c,$(BUILD)/%.o,$(C_SRCS))
@@ -153,7 +156,7 @@ UDX_EXAMPLE := $(BUILD)/udx_skeleton
 
 UDX_CFLAGS := -std=c11 -Wall -Wextra -Werror -Iuser/udx/include -Iuser/udx/src -Iuser/libgj/include -O2 -g
 
-.PHONY: all clean run license udx udx-example udx-fs ddi-host-gj drivers-udx uefi-stub uefi greenjade.efi ovmf smoke stage-esp stage-rootfs install-img install-usb live-iso hwtest-img install-hwtest-usb linux-hwtest-img install-linux-hwtest hwtest-ssh-setup steam-fetch steam-stage steam-host-prep steam-host-prep-all steam-to-persist steam-to-rootfs userland vulkan-icd sessiond sessiond-gj netstackd netstackd-gj sshd-gj storaged storaged-gj shell-gj ld-gj libcgj libgj-so libgj-gnu vfsd-gj personality-gj dash ls openssh-gj openssl-gj openssl-libcgj openssh-host openssh-host-sshd openssh-dut
+.PHONY: all clean run license udx udx-example udx-fs ddi-host-gj drivers-udx uefi-stub uefi greenjade.efi ovmf smoke stage-esp stage-rootfs install-img install-usb live-iso hwtest-img install-hwtest-usb linux-hwtest-img install-linux-hwtest hwtest-ssh-setup steam-fetch steam-stage steam-host-prep steam-host-prep-all steam-to-persist steam-to-rootfs userland vulkan-icd sessiond sessiond-gj netstackd netstackd-gj sshd-gj storaged storaged-gj shell-gj ld-gj libcgj libgj-so libgj-gnu vfsd-gj personality-gj dash ls openssh-gj openssl-gj openssl-libcgj openssh-host openssh-host-sshd openssh-dut flylog-check
 
 all: $(KERNEL)
 
@@ -232,7 +235,7 @@ collect-linux-drivers:
 	chmod +x scripts/collect-linux-drivers.sh
 	./scripts/collect-linux-drivers.sh $(BUILD)/linux-drivers
 
-hwtest-img: greenjade.efi $(KERNEL) userland collect-linux-drivers
+hwtest-img: greenjade.efi $(KERNEL) userland collect-linux-drivers | flylog-check
 	chmod +x scripts/make-hwtest-img.sh
 	./scripts/make-hwtest-img.sh $(BUILD)/greenjade-hwtest.img
 
@@ -383,6 +386,7 @@ INIT_ELF := $(BUILD)/user/init.elf
 SHELL_ELF := $(BUILD)/user/shell.elf
 DASH_ELF := $(BUILD)/user/dash.elf
 LS_ELF := $(BUILD)/user/ls.elf
+LESS_ELF := $(BUILD)/user/less.elf
 LD_GJ_ELF := $(BUILD)/user/ld-gj.so.1
 
 SESSIOND_GJ_ELF := $(BUILD)/user/sessiond.elf
@@ -697,10 +701,10 @@ $(HDA_CLIENT_GJ_ELF): user/hda_client/hda_gj.c $(LIBGJ) user/init/user.ld \
 
 IFCONFIG_ELF := $(BUILD)/user/ifconfig.elf
 
-userland: $(INIT_ELF) $(SHELL_ELF) $(DASH_ELF) $(LS_ELF) $(LD_GJ_ELF) $(LIBCGJ) $(LIBC_SO) \
+userland: $(INIT_ELF) $(SHELL_ELF) $(DASH_ELF) $(LS_ELF) $(LESS_ELF) $(LD_GJ_ELF) $(LIBCGJ) $(LIBC_SO) \
 	$(LIBGJ_SO) $(LIBGJ_GNU) $(SESSIOND_GJ_ELF) $(NETSTACKD_GJ_ELF) \
 	$(STORAGED_GJ_ELF) $(VFSD_GJ_ELF) $(IFCONFIG_ELF)
-	@echo "userland: $(INIT_ELF) $(SHELL_ELF) $(DASH_ELF) $(LS_ELF) $(LD_GJ_ELF) $(LIBC_SO) $(LIBGJ_SO) $(LIBGJ_GNU) $(SESSIOND_GJ_ELF) $(NETSTACKD_GJ_ELF) $(STORAGED_GJ_ELF) $(VFSD_GJ_ELF) $(IFCONFIG_ELF)"
+	@echo "userland: $(INIT_ELF) $(SHELL_ELF) $(DASH_ELF) $(LS_ELF) $(LESS_ELF) $(LD_GJ_ELF) $(LIBC_SO) $(LIBGJ_SO) $(LIBGJ_GNU) $(SESSIOND_GJ_ELF) $(NETSTACKD_GJ_ELF) $(STORAGED_GJ_ELF) $(VFSD_GJ_ELF) $(IFCONFIG_ELF)"
 
 ifconfig: $(IFCONFIG_ELF)
 	@echo "ifconfig: $(IFCONFIG_ELF)"
@@ -964,6 +968,54 @@ $(LS_ELF): $(LS_OBJS) user/init/user.ld
 		(echo "ls: need $(BUILD)/user/libcgj.a (make libcgj)" >&2; exit 1)
 	$(CC) -nostdlib -static -T user/init/user.ld -z max-page-size=0x1000 \
 		-o $@ $(LS_OBJS) $(BUILD)/user/libcgj.a -lgcc
+	@echo "built $@"
+
+# OpenBSD less (Less License). more is this binary when argv[0] is more.
+LESS_SRC := third_party/bsd/openbsd-less
+LESS_GEN := $(BUILD)/user/less
+LESS_CFLAGS := -std=c11 -ffreestanding -fno-builtin -fno-stack-protector \
+	-fno-pic -mno-red-zone -msse2 \
+	-Wall -Iuser/less/include -I$(LESS_SRC) -Iuser/libcgj/include \
+	-DSYSDIR='"/etc"' -DHELPDIR='"/usr/share/misc"' \
+	-include user/less/include/gj_less.h -g -O2
+LESS_VENDOR_SRCS := \
+	main.c screen.c brac.c ch.c charset.c cmdbuf.c command.c cvt.c \
+	decode.c edit.c filename.c forwback.c ifile.c input.c jump.c \
+	line.c linenum.c lsystem.c mark.c optfunc.c option.c opttbl.c \
+	os.c output.c pattern.c position.c prompt.c search.c signal.c \
+	tags.c ttyin.c version.c
+LESS_OBJS := \
+	$(LESS_GEN)/crt0.o \
+	$(LESS_GEN)/glue.o \
+	$(LESS_GEN)/termcap.o \
+	$(addprefix $(LESS_GEN)/,$(LESS_VENDOR_SRCS:.c=.o))
+
+less: $(LESS_ELF)
+	@echo "less: $(LESS_ELF) (more is this binary)"
+
+$(LESS_GEN)/crt0.o: user/less/crt0.S
+	@mkdir -p $(dir $@)
+	$(CC) -ffreestanding -c -o $@ $<
+
+$(LESS_GEN)/glue.o: user/less/glue.c user/less/include/gj_less.h
+	@mkdir -p $(dir $@)
+	$(CC) $(LESS_CFLAGS) -c -o $@ $<
+
+$(LESS_GEN)/termcap.o: user/less/termcap.c user/less/include/term.h
+	@mkdir -p $(dir $@)
+	$(CC) $(LESS_CFLAGS) -c -o $@ $<
+
+$(LESS_GEN)/%.o: $(LESS_SRC)/%.c $(LESS_SRC)/less.h $(LESS_SRC)/defines.h
+	@mkdir -p $(dir $@)
+	$(CC) $(LESS_CFLAGS) -c -o $@ $<
+
+$(LESS_ELF): $(LESS_OBJS) user/init/user.ld
+	@mkdir -p $(dir $@)
+	@test -f $(BUILD)/user/libcgj.a || \
+		(echo "less: need $(BUILD)/user/libcgj.a (make libcgj)" >&2; exit 1)
+	$(CC) -nostdlib -static -T user/init/user.ld -z max-page-size=0x1000 \
+		-Wl,--allow-multiple-definition \
+		-o $@ $(LESS_OBJS) $(BUILD)/user/libcgj.a -lgcc
 	@echo "built $@"
 
 # ---------------------------------------------------------------------------
@@ -28467,6 +28519,10 @@ $(BUILD)/kernel/proc/hda_client_embed.o: $(HDA_CLIENT_GJ_ELF)
 $(BUILD)/kernel/proc/vfsd_embed.o: $(VFSD_GJ_ELF)
 $(BUILD)/kernel/proc/shell_embed.o: $(DASH_ELF)
 $(BUILD)/kernel/proc/ls_embed.o: $(LS_ELF)
+$(BUILD)/kernel/proc/less_embed.o: $(LESS_ELF)
+$(BUILD)/kernel/proc/less_help.o: third_party/bsd/openbsd-less/less.hlp \
+	third_party/bsd/openbsd-less/more.hlp \
+	third_party/bsd/openbsd-less/LICENSE
 
 kernel/proc/init_embed.S: $(INIT_ELF)
 kernel/proc/openssh_sshd_embed.S: $(OPENSSH_DUT_SSHD)
@@ -28484,6 +28540,7 @@ kernel/proc/hda_client_embed.S: $(HDA_CLIENT_GJ_ELF)
 kernel/proc/vfsd_embed.S: $(VFSD_GJ_ELF)
 kernel/proc/shell_embed.S: $(DASH_ELF)
 kernel/proc/ls_embed.S: $(LS_ELF)
+kernel/proc/less_embed.S: $(LESS_ELF)
 
 $(KERNEL): $(OBJS) kernel/arch/x86_64/linker.ld $(INIT_ELF)
 	@mkdir -p $(dir $@)
@@ -28510,6 +28567,9 @@ license:
 	./scripts/check-license.sh
 	chmod +x scripts/check-third-party-license.sh
 	./scripts/check-third-party-license.sh
+
+flylog-check:
+	./scripts/check-flylog.sh
 
 clean:
 	rm -rf $(BUILD)

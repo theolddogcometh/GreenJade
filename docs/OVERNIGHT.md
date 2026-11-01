@@ -1,5 +1,8 @@
 # Overnight OpenSSH — Dual DoD B
 
+> 2026-11-01: durable overnight law is AGENTS.md §Overnight (hard); the log of
+> cycles is docs/FLYLOG.md. This file keeps cycle notes only.
+
 Law: [AGENTS.md](../AGENTS.md). Stamp `GJ_IMAGE_VERSION`. Dual DoD **B OPEN** until host
 **interactive SSH login** on **10.200.125.50**. Banner / `nc` Connected / PK_OK /
 SUCCESS / QEMU `SSH-2.0` ≠ close. No flash. No DUT relink unless named. No stamp invent.

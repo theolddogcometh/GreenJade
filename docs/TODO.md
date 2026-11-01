@@ -1,5 +1,8 @@
 # GreenJade — Coding TODO
 
+> ARCHIVE (2026-11-01): fly records for 0.1.482 onward live in docs/FLYLOG.md.
+> Do not append new fly sections here. make flylog-check enforces the new law.
+
 Track implementation. Check boxes as you go.  
 Policy: pure C, **MIT OR Apache-2.0**, no GPL, no OOP.  
 **Priorities: 1. Security → 2. Performance → 3. Portability → 4. Readability** (**do not reorder for games**)  

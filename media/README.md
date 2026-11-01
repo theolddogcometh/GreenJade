@@ -3,6 +3,9 @@
 Canonical stills for **major-milestone** Patreon / X only (`pr-writer`).
 Do not invent a new mascot or logo. Soft≠product: art is not Dual DoD close.
 
+media/fly/<stamp>/ = DUT glass/probe EVIDENCE bound to docs/FLYLOG.md entries.
+Not pr-writer still material; never publish or pick up for Patreon/X.
+
 ## Brand (always prefer these over a blank `image_gen`)
 
 | File | Use |

@@ -6,6 +6,7 @@ let meta = #{
         #{ title: "Inventory", detail: "stamp, dirty sources, image mtime" },
         #{ title: "Build", detail: "drivers-udx, dash, kernel, hwtest-img" },
         #{ title: "Prove", detail: "extract ESP from the image and hash" },
+        #{ title: "Flylog", detail: "revise current FLYLOG entry; commit after Honesty" },
         #{ title: "Honesty", detail: "docs vs stamp; Dual DoD wording" },
         #{ title: "Report", detail: "ready / not-ready; flash stays human" },
     ],
@@ -95,6 +96,7 @@ phase("Build");
 let build_prompt = "";
 build_prompt += "You are GreenJade hwtest-packer. Read AGENTS.md. Use tools. Do not flash. ";
 build_prompt += "Do not bump GJ_IMAGE_VERSION. Do not edit product sources.\n";
+build_prompt += "First run: ./scripts/gj-flylog.sh --score 'pending build' --status 'PACKING' (exits 0 if the entry already exists). Then make hwtest-img — its flylog-check prereq needs that entry.\n";
 build_prompt += "Working stamp: " + stamp + "\n";
 build_prompt += "If build/greenjade-hwtest.img already matches this tree and ";
 build_prompt += "./scripts/gj-image-version.sh --report equals that stamp, set ok=true and say so.\n";
@@ -141,10 +143,28 @@ let prove_ok = false;
 if proved_out != () && proved_out.ok == true { prove_ok = true; }
 if prove_ok { log("prove ok"); } else { log("prove not ok"); }
 
+phase("Flylog");
+let fly_prompt = "";
+fly_prompt += "You are GreenJade hwtest-packer. Read AGENTS.md and docs/FLYLOG.md.\n";
+fly_prompt += "prove_ok=" + (if prove_ok { "true" } else { "false" }) + "\n";
+fly_prompt += "If prove_ok=true, run:\n";
+fly_prompt += "  ./scripts/gj-flylog.sh --revise --score '<one line of packed facts>' --status 'PACKED-NOT-FLASHED · DOD A=OPEN B=OPEN'\n";
+fly_prompt += "Do not commit (commit happens after Honesty). Do not flash. Do not bump GJ_IMAGE_VERSION.\n";
+fly_prompt += "Return JSON with ok=true only if the revise ran; stamp=\"" + stamp + "\"; notes=one line.\n";
+let flown = agent(fly_prompt, #{
+    label: "flylog",
+    agent_type: "hwtest-packer",
+    capability_mode: "execute",
+    output_schema: pack_schema,
+});
+let flown_out = output_map(flown);
+let fly_ok = flown_out != () && get(flown_out, "ok") == true;
+if fly_ok { log("flylog revised"); } else { log("flylog not revised"); }
+
 phase("Honesty");
 let hon_docs = "";
 hon_docs += "You are GreenJade honesty-auditor (fail-closed, no-densify). Read-only tools only.\n";
-hon_docs += "Read AGENTS.md, README.md (lab/STATUS table), docs/HWTEST_TOMORROW.md, docs/TODO.md ";
+hon_docs += "Read AGENTS.md, README.md (lab/STATUS table), docs/FLYLOG.md (entry ## " + stamp + "), docs/TODO.md ";
 hon_docs += "(current track only), kernel/include/gj/fb_console.h hold map.\n";
 hon_docs += "Stamp under review: " + stamp + "\n";
 hon_docs += "Find at most 8 {file, issue} where docs claim a different fly bar, claim Dual DoD close, ";
@@ -152,7 +172,7 @@ hon_docs += "claim 0.2.0, or treat L1 assurance as L3. Empty list only after rea
 hon_docs += "Do not edit. Do not suggest densify.\n";
 let hon_claim = "";
 hon_claim += "You are GreenJade honesty-auditor (fail-closed, no-densify). Read-only tools only.\n";
-hon_claim += "Grep README.md docs/HWTEST_TOMORROW.md docs/TODO.md docs/ASSURANCE_LITE.md AGENTS.md ";
+hon_claim += "Grep README.md docs/FLYLOG.md docs/HWTEST_TOMORROW.md docs/TODO.md docs/ASSURANCE_LITE.md AGENTS.md ";
 hon_claim += "for Dual DoD, 0.2.0, interactive login, banner proven, scratchpad.\n";
 hon_claim += "Stamp: " + stamp + "\n";
 hon_claim += "Report at most 8 {file, issue} over-claims (close from lamps, banner=login, SUCCESS=login, L1=L3). ";
@@ -191,6 +211,7 @@ report += "- stamp: " + stamp + "\n";
 if ready { report += "- ready: yes\n"; } else { report += "- ready: no\n"; }
 if build_ok { report += "- build: ok\n"; } else { report += "- build: not-ok\n"; }
 if prove_ok { report += "- prove: ok (extracted image)\n"; } else { report += "- prove: not-ok\n"; }
+report += "- flylog: " + (if fly_ok { "ok" } else { "not-ok" }) + "\n";
 report += "- honesty findings: " + findings.len().to_string() + "\n";
 report += "- Dual DoD A/B: OPEN (this workflow never closes them)\n";
 report += "- flash: human only — sudo ./scripts/install-hwtest-usb.sh /dev/sdX\n";

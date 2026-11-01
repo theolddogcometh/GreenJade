@@ -21,5 +21,8 @@ Hard rules:
 - Honesty is read-only. If two agents can touch the same path, one of them is wrong.
 
 End with a 12-line scoreboard. Dual DoD B OPEN.
+The 12-line cycle scoreboard ends with: "flylog entry due — ./scripts/gj-flylog.sh
+via the packer/parent writer before the next build; the record is docs/FLYLOG.md."
+The persona writes no files.
 """
 default_capability_mode = "read-only"

@@ -40,12 +40,10 @@
  * greppable: GJ_IMAGE_VERSION | test what you fly | v0.1. | 0.2.0
  */
 #ifndef GJ_IMAGE_VERSION
-/* Fly cut: MAC link fills speed
- * before the link notify. No
- * speed bit means no notify.
- * NIC stays on the boot CPU.
+/* Fly cut: user NIC and xHCI leave
+ * the kernel core for the user core.
  * Dual DoD A/B OPEN. */
-#define GJ_IMAGE_VERSION  "0.1.519"
+#define GJ_IMAGE_VERSION  "0.1.566"
 
 /* 1: GOP fast log keeps linux: r8169 /
  * register_netdev / exec. Other soft

@@ -685,10 +685,8 @@ tcp_udx22_small_second(u32 u32S, u32 u32Chunk)
 }
 
 /*
- * POLLOUT while UDX :22 unacked: probe >SMALL_MAX so unique next-seq
- * with last-seg RtxLen>=MSS is off (ECDH_REPLY 500–900 would EAGAIN).
- * Unique-small send policy unchanged. Same-write leftover (SndNxt >
- * landed) stays off (225 / 229). Probe not 0 (229). Dual DoD B OPEN.
+ * A finished scp must not keep the poll parked.
+ * Dual DoD B OPEN.
  */
 int
 net_tcp_ssh_post_auth(void)
@@ -702,7 +700,8 @@ net_tcp_ssh_post_auth(void)
 		if (g_aT[i].u16Lport != (u16)TCP_SOFT_SSH_PORT) {
 			continue;
 		}
-		if (g_aT[i].u8PostAuth != 0u) {
+		if (g_aT[i].u8PostAuth != 0u &&
+		    g_aT[i].u8State == ST_ESTABLISHED) {
 			return 1;
 		}
 	}
@@ -737,6 +736,12 @@ net_tcp_ssh_past_kex(void)
 	return 0;
 }
 
+/*
+ * POLLOUT while UDX :22 unacked: probe >SMALL_MAX so unique next-seq
+ * with last-seg RtxLen>=MSS is off (ECDH_REPLY 500–900 would EAGAIN).
+ * Unique-small send policy unchanged. Same-write leftover (SndNxt >
+ * landed) stays off (225 / 229). Probe not 0 (229). Dual DoD B OPEN.
+ */
 static int
 tcp_udx22_pollout_tiny(u32 u32S)
 {

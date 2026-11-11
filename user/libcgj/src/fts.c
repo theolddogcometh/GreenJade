@@ -217,6 +217,7 @@ free_children(struct gj_fts_priv *p)
     pE = p->pChildren;
     while (pE != NULL) {
         pN = pE->fts_link;
+        free(pE->fts_statp);
         free(pE);
         pE = pN;
     }
@@ -573,6 +574,38 @@ fts_children(FTS *pFts, int nOptions)
             pE->fts_level = 0;
             pE->fts_info = FTS_INIT;
             pE->fts_link = NULL;
+            {
+                struct stat st;
+
+                /* argv nodes are what `ls -l file` prints. FTS_INIT with a
+                 * null fts_statp is the user #PF at display (cr2=0x40). */
+                if (do_stat(p->ppRoots[i], &st, p->nOptions, 0) == 0) {
+                    struct stat *pSt = malloc(sizeof(*pSt));
+
+                    if (pSt != NULL) {
+                        *pSt = st;
+                        pE->fts_statp = pSt;
+                        pE->fts_ino = st.st_ino;
+                        pE->fts_dev = st.st_dev;
+                        pE->fts_nlink = st.st_nlink;
+                        if (S_ISDIR(st.st_mode)) {
+                            pE->fts_info = FTS_D;
+                        } else if (S_ISLNK(st.st_mode)) {
+                            pE->fts_info = FTS_SL;
+                        } else if (S_ISREG(st.st_mode)) {
+                            pE->fts_info = FTS_F;
+                        } else {
+                            pE->fts_info = FTS_DEFAULT;
+                        }
+                    } else {
+                        pE->fts_info = FTS_NS;
+                        pE->fts_errno = ENOMEM;
+                    }
+                } else {
+                    pE->fts_info = FTS_NS;
+                    pE->fts_errno = errno;
+                }
+            }
             if (pTail == NULL) {
                 pHead = pE;
             } else {
@@ -623,19 +656,28 @@ fts_children(FTS *pFts, int nOptions)
         pE->fts_level = (short)(pFr->nLevel + 1);
         if (path_join(aChild, sizeof(aChild), szPath, pDe->d_name) == 0) {
             if (do_stat(aChild, &st, p->nOptions, 0) == 0) {
-                /* Soft: no per-child stat buffer; type only. */
-                if (S_ISDIR(st.st_mode)) {
-                    pE->fts_info = FTS_D;
-                } else if (S_ISLNK(st.st_mode)) {
-                    pE->fts_info = FTS_SL;
-                } else if (S_ISREG(st.st_mode)) {
-                    pE->fts_info = FTS_F;
+                struct stat *pSt = malloc(sizeof(*pSt));
+
+                /* ls -l reads fts_statp. A missing buffer is a user #PF. */
+                if (pSt == NULL) {
+                    pE->fts_info = FTS_NS;
+                    pE->fts_errno = ENOMEM;
                 } else {
-                    pE->fts_info = FTS_DEFAULT;
+                    *pSt = st;
+                    pE->fts_statp = pSt;
+                    if (S_ISDIR(st.st_mode)) {
+                        pE->fts_info = FTS_D;
+                    } else if (S_ISLNK(st.st_mode)) {
+                        pE->fts_info = FTS_SL;
+                    } else if (S_ISREG(st.st_mode)) {
+                        pE->fts_info = FTS_F;
+                    } else {
+                        pE->fts_info = FTS_DEFAULT;
+                    }
+                    pE->fts_ino = st.st_ino;
+                    pE->fts_dev = st.st_dev;
+                    pE->fts_nlink = st.st_nlink;
                 }
-                pE->fts_ino = st.st_ino;
-                pE->fts_dev = st.st_dev;
-                pE->fts_nlink = st.st_nlink;
             } else {
                 pE->fts_info = FTS_NS;
                 pE->fts_errno = errno;

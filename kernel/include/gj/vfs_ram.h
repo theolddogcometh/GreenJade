@@ -195,8 +195,13 @@ i64 vfs_ram_socketpair(int nDomain, int nType, int nProtocol, i32 *pFds);
 i64 vfs_ram_scm_send_fd(i64 i64Sock, i32 i32Fd);
 i64 vfs_ram_scm_recv_fd(i64 i64Sock);
 
-/** Infinite poll/select: park until a pipe/eventfd kick. Soft!=product. */
-void vfs_ram_poll_park(void);
+/**
+ * Infinite poll/select: park until a pipe/eventfd kick.
+ * 1 if thread_block left the caller BLOCKED and schedule ran.
+ * 0 if park is off, there is no current thread, or a pending
+ * wake token kept the thread runnable. Soft!=product.
+ */
+int vfs_ram_poll_park(void);
 /**
  * Wake a parked poll after the NIC has run. A pure :22 ACK
  * uses this so exit-status can be written. Dual DoD B OPEN.

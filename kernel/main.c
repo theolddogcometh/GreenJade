@@ -265,7 +265,7 @@ boot_fill_pmm_frame(gj_paddr_t pa, u8 u8Fill)
     return 1u;
 }
 
-/* Alloc, fill, map one U|W user page. 0 if PA==0 or HIGH without HHDM. */
+/* Alloc, fill, map one U|W user page. 0 if alloc, fill, or map fails. */
 static u32
 boot_map_zero_uw(gj_vaddr_t va)
 {
@@ -279,9 +279,12 @@ boot_map_zero_uw(gj_vaddr_t va)
         pmm_free(pa);
         return 0u;
     }
-    (void)vmm_map_page(va, pa,
-                       GJ_VMM_PROT_READ | GJ_VMM_PROT_WRITE |
-                           GJ_VMM_PROT_USER);
+    if (vmm_map_page(va, pa,
+                     GJ_VMM_PROT_READ | GJ_VMM_PROT_WRITE |
+                         GJ_VMM_PROT_USER) != GJ_OK) {
+        pmm_free(pa);
+        return 0u;
+    }
     return 1u;
 }
 
@@ -7918,7 +7921,7 @@ kernel_after_mmap(struct gj_mem_region *aRegions, size_t cRegions)
         stScsi = elf_load_image(&g_scsiProc, gj_scsi_mid_elf_blob, cbScsi,
                                 &scsiInfo);
         if (stScsi == GJ_OK) {
-            u64 u64Stack = 0x1180000ull;
+            u64 u64Stack = 0x4500000ull;
             u32 thr;
             u32 iPg;
 
@@ -7967,7 +7970,7 @@ kernel_after_mmap(struct gj_mem_region *aRegions, size_t cRegions)
         stHda = elf_load_image(&g_hdaProc, gj_hda_client_elf_blob, cbHda,
                                &hdaInfo);
         if (stHda == GJ_OK) {
-            u64 u64Stack = 0x1190000ull;
+            u64 u64Stack = 0x4600000ull;
             u32 thr;
             u32 iPg;
 
@@ -8014,7 +8017,7 @@ kernel_after_mmap(struct gj_mem_region *aRegions, size_t cRegions)
         g_vfsProc.u32Personality = 0;
         stVfs = elf_load_image(&g_vfsProc, gj_vfsd_elf_blob, cbVfs, &vfsInfo);
         if (stVfs == GJ_OK) {
-            u64 u64Stack = 0x1200000ull;
+            u64 u64Stack = 0x4700000ull;
             u32 thr;
             u32 iPg;
 

@@ -1663,6 +1663,25 @@ lcn_alias_take(i64 i64Fd)
 		}
 		/* User-row leftover from aliasing i64Old is not this TCB. */
 		g_au16LcnRef[i64Fd] = 0;
+	} else if (i64Old < 0 && g_au16LcnRef[i64Fd] > 0u &&
+		   g_au16LcnRef[i64Fd] < 0xffffu) {
+		/*
+		 * Row was vacated while its ref credit stayed: fd is still
+		 * a live name through the unseeded-fallback resolve (the
+		 * state gj_linux_cold_vacated_estab reports to close_range).
+		 * This accept hands fd out as a NEW name for the new TCB
+		 * without retiring the surviving one, so the new ESTAB
+		 * starts one credit short: the holder's first close hits
+		 * last-ref and routes net_tcp_close on the recycled :22
+		 * socket while that name is still usable (harness round 6
+		 * trail RuvFRpyApFvN: RST -> parent close(97) vacates with
+		 * one hold -> re-accept seeds ref 1 -> parent close(97)
+		 * routes while P1:fd97 still resolves it). Keep the
+		 * surviving credit and add the accept name; fresh slots
+		 * (ref 0) still seed to 1 below. Dual DoD B OPEN.
+		 */
+		g_au16LcnRef[i64Fd] =
+		    (u16)(g_au16LcnRef[i64Fd] + 1u);
 	}
 	g_ai64LcnCanon[i64Fd] = i64Fd;
 	if (g_au16LcnRef[i64Fd] == 0u) {
@@ -4261,6 +4280,30 @@ lcn_close_user(i64 i64User)
 	 * not last-ref). Do not reseat vacated ESTAB identity — that
 	 * is the 225 sftp dual-writer. Dual DoD B OPEN.
 	 */
+	/*
+	 * The canonical identity name (fd == canon) is still outstanding:
+	 * its row was vacated earlier (dup2 to stdio at 4370, identity-close
+	 * vacate above, or lcn_alias_alloc) while the tcp/lo slot stayed
+	 * live, so some process can still read/write/close fd canon - the
+	 * same state gj_linux_cold_vacated_estab reports to close_range.
+	 * A close of an ALIAS name is therefore not last-ref: FIN'ing here
+	 * killed the ESTAB under the holder (harness round 5: fork ->
+	 * exec -> parent close(97) -> child dup2(97,0) -> child close(0)
+	 * emitted net_tcp FIN on fd 97 while the fork child still held it).
+	 * Credit the outstanding identity instead of FIN'ing; identity
+	 * closes (i64User == i64Canon) still last-ref normally. Row is NOT
+	 * reseated (225 dual-writer law). Dual DoD B OPEN.
+	 */
+	if (i64User != i64Canon && i64Canon >= 0 &&
+	    i64Canon < (i64)LCN_ALIAS_MAX &&
+	    g_ai64LcnCanon[i64Canon] < 0 &&
+	    (net_tcp_fd_ok(i64Canon) != 0 || net_lo_fd_ok(i64Canon) != 0) &&
+	    lcn_skip_listen(i64Canon) == 0) {
+		if (g_au16LcnRef[i64Canon] == 0u) {
+			g_au16LcnRef[i64Canon] = 1;
+		}
+		return 0;
+	}
 	return lcn_close_canon(i64Canon);
 }
 
@@ -4408,8 +4451,18 @@ lcn_exec_drop_extra_hold(void)
 		}
 		aSeen[u32Canon] = 1;
 		cLive = lcn_alias_count(i64Canon);
-		if (g_au16LcnRef[u32Canon] > (u16)cLive) {
-			g_au16LcnRef[u32Canon] = (u16)cLive;
+		/*
+		 * Keep one fork credit. lcn_alias_count only sees table rows;
+		 * gj_linux_cold_fork_dup_names raised the ref for the child's
+		 * inherited copy of the SAME global name (fork_dup 1 -> 2, and
+		 * the ESTAB floor >=2). Clamping to the row count deletes that
+		 * credit, so the parent's close(connection) becomes last-ref and
+		 * the accepted :22 ESTAB is FIN'ed while the fork child still
+		 * holds the fd (harness round 5 trail FEpdx). Stale-extra-hold
+		 * cleanup still runs: refs above rows+1 snap down. Dual DoD B OPEN.
+		 */
+		if (g_au16LcnRef[u32Canon] > (u16)(cLive + 1u)) {
+			g_au16LcnRef[u32Canon] = (u16)(cLive + 1u);
 		}
 		if (g_au16LcnRef[u32Canon] == 0u &&
 		    lcn_skip_listen(i64Canon) == 0 &&
@@ -4436,8 +4489,9 @@ lcn_exec_drop_extra_hold(void)
 			continue;
 		}
 		cLive = lcn_alias_count((i64)u32Fd);
-		if (g_au16LcnRef[u32Fd] > (u16)cLive) {
-			g_au16LcnRef[u32Fd] = (u16)cLive;
+		/* Same fork credit as the rows loop above. Dual DoD B OPEN. */
+		if (g_au16LcnRef[u32Fd] > (u16)(cLive + 1u)) {
+			g_au16LcnRef[u32Fd] = (u16)(cLive + 1u);
 		}
 		if (g_au16LcnRef[u32Fd] == 0u) {
 			g_au16LcnRef[u32Fd] = 1;

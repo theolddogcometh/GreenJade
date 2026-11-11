@@ -4600,19 +4600,22 @@ vfs_ram_poll_kick(void)
     (void)thread_wake(&g_u32PollWait, VFS_POLL_TAG, 8u);
 }
 
-void
+int
 vfs_ram_poll_park(void)
 {
     struct gj_thread *pThr;
 
     if (g_fVfsParkOk == 0u || thread_current() == NULL) {
-        return;
+        return 0;
     }
     thread_block(&g_u32PollWait, VFS_POLL_TAG);
     pThr = thread_current();
     if (pThr != NULL && pThr->u32State == GJ_THR_BLOCKED) {
         schedule();
+        return 1;
     }
+    /* Pending-wake token: thread_block did not leave BLOCKED. */
+    return 0;
 }
 
 int

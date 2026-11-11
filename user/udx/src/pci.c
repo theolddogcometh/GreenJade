@@ -1561,7 +1561,20 @@ pci_soft_maybe_once(void)
 static struct udx_pci_bound *
 pci_bound_of(const struct udx_pci_dev *pPdev)
 {
+    uintptr_t uBackend;
+
     if (pPdev == NULL || pPdev->pDev == NULL) {
+        return NULL;
+    }
+    /*
+     * Not a bound object: the first page, or UDX_ERR_NODEV (-3).
+     * Sign-extended (void *)-3 is not below 4096. The 0.1.527 #PF
+     * cr2=0x100000031 is 0xfffffffd+0x34, the same sentinel in 32 bits.
+     */
+    uBackend = (uintptr_t)pPdev->pDev->pBackend;
+    if (uBackend < 4096u ||
+        uBackend == (uintptr_t)-3 ||
+        uBackend == 0xfffffffdU) {
         return NULL;
     }
     return (struct udx_pci_bound *)pPdev->pDev->pBackend;

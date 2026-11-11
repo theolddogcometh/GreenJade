@@ -797,11 +797,10 @@ protonrt_ppoll_yield_rtl(void)
 }
 
 /*
- * 1 if a runnable child of the caller should take one slice.
- * The session ppoll(-1) was yielding to the NIC, so dash
- * never exec'd until the client timed out and disconnected.
- * A blocked child is skipped. No PTY means auth is unchanged.
- * Dual DoD B OPEN.
+ * Non-zero if the caller has a runnable PTY child.
+ * The session ppoll(-1) parks on that so the child runs
+ * until it writes or blocks. A blocked child is skipped.
+ * No PTY means auth is unchanged. Dual DoD B OPEN.
  */
 static int
 protonrt_ppoll_pty_child(void)
@@ -4136,7 +4135,7 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
         u32 ready = 0;
         i64 i64TimeoutMs = 0;
         u32 u32SpinLeft = 0;
-        u32 u32PtyYield = 0;
+        u32 u32PtyParkLog = 0;
         u64 u64J0;
         u64 u64WaitMask = 0;
         u32 u32Pass;
@@ -4558,23 +4557,42 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
             if (i64TimeoutMs < 0) {
                 /*
                  * A forked PTY child is runnable and the ring
-                 * is still empty. Yielding only to the NIC left
-                 * this ppoll parked until the client disconnect
-                 * (0.1.446 -tt). One slice, then walk again.
-                 * Cap 8 so a child that never writes still
-                 * reaches the NIC yield. Dual DoD B OPEN.
+                 * is still empty. Park, unless a :22 payload
+                 * is still queued. Parking on that queue left
+                 * each sftp reply until the retransmit, and
+                 * the scp client hit its timeout. A park that
+                 * does not sleep yields so rtl can pull. A
+                 * stale kick must not spin this loop with the
+                 * NIC unscheduled. Dual DoD B OPEN.
                  */
                 if (pRegs->u64Nr == LINUX_NR_ppoll &&
-                    u32PtyYield < 8u &&
+                    net_door_udx_tx_pending() == 0u &&
                     protonrt_ppoll_pty_child() != 0) {
-                    u32PtyYield++;
-                    if (u32PtyYield == 1u) {
+                    int nPark;
+
+                    if (u32PtyParkLog == 0u) {
                         kprintf("protonrt: pty poll\n");
                     }
-                    thread_yield();
+                    thread_note_pipe_after_other_self();
+                    nPark = vfs_ram_poll_park();
+                    thread_clear_pipe_after_self();
+                    if (u32PtyParkLog == 0u) {
+                        kprintf("protonrt: pty back\n");
+                        u32PtyParkLog = 1u;
+                    }
+                    if (nPark == 0) {
+                        protonrt_ppoll_yield_rtl();
+                    }
                     (void)u32Pass;
                     continue;
                 }
+                /*
+                 * The shell exited. Flag 4 left on this
+                 * thread kept the next scp on the 3-of-4
+                 * share until the client gave up.
+                 * Dual DoD B OPEN.
+                 */
+                thread_clear_pipe_after_self();
                 /*
                  * Pipe-only poll(-1): park then rtl yield. Yield-before-park
                  * lost the FXP_INIT kick (pin[1] write while sftp had no
@@ -4598,11 +4616,18 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
                  * object. A yield leaves this thread runnable
                  * and the NIC keeps the vCPU until the client
                  * FIN (0.1.456-458). Park so that kick runs us.
-                 * The signature is before PostAuth.
+                 * A park that does not sleep yields so rtl can
+                 * pull. The signature is before PostAuth.
                  * Dual DoD B OPEN.
                  */
-                if (ready == 0 && net_tcp_ssh_post_auth() != 0) {
-                    vfs_ram_poll_park();
+                if (ready == 0 && net_tcp_ssh_post_auth() != 0 &&
+                    net_door_udx_tx_pending() == 0u) {
+                    int nPark;
+
+                    nPark = vfs_ram_poll_park();
+                    if (nPark == 0) {
+                        protonrt_ppoll_yield_rtl();
+                    }
                     (void)u32Pass;
                     continue;
                 }

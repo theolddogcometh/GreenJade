@@ -398,7 +398,7 @@ Efficiency cores are one thread each. Two of them qualify. The firmware core top
 
 When SMT is on, the two siblings of a core stay in one trust domain: both kernel, or both user. A scheduler that cannot prove the sibling map parks the extra thread. It does not guess from logical CPU index. On Skylake-class firmware, logical CPU 0 and 1 are often the two siblings of core 0.
 
-QEMU `-smp 1` remains allowed for bring-up. That boot is not the product floor. QEMU `-smp 2` is two cores. `-smp cores=1,threads=2` is the shape this floor rejects.
+A boot that cannot prove two physical cores prints `smp: floor reject` and halts. QEMU `-smp sockets=1,cores=2,threads=1` is two cores. `-smp cores=1,threads=2` is the shape this floor rejects.
 
 **SMP is required for product**, not optional polish:
 
@@ -410,7 +410,9 @@ QEMU `-smp 1` remains allowed for bring-up. That boot is not the product floor. 
 | Sync | Documented locking model for caps, PMM, IPC (no “add SMP later rewrite”) |
 | Affinity | SMT siblings stay in one trust domain. Kernel and user do not share a core. |
 
-M0 may be UP for bring-up; **architecture and data structures must not assume `GJ_MAX_CPUS == 1` permanently**.
+`rtl8168_udx` and `xhci_udx` are user threads. They run on a user core. The scheduler does not pin them to the boot CPU. A user thread may sit on CPU 0 only until a user core is ready to run it.
+
+**Architecture and data structures must not assume `GJ_MAX_CPUS == 1`.** A boot that cannot prove two physical cores halts.
 
 ### 5.5 Large memory (≥ 1 TiB RAM)
 

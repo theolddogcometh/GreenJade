@@ -142,6 +142,13 @@ gj_syscall_entry:
     pop %rdx
     pop %rcx
     pop %rax
+    /*
+     * schedule() returns with IF set. An interrupt after this RSP
+     * load runs at CPL0 on the user stack (and, after swapgs, with
+     * the user GS). 0.1.542 sat on this sysretq with that user RSP.
+     * cli until sysretq. User IF comes back from R11.
+     */
+    cli
     mov %gs:CPU_USER_RSP, %rsp
     swapgs
     sysretq

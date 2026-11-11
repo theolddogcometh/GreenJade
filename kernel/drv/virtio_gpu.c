@@ -46,6 +46,7 @@
  */
 #include <gj/config.h>
 #include <gj/klog.h>
+#include <gj/spinlock.h>
 #include <gj/pmm.h>
 #include <gj/session_door.h>
 #include <gj/string.h>
@@ -392,11 +393,22 @@ gpu_cmd(void *pReq, u32 cbReq)
     i32 i32Len;
     struct virtio_gpu_ctrl_hdr *pRh;
     struct virtio_gpu_ctrl_hdr *pRq;
+    static struct gj_spinlock s_GpuLock;
+    static u8 s_u8BadOnce;
+    int nBad;
+    u32 u32Resp;
+    u32 u32Cmd;
 
     if (pReq == NULL || cbReq == 0 || cbReq > sizeof(g_aReq)) {
         g_u32CmdFail++;
         return -1;
     }
+    /*
+     * Both cores call present. One queue and one response
+     * buffer. A torn reply is type 0 and the retry never
+     * lets the NIC thread run. Dual DoD B OPEN.
+     */
+    gj_spin_lock(&s_GpuLock);
     pRq = (struct virtio_gpu_ctrl_hdr *)pReq;
     g_u32LastCmdType = pRq->u32Type;
     memset(g_aResp, 0, sizeof(g_aResp));
@@ -405,6 +417,7 @@ gpu_cmd(void *pReq, u32 cbReq)
                       (gj_paddr_t)(gj_vaddr_t)g_aResp, sizeof(g_aResp), 1) < 0) {
         g_u32CmdQAddFail++;
         g_u32CmdFail++;
+        gj_spin_unlock(&s_GpuLock);
         return -1;
     }
     gpu_q_kick();
@@ -413,6 +426,7 @@ gpu_cmd(void *pReq, u32 cbReq)
         kprintf("virtio-gpu: cmd timeout type=0x%x\n", pRq->u32Type);
         g_u32CmdTimeout++;
         g_u32CmdFail++;
+        gj_spin_unlock(&s_GpuLock);
         return -1;
     }
     pRh = (struct virtio_gpu_ctrl_hdr *)(void *)g_aResp;
@@ -420,13 +434,21 @@ gpu_cmd(void *pReq, u32 cbReq)
     /* Success responses live in 0x1100..0x11ff; errors start at 0x1200. */
     if (pRh->u32Type < VIRTIO_GPU_RESP_OK_NODATA ||
         pRh->u32Type >= VIRTIO_GPU_RESP_ERR_UNSPEC) {
-        kprintf("virtio-gpu: bad resp type=0x%x for cmd=0x%x\n",
-                pRh->u32Type, pRq->u32Type);
+        nBad = (s_u8BadOnce == 0u) ? 1 : 0;
+        s_u8BadOnce = 1u;
+        u32Resp = pRh->u32Type;
+        u32Cmd = pRq->u32Type;
         g_u32CmdBadResp++;
         g_u32CmdFail++;
+        gj_spin_unlock(&s_GpuLock);
+        if (nBad != 0) {
+            kprintf("virtio-gpu: bad resp type=0x%x for cmd=0x%x\n",
+                    u32Resp, u32Cmd);
+        }
         return -1;
     }
     g_u32CmdOk++;
+    gj_spin_unlock(&s_GpuLock);
     return 0;
 }
 

@@ -35,6 +35,7 @@
  * greppable: smp: bringup soft
  * greppable: Soft!=product
  */
+#include <gj/arch.h>
 #include <gj/apic.h>
 #include <gj/config.h>
 #include <gj/cpu.h>
@@ -1326,6 +1327,24 @@ smp_sibling_release(void)
     }
 }
 
+/*
+ * One proved physical core is not the product floor. An unread
+ * topology leaf is not two cores either. SMT siblings of one
+ * core stay parked and do not add to the count. Dual DoD A/B OPEN.
+ */
+static void
+smp_floor_enforce(void)
+{
+    u32 u32Cores;
+
+    u32Cores = smp_topo_core_count();
+    if (u32Cores >= 2u) {
+        return;
+    }
+    kprintf("smp: floor reject cores=%u need=2\n", u32Cores);
+    gj_arch_halt_forever();
+}
+
 static void
 smp_topo_finalize(void)
 {
@@ -1386,12 +1405,14 @@ smp_start_aps(void)
         smp_soft_inc(&g_u32SoftStartNoApic);
         kprintf_inv("smp: start_aps skipped (no APIC)\n");
         smp_bringup_soft_log();
+        smp_floor_enforce();
         return;
     }
     if (g_Smp.u32NLocalApic <= 1) {
         smp_soft_inc(&g_u32SoftStartUp);
         kprintf_inv("smp: start_aps UP (no APs in MADT)\n");
         smp_bringup_soft_log();
+        smp_floor_enforce();
         return;
     }
 
@@ -1400,6 +1421,7 @@ smp_start_aps(void)
         smp_soft_inc(&g_u32SoftStartBadTramp);
         kprintf("smp: bad trampoline size %u\n", cbTramp);
         smp_bringup_soft_log();
+        smp_floor_enforce();
         return;
     }
 
@@ -1537,6 +1559,7 @@ smp_start_aps(void)
      *   smp: bringup soft ...  (legacy soft bring-up lines)
      */
     smp_topo_finalize();
+    smp_floor_enforce();
     kprintf_inv("smp: start_aps tried=%u ok=%u online=%u cpu_online=%u\n",
             u32Tried, u32Ok, g_Smp.u32NOnline, cpu_online_count());
     smp_topo_log();

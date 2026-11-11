@@ -332,6 +332,11 @@ static u32 g_u32SoftResidualLeanLogged;
 #define TRAP_KEEP_LIVE_PF_ONCE_MAX 4u
 static struct gj_process *g_apKeepLivePfOnce[TRAP_KEEP_LIVE_PF_ONCE_MAX];
 static u32 g_cKeepLivePfOnce;
+/*
+ * Unrepaired keep_live #PF parks on this byte, not the process.
+ * A normal process wake must not run the faulting instruction again.
+ */
+static char g_chKeepLivePfPark;
 #define TRAP_USER_PF_ONCE_MAX 16u
 static struct gj_process *g_apUserPfOnce[TRAP_USER_PF_ONCE_MAX];
 static u32 g_cUserPfOnce;
@@ -1690,6 +1695,15 @@ trap_dispatch(struct gj_trap_frame *pFrame)
     }
 
     u32Vec = (u32)pFrame->u64Vector;
+    /*
+     * #BP (3) and #OF (4) are trap gates: IF stays 1, IST is 0, and the
+     * frame is on the shared RSP0 stack. cli before thread_current and
+     * any later call so the timer cannot copy that frame and iretq onto
+     * a reused stack. iretq restores saved RFLAGS; do not sti here.
+     */
+    if (u32Vec == 3u || u32Vec == 4u) {
+        __asm__ volatile ("cli" ::: "memory");
+    }
     fUser = ((pFrame->u64Cs & 3ull) == 3ull) ? 1 : 0;
     pThr = thread_current();
     u32ThrId = (pThr != NULL) ? pThr->u32Id : 0u;
@@ -1750,6 +1764,47 @@ trap_dispatch(struct gj_trap_frame *pFrame)
      * (no COM1) that flood delays / obscures net+USB diagnose (vec/RIP/CR2).
      */
     if (!fUser) {
+        extern char __bss_start[];
+        extern char __bss_end[];
+
+        /*
+         * rtl8168_udx (thr 62) executed g_u32SoftRobFree and the
+         * halt killed sshd with it. Retire this thread instead.
+         * Dual DoD A/B OPEN.
+         */
+        if (pFrame->u64Rip >= (u64)(uintptr_t)__bss_start &&
+            pFrame->u64Rip < (u64)(uintptr_t)__bss_end) {
+            kprintf("trap: bss rip retire thr=%u rip=0x%lx\n",
+                    u32ThrId, (unsigned long)pFrame->u64Rip);
+            thread_exit();
+        }
+        /*
+         * Timer iretq #GP(0) on a frame whose rflags/ss are not a
+         * CPU frame (0.1.537 thr 63 xhci). The fault stack is that
+         * frame. thread_exit on it reset QEMU (0.1.539). Switch to
+         * a private stack first. Dual DoD A/B OPEN.
+         */
+        if (u32Vec == 13u && pFrame->u64Rip >= 0x100000ull) {
+            const u8 *pInsn = (const u8 *)(uintptr_t)pFrame->u64Rip;
+
+            if (pInsn[0] == 0x48u && pInsn[1] == 0xcfu) {
+                static u8 s_aIretGpStack[4096]
+                    __attribute__((aligned(16)));
+                u64 u64Top;
+
+                kprintf("trap: iretq gp retire thr=%u rip=0x%lx\n",
+                        u32ThrId, (unsigned long)pFrame->u64Rip);
+                u64Top = (u64)(uintptr_t)&s_aIretGpStack[sizeof s_aIretGpStack];
+                u64Top &= ~0xfull;
+                u64Top -= 8ull;
+                __asm__ volatile (
+                    "mov %0, %%rsp\n\t"
+                    "call thread_exit\n\t"
+                    :
+                    : "r"(u64Top)
+                    : "memory");
+            }
+        }
         /*
          * Soft hostish .ko probe: soft.c may raise g_u32SoftHostishProbeInflight
          * only around probe(). On kernel #PF, grep FAULT once then same halt.
@@ -3999,6 +4054,7 @@ trap_dispatch(struct gj_trap_frame *pFrame)
          * gj_process_handle_fault (pager/cookie), then at most one resume.
          * Unresolved parks the thr — never USER KILL, never FAULT pin
          * (187 stay-up). Not IRET skip-forever. Dash isolate still kills.
+         * The park loop does not return: return would IRET the bad load.
          */
         if (fKeepLivePf != 0 && pThr != NULL && pThr->pProc != NULL) {
             int fWrite;
@@ -4016,9 +4072,12 @@ trap_dispatch(struct gj_trap_frame *pFrame)
                 trap_keep_live_pf_resume_once_p(pThr->pProc) != 0) {
                 return;
             }
-            thread_block(pThr->pProc, 1u);
-            schedule();
-            return;
+            thread_block(&g_chKeepLivePfPark, 1u);
+            for (;;) {
+                schedule();
+                __asm__ volatile ("sti; hlt" ::: "memory");
+                thread_block(&g_chKeepLivePfPark, 1u);
+            }
         }
     }
 
@@ -4116,10 +4175,7 @@ trap_dispatch(struct gj_trap_frame *pFrame)
      */
     for (;;) {
         schedule();
-        if (timer_ready()) {
-            __asm__ volatile ("sti; hlt" ::: "memory");
-        } else {
-            __asm__ volatile ("sti; pause" ::: "memory");
-        }
+        /* hlt here stopped the LAPIC and the NIC after a user kill. */
+        __asm__ volatile ("sti; pause" ::: "memory");
     }
 }

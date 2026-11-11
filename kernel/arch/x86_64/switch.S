@@ -19,6 +19,13 @@
  *     +0x28  rbp
  *     +0x30  rip   (return address; ret pops this)
  *
+ *   A saved rip outside [__kernel_start, __bss_start) is not kernel
+ *   text. That includes BSS thread slots and a smashed low rip
+ *   (0.1.530 #UD rip=0x13). Do not ret, and do not touch that rsp.
+ *   Load the private 4096-byte emergency stack in this file, set
+ *   rsp ≡ 8 (mod 16), and jmp thread_exit. thread_exit does not
+ *   return. One stack is enough for -smp 1.
+ *
  *   thr_build_initial_rsp (thread.c) pushes in reverse so the first resume
  *   pops r15..rbp then rets into thread_trampoline. Do not reorder pushes
  *   without updating thr_build_initial_rsp and any hand-built frames.
@@ -53,8 +60,38 @@
 .section .text
 .global switch_context
 .type switch_context, @function
+.extern thread_exit
+.extern switch_context_bad
 switch_context:
+    /*
+     * The BSS-rip check snapshots (%rsp) into %rax, then ret pops
+     * (%rsp) again. IF=1 in that window lets the timer stub rewrite
+     * the slot (0.1.528 #UD at &g_aThreads[6], CS=8, IF=1). cli
+     * covers the pops, the check, and ret. Do not sti here.
+     * schedule() returns with IF still clear; the idle loop and
+     * iretq put it back. Sti in schedule's epilogue triple-faulted
+     * 0.1.529 on sessiond SYS_EXIT.
+     *
+     * 0.1.541 VFIO: rsi was 0x28708948de220f07 (bytes inside
+     * cpu_load_cr3) and rdi was 0x28. The pop #SS'd and -no-reboot
+     * exited. Reject that pair before any push or store.
+     */
+    cli
     /* rdi = &old->u64Rsp, rsi = new->u64Rsp */
+    test $7, %rsi
+    jnz .Lswitch_args
+    mov %rsi, %rax
+    shr $47, %rax
+    jnz .Lswitch_args
+    cmp $0x1000, %rsi
+    jb .Lswitch_args
+    test $7, %rdi
+    jnz .Lswitch_args
+    mov %rdi, %rax
+    shr $47, %rax
+    jnz .Lswitch_args
+    cmp $0x1000, %rdi
+    jb .Lswitch_args
     push %rbp
     push %rbx
     push %r12
@@ -69,8 +106,37 @@ switch_context:
     pop %r12
     pop %rbx
     pop %rbp
-    ret                    /* → saved rip (trampoline or prior call site) */
+    /* (%rsp) is the saved rip. Well-formed frames are ≡ 8 (mod 16).
+     * cli above this load stays through ret, so the slot cannot
+     * change between the compare and the pop. */
+    mov (%rsp), %rax
+    lea __kernel_start(%rip), %rcx
+    cmp %rcx, %rax
+    jb .Lswitch_bad
+    lea __bss_start(%rip), %rcx
+    cmp %rcx, %rax
+    jb .Lswitch_ret
+.Lswitch_bad:
+    /* Not kernel text. Do not touch the corrupt stack. */
+    lea .Lswitch_emerg_top(%rip), %rsp
+    push $0
+    jmp thread_exit
+.Lswitch_args:
+    /* rdi/rsi still the rejected pointers. Emergency stack, then report. */
+    lea .Lswitch_emerg_top(%rip), %rsp
+    push $0
+    call switch_context_bad
+    jmp thread_exit
+.Lswitch_ret:
+    ret
 
 .size switch_context, . - switch_context
+
+/* Bad-rip park only. Not a thread stack. One CPU (-smp 1). */
+.section .bss
+.align 16
+.Lswitch_emerg:
+    .skip 4096
+.Lswitch_emerg_top:
 
 .section .note.GNU-stack,"",@progbits

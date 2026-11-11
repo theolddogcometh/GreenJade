@@ -111,7 +111,8 @@ enum gj_thread_state {
  * Mid canary + poison fill give early overflow soft signals before base smash.
  */
 #define GJ_THR_STACK_SIZE    (16u * 1024u)
-#define GJ_THR_KSTACK_SIZE   (32u * 1024u)
+/* 0.1.521 laptop VFIO: ring-0 #UD at rip=0x2bc58b1 inside g_aThreads (slot 5, offset 17) while rtl8168_udx thr 62 was RUNNING, right after "linux: r8169: phy link=1". 8 KiB #UD'd the same way; 32 KiB is not enough on that link path. */
+#define GJ_THR_KSTACK_SIZE   (48u * 1024u)
 #define GJ_MAX_THREADS       32
 #define GJ_THR_KSTACK_CANARY     0xC4A1C4A1C4A1C4A1ull
 /* Mid-stack soft canary: early overflow signal before base canary. */
@@ -312,6 +313,13 @@ void thread_exit(void);
 void thread_block(void *pBlockObj, u32 u32Tag);
 
 /**
+ * Drop flag 4 on the current thread. A finished pty child
+ * must not keep the 3-of-4 share for the next connection.
+ * Dual DoD B OPEN.
+ */
+void thread_clear_pipe_after_self(void);
+
+/**
  * Wake up to u32Max threads blocked on pBlockObj (u32Tag 0 = any tag).
  * Returns number woken. Safe when no waiters (returns 0).
  */
@@ -363,6 +371,15 @@ u32 thread_boost_yield_to_data(void);
  * Dual DoD B OPEN.
  */
 void thread_note_pipe_data_self(void);
+
+/**
+ * Current ppoll loses this pick so a PTY child can run one slice.
+ * The pick that selects someone else promotes this thread to flag 3,
+ * and the next schedule returns. Flag 2 never returned while the
+ * child stayed runnable. Door-pending stays NIC on other paths.
+ * Dual DoD B OPEN.
+ */
+void thread_note_pipe_after_other_self(void);
 
 /**
  * A runnable thread of this process has a queued :22

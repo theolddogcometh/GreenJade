@@ -129,7 +129,7 @@ static struct gdt_entry g_aGdt[8];
 static struct gdt_ptr   g_GdtPtr;
 static struct tss64     g_Tss;
 static u8               g_aIstStack[8192] __attribute__((aligned(16)));
-static u8               g_aRsp0Stack[8192] __attribute__((aligned(16)));
+static u8               g_aRsp0Stack[65536] __attribute__((aligned(16)));
 /* Immutable top of g_aRsp0Stack - boot CPU ring-3 IRQs land here. */
 static u64              g_u64IrqRsp0;
 /*
@@ -139,7 +139,7 @@ static u64              g_u64IrqRsp0;
 static struct tss64     g_aApTss[GJ_CPU_STATIC_MAX];
 static struct gdt_entry g_aApGdt[GJ_CPU_STATIC_MAX][8];
 static struct gdt_ptr   g_aApGdtPtr[GJ_CPU_STATIC_MAX];
-static u8               g_aApIrqStack[GJ_CPU_STATIC_MAX][8192]
+static u8               g_aApIrqStack[GJ_CPU_STATIC_MAX][65536]
     __attribute__((aligned(16)));
 static u8               g_aApIstStack[GJ_CPU_STATIC_MAX][4096]
     __attribute__((aligned(16)));
@@ -735,7 +735,7 @@ gdt_soft_inventory(void)
     kprintf_inv("gdt: soft expect null=0x00/0x00 kcode=0x9a/0xaf "
             "kdata=0x92/0xcf cs32=0xfa/0xcf ds=0xf2/0xcf cs64=0xfa/0xaf "
             "tss_acc=0x89 tss_lim=%u star_base=0x18 tss_sel=0x30 "
-            "irq_stack=8192 ist_stack=8192 wave=%u\n",
+            "irq_stack=65536 ist_stack=8192 wave=%u\n",
             (unsigned)(sizeof(g_Tss) - 1u), (unsigned)GJ_GDT_SOFT_WAVE);
 
 

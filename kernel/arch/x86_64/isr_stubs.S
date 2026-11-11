@@ -153,11 +153,67 @@ isr_stub_128:
 
 /*
  * Timer IRQ. The C handler only sets the quantum flag (H1: no schedule
- * and no net_eth_poll on the dedicated IRQ stack). A ring-3 hit has
- * user GS; swapgs, copy the 112-byte frame onto that thread's kernel
- * stack, then schedule there. The shared IRQ stack is free for the
- * next tick. A kernel hit is already on that thread's stack.
+ * and no net_eth_poll on the dedicated IRQ stack). Swap GS only for
+ * 64-bit user CS 0x2b. 0x1b is 32-bit user; GS is already kernel.
+ * Copy the 14-qword frame onto the thread kernel stack before
+ * sched_preempt_if_due unless RSP is already that stack. A ring-0 tick
+ * still on the shared IRQ stack must not switch_context there. If the
+ * interrupted RSP (hardware frame, 96(%rsp)) lies in
+ * [tss_irq_rsp0()-65536, tss_irq_rsp0()), that kernel frame still lives
+ * on the shared stack: skip the schedule. The yield flag stays set.
+ * If %gs:0 is 0, not canonical, or stack_res_kstack_ok fails, iretq
+ * without scheduling.
  */
+/* Embedded aKstack. Must match GJ_THR_KSTACK_SIZE (48 KiB / 49152) in gj/thread.h. */
+.set TIMER_KSTACK_BYTES, 49152
+/* Bytes in g_aRsp0Stack. Half-open range ends at tss_irq_rsp0(). */
+.set IRQ_RSP0_BYTES, 65536
+.extern tss_irq_rsp0
+/*
+ * skip is the pop / swapgs / iretq epilogue. Caller-saved GPRs die
+ * across tss_irq_rsp0; the interrupted RSP is re-read from the frame.
+ * No GPR is live into the epilogue. Do not push: that would move 96(%rsp).
+ */
+.macro SKIP_SCHED_IF_IRQ_RSP skip
+    call tss_irq_rsp0
+    mov 96(%rsp), %rdx
+    cmp %rax, %rdx
+    jae .Lirq_rsp_sched\@
+    sub $IRQ_RSP0_BYTES, %rax
+    cmp %rax, %rdx
+    jb .Lirq_rsp_sched\@
+    jmp \skip
+.Lirq_rsp_sched\@:
+.endm
+.extern thread_exit
+.extern timer_iret_retire
+/*
+ * iretq #GP(0) if CS is not a kernel or user code selector, or if a
+ * kernel return rip is below the image (0.1.531: CS=0 RIP=0xb at
+ * irq_stub_0). Retire the current thread on a private stack instead
+ * of taking the fault. cli already held on the bad path.
+ */
+.macro IRET_OR_RETIRE
+    cmpw $8, 8(%rsp)
+    je .Liret_kern\@
+    cmpw $0x1b, 8(%rsp)
+    je .Liret_ok\@
+    cmpw $0x2b, 8(%rsp)
+    je .Liret_ok\@
+    jmp .Liret_bad\@
+.Liret_kern\@:
+    cmpq $__kernel_start, (%rsp)
+    jb .Liret_bad\@
+    cmpq $__bss_start, (%rsp)
+    jae .Liret_bad\@
+.Liret_ok\@:
+    iretq
+.Liret_bad\@:
+    cli
+    lea .Liret_emerg_top(%rip), %rsp
+    push $0
+    jmp timer_iret_retire
+.endm
 .macro TIMER_STUB name, handler
 .global \name
 .type \name, @function
@@ -177,10 +233,11 @@ isr_stub_128:
     call \handler
     /* CS of the interrupted frame sits above the 9 saved GPRs.
      * 0x2b is GJ_GDT_USER_CS (sysret). GS was swapped there.
-     * 0x1b is 32-bit user via iretq. GS is still the kernel percpu. */
+     * 0x1b is 32-bit user via iretq. GS is still the kernel percpu.
+     * Ring 0 joins at 4: GS is already kernel. Do not swapgs. */
     mov 80(%rsp), %eax
     test $3, %al
-    jz 1f
+    jz 4f
     cmp $0x2b, %ax
     jne 4f
     swapgs
@@ -202,6 +259,17 @@ isr_stub_128:
     test %eax, %eax
     pop %rax
     jz 3f
+    /* rax = kstack top. Schedule in place only when this frame already
+     * sits on that stack. Otherwise RSP is the shared IRQ stack. */
+    cmp %rax, %rsp
+    jae 5f
+    mov %rax, %rdi
+    sub $TIMER_KSTACK_BYTES, %rdi
+    cmp %rdi, %rsp
+    jb 5f
+    SKIP_SCHED_IF_IRQ_RSP 9f
+    call sched_preempt_if_due
+    jmp 9f
 5:
     /* 14 qwords. A mov loop, not rep movs: compat ES/DS can #GP rep. */
     sub $120, %rax
@@ -219,7 +287,9 @@ isr_stub_128:
     jnz 6b
     mov %rdi, %rsp
     sub $112, %rsp
+    SKIP_SCHED_IF_IRQ_RSP 9f
     call sched_preempt_if_due
+9:
     pop %r11
     pop %r10
     pop %r9
@@ -233,14 +303,12 @@ isr_stub_128:
     jne 7f
     swapgs
 7:
-    iretq
+    IRET_OR_RETIRE
 3:
     cmpw $0x2b, 80(%rsp)
     jne 2f
     swapgs
     jmp 2f
-1:
-    call sched_preempt_if_due
 2:
     pop %r11
     pop %r10
@@ -251,7 +319,7 @@ isr_stub_128:
     pop %rdx
     pop %rcx
     pop %rax
-    iretq
+    IRET_OR_RETIRE
 .endm
 
 /* IRQ0 timer (legacy PIT path) — no error code; EOI in C handler */
@@ -320,5 +388,11 @@ isr_common:
     iretq
 
 .size isr_common, . - isr_common
+
+.section .bss
+.align 16
+.Liret_emerg:
+    .skip 4096
+.Liret_emerg_top:
 
 .section .note.GNU-stack,"",@progbits

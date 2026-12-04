@@ -503,6 +503,7 @@ static int  net_door_udx_tx_tcp22_pay_info(const u8 *pFrame, u32 cb,
     u32 *pu32Seq);
 static int  net_door_udx_tx_ident22(const u8 *pFrame, u32 cb);
 static int  net_door_udx_tx_arp(const u8 *pFrame, u32 cb);
+static int  net_door_udx_tx_l3(const u8 *pFrame, u32 cb);
 static void net_door_udx_tx_drop_at(u32 u32Off);
 static void net_door_udx_tx_note_pulled(const u8 *pFrame, u32 cb);
 static int  net_door_udx_tx_keep_pulled(const u8 *pFrame, u32 cb);
@@ -3086,7 +3087,18 @@ net_door_call(u32 u32Op, u64 u64Arg1, u64 u64Arg2, u64 u64Arg3)
             return net_door_soft_done(0);
         }
         if (cb > u32Max) {
+            /*
+             * Caller cannot take this head. Leaving it returns
+             * INVAL forever and the driver stops pulling, so later
+             * ARP/ICMP never leave. Shed UDP :9 and other non-L3
+             * non-:22. ARP, ICMP echo, and :22 keep stay.
+             */
             net_door_trace44_pull(g_aUdxTx[iSlot], cb, 0);
+            if (net_door_udx_tx_l3(g_aUdxTx[iSlot], cb) == 0 &&
+                net_door_udx_tx_tcp22_keep(g_aUdxTx[iSlot], cb) == 0) {
+                net_door_udx_tx_drop_head();
+                return net_door_soft_done(0);
+            }
             return net_door_soft_done(GJ_ERR_INVAL);
         }
         i64Cpy = net_door_copy_to(u64Arg1, g_aUdxTx[iSlot], (size_t)cb);
@@ -3323,6 +3335,88 @@ net_door_udx_tx_tcp22_keep(const u8 *pFrame, u32 cb)
         return 1;
     }
     return 0;
+}
+
+/* 1 = IPv4 ICMP echo reply (type 0). Lab ping reply is 98 bytes. */
+static int
+net_door_udx_tx_icmp_echo(const u8 *pFrame, u32 cb)
+{
+    const u8 *pIp;
+    u16 u16Ihl;
+
+    if (pFrame == NULL || cb < 14u + 20u + 8u) {
+        return 0;
+    }
+    if (net_door_udx_tx_be16(pFrame + 12) != 0x0800u) {
+        return 0;
+    }
+    pIp = pFrame + 14;
+    if ((pIp[0] & 0xf0) != 0x40 || pIp[9] != 1u) {
+        return 0;
+    }
+    u16Ihl = (u16)((pIp[0] & 0x0fu) * 4u);
+    if (u16Ihl < 20u || cb < 14u + (u32)u16Ihl + 8u) {
+        return 0;
+    }
+    return (pIp[u16Ihl] == 0u) ? 1 : 0;
+}
+
+/* 1 = ARP or ICMP echo reply. Must enqueue while UDP :9 or a
+ * banner-less :22 accept is still queued. */
+static int
+net_door_udx_tx_l3(const u8 *pFrame, u32 cb)
+{
+    if (net_door_udx_tx_arp(pFrame, cb) != 0) {
+        return 1;
+    }
+    return net_door_udx_tx_icmp_echo(pFrame, cb);
+}
+
+/* 1 = IPv4 UDP port 9 (klog window reply or request). */
+static int
+net_door_udx_tx_udp9(const u8 *pFrame, u32 cb)
+{
+    const u8 *pIp;
+    const u8 *pUdp;
+    u16 u16Ihl;
+    u16 u16Sp;
+    u16 u16Dp;
+
+    if (pFrame == NULL || cb < 14u + 20u + 8u) {
+        return 0;
+    }
+    if (net_door_udx_tx_be16(pFrame + 12) != 0x0800u) {
+        return 0;
+    }
+    pIp = pFrame + 14;
+    if ((pIp[0] & 0xf0) != 0x40 || pIp[9] != 17u) {
+        return 0;
+    }
+    u16Ihl = (u16)((pIp[0] & 0x0fu) * 4u);
+    if (u16Ihl < 20u || cb < 14u + (u32)u16Ihl + 8u) {
+        return 0;
+    }
+    pUdp = pIp + u16Ihl;
+    u16Sp = net_door_udx_tx_be16(pUdp);
+    u16Dp = net_door_udx_tx_be16(pUdp + 2);
+    return (u16Sp == 9u || u16Dp == 9u) ? 1 : 0;
+}
+
+/* 1 = :22 keep with no payload (SYN-ACK / FIN / RST). Not SSH-2.0-. */
+static int
+net_door_udx_tx_bannerless22(const u8 *pFrame, u32 cb)
+{
+    u32 cbPay;
+    u8 u8Flags;
+
+    if (net_door_udx_tx_tcp22_hdr(pFrame, cb, NULL, &cbPay, NULL, NULL,
+        NULL, &u8Flags) == 0) {
+        return 0;
+    }
+    if (cbPay != 0u || (u8Flags & 0x07u) == 0u) {
+        return 0;
+    }
+    return 1;
 }
 
 void
@@ -3750,7 +3844,7 @@ net_door_udx_tx_drop_at(u32 u32Off)
     g_u32UdxTxN--;
 }
 
-/* 1 = dropped oldest non-:22 keep. 0 = none (all keep, empty, or sole ARP). */
+/* 1 = dropped oldest non-:22 keep. 0 = none (all keep, empty, L3, or pure ACK). */
 static int
 net_door_udx_tx_drop_non_tcp22(void)
 {
@@ -3762,17 +3856,68 @@ net_door_udx_tx_drop_non_tcp22(void)
         iSlot = (g_u32UdxTxTail + iOff) % NET_DOOR_UDX_TX_SLOTS;
         cbSlot = (u32)g_aUdxTxLen[iSlot];
         if (net_door_udx_tx_tcp22_keep(g_aUdxTx[iSlot], cbSlot) == 0) {
-            /* Sole N==1 ARP (GARP) stays; :22 keep must not eat it.
-             * Pure :22 ACK carries RcvNxt. Dropping it left the banner
-             * retransmit at ack 44 after the stack had accepted data. */
+            /* Pure :22 ACK carries RcvNxt. ARP and ICMP echo stay so a
+             * :22 keep or a later klog cannot eat them. UDP :9 drops. */
             if (net_door_udx_tx_tcp22_pure_ack(g_aUdxTx[iSlot],
                 cbSlot) != 0) {
                 continue;
             }
-            if (g_u32UdxTxN == 1u &&
-                net_door_udx_tx_arp(g_aUdxTx[iSlot], cbSlot) != 0) {
-                return 0;
+            if (net_door_udx_tx_l3(g_aUdxTx[iSlot], cbSlot) != 0) {
+                continue;
             }
+            net_door_udx_tx_drop_at(iOff);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* 1 = dropped one UDP :9. ARP and ICMP echo are not candidates. */
+static int
+net_door_udx_tx_drop_udp9(void)
+{
+    u32 iOff;
+    u32 iSlot;
+
+    for (iOff = 0u; iOff < g_u32UdxTxN; iOff++) {
+        iSlot = (g_u32UdxTxTail + iOff) % NET_DOOR_UDX_TX_SLOTS;
+        if (net_door_udx_tx_udp9(g_aUdxTx[iSlot],
+            (u32)g_aUdxTxLen[iSlot]) != 0) {
+            net_door_udx_tx_drop_at(iOff);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/*
+ * 1 = dropped one extra banner-less :22 (no payload). The oldest stays
+ * so one accept SYN-ACK remains for ETH_TX_PULL. Never drops ARP.
+ */
+static int
+net_door_udx_tx_drop_extra_bannerless(void)
+{
+    u32 iOff;
+    u32 iSlot;
+    u32 cBan;
+
+    cBan = 0u;
+    for (iOff = 0u; iOff < g_u32UdxTxN; iOff++) {
+        iSlot = (g_u32UdxTxTail + iOff) % NET_DOOR_UDX_TX_SLOTS;
+        if (net_door_udx_tx_bannerless22(g_aUdxTx[iSlot],
+            (u32)g_aUdxTxLen[iSlot]) != 0) {
+            cBan++;
+        }
+    }
+    if (cBan < 2u) {
+        return 0;
+    }
+    iOff = g_u32UdxTxN;
+    while (iOff > 1u) {
+        iOff--;
+        iSlot = (g_u32UdxTxTail + iOff) % NET_DOOR_UDX_TX_SLOTS;
+        if (net_door_udx_tx_bannerless22(g_aUdxTx[iSlot],
+            (u32)g_aUdxTxLen[iSlot]) != 0) {
             net_door_udx_tx_drop_at(iOff);
             return 1;
         }
@@ -4356,7 +4501,7 @@ net_door_udx_tx_soft(const void *pFrame, u32 cb)
     }
     /*
      * :22 keep (payload or SYN/FIN/RST) + N>0: drop UDP :9.
-     * Pure :22 ACK stays (it carries RcvNxt). Sole N==1 ARP stays.
+     * Pure :22 ACK stays (it carries RcvNxt). ARP and ICMP echo stay.
      * Extra ident copies and leftover dead ident yield for unique
      * small 91/93/99. Unique live same-flow (91) stays. Live
      * un-ACKed 91 at head stays.
@@ -4373,20 +4518,59 @@ net_door_udx_tx_soft(const void *pFrame, u32 cb)
         }
     }
     if (g_u32UdxTxN >= NET_DOOR_UDX_TX_SLOTS) {
+        int fMade;
+        int fInL3;
+        int fInUdp9;
+
         /*
          * :22 keep head stays ETH_TX_PULL (unpulled ident / SYN-ACK
          * / FIN / 91 is not drop_head). Extra identical :22 copies,
-         * then oldest non-:22, then leftover dead ident so unique
-         * small 91/93/99 can enqueue. Unique live same-flow stays.
+         * then oldest non-:22 (not ARP / ICMP echo), then leftover
+         * dead ident. A full banner-less accept pile or a UDP :9
+         * slot yields for ARP, ICMP echo, and another klog window.
+         * Do not drop ARP to make room for klog. Do not grow N.
          */
+        fMade = 0;
+        fInL3 = net_door_udx_tx_l3((const u8 *)pFrame, cb);
+        fInUdp9 = net_door_udx_tx_udp9((const u8 *)pFrame, cb);
         if (net_door_udx_tx_head_tcp22_keep() != 0) {
-            if (net_door_udx_tx_drop_dup_tcp22() == 0 &&
-                net_door_udx_tx_drop_non_tcp22() == 0 &&
-                net_door_udx_tx_drop_extra_tcp22((const u8 *)pFrame, cb) == 0) {
-                return -1;
+            if (net_door_udx_tx_drop_dup_tcp22() != 0 ||
+                net_door_udx_tx_drop_non_tcp22() != 0 ||
+                net_door_udx_tx_drop_extra_tcp22((const u8 *)pFrame,
+                    cb) != 0 ||
+                net_door_udx_tx_drop_udp9() != 0) {
+                fMade = 1;
+            } else if ((fInL3 != 0 || fInUdp9 != 0) &&
+                net_door_udx_tx_drop_extra_bannerless() != 0) {
+                fMade = 1;
+            }
+        } else if (fInUdp9 != 0) {
+            iSlot = g_u32UdxTxTail % NET_DOOR_UDX_TX_SLOTS;
+            if (net_door_udx_tx_l3(g_aUdxTx[iSlot],
+                (u32)g_aUdxTxLen[iSlot]) != 0) {
+                if (net_door_udx_tx_drop_udp9() != 0) {
+                    fMade = 1;
+                }
+            } else {
+                net_door_udx_tx_drop_head();
+                fMade = 1;
+            }
+        } else if (fInL3 != 0) {
+            /* Shed klog or an extra banner-less accept before an
+             * ARP/ICMP head. Last resort replaces the oldest slot. */
+            if (net_door_udx_tx_drop_udp9() != 0 ||
+                net_door_udx_tx_drop_extra_bannerless() != 0) {
+                fMade = 1;
+            } else {
+                net_door_udx_tx_drop_head();
+                fMade = 1;
             }
         } else {
             net_door_udx_tx_drop_head();
+            fMade = 1;
+        }
+        if (fMade == 0) {
+            return -1;
         }
     }
     if (g_u32UdxTxN >= NET_DOOR_UDX_TX_SLOTS) {

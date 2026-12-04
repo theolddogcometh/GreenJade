@@ -203,6 +203,20 @@ i64 vfs_ram_scm_recv_fd(i64 i64Sock);
  */
 int vfs_ram_poll_park(void);
 /**
+ * Per-pipe poll interest for the calling thread.
+ * u32Events bit 0 is POLLIN (1), bit 2 is POLLOUT (4).
+ * clear drops this thread's links. pipe returns 0 if the
+ * fd was linked, -1 if it is not a pipe. park then waits
+ * on those ends only. With no interest, park still uses
+ * the global poll word. Dual DoD B OPEN.
+ */
+void vfs_ram_poll_interest_clear(void);
+int vfs_ram_poll_interest_pipe(i64 i64Fd, u32 u32Events);
+/* The poll-wait object. A pipe reader is not this. */
+void *vfs_ram_poll_wait_obj(void);
+/* 1 if pObj is a pipe pair that already holds bytes. */
+int vfs_ram_pipe_readable(void *pObj);
+/**
  * Wake a parked poll after the NIC has run. A pure :22 ACK
  * uses this so exit-status can be written. Dual DoD B OPEN.
  */

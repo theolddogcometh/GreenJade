@@ -507,7 +507,7 @@ u32 process_wait_pid_of(struct gj_process *pProc);
 int process_note_runnable_children(struct gj_process *pParent);
 
 #ifndef GJ_WAIT_SLOTS
-#define GJ_WAIT_SLOTS 64u
+#define GJ_WAIT_SLOTS 128u
 #endif
 
 /**

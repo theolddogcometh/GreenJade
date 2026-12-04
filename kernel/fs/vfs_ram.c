@@ -35,6 +35,7 @@
 #include <gj/klog.h>
 #include <gj/net_lo.h>
 #include <gj/thread.h>
+#include <gj/spinlock.h>
 #include <gj/process.h>
 #include <gj/except.h>
 #include <gj/net_tcp.h>
@@ -55,7 +56,7 @@
 /* 32 KiB: room for packaged ld-gj.so.1 (~30 KiB) + small ELFs */
 #define VFS_MAX_DATA   32768
 #define VFS_MAX_PIPES  16
-#define VFS_PIPE_BUF   2048
+#define VFS_PIPE_BUF   8192
 #define VFS_PIPE_SCM_DEPTH 4u /* OpenSSH mm_send_fd x2; mux can send 3 */
 #define VFS_MAX_PTY    4
 #define VFS_PTY_TIOS   60u /* glibc termios: flags + c_cc[32] + speeds */
@@ -169,8 +170,11 @@ struct vfs_fd {
 struct vfs_pipe_pair {
     u8  u8Used;
     u8  u8Pty; /* 1 = Unix98 ptmx rings; pipe()/socketpair stay 0 */
-    u8  u8Open[2]; /* live ends: fd count + u8Pin */
-    u8  u8Pin[2];  /* dup2 0/1/2 holds; survive tab recount miss */
+    u8  u8Open[2]; /* refs on this end; not a table scan */
+    u8  u8Pin[2];  /* dup2 onto 0/1/2; not added into u8Open */
+    u8  u8NWait[2];
+    /* 0xFF empty. Else key index; bit7 set means POLLOUT. */
+    u8  u8WaitIx[2][4];
     u32 u32Len[2];
     u32 u32Head[2];
     u8  aRing[2][VFS_PIPE_BUF];
@@ -317,6 +321,14 @@ struct vfs_inotify {
 };
 static struct vfs_inotify g_aInotify[VFS_MAX_INOTIFY];
 static u32             g_u32PollWait;
+/* One poll key per thread. Pipe ends hold indexes into this table. */
+struct vfs_poll_key {
+    u8  u8Used;
+    u8  u8Armed;
+    u32 u32Self;
+    struct gj_thread *pThr;
+};
+static struct vfs_poll_key g_aPollKey[8];
 static u8              g_fVfsParkOk;
 static int             g_fBlkMounted;
 static int             g_fScsiMounted;
@@ -463,6 +475,8 @@ static u32 g_u32SoftSpecialLive;  /* non-ram/blk/scsi/pipe fds kinds */
 
 static void epoll_detach_fd(i64 i64Fd);
 static void vfs_ram_poll_kick(void);
+static void pipe_poll_slots_init(struct vfs_pipe_pair *pPair);
+static u32 poll_wake_end(struct vfs_pipe_pair *pPair, u8 u8End, int fOut);
 static i32 pty_find_by_pipe(u32 u32Pipe);
 static i32 pty_find_by_n(u32 u32N);
 static int pty_path_n(const char *szPath, u32 *pN);
@@ -498,14 +512,23 @@ static void fd_select_tab(void);
 static struct gj_process *fd_calling_proc(void);
 static int fd_proc_is_udx(const struct gj_process *pProc);
 static u8 fd_tab_pick_priv(u8 u8Skip);
+static int fd_tab_copy(u8 u8Dst, u8 u8Src);
 static void fd_inh_snap(void);
 static void fd_inh_keep(u8 u8Src, struct gj_process *pFrom);
-static void pipe_open_refresh(u32 u32Pair);
+static void pipe_ref_inc(u32 u32Pair, u8 u8End);
+static void pipe_ref_dec(u32 u32Pair, u8 u8End);
 static void pipe_open_sync(u32 u32Pair);
 static void pipe_open_sync_all(void);
 static void pipe_pin_end(u32 u32Pair, u8 u8End);
 static void pipe_pin_drop(u32 u32Pair, u8 u8End, u8 u8Fl);
 static void pipe_scm_drop(u32 u32Pair);
+static void fd_tab_drop_pipe_fds(u8 u8Tab);
+static void fd_tab_drop_pipe_fds_ex(u8 u8Tab, int fForce);
+static int pipe_write_held_by_other(u32 u32Pair, u8 u8End,
+                                    struct gj_process *pSelf);
+static void pipe_wake_dead_writers(struct gj_process *pDead);
+static u32 pipe_reclaim_dead(void);
+static int fd_tab_seen_by_other_live(u8 u8Tab, struct gj_process *pSelf);
 void vfs_ram_exec_fds(struct gj_process *pProc);
 
 /**
@@ -1315,7 +1338,7 @@ soft_residual_lean_once(void)
     u32Checks++;
     if (VFS_MAX_FILES == 128u && VFS_MAX_FDS == 96u &&
         VFS_MAX_PATH == 128u && VFS_MAX_DATA == 32768u &&
-        VFS_MAX_PIPES == 16u && VFS_PIPE_BUF == 2048u &&
+        VFS_MAX_PIPES == 16u && VFS_PIPE_BUF == 8192u &&
         VFS_MAX_EVENTFD == 8u && VFS_MAX_EPOLL == 4u &&
         VFS_EPOLL_WATCH == 16u && VFS_MAX_TIMERFD == 4u &&
         VFS_MAX_SIGNALFD == 4u && VFS_MAX_INOTIFY == 4u &&
@@ -1886,6 +1909,79 @@ path_is_sshd_later_wall(const char *szPath)
            path_eq(szPath, "/usr/libexec/sshd-auth");
 }
 
+/* One allocator. Two CPUs were claiming one
+ * pipe, so the monitor read saw 272 stale
+ * bytes (03 00 00 00). Dual DoD B OPEN. */
+static struct gj_spinlock s_pipeLock = GJ_SPINLOCK_INIT;
+
+static void
+pipe_poll_slots_init(struct vfs_pipe_pair *pPair)
+{
+    u8 u8End;
+    u8 u8I;
+
+    if (pPair == NULL) {
+        return;
+    }
+    for (u8End = 0; u8End < 2u; u8End++) {
+        pPair->u8NWait[u8End] = 0;
+        for (u8I = 0; u8I < 4u; u8I++) {
+            pPair->u8WaitIx[u8End][u8I] = 0xFFu;
+        }
+    }
+}
+
+/* Fresh pipe. Rings are zero. Caller does not hold s_pipeLock. */
+static u32
+pipe_claim(void)
+{
+    u32 iPair;
+    u64 u64Fl;
+
+    u64Fl = gj_spin_lock_irqsave(&s_pipeLock);
+    for (iPair = 0; iPair < VFS_MAX_PIPES; iPair++) {
+        if (g_aPipes[iPair].u8Used != 0u) {
+            continue;
+        }
+        memset(&g_aPipes[iPair], 0, sizeof(g_aPipes[iPair]));
+        memset(&g_aPipeScm[iPair], 0, sizeof(g_aPipeScm[iPair]));
+        pipe_poll_slots_init(&g_aPipes[iPair]);
+        g_aPipes[iPair].u8Used = 1;
+        g_aPipes[iPair].u8Open[0] = 1;
+        g_aPipes[iPair].u8Open[1] = 1;
+        gj_spin_unlock_irqrestore(&s_pipeLock, u64Fl);
+        return iPair;
+    }
+    gj_spin_unlock_irqrestore(&s_pipeLock, u64Fl);
+    /*
+     * do_exec needs three pipes. After several
+     * sessions the table stays full and the exec
+     * request fails with no shell. Free pipes that
+     * only a dead owner still names, then try once.
+     * Dual DoD B OPEN.
+     */
+    if (pipe_reclaim_dead() != 0u) {
+        u64Fl = gj_spin_lock_irqsave(&s_pipeLock);
+
+        for (iPair = 0; iPair < VFS_MAX_PIPES; iPair++) {
+            if (g_aPipes[iPair].u8Used != 0u) {
+                continue;
+            }
+            memset(&g_aPipes[iPair], 0, sizeof(g_aPipes[iPair]));
+            memset(&g_aPipeScm[iPair], 0, sizeof(g_aPipeScm[iPair]));
+            pipe_poll_slots_init(&g_aPipes[iPair]);
+            g_aPipes[iPair].u8Used = 1;
+            g_aPipes[iPair].u8Open[0] = 1;
+            g_aPipes[iPair].u8Open[1] = 1;
+            gj_spin_unlock_irqrestore(&s_pipeLock, u64Fl);
+            return iPair;
+        }
+        gj_spin_unlock_irqrestore(&s_pipeLock, u64Fl);
+    }
+    kprintf("vfs: pipe claim full\n");
+    return VFS_MAX_PIPES;
+}
+
 void
 vfs_ram_init(void)
 {
@@ -1903,6 +1999,10 @@ vfs_ram_init(void)
     g_pFdInhFrom = NULL;
     memset(g_aPipes, 0, sizeof(g_aPipes));
     memset(g_aPipeScm, 0, sizeof(g_aPipeScm));
+    memset(g_aPollKey, 0, sizeof(g_aPollKey));
+    for (i = 0; i < VFS_MAX_PIPES; i++) {
+        pipe_poll_slots_init(&g_aPipes[i]);
+    }
     memset(g_aPty, 0, sizeof(g_aPty));
     g_i32CttyPty = -1;
     memset(g_aSym, 0, sizeof(g_aSym));
@@ -3224,8 +3324,13 @@ pty_close_end(u32 u32Pipe, u8 u8End)
         }
         pty_unpublish((u32)iPty);
         pipe_scm_drop(u32Pipe);
-        g_aPipes[u32Pipe].u8Used = 0;
-        g_aPipes[u32Pipe].u8Pty = 0;
+        {
+            u64 u64Fl = gj_spin_lock_irqsave(&s_pipeLock);
+
+            memset(&g_aPipes[u32Pipe], 0, sizeof(g_aPipes[u32Pipe]));
+            memset(&g_aPipeScm[u32Pipe], 0, sizeof(g_aPipeScm[u32Pipe]));
+            gj_spin_unlock_irqrestore(&s_pipeLock, u64Fl);
+        }
         memset(pPty, 0, sizeof(*pPty));
     }
 }
@@ -3275,11 +3380,7 @@ pty_open_master(void)
         /* Linux ptmx: ENOSPC when the Unix98 pool is exhausted. */
         return soft_out(&g_u32SoftOpenOk, &g_u32SoftOpenFail, -LINUX_ENOSPC);
     }
-    for (iPipe = 0; iPipe < VFS_MAX_PIPES; iPipe++) {
-        if (g_aPipes[iPipe].u8Used == 0) {
-            break;
-        }
-    }
+    iPipe = pipe_claim();
     if (iPipe >= VFS_MAX_PIPES) {
         return soft_out(&g_u32SoftOpenOk, &g_u32SoftOpenFail, -LINUX_ENOSPC);
     }
@@ -3289,15 +3390,15 @@ pty_open_master(void)
         }
     }
     if (iFd >= VFS_MAX_FDS) {
+        u64 u64Fl = gj_spin_lock_irqsave(&s_pipeLock);
+
+        memset(&g_aPipes[iPipe], 0, sizeof(g_aPipes[iPipe]));
+        gj_spin_unlock_irqrestore(&s_pipeLock, u64Fl);
         return soft_out(&g_u32SoftOpenOk, &g_u32SoftOpenFail, -LINUX_EMFILE);
     }
 
-    memset(&g_aPipes[iPipe], 0, sizeof(g_aPipes[iPipe]));
-    memset(&g_aPipeScm[iPipe], 0, sizeof(g_aPipeScm[iPipe]));
-    g_aPipes[iPipe].u8Used = 1;
     g_aPipes[iPipe].u8Pty = 1;
-    g_aPipes[iPipe].u8Open[0] = 1;
-    g_aPipes[iPipe].u8Open[1] = 1; /* hold so master writes buffer pre-slave */
+    /* pipe_claim already set both ends open. */
 
     memset(&g_aPty[iPty], 0, sizeof(g_aPty[iPty]));
     g_aPty[iPty].u8Used = 1;
@@ -3313,8 +3414,10 @@ pty_open_master(void)
     pty_tios_init(g_aPty[iPty].aTios);
     /* TIOCGPTN+ptsname stat /dev/pts/N while locked. Dual DoD B OPEN. */
     if (pty_publish(iPty) == 0) {
-        g_aPipes[iPipe].u8Used = 0;
-        g_aPipes[iPipe].u8Pty = 0;
+        u64 u64Fl = gj_spin_lock_irqsave(&s_pipeLock);
+
+        memset(&g_aPipes[iPipe], 0, sizeof(g_aPipes[iPipe]));
+        gj_spin_unlock_irqrestore(&s_pipeLock, u64Fl);
         memset(&g_aPty[iPty], 0, sizeof(g_aPty[iPty]));
         return soft_out(&g_u32SoftOpenOk, &g_u32SoftOpenFail, -LINUX_ENOSPC);
     }
@@ -3706,6 +3809,140 @@ fd_tab_sshd_privsep(u8 u8T)
     return 0;
 }
 
+/* Listener tab. Fork must not drop its startup pipe. */
+static u8 s_u8ListenerTab = 0xFFu;
+
+/* Free a pipe no live session still names. Returns how many. */
+static u32
+pipe_reclaim_dead(void)
+{
+    u32 u32Pair;
+    u32 u32N = 0;
+
+    for (u32Pair = 0; u32Pair < VFS_MAX_PIPES; u32Pair++) {
+        u8 u8T;
+        int fLive = 0;
+
+        if (g_aPipes[u32Pair].u8Used == 0u) {
+            continue;
+        }
+        if (pty_find_by_pipe(u32Pair) >= 0) {
+            continue;
+        }
+        for (u8T = 0; u8T < VFS_FD_TABS; u8T++) {
+            u32 u32F;
+            struct gj_process *pOwn = g_apFdProc[u8T];
+
+            if (u8T == s_u8ListenerTab) {
+                for (u32F = 0; u32F < VFS_MAX_FDS; u32F++) {
+                    struct vfs_fd *pFd = &g_aFdStore[u8T][u32F];
+
+                    if (pFd->u8Used != 0u &&
+                        pFd->u8Kind == VFS_KIND_PIPE &&
+                        pFd->u32File == u32Pair) {
+                        fLive = 1;
+                    }
+                }
+                continue;
+            }
+            /*
+             * 0.1.793 claim stayed full: dead owners were
+             * not the holders. An ownerless tab that no
+             * live process still uses is a leak. A live
+             * owner stays. Dual DoD B OPEN.
+             */
+            if (pOwn != NULL && pOwn->u32Alive != 0u) {
+                for (u32F = 0; u32F < VFS_MAX_FDS; u32F++) {
+                    struct vfs_fd *pFd = &g_aFdStore[u8T][u32F];
+
+                    if (pFd->u8Used != 0u &&
+                        pFd->u8Kind == VFS_KIND_PIPE &&
+                        pFd->u32File == u32Pair) {
+                        fLive = 1;
+                    }
+                }
+                continue;
+            }
+            if (pOwn == NULL &&
+                fd_tab_seen_by_other_live(u8T, NULL) != 0) {
+                for (u32F = 0; u32F < VFS_MAX_FDS; u32F++) {
+                    struct vfs_fd *pFd = &g_aFdStore[u8T][u32F];
+
+                    if (pFd->u8Used != 0u &&
+                        pFd->u8Kind == VFS_KIND_PIPE &&
+                        pFd->u32File == u32Pair) {
+                        fLive = 1;
+                    }
+                }
+                continue;
+            }
+            for (u32F = 0; u32F < VFS_MAX_FDS; u32F++) {
+                struct vfs_fd *pFd = &g_aFdStore[u8T][u32F];
+
+                if (pFd->u8Used == 0u || pFd->u8Kind != VFS_KIND_PIPE ||
+                    pFd->u32File != u32Pair) {
+                    continue;
+                }
+                pFd->u8Used = 0;
+                pFd->u8Fl = 0;
+            }
+        }
+        if (fLive != 0) {
+            continue;
+        }
+        g_aPipes[u32Pair].u8Open[0] = 0;
+        g_aPipes[u32Pair].u8Open[1] = 0;
+        pipe_open_sync(u32Pair);
+        if (g_aPipes[u32Pair].u8Used == 0u) {
+            u32N++;
+        }
+    }
+    return u32N;
+}
+
+static int
+fd_proc_is_listener(const struct gj_process *pProc)
+{
+    const char *szPath;
+
+    if (pProc == NULL || pProc->u32Alive == 0u) {
+        return 0;
+    }
+    szPath = pProc->szExecPath;
+    if (szPath == NULL || strstr(szPath, "sshd") == NULL) {
+        return 0;
+    }
+    if (strstr(szPath, "sshd-session") != NULL ||
+        strstr(szPath, "sshd-auth") != NULL) {
+        return 0;
+    }
+    return 1;
+}
+
+/* 1 if fork must not wipe this tab. One listener tab, not every pipe. */
+static int
+fd_tab_is_listener_hold(u8 u8T)
+{
+    struct gj_process *pProc;
+
+    if (u8T >= VFS_FD_TABS || u8T != s_u8ListenerTab) {
+        return 0;
+    }
+    pProc = g_apFdProc[u8T];
+    /* Dead listener: this tab may be reused. */
+    if (pProc != NULL && pProc->u32Alive == 0u &&
+        fd_proc_is_listener(pProc) != 0) {
+        s_u8ListenerTab = 0xFFu;
+        return 0;
+    }
+    /*
+     * Keep the mark while the listener is alive. A dead
+     * non-listener owner must not clear it: that dropped
+     * startup fd 6 with no close. Dual DoD B OPEN.
+     */
+    return 1;
+}
+
 /* Non-PTY pipe on 0/1/2: do_exec_no_pty child after dup2. */
 static int
 fd_tab_has_stdio_pipe(u8 u8T)
@@ -3741,6 +3978,11 @@ fd_tab_pick_privsep(u8 u8Skip)
         if (fd_tab_sshd_privsep(u8T) == 0) {
             continue;
         }
+        /* Do not hand a kthread the live listener tab. */
+        if (fd_tab_is_listener_hold(u8T) != 0 ||
+            fd_proc_is_listener(g_apFdProc[u8T]) != 0) {
+            continue;
+        }
         u32Pid = process_wait_pid_of(g_apFdProc[u8T]);
         if (u32Pid >= u32BestPid) {
             u32BestPid = u32Pid;
@@ -3759,6 +4001,9 @@ fd_tab_note_user(u8 u8T, struct gj_process *pProc)
     }
 }
 
+static int fd_tab_busy(u8 u8Tab);
+static int fd_tab_has_used(u8 u8Tab);
+
 static u8
 fd_tab_pick_priv(u8 u8Skip)
 {
@@ -3769,10 +4014,19 @@ fd_tab_pick_priv(u8 u8Skip)
             continue;
         }
         if (g_apFdProc[u8T] == NULL) {
+            /*
+             * Listener startup fd lives on an unbound tab.
+             * Copying it dropped that fd. Dual DoD B OPEN.
+             */
+            if (fd_tab_is_listener_hold(u8T) != 0 ||
+                fd_tab_busy(u8T) != 0) {
+                continue;
+            }
             return u8T;
         }
     }
-    /* Unreaped zombie (u32Alive=0) still bound: steal, never share src. */
+    /* Dead owner (u32Alive=0): drop its pipes and reuse. Never a live PCB.
+     * A tab that merely still has a pipe is not skipped above. */
     for (u8T = 1; u8T < VFS_FD_TABS; u8T++) {
         struct gj_process *pProc;
 
@@ -3781,56 +4035,29 @@ fd_tab_pick_priv(u8 u8Skip)
         }
         pProc = g_apFdProc[u8T];
         if (pProc == NULL) {
+            /*
+             * Ownerless tabs that still have fds stay.
+             * Force-drop killed the second banner
+             * (0.1.752 / 0.1.763). Dual DoD B OPEN.
+             */
+            if (fd_tab_is_listener_hold(u8T) != 0 ||
+                fd_tab_has_used(u8T) != 0) {
+                continue;
+            }
             return u8T;
         }
-        if (pProc->u32Alive == 0u) {
-            g_apFdProc[u8T] = NULL;
-            g_au32FdPid[u8T] = 0;
-            return u8T;
-        }
-    }
-    /* Live leftover with no USER thread (boot smoke), never UDX/src. */
-    for (u8T = 1; u8T < VFS_FD_TABS; u8T++) {
-        struct gj_process *pProc;
-
-        if (u8T == u8Skip) {
+        if (pProc->u32Alive != 0u) {
             continue;
         }
-        pProc = g_apFdProc[u8T];
-        if (pProc == NULL) {
-            return u8T;
-        }
-        if (fd_proc_is_udx(pProc) != 0) {
+        /* Dead owner may be reused. A live seen-tab is not a lock. */
+        if (fd_tab_is_listener_hold(u8T) != 0 ||
+            fd_tab_busy(u8T) != 0) {
             continue;
         }
-        if (fd_tab_sshd_privsep(u8T) != 0) {
-            continue;
-        }
-        if (thread_user_live_count(pProc) == 0u) {
-            g_apFdProc[u8T] = NULL;
-            g_au32FdPid[u8T] = 0;
-            return u8T;
-        }
-    }
-    /* Kernel smoke (no wait pid), never UDX/src/sshd. */
-    for (u8T = 1; u8T < VFS_FD_TABS; u8T++) {
-        struct gj_process *pProc;
-
-        if (u8T == u8Skip) {
-            continue;
-        }
-        pProc = g_apFdProc[u8T];
-        if (pProc == NULL) {
-            return u8T;
-        }
-        if (fd_proc_is_udx(pProc) != 0) {
-            continue;
-        }
-        if (process_wait_pid_of(pProc) == 0u) {
-            g_apFdProc[u8T] = NULL;
-            g_au32FdPid[u8T] = 0;
-            return u8T;
-        }
+        fd_tab_drop_pipe_fds(u8T);
+        g_apFdProc[u8T] = NULL;
+        g_au32FdPid[u8T] = 0;
+        return u8T;
     }
     return 0xFFu;
 }
@@ -3889,25 +4116,20 @@ fd_tab_reap(void)
         if (pProc->u32Alive != 0u) {
             continue;
         }
+        /* Dead owner only. Do not wipe the listener tab unless
+         * that process itself is the dead owner. */
+        if (u8T == s_u8ListenerTab && fd_proc_is_listener(pProc) == 0) {
+            g_apFdProc[u8T] = NULL;
+            g_au32FdPid[u8T] = 0;
+            continue;
+        }
+        if (fd_tab_is_listener_hold(u8T) != 0) {
+            continue;
+        }
+        fd_tab_drop_pipe_fds(u8T);
         g_apFdProc[u8T] = NULL;
         g_au32FdPid[u8T] = 0;
     }
-}
-
-static u8
-fd_tab_by_pid(u32 u32Pid)
-{
-    u8 u8T;
-
-    if (u32Pid == 0u) {
-        return 0xFFu;
-    }
-    for (u8T = 0; u8T < VFS_FD_TABS; u8T++) {
-        if (g_au32FdPid[u8T] == u32Pid) {
-            return u8T;
-        }
-    }
-    return 0xFFu;
 }
 
 static u8
@@ -3915,8 +4137,13 @@ fd_tab_of(const struct gj_process *pProc)
 {
     u8 u8T;
 
+    /*
+     * NULL is not tab 0. The listener often lives there.
+     * Callers must not treat 0 as "this process owns it".
+     * Dual DoD B OPEN.
+     */
     if (pProc == NULL) {
-        return 0;
+        return 0xFFu;
     }
     for (u8T = 0; u8T < VFS_FD_TABS; u8T++) {
         if (g_apFdProc[u8T] == pProc) {
@@ -3965,15 +4192,139 @@ pipe_open_sync_all(void)
     }
 }
 
+/* Tab this process last used. mmap must not leave it. */
+#define FD_SEEN_N 32u
+static struct {
+    struct gj_process *pProc;
+    u8 u8Tab;
+} s_aFdSeen[FD_SEEN_N];
+
+static void
+fd_seen_note(struct gj_process *pProc, u8 u8Tab)
+{
+    u32 u32I;
+
+    if (pProc == NULL || u8Tab >= VFS_FD_TABS) {
+        return;
+    }
+    for (u32I = 0; u32I < FD_SEEN_N; u32I++) {
+        if (s_aFdSeen[u32I].pProc == pProc) {
+            s_aFdSeen[u32I].u8Tab = u8Tab;
+            return;
+        }
+    }
+    for (u32I = 0; u32I < FD_SEEN_N; u32I++) {
+        if (s_aFdSeen[u32I].pProc == NULL ||
+            s_aFdSeen[u32I].pProc->u32Alive == 0u) {
+            s_aFdSeen[u32I].pProc = pProc;
+            s_aFdSeen[u32I].u8Tab = u8Tab;
+            return;
+        }
+    }
+}
+
+static u8
+fd_seen_tab(struct gj_process *pProc)
+{
+    u32 u32I;
+
+    if (pProc == NULL) {
+        return 0xFFu;
+    }
+    for (u32I = 0; u32I < FD_SEEN_N; u32I++) {
+        if (s_aFdSeen[u32I].pProc == pProc) {
+            return s_aFdSeen[u32I].u8Tab;
+        }
+    }
+    return 0xFFu;
+}
+
+static void
+fd_seen_clear(struct gj_process *pProc)
+{
+    u32 u32I;
+
+    if (pProc == NULL) {
+        return;
+    }
+    for (u32I = 0; u32I < FD_SEEN_N; u32I++) {
+        if (s_aFdSeen[u32I].pProc == pProc) {
+            s_aFdSeen[u32I].pProc = NULL;
+            s_aFdSeen[u32I].u8Tab = 0xFFu;
+        }
+    }
+}
+
+/* 1 if a live process other than pSelf last used this tab. */
+static int
+fd_tab_seen_by_other_live(u8 u8Tab, struct gj_process *pSelf)
+{
+    u32 u32I;
+
+    if (u8Tab >= VFS_FD_TABS) {
+        return 0;
+    }
+    for (u32I = 0; u32I < FD_SEEN_N; u32I++) {
+        struct gj_process *pSeen = s_aFdSeen[u32I].pProc;
+
+        if (pSeen == NULL || pSeen == pSelf || pSeen->u32Alive == 0u) {
+            continue;
+        }
+        if (s_aFdSeen[u32I].u8Tab == u8Tab) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* 1 if any slot in this tab is still open. */
+static int
+fd_tab_has_used(u8 u8Tab)
+{
+    u32 u32F;
+
+    if (u8Tab >= VFS_FD_TABS) {
+        return 0;
+    }
+    for (u32F = 0; u32F < VFS_MAX_FDS; u32F++) {
+        if (g_aFdStore[u8Tab][u32F].u8Used != 0u) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/*
+ * 1 if fork must not take this tab.
+ * Not every live seen-tab: that left the second client with
+ * no table (0.1.748). A dead owner's tab is not busy here.
+ * An unbound tab that still has fds is busy: dropping it
+ * made startup fd 6 EBADF with no close. Dual DoD B OPEN.
+ */
+static int
+fd_tab_busy(u8 u8Tab)
+{
+    if (u8Tab >= VFS_FD_TABS) {
+        return 0;
+    }
+    if (fd_tab_is_listener_hold(u8Tab) != 0) {
+        return 1;
+    }
+    /* Ownerless slots are still in use. Do not reclaim them. */
+    if (g_apFdProc[u8Tab] == NULL && fd_tab_has_used(u8Tab) != 0) {
+        return 1;
+    }
+    return 0;
+}
+
 static void
 fd_select_tab(void)
 {
     struct gj_process *pProc;
     u8 u8T;
-    u8 u8Free;
-    u8 u8Src;
     u32 u32Pid;
 
+    u32Pid = 0;
     pProc = fd_calling_proc();
     if (pProc == NULL) {
         u8 u8L = g_u8FdTabLastUser;
@@ -3994,123 +4345,139 @@ fd_select_tab(void)
             g_u8FdTab = u8Sess;
             goto done;
         }
+        /*
+         * No PCB and no privsep tab. Do not search out the live
+         * listener: a kthread close/read rewrote startup fd 6.
+         * Leave g_u8FdTab as the previous caller set it.
+         * Dual DoD B OPEN.
+         */
         goto done;
     }
     u32Pid = process_wait_pid_of(pProc);
     u8T = fd_tab_of(pProc);
     /*
-     * Same PCB execve keeps this tab (unix-pair fd 3). Do not memcpy
-     * from the parent and do not close the parent's peer.
+     * One table. Owned tab wins and does not search.
+     * Same PCB execve keeps unix-pair fd 3. Do not memcpy.
+     * Pointer match: tab 0 counts only when this PCB is stored.
+     * Dual DoD B OPEN.
      */
-    if (u8T < VFS_FD_TABS) {
+    if (u8T < VFS_FD_TABS && g_apFdProc[u8T] == pProc) {
         if (u32Pid != 0u) {
             g_au32FdPid[u8T] = u32Pid;
         }
         fd_tab_note_user(u8T, pProc);
+        fd_seen_note(pProc, u8T);
         goto done;
     }
-    if (u32Pid != 0u) {
-        u8T = fd_tab_by_pid(u32Pid);
-        if (u8T < VFS_FD_TABS) {
-            g_apFdProc[u8T] = pProc;
-            fd_tab_note_user(u8T, pProc);
-            goto done;
-        }
-    }
-    fd_tab_reap();
-    if (u32Pid != 0u) {
-        u8T = fd_tab_by_pid(u32Pid);
-        if (u8T < VFS_FD_TABS) {
-            g_apFdProc[u8T] = pProc;
-            fd_tab_note_user(u8T, pProc);
-            goto done;
-        }
-    }
-    u8Src = fd_tab_src(pProc);
-    u8Free = fd_tab_pick_priv(u8Src);
-    if (u8Free >= VFS_FD_TABS) {
-        if (g_u8FdTabLastUser < VFS_FD_TABS &&
-            g_apFdProc[g_u8FdTabLastUser] == pProc) {
-            g_u8FdTab = g_u8FdTabLastUser;
-            goto done;
-        }
-        fd_inh_keep(u8Src, pProc->pParent);
-        goto done;
-    }
-    if (g_u8FdInhLive != 0u &&
-        (g_pFdInhFrom == NULL || g_pFdInhFrom == pProc->pParent ||
-         g_pFdInhFrom == g_apFdProc[u8Src])) {
-        memcpy(g_aFdStore[u8Free], g_aFdInh, sizeof(g_aFdInh));
-        g_u8FdInhLive = 0;
-        g_pFdInhFrom = NULL;
-    } else if (u8Src != u8Free) {
-        memcpy(g_aFdStore[u8Free], g_aFdStore[u8Src],
-               sizeof(g_aFdStore[0]));
-    }
-    {
-        u32 u32I;
+    /*
+     * No owned table. Copy the parent's table and own the
+     * copy. Do not read or close through the global cursor.
+     * Dual DoD B OPEN.
+     */
+    /*
+     * A pre-exec child is still named sshd. It must
+     * copy the parent table before close_range(5),
+     * or it closes the listener's startup fd.
+     * A process that already owns a table does not
+     * copy again. Dual DoD B OPEN.
+     */
+    if (pProc->pParent != NULL) {
+        u8 u8Par;
+        u8 u8New;
 
-        for (u32I = 0; u32I < VFS_MAX_FDS; u32I++) {
-            if (g_aFdStore[u8Free][u32I].u8Used != 0u) {
-                g_aFdStore[u8Free][u32I].u8Fl &= (u8)~VFS_FD_FL_PIPEPIN;
+        u8Par = fd_tab_of(pProc->pParent);
+        /*
+         * The listener lost its table when a pre-exec
+         * child (still named sshd) was stored on it.
+         * Copy that tab. Do not take it. Dual DoD B OPEN.
+         */
+        if (u8Par >= VFS_FD_TABS &&
+            fd_proc_is_listener(pProc->pParent) != 0 &&
+            s_u8ListenerTab < VFS_FD_TABS &&
+            fd_tab_has_used(s_u8ListenerTab) != 0) {
+            u8Par = s_u8ListenerTab;
+            if (g_apFdProc[u8Par] == NULL ||
+                g_apFdProc[u8Par] == pProc) {
+                g_apFdProc[u8Par] = pProc->pParent;
+                g_au32FdPid[u8Par] =
+                    process_wait_pid_of(pProc->pParent);
+            }
+        }
+        if (u8Par < VFS_FD_TABS &&
+            (g_apFdProc[u8Par] == pProc->pParent ||
+             g_apFdProc[u8Par] == NULL)) {
+            u8New = fd_tab_pick_priv(u8Par);
+            if (u8New < VFS_FD_TABS && u8New != u8Par &&
+                fd_tab_copy(u8New, u8Par) != 0) {
+                g_apFdProc[u8New] = pProc;
+                if (u32Pid != 0u) {
+                    g_au32FdPid[u8New] = u32Pid;
+                }
+                fd_tab_note_user(u8New, pProc);
+                fd_seen_note(pProc, u8New);
+                goto done;
             }
         }
     }
-    g_apFdProc[u8Free] = pProc;
-    g_au32FdPid[u8Free] = u32Pid;
-    fd_tab_note_user(u8Free, pProc);
-    pipe_open_sync_all();
 done:
+    /*
+     * Remember the listener tab so the next fork does not
+     * drop its startup fd. Do not retarget onto a tab a
+     * live other process owns. An empty tab has no startup
+     * fd: do not record it or claim it. Dual DoD B OPEN.
+     */
+    if (pProc != NULL && fd_proc_is_listener(pProc) != 0 &&
+        g_u8FdTab < VFS_FD_TABS &&
+        fd_tab_has_used(g_u8FdTab) != 0 &&
+        !(pProc->pParent != NULL &&
+          pProc->pParent->u32Alive != 0u &&
+          fd_proc_is_listener(pProc->pParent) != 0)) {
+        struct gj_process *pOwn = g_apFdProc[g_u8FdTab];
+
+        if (pOwn == pProc || pOwn == NULL) {
+            s_u8ListenerTab = g_u8FdTab;
+            fd_seen_note(pProc, g_u8FdTab);
+            if (pOwn == NULL) {
+                g_apFdProc[g_u8FdTab] = pProc;
+                g_au32FdPid[g_u8FdTab] = u32Pid;
+            }
+        }
+    }
     return;
 }
 
-static u32
-pipe_end_count(u32 u32Pair, u8 u8End)
+static void
+pipe_ref_inc(u32 u32Pair, u8 u8End)
 {
-    u32 u32N = 0;
-    u32 u32T;
-    u32 u32I;
-
     if (u32Pair >= VFS_MAX_PIPES || u8End > 1u) {
-        return 0;
+        return;
     }
-    /*
-     * Count every tab, including unbound leftovers. Skip-unbound last-ref'd
-     * do_exec_no_pty pin/pout/perr when the child tab was not yet bound.
-     */
-    for (u32T = 0; u32T < VFS_FD_TABS; u32T++) {
-        for (u32I = 0; u32I < VFS_MAX_FDS; u32I++) {
-            if (g_aFdStore[u32T][u32I].u8Used != 0u &&
-                g_aFdStore[u32T][u32I].u8Kind == VFS_KIND_PIPE &&
-                g_aFdStore[u32T][u32I].u32File == u32Pair &&
-                g_aFdStore[u32T][u32I].u8End == u8End) {
-                u32N++;
-            }
-        }
+    if (g_aPipes[u32Pair].u8Used == 0u) {
+        return;
     }
-    if (g_u8FdInhLive != 0u) {
-        for (u32I = 0; u32I < VFS_MAX_FDS; u32I++) {
-            if (g_aFdInh[u32I].u8Used != 0u &&
-                g_aFdInh[u32I].u8Kind == VFS_KIND_PIPE &&
-                g_aFdInh[u32I].u32File == u32Pair &&
-                g_aFdInh[u32I].u8End == u8End) {
-                u32N++;
-            }
-        }
+    if (pty_find_by_pipe(u32Pair) >= 0) {
+        return;
     }
-    for (u32I = 0; u32I < VFS_MAX_PIPES; u32I++) {
-        u32 u32S;
+    if (g_aPipes[u32Pair].u8Open[u8End] < 255u) {
+        g_aPipes[u32Pair].u8Open[u8End]++;
+    }
+}
 
-        for (u32S = 0; u32S < VFS_PIPE_SCM_DEPTH; u32S++) {
-            if (g_aPipeScm[u32I].aSlot[u32S].u8Used != 0u &&
-                g_aPipeScm[u32I].aSlot[u32S].u8Kind == VFS_KIND_PIPE &&
-                g_aPipeScm[u32I].aSlot[u32S].u32File == u32Pair &&
-                g_aPipeScm[u32I].aSlot[u32S].u8End == u8End) {
-                u32N++;
-            }
-        }
+static void
+pipe_ref_dec(u32 u32Pair, u8 u8End)
+{
+    if (u32Pair >= VFS_MAX_PIPES || u8End > 1u) {
+        return;
     }
-    return u32N;
+    if (g_aPipes[u32Pair].u8Used == 0u) {
+        return;
+    }
+    if (pty_find_by_pipe(u32Pair) >= 0) {
+        return;
+    }
+    if (g_aPipes[u32Pair].u8Open[u8End] > 0u) {
+        g_aPipes[u32Pair].u8Open[u8End]--;
+    }
 }
 
 static void
@@ -4148,26 +4515,69 @@ pipe_scm_drop(u32 u32Pair)
         if (iPty >= 0) {
             pty_close_end(aScm[u8I].u32File, aScm[u8I].u8End);
         } else {
+            pipe_ref_dec(aScm[u8I].u32File, aScm[u8I].u8End);
             pipe_open_sync(aScm[u8I].u32File);
         }
     }
 }
 
-static void
-pipe_open_refresh(u32 u32Pair)
+/* 1 if any fd table still names this pipe. The inherit snapshot does not. */
+static int
+pipe_slot_holds(u32 u32Pair)
 {
-    u32 u32C0;
-    u32 u32C1;
+    u32 u32T;
+    u32 u32I;
+
+    if (u32Pair >= VFS_MAX_PIPES) {
+        return 0;
+    }
+    for (u32T = 0; u32T < VFS_FD_TABS; u32T++) {
+        for (u32I = 0; u32I < VFS_MAX_FDS; u32I++) {
+            if (g_aFdStore[u32T][u32I].u8Used != 0u &&
+                g_aFdStore[u32T][u32I].u8Kind == VFS_KIND_PIPE &&
+                g_aFdStore[u32T][u32I].u32File == u32Pair) {
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+/* A live fd is a reference even when u8Open was decremented too far. */
+static void
+pipe_ref_repair(u32 u32Pair)
+{
+    u8 aN[2];
+    u32 u32T;
+    u32 u32I;
+    u8 u8End;
 
     if (u32Pair >= VFS_MAX_PIPES || g_aPipes[u32Pair].u8Used == 0u) {
         return;
     }
-    u32C0 = pipe_end_count(u32Pair, 0u);
-    u32C1 = pipe_end_count(u32Pair, 1u);
-    u32C0 += (u32)g_aPipes[u32Pair].u8Pin[0];
-    u32C1 += (u32)g_aPipes[u32Pair].u8Pin[1];
-    g_aPipes[u32Pair].u8Open[0] = (u32C0 > 255u) ? 255u : (u8)u32C0;
-    g_aPipes[u32Pair].u8Open[1] = (u32C1 > 255u) ? 255u : (u8)u32C1;
+    if (pty_find_by_pipe(u32Pair) >= 0) {
+        return;
+    }
+    aN[0] = 0;
+    aN[1] = 0;
+    for (u32T = 0; u32T < VFS_FD_TABS; u32T++) {
+        for (u32I = 0; u32I < VFS_MAX_FDS; u32I++) {
+            struct vfs_fd *pFd = &g_aFdStore[u32T][u32I];
+
+            if (pFd->u8Used == 0u || pFd->u8Kind != VFS_KIND_PIPE ||
+                pFd->u32File != u32Pair || pFd->u8End > 1u) {
+                continue;
+            }
+            if (aN[pFd->u8End] < 255u) {
+                aN[pFd->u8End]++;
+            }
+        }
+    }
+    for (u8End = 0; u8End < 2u; u8End++) {
+        if (aN[u8End] > g_aPipes[u32Pair].u8Open[u8End]) {
+            g_aPipes[u32Pair].u8Open[u8End] = aN[u8End];
+        }
+    }
 }
 
 static void
@@ -4176,15 +4586,24 @@ pipe_open_sync(u32 u32Pair)
     if (u32Pair >= VFS_MAX_PIPES || g_aPipes[u32Pair].u8Used == 0u) {
         return;
     }
-    pipe_open_refresh(u32Pair);
-    if (g_aPipes[u32Pair].u8Open[0] == 0u &&
-        g_aPipes[u32Pair].u8Open[1] == 0u) {
-        pipe_scm_drop(u32Pair);
-        g_aPipes[u32Pair].u8Used = 0;
-        g_aPipes[u32Pair].u8Pty = 0;
-        g_aPipes[u32Pair].u8Pin[0] = 0;
-        g_aPipes[u32Pair].u8Pin[1] = 0;
+    pipe_ref_repair(u32Pair);
+    if (g_aPipes[u32Pair].u8Open[0] != 0u ||
+        g_aPipes[u32Pair].u8Open[1] != 0u) {
+        return;
     }
+    /*
+     * A live slot still names this pipe. Writer close must not
+     * discard queued bytes while that reader exists. Free only
+     * when both ends are 0 and no slot holds the pipe.
+     * Dual DoD B OPEN.
+     */
+    if (pipe_slot_holds(u32Pair) != 0) {
+        return;
+    }
+    /* Both ends are 0 and no slot holds it. Drop unread bytes. */
+    g_aPipes[u32Pair].u8Used = 0;
+    pipe_scm_drop(u32Pair);
+    memset(&g_aPipes[u32Pair], 0, sizeof(g_aPipes[u32Pair]));
 }
 
 static void
@@ -4215,8 +4634,16 @@ pipe_pin_drop(u32 u32Pair, u8 u8End, u8 u8Fl)
         g_aPipes[u32Pair].u8Pin[u8End] > 0u) {
         g_aPipes[u32Pair].u8Pin[u8End]--;
     }
+    pipe_ref_dec(u32Pair, u8End);
     pipe_open_sync(u32Pair);
 }
+
+/* Newest pair, for fcntl on the fd that created it. */
+static u8 s_u8LastPairTab = 0xFFu;
+static i32 s_i32LastPair0 = -1;
+static i32 s_i32LastPair1 = -1;
+static struct vfs_fd s_fdLastPair0;
+static struct vfs_fd s_fdLastPair1;
 
 static int
 fd_has_bound_child(const struct gj_process *pProc)
@@ -4268,22 +4695,111 @@ fd_inh_snap(void)
     g_pFdInhFrom = pProc;
 }
 
+/* Release pipe fds before a tab is overwritten.
+ * Listener tab, and an unbound tab that still has fds, stay. */
 static void
+fd_tab_drop_pipe_fds(u8 u8Tab)
+{
+    fd_tab_drop_pipe_fds_ex(u8Tab, 0);
+}
+
+static void
+fd_tab_drop_pipe_fds_ex(u8 u8Tab, int fForce)
+{
+    u32 u32I;
+    u32 u32Pair;
+    u32 u32Hit = 0;
+
+    if (u8Tab >= VFS_FD_TABS) {
+        return;
+    }
+    /* Listener tab, or fds with no owner: do not wipe.
+     * Pick does not force an ownerless tab. Dual DoD B OPEN. */
+    if (fForce == 0) {
+        if (fd_tab_is_listener_hold(u8Tab) != 0) {
+            return;
+        }
+        if (g_apFdProc[u8Tab] == NULL && fd_tab_has_used(u8Tab) != 0) {
+            return;
+        }
+    }
+    for (u32I = 0; u32I < VFS_MAX_FDS; u32I++) {
+        struct vfs_fd *pFd = &g_aFdStore[u8Tab][u32I];
+        u32 u32File;
+        u8 u8End;
+        u8 u8Fl;
+
+        if (pFd->u8Used == 0u || pFd->u8Kind != VFS_KIND_PIPE) {
+            continue;
+        }
+        if (pty_find_by_pipe(pFd->u32File) >= 0) {
+            continue;
+        }
+        u32File = pFd->u32File;
+        u8End = pFd->u8End;
+        u8Fl = pFd->u8Fl;
+        pFd->u8Used = 0;
+        pFd->u8Fl = 0;
+        pipe_pin_drop(u32File, u8End, u8Fl);
+        if (u32File < VFS_MAX_PIPES) {
+            u32Hit |= (1u << u32File);
+        }
+    }
+    for (u32Pair = 0; u32Pair < VFS_MAX_PIPES; u32Pair++) {
+        if ((u32Hit & (1u << u32Pair)) == 0u) {
+            continue;
+        }
+        (void)thread_wake(&g_aPipes[u32Pair], VFS_PIPE_TAG_RD, 8u);
+        (void)thread_wake(&g_aPipes[u32Pair], VFS_PIPE_TAG_WR, 8u);
+    }
+    if (u32Hit != 0u) {
+        vfs_ram_poll_kick();
+    }
+    /* Dead or empty tab: clear every slot so it can be reused.
+     * A live seen-tab is not what keeps it busy. */
+    for (u32I = 0; u32I < VFS_MAX_FDS; u32I++) {
+        struct vfs_fd *pSlot = &g_aFdStore[u8Tab][u32I];
+
+        if (pSlot->u8Used != 0u && pSlot->u8Kind == VFS_KIND_PIPE &&
+            pty_find_by_pipe(pSlot->u32File) >= 0) {
+            pty_close_end(pSlot->u32File, pSlot->u8End);
+        }
+        pSlot->u8Used = 0;
+        pSlot->u8Fl = 0;
+    }
+}
+
+static int
 fd_tab_copy(u8 u8Dst, u8 u8Src)
 {
     u32 u32I;
 
     if (u8Dst >= VFS_FD_TABS || u8Src >= VFS_FD_TABS || u8Dst == u8Src) {
-        return;
+        return 0;
     }
+    if (fd_tab_is_listener_hold(u8Dst) != 0) {
+        return 0;
+    }
+    if (g_apFdProc[u8Dst] == NULL && fd_tab_has_used(u8Dst) != 0) {
+        return 0;
+    }
+    fd_tab_drop_pipe_fds(u8Dst);
     /* Linux fork copies CLOEXEC; vfs_ram_exec_fds closes them. */
     memcpy(g_aFdStore[u8Dst], g_aFdStore[u8Src], sizeof(g_aFdStore[0]));
     for (u32I = 0; u32I < VFS_MAX_FDS; u32I++) {
-        if (g_aFdStore[u8Dst][u32I].u8Used != 0u) {
-            g_aFdStore[u8Dst][u32I].u8Fl &= (u8)~VFS_FD_FL_PIPEPIN;
-            pty_ref_dup(&g_aFdStore[u8Dst][u32I]);
+        struct vfs_fd *pFd = &g_aFdStore[u8Dst][u32I];
+
+        if (pFd->u8Used == 0u) {
+            continue;
+        }
+        pFd->u8Fl &= (u8)~VFS_FD_FL_PIPEPIN;
+        pty_ref_dup(pFd);
+        /* One ref for this slot. Same pipe index and same end. */
+        if (pFd->u8Kind == VFS_KIND_PIPE) {
+            pipe_ref_inc(pFd->u32File, pFd->u8End);
         }
     }
+    return 1;
 }
 
 static void
@@ -4315,9 +4831,24 @@ vfs_ram_fork_dup_fds(struct gj_process *pChild)
         return;
     }
     pParent = pChild->pParent;
+    /*
+     * A child stored on the listener tab shares fd 4
+     * with the startup pipe. Give that tab back.
+     * Dual DoD B OPEN.
+     */
+    if (pParent != NULL && pParent->u32Alive != 0u &&
+        fd_proc_is_listener(pParent) != 0 &&
+        s_u8ListenerTab < VFS_FD_TABS &&
+        g_apFdProc[s_u8ListenerTab] == pChild) {
+        g_apFdProc[s_u8ListenerTab] = pParent;
+        g_au32FdPid[s_u8ListenerTab] = process_wait_pid_of(pParent);
+    }
     u8Src = 0xFFu;
     if (pParent != NULL) {
         u8Src = fd_tab_of(pParent);
+    }
+    if (u8Src >= VFS_FD_TABS && pParent != NULL) {
+        u8Src = fd_seen_tab(pParent);
     }
     if (u8Src >= VFS_FD_TABS) {
         u8Src = fd_tab_src(pChild);
@@ -4328,31 +4859,44 @@ vfs_ram_fork_dup_fds(struct gj_process *pChild)
     if (u8Src >= VFS_FD_TABS) {
         u8Src = 0;
     }
-    if (pParent != NULL && fd_tab_of(pParent) >= VFS_FD_TABS &&
-        u8Src < VFS_FD_TABS &&
-        (g_apFdProc[u8Src] == NULL || g_apFdProc[u8Src] == pParent)) {
-        g_apFdProc[u8Src] = pParent;
+    /* Refresh the parent's pid. Do not claim an unbound tab. */
+    if (pParent != NULL && u8Src < VFS_FD_TABS &&
+        g_apFdProc[u8Src] == pParent) {
         g_au32FdPid[u8Src] = process_wait_pid_of(pParent);
     }
     u8Dst = fd_tab_of(pChild);
     if (u8Dst < VFS_FD_TABS && u8Dst == u8Src) {
-        if (pParent != NULL) {
-            g_apFdProc[u8Src] = pParent;
-            g_au32FdPid[u8Src] = process_wait_pid_of(pParent);
-        } else {
-            g_apFdProc[u8Src] = NULL;
-            g_au32FdPid[u8Src] = 0;
+        /*
+         * Child must not own the parent's tab. Give it back
+         * to the parent, unless that would hand the listener
+         * tab to a session. Dual DoD B OPEN.
+         */
+        if (g_apFdProc[u8Src] == pChild) {
+            if (pParent != NULL &&
+                (u8Src != s_u8ListenerTab ||
+                 fd_proc_is_listener(pParent) != 0)) {
+                g_apFdProc[u8Src] = pParent;
+                g_au32FdPid[u8Src] = process_wait_pid_of(pParent);
+            } else {
+                g_apFdProc[u8Src] = NULL;
+                g_au32FdPid[u8Src] = 0;
+            }
         }
         u8Dst = 0xFFu;
     }
-    if (u8Dst < VFS_FD_TABS && u8Dst != u8Src) {
-        fd_tab_copy(u8Dst, u8Src);
+    if (u8Dst < VFS_FD_TABS && u8Dst != u8Src &&
+        fd_tab_copy(u8Dst, u8Src) != 0) {
         u32Pid = process_wait_pid_of(pChild);
         if (u32Pid != 0u) {
             g_au32FdPid[u8Dst] = u32Pid;
         }
         pipe_open_sync_all();
         return;
+    }
+    if (u8Dst < VFS_FD_TABS && g_apFdProc[u8Dst] == pChild &&
+        u8Dst != u8Src) {
+        g_apFdProc[u8Dst] = NULL;
+        g_au32FdPid[u8Dst] = 0;
     }
     fd_tab_reap();
     u8Free = fd_tab_pick_priv(u8Src);
@@ -4361,119 +4905,240 @@ vfs_ram_fork_dup_fds(struct gj_process *pChild)
         u8Free = fd_tab_pick_priv(u8Src);
     }
     u32Pid = process_wait_pid_of(pChild);
-    if (u8Free >= VFS_FD_TABS && u32Pid != 0u) {
-        u8 u8T;
-
-        /* Idle leftover only; never sshd-session/auth with a live USER thread. */
-        for (u8T = 1; u8T < VFS_FD_TABS; u8T++) {
-            struct gj_process *pIdle;
-
-            if (u8T == u8Src) {
-                continue;
-            }
-            pIdle = g_apFdProc[u8T];
-            if (pIdle == NULL) {
-                u8Free = u8T;
-                break;
-            }
-            if (fd_proc_is_udx(pIdle) != 0) {
-                continue;
-            }
-            if (path_is_sshd_later_wall(pIdle->szExecPath) != 0 &&
-                thread_user_live_count(pIdle) != 0u) {
-                continue;
-            }
-            if (fd_tab_sshd_privsep(u8T) != 0 &&
-                thread_user_live_count(pIdle) != 0u) {
-                continue;
-            }
-            if (pIdle->u32Alive == 0u ||
-                thread_user_live_count(pIdle) == 0u) {
-                g_apFdProc[u8T] = NULL;
-                g_au32FdPid[u8T] = 0;
-                u8Free = u8T;
-                break;
-            }
-        }
-    }
-    if (u8Free >= VFS_FD_TABS) {
-        /* Wait-registered LINUX child never shares the parent tab. */
+    if (u8Free >= VFS_FD_TABS || u8Free == u8Src ||
+        fd_tab_copy(u8Free, u8Src) == 0) {
+        /*
+         * No private tab. Stay unbound. Do not share the parent
+         * and do not drop a live owner or the listener tab.
+         * Dual DoD B OPEN.
+         */
         if (u32Pid == 0u) {
             fd_inh_keep(u8Src, pParent);
         }
         pipe_open_sync_all();
         return;
     }
-    fd_tab_copy(u8Free, u8Src);
     g_apFdProc[u8Free] = pChild;
     g_au32FdPid[u8Free] = u32Pid;
     pipe_open_sync_all();
 }
 
 /*
+ * A child must not operate on tab 0 or on its
+ * parent's table. 0.1.769 still read the second
+ * config header there, then both monitor fds were
+ * end 0 of one pipe. 0xFF: still shared.
+ * Dual DoD B OPEN.
+ */
+static int
+fd_shares_parent_tab(struct gj_process *pProc, u8 u8Mine)
+{
+    struct gj_process *pPar;
+    u8 u8Par;
+
+    if (pProc == NULL) {
+        return 0;
+    }
+    pPar = pProc->pParent;
+    /* Daemon listener stays on tab 0. */
+    if (fd_proc_is_listener(pProc) != 0 && u8Mine == 0u &&
+        (pPar == NULL || pPar->u32Alive == 0u ||
+         fd_proc_is_listener(pPar) == 0)) {
+        return 0;
+    }
+    if (u8Mine >= VFS_FD_TABS || g_apFdProc[u8Mine] != pProc) {
+        return (pPar != NULL) ? 1 : 0;
+    }
+    if (pPar == NULL) {
+        /* sshd-session on tab 0 has no parent
+         * pointer after exec. It still must
+         * not read the listener pipe.
+         * Dual DoD B OPEN. */
+        if (u8Mine == 0u && fd_proc_is_listener(pProc) == 0) {
+            return 1;
+        }
+        return 0;
+    }
+    u8Par = fd_tab_of(pPar);
+    if (u8Mine == u8Par) {
+        return 1;
+    }
+    /* Pre-exec sshd, session, and auth on tab 0. */
+    if (u8Mine == 0u) {
+        return 1;
+    }
+    return 0;
+}
+
+static u8
+fd_pin_listener_child(void)
+{
+    struct gj_process *pProc;
+    u8 u8Mine;
+
+    pProc = fd_calling_proc();
+    fd_select_tab();
+    if (pProc == NULL) {
+        return g_u8FdTab;
+    }
+    u8Mine = fd_tab_of(pProc);
+    if (fd_shares_parent_tab(pProc, u8Mine) != 0) {
+        vfs_ram_fork_dup_fds(pProc);
+        fd_select_tab();
+        u8Mine = fd_tab_of(pProc);
+        if (fd_shares_parent_tab(pProc, u8Mine) != 0) {
+            return 0xFFu;
+        }
+    }
+    if (u8Mine < VFS_FD_TABS && g_apFdProc[u8Mine] == pProc) {
+        g_u8FdTab = u8Mine;
+        return u8Mine;
+    }
+    /*
+     * Key-export length was read on this PCB's last
+     * tab. The cursor moved before the body read, so
+     * 1260 bytes sat unread and the shell never ran.
+     * Dual DoD B OPEN.
+     */
+    {
+        u8 u8Seen = fd_seen_tab(pProc);
+
+        if (u8Seen < VFS_FD_TABS &&
+            (g_apFdProc[u8Seen] == pProc ||
+             g_apFdProc[u8Seen] == NULL)) {
+            g_u8FdTab = u8Seen;
+            return u8Seen;
+        }
+    }
+    return g_u8FdTab;
+}
+
+/* Tab of this slot. g_u8FdTab moves under the other CPU. */
+static u8
+fd_slot_tab(const struct vfs_fd *pFd)
+{
+    const struct vfs_fd *pBase;
+
+    pBase = &g_aFdStore[0][0];
+    if (pFd == NULL || pFd < pBase ||
+        pFd >= pBase + (VFS_FD_TABS * VFS_MAX_FDS)) {
+        return g_u8FdTab;
+    }
+    return (u8)((u32)(pFd - pBase) / VFS_MAX_FDS);
+}
+
+/*
  * Death-path twin of vfs_ram_fork_dup_fds. process_death runs on a kernel
  * worker, so do not vfs_ram_close / fd_select_tab (those use the caller
- * tab). Drop this PCB's PIPE fds in-place, resync open counts, wake the
- * peer so an empty log-pipe read returns EOF, then unbind the tab. Leave
- * the parent's tab and TCP/LCN alone.
+ * tab). Drop one ref per non-PTY pipe fd, wake the peer so an empty
+ * read returns EOF, then unbind the tab. PTY refs stay on pty_close_end.
+ * Leave the parent's tab and TCP/LCN alone.
  */
+/*
+ * Auth exit. Wake only a pipe that lives on the dead
+ * child's own tab and is not also on the listener tab.
+ * Waking every such pipe closed the startup pipe
+ * (0.1.785). Slots stay. Dual DoD B OPEN.
+ */
+static void
+pipe_wake_dead_writers(struct gj_process *pDead)
+{
+    u8 u8Seen;
+    u32 u32F;
+
+    u8Seen = fd_seen_tab(pDead);
+    if (u8Seen >= VFS_FD_TABS || u8Seen == s_u8ListenerTab) {
+        return;
+    }
+    if (g_apFdProc[u8Seen] != NULL && g_apFdProc[u8Seen] != pDead &&
+        g_apFdProc[u8Seen]->u32Alive != 0u) {
+        return;
+    }
+    for (u32F = 0; u32F < VFS_MAX_FDS; u32F++) {
+        struct vfs_fd *pSlot = &g_aFdStore[u8Seen][u32F];
+        u32 u32Pair;
+        u32 u32L;
+        int fOnListener = 0;
+
+        if (pSlot->u8Used == 0u || pSlot->u8Kind != VFS_KIND_PIPE) {
+            continue;
+        }
+        u32Pair = pSlot->u32File;
+        if (u32Pair >= VFS_MAX_PIPES || pty_find_by_pipe(u32Pair) >= 0) {
+            continue;
+        }
+        if (s_u8ListenerTab < VFS_FD_TABS) {
+            for (u32L = 0; u32L < VFS_MAX_FDS; u32L++) {
+                struct vfs_fd *pL = &g_aFdStore[s_u8ListenerTab][u32L];
+
+                if (pL->u8Used != 0u && pL->u8Kind == VFS_KIND_PIPE &&
+                    pL->u32File == u32Pair) {
+                    fOnListener = 1;
+                    break;
+                }
+            }
+        }
+        if (fOnListener != 0) {
+            continue;
+        }
+        (void)thread_wake(&g_aPipes[u32Pair], VFS_PIPE_TAG_RD, 8u);
+    }
+}
+
 void
 vfs_ram_exit_fds(struct gj_process *pProc)
 {
     u8 u8Tab;
-    u32 u32I;
-    u32 u32Pair;
-    u32 u32Hit = 0;
 
     if (pProc == NULL) {
         return;
     }
+    pipe_wake_dead_writers(pProc);
     u8Tab = fd_tab_of(pProc);
-    if (u8Tab >= VFS_FD_TABS) {
+    if (u8Tab >= VFS_FD_TABS || g_apFdProc[u8Tab] != pProc) {
+        u8 u8Seen = fd_seen_tab(pProc);
+
+        /*
+         * The auth child wrote the log pipe on a tab it
+         * did not own. Those slots stayed after exit and
+         * read(fd 7) never returned (0.1.788). Drop that
+         * tab only when it is ownerless, not the listener,
+         * and no other live process still uses it.
+         * A seen-tab wipe of a live owner broke the next
+         * monitor header (0.1.783). Dual DoD B OPEN.
+         */
+        if (u8Seen < VFS_FD_TABS && u8Seen != s_u8ListenerTab &&
+            g_apFdProc[u8Seen] == NULL &&
+            fd_tab_seen_by_other_live(u8Seen, pProc) == 0) {
+            fd_tab_drop_pipe_fds_ex(u8Seen, 1);
+        }
+        fd_seen_clear(pProc);
         return;
     }
-    for (u32I = 0; u32I < VFS_MAX_FDS; u32I++) {
-        if (g_aFdStore[u8Tab][u32I].u8Used != 0u &&
-            g_aFdStore[u8Tab][u32I].u8Kind == VFS_KIND_PIPE) {
-            u8 u8End;
-            u8 u8Fl;
-
-            u32Pair = g_aFdStore[u8Tab][u32I].u32File;
-            u8End = g_aFdStore[u8Tab][u32I].u8End;
-            u8Fl = g_aFdStore[u8Tab][u32I].u8Fl;
-            g_aFdStore[u8Tab][u32I].u8Used = 0;
-            g_aFdStore[u8Tab][u32I].u8Fl = 0;
-            if (u32Pair < VFS_MAX_PIPES) {
-                if ((u8Fl & (u8)VFS_FD_FL_PIPEPIN) != 0u && u8End <= 1u &&
-                    g_aPipes[u32Pair].u8Pin[u8End] > 0u) {
-                    g_aPipes[u32Pair].u8Pin[u8End]--;
-                }
-                u32Hit |= (1u << u32Pair);
-            }
-        }
+    if (u8Tab == s_u8ListenerTab && fd_proc_is_listener(pProc) == 0) {
+        g_apFdProc[u8Tab] = NULL;
+        g_au32FdPid[u8Tab] = 0;
+        fd_seen_clear(pProc);
+        return;
     }
-    for (u32Pair = 0; u32Pair < VFS_MAX_PIPES; u32Pair++) {
-        if ((u32Hit & (1u << u32Pair)) == 0u) {
-            continue;
-        }
-        pipe_open_sync(u32Pair);
-        (void)thread_wake(&g_aPipes[u32Pair], VFS_PIPE_TAG_RD, 8u);
-        (void)thread_wake(&g_aPipes[u32Pair], VFS_PIPE_TAG_WR, 8u);
-        vfs_ram_poll_kick();
+    if (u8Tab == s_u8ListenerTab) {
+        s_u8ListenerTab = 0xFFu;
     }
+    fd_tab_drop_pipe_fds(u8Tab);
     g_apFdProc[u8Tab] = NULL;
     g_au32FdPid[u8Tab] = 0;
     if (u8Tab == g_u8FdTabLastUser) {
         g_u8FdTabLastUser = 0xFFu;
     }
+    fd_seen_clear(pProc);
 }
 
 /*
  * Linux execve: drop VFS_FD_FL_CLOEXEC in this PCB's ram tab. Fork
  * (fd_tab_copy) copies the bits; dup2-cleared fd 3 stays. In-place like
- * exit_fds: no vfs_ram_close / fd_select_tab (caller tab). Pipe/pty
- * refs drop via recount; TCP/LCN are not ram kinds, so they are not
- * last-ref'd. Dual DoD B OPEN.
+ * exit_fds: no vfs_ram_close / fd_select_tab (caller tab). Each dropped
+ * non-PTY pipe fd releases one ref. PTY uses pty_close_end. TCP/LCN
+ * are not ram kinds. Dual DoD B OPEN.
  */
 static void
 fd_tab_close_cloexec(u8 u8Tab)
@@ -4489,6 +5154,7 @@ fd_tab_close_cloexec(u8 u8Tab)
         struct vfs_fd *pFd = &g_aFdStore[u8Tab][u32I];
         u8 u8Kind;
         u8 u8End;
+        u8 u8Fl;
         u32 u32File;
         i32 iPty;
 
@@ -4500,15 +5166,11 @@ fd_tab_close_cloexec(u8 u8Tab)
         }
         u8Kind = pFd->u8Kind;
         u8End = pFd->u8End;
+        u8Fl = pFd->u8Fl;
         u32File = pFd->u32File;
         iPty = -1;
         if (u8Kind == VFS_KIND_PIPE) {
             iPty = pty_find_by_pipe(u32File);
-        }
-        if (u8Kind == VFS_KIND_PIPE && iPty < 0 && u32File < VFS_MAX_PIPES &&
-            (pFd->u8Fl & (u8)VFS_FD_FL_PIPEPIN) != 0u && u8End <= 1u &&
-            g_aPipes[u32File].u8Pin[u8End] > 0u) {
-            g_aPipes[u32File].u8Pin[u8End]--;
         }
         pFd->u8Used = 0;
         pFd->u8Fl = 0;
@@ -4518,6 +5180,7 @@ fd_tab_close_cloexec(u8 u8Tab)
         if (iPty >= 0) {
             pty_close_end(u32File, u8End);
         } else if (u32File < VFS_MAX_PIPES) {
+            pipe_pin_drop(u32File, u8End, u8Fl);
             u32Hit |= (1u << u32File);
         }
     }
@@ -4553,7 +5216,74 @@ vfs_ram_fd_ok(i64 i64Fd)
     u8 u8Kind;
 
     fd_select_tab();
-    if (i64Fd < 0 || i64Fd >= VFS_MAX_FDS || !g_aFds[i64Fd].u8Used) {
+    if (i64Fd < 0 || i64Fd >= VFS_MAX_FDS) {
+        return 0;
+    }
+    /*
+     * The caller's own tab still has this fd after the
+     * global cursor moved. Use that slot. Dual DoD B OPEN.
+     */
+    {
+        struct gj_process *pOwn = fd_calling_proc();
+        u8 u8Own;
+
+        if (pOwn != NULL) {
+            u8Own = fd_tab_of(pOwn);
+            if (u8Own >= VFS_FD_TABS) {
+                u8Own = fd_seen_tab(pOwn);
+            }
+            if (u8Own < VFS_FD_TABS &&
+                g_aFdStore[u8Own][(u32)i64Fd].u8Used != 0u) {
+                struct gj_process *pTabOwn = g_apFdProc[u8Own];
+
+                /* Owned tab, or the mmap seen tab with no owner.
+                 * Do not jump to a live other tab that still
+                 * has queued bytes. Dual DoD B OPEN. */
+                if (pTabOwn == pOwn || pTabOwn == NULL) {
+                    g_u8FdTab = u8Own;
+                }
+            }
+        }
+    }
+    /*
+     * Second sshd-session: the new pair is on the
+     * tab that created it. fcntl looks here. Copy
+     * that slot. Dual DoD B OPEN.
+     */
+    if (g_aFds[i64Fd].u8Used == 0u && i64Fd >= 3 &&
+        s_u8LastPairTab < VFS_FD_TABS &&
+        (i64Fd == (i64)s_i32LastPair0 ||
+         i64Fd == (i64)s_i32LastPair1) &&
+        g_aFdStore[s_u8LastPairTab][i64Fd].u8Used != 0u &&
+        g_aFdStore[s_u8LastPairTab][i64Fd].u8Kind == VFS_KIND_PIPE) {
+        struct gj_process *pOv = fd_calling_proc();
+        u8 u8Ov = fd_tab_of(pOv);
+        int fOwn = 0;
+
+        /*
+         * Newest pair only, and only onto a tab this PCB owns.
+         * An unbound child must not fill the parent's fd.
+         * Dual DoD B OPEN.
+         */
+        /*
+         * A kthread fd check copied the new log pipe
+         * onto another tab and kept a write end alive
+         * (0.1.788). Only the owner of this tab copies.
+         * Dual DoD B OPEN.
+         */
+        if (pOv != NULL && u8Ov < VFS_FD_TABS &&
+            g_apFdProc[u8Ov] == pOv && u8Ov == g_u8FdTab) {
+            fOwn = 1;
+        }
+        if (fOwn != 0) {
+            g_aFdStore[g_u8FdTab][i64Fd] =
+                g_aFdStore[s_u8LastPairTab][i64Fd];
+            g_aFdStore[g_u8FdTab][i64Fd].u8Fl &= (u8)~VFS_FD_FL_PIPEPIN;
+            pipe_ref_inc(g_aFdStore[g_u8FdTab][i64Fd].u32File,
+                         g_aFdStore[g_u8FdTab][i64Fd].u8End);
+        }
+    }
+    if (!g_aFds[i64Fd].u8Used) {
         return 0;
     }
     if (i64Fd >= 3) {
@@ -4600,16 +5330,361 @@ vfs_ram_poll_kick(void)
     (void)thread_wake(&g_u32PollWait, VFS_POLL_TAG, 8u);
 }
 
+void *
+vfs_ram_poll_wait_obj(void)
+{
+    return &g_u32PollWait;
+}
+
+int
+vfs_ram_pipe_readable(void *pObj)
+{
+    u32 iPair;
+
+    if (pObj == NULL) {
+        return 0;
+    }
+    for (iPair = 0; iPair < VFS_MAX_PIPES; iPair++) {
+        if (pObj != &g_aPipes[iPair]) {
+            continue;
+        }
+        if (g_aPipes[iPair].u32Len[0] != 0u ||
+            g_aPipes[iPair].u32Len[1] != 0u) {
+            return 1;
+        }
+        return 0;
+    }
+    return 0;
+}
+
+static i32
+poll_key_find(const struct gj_thread *pThr)
+{
+    u32 i;
+
+    if (pThr == NULL) {
+        return -1;
+    }
+    for (i = 0; i < 8u; i++) {
+        if (g_aPollKey[i].u8Used != 0u && g_aPollKey[i].pThr == pThr) {
+            return (i32)i;
+        }
+    }
+    return -1;
+}
+
+static void
+poll_key_drop(u8 u8Key)
+{
+    if (u8Key >= 8u) {
+        return;
+    }
+    g_aPollKey[u8Key].u8Used = 0;
+    g_aPollKey[u8Key].u8Armed = 0;
+    g_aPollKey[u8Key].u32Self = 0;
+    g_aPollKey[u8Key].pThr = NULL;
+}
+
+static i32
+poll_key_slot(struct gj_thread *pThr)
+{
+    i32 iKey;
+    u32 i;
+
+    iKey = poll_key_find(pThr);
+    if (iKey >= 0) {
+        return iKey;
+    }
+    for (i = 0; i < 8u; i++) {
+        if (g_aPollKey[i].u8Used == 0u) {
+            g_aPollKey[i].u8Used = 1u;
+            g_aPollKey[i].u8Armed = 0;
+            g_aPollKey[i].u32Self = 0;
+            g_aPollKey[i].pThr = pThr;
+            return (i32)i;
+        }
+    }
+    return -1;
+}
+
+static int
+poll_slot_add(struct vfs_pipe_pair *pPair, u8 u8End, u8 u8Raw)
+{
+    u8 u8I;
+    u8 u8N;
+
+    if (pPair == NULL || u8End > 1u || u8Raw == 0xFFu) {
+        return -1;
+    }
+    u8N = pPair->u8NWait[u8End];
+    if (u8N > 4u) {
+        u8N = 4u;
+    }
+    for (u8I = 0; u8I < u8N; u8I++) {
+        if (pPair->u8WaitIx[u8End][u8I] == u8Raw) {
+            return 0;
+        }
+    }
+    if (u8N >= 4u) {
+        return -1;
+    }
+    pPair->u8WaitIx[u8End][u8N] = u8Raw;
+    pPair->u8NWait[u8End] = (u8)(u8N + 1u);
+    return 0;
+}
+
+static void
+poll_slot_drop_key(struct vfs_pipe_pair *pPair, u8 u8End, u8 u8Key)
+{
+    u8 u8I;
+    u8 u8N;
+    u8 u8W;
+
+    if (pPair == NULL || u8End > 1u) {
+        return;
+    }
+    u8N = pPair->u8NWait[u8End];
+    if (u8N > 4u) {
+        u8N = 4u;
+    }
+    u8W = 0;
+    for (u8I = 0; u8I < u8N; u8I++) {
+        u8 u8Raw = pPair->u8WaitIx[u8End][u8I];
+
+        if (u8Raw != 0xFFu && (u8)(u8Raw & 0x7Fu) == u8Key) {
+            continue;
+        }
+        pPair->u8WaitIx[u8End][u8W] = u8Raw;
+        u8W++;
+    }
+    for (u8I = u8W; u8I < 4u; u8I++) {
+        pPair->u8WaitIx[u8End][u8I] = 0xFFu;
+    }
+    pPair->u8NWait[u8End] = u8W;
+}
+
+/* fOut=0: POLLIN on the ring index. fOut=1: POLLOUT, ring no longer full. */
+static int
+poll_key_ready(u8 u8Key)
+{
+    u32 iPair;
+
+    if (u8Key >= 8u) {
+        return 0;
+    }
+    for (iPair = 0; iPair < VFS_MAX_PIPES; iPair++) {
+        u8 u8End;
+        struct vfs_pipe_pair *pPair = &g_aPipes[iPair];
+
+        if (pPair->u8Used == 0u) {
+            continue;
+        }
+        for (u8End = 0; u8End < 2u; u8End++) {
+            u8 u8I;
+            u8 u8N = pPair->u8NWait[u8End];
+
+            if (u8N > 4u) {
+                u8N = 4u;
+            }
+            for (u8I = 0; u8I < u8N; u8I++) {
+                u8 u8Raw = pPair->u8WaitIx[u8End][u8I];
+
+                if (u8Raw == 0xFFu ||
+                    (u8)(u8Raw & 0x7Fu) != u8Key) {
+                    continue;
+                }
+                if ((u8Raw & 0x80u) != 0u) {
+                    if (pPair->u32Len[u8End] < (u32)VFS_PIPE_BUF) {
+                        return 1;
+                    }
+                } else if (pPair->u32Len[u8End] > 0u) {
+                    return 1;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+static u32
+poll_wake_end(struct vfs_pipe_pair *pPair, u8 u8End, int fOut)
+{
+    u8 u8I;
+    u8 u8N;
+    u32 u32N = 0;
+
+    if (pPair == NULL || u8End > 1u) {
+        return 0;
+    }
+    u8N = pPair->u8NWait[u8End];
+    if (u8N > 4u) {
+        u8N = 4u;
+    }
+    for (u8I = 0; u8I < u8N; u8I++) {
+        u8 u8Raw = pPair->u8WaitIx[u8End][u8I];
+        u8 u8Key;
+        struct vfs_poll_key *pKey;
+
+        if (u8Raw == 0xFFu) {
+            continue;
+        }
+        if (((u8Raw & 0x80u) != 0u) != (fOut != 0)) {
+            continue;
+        }
+        u8Key = (u8)(u8Raw & 0x7Fu);
+        if (u8Key >= 8u || g_aPollKey[u8Key].u8Used == 0u) {
+            continue;
+        }
+        pKey = &g_aPollKey[u8Key];
+        pKey->u8Armed = 1u;
+        (void)thread_wake(&pKey->u32Self, VFS_POLL_TAG, 1u);
+        u32N++;
+    }
+    return u32N;
+}
+
+void
+vfs_ram_poll_interest_clear(void)
+{
+    struct gj_thread *pThr;
+    i32 iKey;
+    u32 iPair;
+    u8 u8End;
+
+    pThr = thread_current();
+    iKey = poll_key_find(pThr);
+    if (iKey < 0) {
+        return;
+    }
+    for (iPair = 0; iPair < VFS_MAX_PIPES; iPair++) {
+        for (u8End = 0; u8End < 2u; u8End++) {
+            poll_slot_drop_key(&g_aPipes[iPair], u8End, (u8)iKey);
+        }
+    }
+    poll_key_drop((u8)iKey);
+}
+
+int
+vfs_ram_poll_interest_pipe(i64 i64Fd, u32 u32Events)
+{
+    struct vfs_fd *pFd;
+    struct vfs_pipe_pair *pPair;
+    struct gj_thread *pThr;
+    i32 iKey;
+    int fFresh;
+    int fLinked;
+    u8 u8Key;
+    int fIn;
+    int fOut;
+
+    if (!vfs_ram_fd_ok(i64Fd)) {
+        return -1;
+    }
+    pFd = &g_aFds[i64Fd];
+    if (pFd->u8Kind != VFS_KIND_PIPE || pFd->u8End > 1u ||
+        pFd->u32File >= VFS_MAX_PIPES) {
+        return -1;
+    }
+    pPair = &g_aPipes[pFd->u32File];
+    if (pPair->u8Used == 0u) {
+        return -1;
+    }
+    /* No reader and the write ring is full: EPOLLERR, not a wait. */
+    if (pPair->u8Open[1u - pFd->u8End] == 0u &&
+        pPair->u32Len[pFd->u8End] >= (u32)VFS_PIPE_BUF) {
+        return -1;
+    }
+    pThr = thread_current();
+    if (pThr == NULL) {
+        return -1;
+    }
+    /* POLLIN watches the ring this fd reads. POLLOUT only if that ring is full. */
+    fIn = ((u32Events & 1u) != 0u) ? 1 : 0;
+    fOut = 0;
+    if ((u32Events & 4u) != 0u &&
+        pPair->u32Len[pFd->u8End] >= (u32)VFS_PIPE_BUF) {
+        fOut = 1;
+    }
+    if (fIn == 0 && fOut == 0) {
+        return 0;
+    }
+    fFresh = 0;
+    iKey = poll_key_find(pThr);
+    if (iKey < 0) {
+        iKey = poll_key_slot(pThr);
+        if (iKey < 0) {
+            return -1;
+        }
+        fFresh = 1;
+    }
+    u8Key = (u8)iKey;
+    fLinked = 0;
+    if (fIn != 0) {
+        if (poll_slot_add(pPair, (u8)(1u - pFd->u8End), u8Key) != 0) {
+            if (fFresh != 0) {
+                poll_key_drop(u8Key);
+            }
+            return -1;
+        }
+        fLinked = 1;
+    }
+    if (fOut != 0) {
+        if (poll_slot_add(pPair, pFd->u8End, (u8)(u8Key | 0x80u)) != 0) {
+            if (fFresh != 0 && fLinked == 0) {
+                poll_key_drop(u8Key);
+            }
+            return -1;
+        }
+    }
+    return 0;
+}
+
 int
 vfs_ram_poll_park(void)
 {
     struct gj_thread *pThr;
+    struct vfs_poll_key *pKey;
+    i32 iKey;
+    u8 u8Armed;
+    u32 u32Prev;
 
     if (g_fVfsParkOk == 0u || thread_current() == NULL) {
         return 0;
     }
-    thread_block(&g_u32PollWait, VFS_POLL_TAG);
     pThr = thread_current();
+    iKey = poll_key_find(pThr);
+    if (iKey < 0) {
+        thread_block(&g_u32PollWait, VFS_POLL_TAG);
+        pThr = thread_current();
+        if (pThr != NULL && pThr->u32State == GJ_THR_BLOCKED) {
+            schedule();
+            return 1;
+        }
+        /* Pending-wake token: thread_block did not leave BLOCKED. */
+        return 0;
+    }
+    pKey = &g_aPollKey[iKey];
+    /*
+     * POLLIN link is the read ring: u32Len[1-fd.u8End] > 0.
+     * POLLOUT was linked only because that ring was full.
+     */
+    if (poll_key_ready((u8)iKey) != 0) {
+        pKey->u8Armed = 0;
+        return 0;
+    }
+    u8Armed = pKey->u8Armed;
+    pKey->u8Armed = 0;
+    u32Prev = pThr->u32State;
+    thread_block(&pKey->u32Self, VFS_POLL_TAG);
+    pThr = thread_current();
+    if (u8Armed != 0u) {
+        if (pThr != NULL && pThr->u32State == GJ_THR_BLOCKED) {
+            pThr->u32State = u32Prev;
+            pThr->pBlockObj = NULL;
+            pThr->u32BlockTag = 0;
+        }
+        return 0;
+    }
     if (pThr != NULL && pThr->u32State == GJ_THR_BLOCKED) {
         schedule();
         return 1;
@@ -4669,7 +5744,7 @@ vfs_ram_dup(i64 i64Fd)
                 (u8)~(VFS_FD_FL_CLOEXEC | VFS_FD_FL_PIPEPIN);
             pty_ref_dup(&g_aFds[iFd]);
             if (g_aFds[iFd].u8Kind == VFS_KIND_PIPE) {
-                pipe_open_sync(g_aFds[iFd].u32File);
+                pipe_ref_inc(g_aFds[iFd].u32File, g_aFds[iFd].u8End);
             }
             return soft_out(&g_u32SoftDupOk, &g_u32SoftDupFail, (i64)iFd);
         }
@@ -4688,7 +5763,31 @@ vfs_ram_dup2(i64 i64Old, i64 i64New)
 
     /* Linux dup2: return newfd. OpenSSH PRIVSEP_MONITOR_FD=3 / config=4. */
     pDupProc = fd_calling_proc();
-    fd_select_tab();
+    u8DupT = fd_pin_listener_child();
+    if (u8DupT == 0xFFu) {
+        return soft_out(&g_u32SoftDupOk, &g_u32SoftDupFail, -LINUX_EBADF);
+    }
+    /*
+     * An unbound auth child dup2'd fd 7 onto fd 3 on the
+     * session's tab. Both then used pipe end 0, and the
+     * read returned the bytes of "/usr". Copy first.
+     * Dual DoD B OPEN.
+     */
+    if (pDupProc != NULL && pDupProc->pParent != NULL &&
+        g_u8FdTab < VFS_FD_TABS &&
+        g_apFdProc[g_u8FdTab] != NULL &&
+        g_apFdProc[g_u8FdTab] != pDupProc &&
+        fd_tab_of(pDupProc) >= VFS_FD_TABS) {
+        vfs_ram_fork_dup_fds(pDupProc);
+        fd_select_tab();
+        u8DupT = fd_tab_of(pDupProc);
+        if (u8DupT < VFS_FD_TABS) {
+            g_u8FdTab = u8DupT;
+        } else if (g_apFdProc[g_u8FdTab] != pDupProc) {
+            return soft_out(&g_u32SoftDupOk, &g_u32SoftDupFail,
+                            -LINUX_EBADF);
+        }
+    }
     /* USER child dup2 pin/pout/perr onto 0/1/2 must hit this PCB's tab. */
     if (pDupProc != NULL) {
         u8DupT = fd_tab_of(pDupProc);
@@ -4709,11 +5808,43 @@ vfs_ram_dup2(i64 i64Old, i64 i64New)
     }
     if (g_aFds[i64Old].u8Used == 0u) {
         struct gj_process *pProc = fd_calling_proc();
+        struct vfs_fd fdSnap;
         u8 u8Hit = 0;
+        u8 u8Snap = 0;
 
+        /*
+         * A stale inherit fd is an older pipe whose writer
+         * is already closed. The rexec child then reads 0.
+         * The newest pair is the end socketpair just returned.
+         * Dual DoD B OPEN.
+         */
+        fdSnap.u8Used = 0;
+        if (i64Old >= 3 &&
+            (i64Old == (i64)s_i32LastPair0 ||
+             i64Old == (i64)s_i32LastPair1)) {
+            fdSnap = (i64Old == (i64)s_i32LastPair0) ?
+                s_fdLastPair0 : s_fdLastPair1;
+            if (fdSnap.u8Used != 0u &&
+                fdSnap.u8Kind == VFS_KIND_PIPE &&
+                fdSnap.u32File < VFS_MAX_PIPES &&
+                g_aPipes[fdSnap.u32File].u8Used != 0u) {
+                u8Snap = 1;
+            }
+        }
         u8Src = fd_tab_src(pProc);
         if (u8Src < VFS_FD_TABS &&
-            g_aFdStore[u8Src][(u32)i64Old].u8Used != 0u) {
+            g_aFdStore[u8Src][(u32)i64Old].u8Used != 0u &&
+            u8Snap != 0u &&
+            g_aFdStore[u8Src][(u32)i64Old].u8Kind == VFS_KIND_PIPE &&
+            g_aFdStore[u8Src][(u32)i64Old].u32File == fdSnap.u32File &&
+            g_aFdStore[u8Src][(u32)i64Old].u8End == fdSnap.u8End) {
+            fdOld = g_aFdStore[u8Src][(u32)i64Old];
+            u8Hit = 1;
+        } else if (u8Snap != 0u) {
+            fdOld = fdSnap;
+            u8Hit = 1;
+        } else if (u8Src < VFS_FD_TABS &&
+                   g_aFdStore[u8Src][(u32)i64Old].u8Used != 0u) {
             fdOld = g_aFdStore[u8Src][(u32)i64Old];
             u8Hit = 1;
         } else if (g_u8FdInhLive != 0u &&
@@ -4733,9 +5864,16 @@ vfs_ram_dup2(i64 i64Old, i64 i64New)
         return soft_out(&g_u32SoftDupOk, &g_u32SoftDupFail, -LINUX_EBADF);
     }
     if (i64Old == i64New) {
+        u8 u8Was = g_aFds[i64New].u8Used;
+
         g_aFds[i64New] = fdOld;
         g_aFds[i64New].u8Used = 1;
         g_aFds[i64New].u8Fl &= (u8)~VFS_FD_FL_CLOEXEC;
+        /* Empty slot filled from another tab is a new ref. */
+        if (u8Was == 0u && fdOld.u8Kind == VFS_KIND_PIPE) {
+            pty_ref_dup(&g_aFds[i64New]);
+            pipe_ref_inc(fdOld.u32File, fdOld.u8End);
+        }
         return soft_out(&g_u32SoftDupOk, &g_u32SoftDupFail, i64New);
     }
     if (g_aFds[i64New].u8Used != 0u) {
@@ -4750,7 +5888,11 @@ vfs_ram_dup2(i64 i64Old, i64 i64New)
             g_aFds[i64New].u8Used = 0;
             g_aFds[i64New].u8Fl = 0;
             if (u8NewK == VFS_KIND_PIPE) {
-                pipe_pin_drop(u32NewP, u8NewE, u8NewFl);
+                if (pty_find_by_pipe(u32NewP) >= 0) {
+                    pty_close_end(u32NewP, u8NewE);
+                } else {
+                    pipe_pin_drop(u32NewP, u8NewE, u8NewFl);
+                }
             }
         } else {
             (void)vfs_ram_close(i64New);
@@ -4776,16 +5918,16 @@ vfs_ram_dup2(i64 i64Old, i64 i64New)
         u32 u32P = g_aFds[i64New].u32File;
         u8 u8E = g_aFds[i64New].u8End;
 
-        /*
-         * do_exec_no_pty: dup2 pin[0]/pout[1]/perr[1] onto 0/1/2. Pin the
-         * pipe object so parent pin[1] write is readable on child 0 (and
-         * pout the other way) if the child tab is still missing from recount.
-         */
+        if (u32P >= VFS_MAX_PIPES || g_aPipes[u32P].u8Used == 0u) {
+            g_aFds[i64New].u8Used = 0;
+            return soft_out(&g_u32SoftDupOk, &g_u32SoftDupFail,
+                            -LINUX_EBADF);
+        }
+        /* One ref. The 0/1/2 pin is not a second ref. */
+        pipe_ref_inc(u32P, u8E);
         if (i64New <= 2 && pty_find_by_pipe(u32P) < 0) {
             pipe_pin_end(u32P, u8E);
             g_aFds[i64New].u8Fl |= (u8)VFS_FD_FL_PIPEPIN;
-        } else {
-            pipe_open_sync(u32P);
         }
         vfs_ram_poll_kick();
     }
@@ -4816,7 +5958,7 @@ vfs_ram_dup_from(i64 i64Fd, i64 i64Min)
                 (u8)~(VFS_FD_FL_CLOEXEC | VFS_FD_FL_PIPEPIN);
             pty_ref_dup(&g_aFds[iFd]);
             if (g_aFds[iFd].u8Kind == VFS_KIND_PIPE) {
-                pipe_open_sync(g_aFds[iFd].u32File);
+                pipe_ref_inc(g_aFds[iFd].u32File, g_aFds[iFd].u8End);
             }
             return soft_out(&g_u32SoftDupOk, &g_u32SoftDupFail, (i64)iFd);
         }
@@ -6383,6 +7525,55 @@ vfs_ram_lstat(const char *szPath, void *pStat, size_t cbStat)
     return soft_out(&g_u32SoftLstatOk, &g_u32SoftLstatFail, 0);
 }
 
+/*
+ * 1 if a live process other than pSelf still holds this
+ * write end. The caller's own slots do not count. A dead
+ * owner's slots do not count. An ownerless slot counts
+ * only while another live process still uses that tab.
+ * Dual DoD B OPEN.
+ */
+static int
+pipe_write_held_by_other(u32 u32Pair, u8 u8End, struct gj_process *pSelf)
+{
+    u8 u8T;
+    u32 u32F;
+
+    if (u32Pair >= VFS_MAX_PIPES || u8End > 1u) {
+        return 0;
+    }
+    for (u8T = 0; u8T < VFS_FD_TABS; u8T++) {
+        struct gj_process *pOwn = g_apFdProc[u8T];
+
+        if (pOwn == pSelf) {
+            continue;
+        }
+        if (pOwn != NULL && pOwn->u32Alive == 0u) {
+            continue;
+        }
+        /*
+         * An ownerless tab is not a writer once nobody
+         * live still uses it. Counting it blocked the
+         * log read after the auth child exited.
+         * Dual DoD B OPEN.
+         */
+        if (pOwn == NULL &&
+            fd_tab_seen_by_other_live(u8T, pSelf) == 0) {
+            continue;
+        }
+        for (u32F = 0; u32F < VFS_MAX_FDS; u32F++) {
+            struct vfs_fd *pSlot = &g_aFdStore[u8T][u32F];
+
+            if (pSlot->u8Used == 0u || pSlot->u8Kind != VFS_KIND_PIPE) {
+                continue;
+            }
+            if (pSlot->u32File == u32Pair && pSlot->u8End == u8End) {
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
 i64
 vfs_ram_read(i64 i64Fd, void *pBuf, size_t cb)
 {
@@ -6393,10 +7584,22 @@ vfs_ram_read(i64 i64Fd, void *pBuf, size_t cb)
     u32 i;
     i64 i64Ret;
 
-    if (!vfs_ram_fd_ok(i64Fd) || pBuf == NULL) {
+    if (pBuf == NULL || i64Fd < 0 || i64Fd >= (i64)VFS_MAX_FDS) {
+        return vfs_rw_out(&g_u32SoftReadOk, &g_u32SoftReadFail,
+                          &g_u64SoftBytesRead, -9);
+    }
+    {
+        u8 u8Pin = fd_pin_listener_child();
+
+        if (u8Pin == 0xFFu || u8Pin >= VFS_FD_TABS) {
+            return vfs_rw_out(&g_u32SoftReadOk, &g_u32SoftReadFail,
+                              &g_u64SoftBytesRead, -9);
+        }
+        pFd = &g_aFdStore[u8Pin][(u32)i64Fd];
+    }
+    if (pFd->u8Used == 0u) {
         return vfs_rw_out(&g_u32SoftReadOk, &g_u32SoftReadFail, &g_u64SoftBytesRead, -9);
     }
-    pFd = &g_aFds[i64Fd];
     pFile = &g_aFiles[pFd->u32File];
 
     if (pFd->u8Kind == VFS_KIND_RAM && file_is_chr_rand(pFile)) {
@@ -6564,7 +7767,15 @@ vfs_ram_read(i64 i64Fd, void *pBuf, size_t cb)
         u32 u32PktLead = 0;
         i32 iPtyR;
         u8 *pOut = (u8 *)pBuf;
+        struct gj_process *pRd = fd_calling_proc();
 
+        /*
+         * pFd is the caller's table from fd_pin. Do not
+         * load g_aFds again: that cursor is the listener
+         * tab, and fd 4 there is the other end.
+         * Dual DoD B OPEN.
+         */
+        fd_seen_note(pRd, g_u8FdTab);
         iPtyR = pty_find_by_pipe(pFd->u32File);
         if (iPtyR >= 0 && pFd->u8End == 0 && g_aPty[iPtyR].u8Pkt != 0) {
             u32PktLead = 1;
@@ -6603,9 +7814,14 @@ vfs_ram_read(i64 i64Fd, void *pBuf, size_t cb)
                 }
             }
             if (pPair->u32Len[u8From] != 0u) {
+                /* Queued bytes, including after the writer count hit 0.
+                 * PTY may still wait for VMIN. Dual DoD B OPEN. */
+                if (iPtyR < 0) {
+                    break;
+                }
                 if (u32Need <= 1u || pPair->u32Len[u8From] >= u32Need ||
                     pPair->u8Open[u8From] == 0u ||
-                    (iPtyR >= 0 && g_aPty[iPtyR].u8Hung != 0)) {
+                    g_aPty[iPtyR].u8Hung != 0) {
                     break;
                 }
                 if ((pFd->u8Fl & VFS_FD_FL_NONBLOCK) != 0u ||
@@ -6614,14 +7830,55 @@ vfs_ram_read(i64 i64Fd, void *pBuf, size_t cb)
                                           &g_u64SoftBytesRead, -11);
                 }
                 thread_block(pPair, VFS_PIPE_TAG_RD);
-                schedule();
-                continue;
+                {
+                    struct gj_thread *pThr;
+
+                    /*
+                     * A wake posted first must not schedule.
+                     * Do not return on a length the writer is
+                     * still filling one byte at a time.
+                     * Dual DoD B OPEN.
+                     */
+                    pThr = thread_current();
+                    if (pThr != NULL &&
+                        pThr->u32State == GJ_THR_BLOCKED) {
+                        schedule();
+                    }
+                    continue;
+                }
             }
             if (u32PktLead != 0 && iPtyR >= 0 &&
                 g_aPty[iPtyR].u8PktStat != 0) {
                 break;
             }
+            if (pPair->u32Len[u8From] != 0u) {
+                break;
+            }
             if (pPair->u8Open[u8From] == 0u) {
+                /*
+                 * Last write-end close is EOF. A writer blocked
+                 * inside write still owns the bytes. A leftover
+                 * slot does not. Dual DoD B OPEN.
+                 */
+                if (thread_is_blocked_on(pPair, VFS_PIPE_TAG_WR) != 0) {
+                    if ((pFd->u8Fl & VFS_FD_FL_NONBLOCK) != 0u ||
+                        thread_current() == NULL || g_fVfsParkOk == 0u) {
+                        return vfs_rw_out(&g_u32SoftReadOk,
+                                          &g_u32SoftReadFail,
+                                          &g_u64SoftBytesRead,
+                                          -LINUX_EAGAIN);
+                    }
+                    thread_block(pPair, VFS_PIPE_TAG_RD);
+                    {
+                        struct gj_thread *pThr = thread_current();
+
+                        if (pThr != NULL &&
+                            pThr->u32State == GJ_THR_BLOCKED) {
+                            schedule();
+                        }
+                    }
+                    continue;
+                }
                 return vfs_rw_out(&g_u32SoftReadOk, &g_u32SoftReadFail,
                                       &g_u64SoftBytesRead, 0);
             }
@@ -6646,13 +7903,40 @@ vfs_ram_read(i64 i64Fd, void *pBuf, size_t cb)
                 return vfs_rw_out(&g_u32SoftReadOk, &g_u32SoftReadFail,
                                       &g_u64SoftBytesRead, 0);
             }
+            /*
+             * Log pipe after auth exit. The write end is
+             * only in this monitor, so read(fd 8) never
+             * returned and the shell did not run (0.1.782).
+             * Ownerless slots still count. Dual DoD B OPEN.
+             */
+            if (iPtyR < 0 &&
+                thread_is_blocked_on(pPair, VFS_PIPE_TAG_WR) == 0 &&
+                pipe_write_held_by_other(pFd->u32File, u8From, pRd) == 0) {
+                return vfs_rw_out(&g_u32SoftReadOk, &g_u32SoftReadFail,
+                                      &g_u64SoftBytesRead, 0);
+            }
             if ((pFd->u8Fl & VFS_FD_FL_NONBLOCK) != 0u ||
                 thread_current() == NULL || g_fVfsParkOk == 0u) {
                 return vfs_rw_out(&g_u32SoftReadOk, &g_u32SoftReadFail,
                                       &g_u64SoftBytesRead, -LINUX_EAGAIN);
             }
             thread_block(pPair, VFS_PIPE_TAG_RD);
-            schedule();
+            {
+                struct gj_thread *pThr;
+
+                /*
+                 * A wake posted first must not schedule.
+                 * Do not return on a length the writer is
+                 * still filling one byte at a time.
+                 * Dual DoD B OPEN.
+                 */
+                pThr = thread_current();
+                if (pThr != NULL &&
+                    pThr->u32State == GJ_THR_BLOCKED) {
+                    schedule();
+                }
+                continue;
+            }
         }
         if (u32PktLead != 0 && iPtyR >= 0) {
             u8 u8Stat = g_aPty[iPtyR].u8PktStat;
@@ -6679,6 +7963,30 @@ vfs_ram_read(i64 i64Fd, void *pBuf, size_t cb)
             pPair->u32Head[u8From] = (iHead + 1u) % VFS_PIPE_BUF;
             pPair->u32Len[u8From]--;
             u32Done++;
+        }
+        /*
+         * Monitor length word is 4 bytes. The second
+         * session saw 03 00 00 00. Dual DoD B OPEN.
+         */
+        if (u32Done == 1u && i64Fd <= 8) {
+            kprintf("vfs: pipe rd1 fd=%ld pair=%u end=%u from=%u "
+                    "tab=%u b=%02x l0=%u l1=%u\n",
+                    (long)i64Fd, (unsigned)pFd->u32File,
+                    (unsigned)pFd->u8End, (unsigned)u8From,
+                    (unsigned)fd_slot_tab(pFd), (unsigned)pOut[0],
+                    (unsigned)pPair->u32Len[0],
+                    (unsigned)pPair->u32Len[1]);
+        }
+        if (u32Done == 4u && i64Fd <= 10) {
+            kprintf("vfs: pipe rd fd=%ld pair=%u end=%u from=%u tab=%u "
+                    "b=%02x%02x%02x%02x l0=%u l1=%u\n",
+                    (long)i64Fd, (unsigned)pFd->u32File,
+                    (unsigned)pFd->u8End, (unsigned)u8From,
+                    (unsigned)fd_slot_tab(pFd),
+                    (unsigned)pOut[0], (unsigned)pOut[1],
+                    (unsigned)pOut[2], (unsigned)pOut[3],
+                    (unsigned)pPair->u32Len[0],
+                    (unsigned)pPair->u32Len[1]);
         }
         /*
          * The ring was full (2048). A plain wake leaves the
@@ -6786,10 +8094,23 @@ vfs_ram_write(i64 i64Fd, const void *pBuf, size_t cb)
     u32 i;
     i64 i64Ret;
 
-    if (!vfs_ram_fd_ok(i64Fd) || pBuf == NULL) {
-        return vfs_rw_out(&g_u32SoftWriteOk, &g_u32SoftWriteFail, &g_u64SoftBytesWrite, -9);
+    if (pBuf == NULL || i64Fd < 0 || i64Fd >= (i64)VFS_MAX_FDS) {
+        return vfs_rw_out(&g_u32SoftWriteOk, &g_u32SoftWriteFail,
+                          &g_u64SoftBytesWrite, -9);
     }
-    pFd = &g_aFds[i64Fd];
+    {
+        u8 u8Pin = fd_pin_listener_child();
+
+        if (u8Pin == 0xFFu || u8Pin >= VFS_FD_TABS) {
+            return vfs_rw_out(&g_u32SoftWriteOk, &g_u32SoftWriteFail,
+                              &g_u64SoftBytesWrite, -9);
+        }
+        pFd = &g_aFdStore[u8Pin][(u32)i64Fd];
+    }
+    if (pFd->u8Used == 0u) {
+        return vfs_rw_out(&g_u32SoftWriteOk, &g_u32SoftWriteFail,
+                          &g_u64SoftBytesWrite, -9);
+    }
     pFile = &g_aFiles[pFd->u32File];
 
     if (pFd->u8Kind == VFS_KIND_RAM &&
@@ -6821,11 +8142,23 @@ vfs_ram_write(i64 i64Fd, const void *pBuf, size_t cb)
     if (pFd->u8Kind == VFS_KIND_PIPE) {
         struct vfs_pipe_pair *pPair;
         u8 u8To = pFd->u8End;
+
+        fd_seen_note(fd_calling_proc(), g_u8FdTab);
         u32 u32Want = (u32)cb;
         u32 u32Done = 0;
         u32 u32Space;
 
         if (pFd->u32File >= VFS_MAX_PIPES || !g_aPipes[pFd->u32File].u8Used) {
+            /*
+             * Startup dup of the rexec pipe returned -9
+             * on the second session. Record the slot.
+             * Dual DoD B OPEN.
+             */
+            if (i64Fd <= 10) {
+                kprintf("vfs: pipe wr dead fd=%ld pair=%u tab=%u\n",
+                        (long)i64Fd, (unsigned)pFd->u32File,
+                        (unsigned)g_u8FdTab);
+            }
             return vfs_rw_out(&g_u32SoftWriteOk, &g_u32SoftWriteFail, &g_u64SoftBytesWrite, -9);
         }
         if (pty_find_by_pipe(pFd->u32File) >= 0) {
@@ -6836,12 +8169,17 @@ vfs_ram_write(i64 i64Fd, const void *pBuf, size_t cb)
                                   &g_u64SoftBytesWrite, i64PtyW);
         }
         for (;;) {
-            pipe_open_refresh(pFd->u32File);
             pPair = &g_aPipes[pFd->u32File];
             if (!pPair->u8Used) {
                 return vfs_rw_out(&g_u32SoftWriteOk, &g_u32SoftWriteFail,
                                       &g_u64SoftBytesWrite, -9);
             }
+            /*
+             * The auth child writes the monitor header and
+             * sees EPIPE when the session fd is still open.
+             * Dual DoD B OPEN.
+             */
+            pipe_ref_repair(pFd->u32File);
             if (!pPair->u8Open[1u - u8To]) {
                 return vfs_rw_out(&g_u32SoftWriteOk, &g_u32SoftWriteFail,
                                       &g_u64SoftBytesWrite, -32);
@@ -6872,6 +8210,23 @@ vfs_ram_write(i64 i64Fd, const void *pBuf, size_t cb)
             pPair->u32Len[u8To]++;
             u32Done++;
         }
+        /*
+         * Second session: child wrote 5 and the monitor
+         * read 03 00 00 00. Show which pipe and bytes.
+         * Dual DoD B OPEN.
+         */
+        if (u32Done == 5u && i64Fd <= 10) {
+            const u8 *pB = (const u8 *)pBuf;
+
+            kprintf("vfs: pipe wr fd=%ld pair=%u end=%u tab=%u "
+                    "b=%02x%02x%02x%02x%02x l0=%u l1=%u\n",
+                    (long)i64Fd, (unsigned)pFd->u32File,
+                    (unsigned)u8To, (unsigned)fd_slot_tab(pFd),
+                    (unsigned)pB[0], (unsigned)pB[1], (unsigned)pB[2],
+                    (unsigned)pB[3], (unsigned)pB[4],
+                    (unsigned)pPair->u32Len[0],
+                    (unsigned)pPair->u32Len[1]);
+        }
         /* Peer (end 1-u8To) reads ring[u8To]; len>0 => bytes_readable>0. */
         if (u32Done == 0u && cb != 0u) {
             return vfs_rw_out(&g_u32SoftWriteOk, &g_u32SoftWriteFail,
@@ -6879,24 +8234,25 @@ vfs_ram_write(i64 i64Fd, const void *pBuf, size_t cb)
         }
         if (u32Done != 0u) {
             /*
-             * KEYVERIFY is a 5-byte header plus a 421-byte
-             * body. The header wakes the poller to flag 1.
-             * The 256-byte body must raise that same
-             * runnable waiter. No yield in this write.
+             * Blocked read stays on the pipe pair.
+             * Poll keys sit on the ring that was written.
              * Dual DoD B OPEN.
              */
-            (void)thread_wake_pipe(pPair, VFS_PIPE_TAG_RD, 8u);
+            if (u32Done < 160u) {
+                (void)thread_wake_pipe(pPair, VFS_PIPE_TAG_RD, 8u);
+            }
             if (u32Done >= 160u && pPair->u32Len[u8To] >= 400u) {
-                /* Full KEYVERIFY body is in the pipe. Run the
-                 * poller before this write returns. A shorter
-                 * chunk must not schedule: the reader would
-                 * block for the rest. Dual DoD B OPEN. */
-                (void)thread_wake_pipe_data_run(&g_u32PollWait,
-                                                VFS_POLL_TAG, 8u);
+                (void)thread_wake_pipe_data_run(pPair, VFS_PIPE_TAG_RD, 8u);
             } else if (u32Done >= 160u) {
-                (void)thread_wake_pipe_data(&g_u32PollWait,
-                                            VFS_POLL_TAG, 8u);
-            } else {
+                (void)thread_wake_pipe_data(pPair, VFS_PIPE_TAG_RD, 8u);
+            }
+            /*
+             * A session parked on the global poll word
+             * never sees a per-pipe key. The 5-byte
+             * monitor write then sits unread.
+             * Dual DoD B OPEN.
+             */
+            if (poll_wake_end(pPair, u8To, 0) == 0u) {
                 (void)thread_wake_pipe(&g_u32PollWait, VFS_POLL_TAG, 8u);
             }
         }
@@ -6980,17 +8336,44 @@ vfs_ram_close(i64 i64Fd)
     u32 u32Pair = 0;
     u8 u8End = 0;
     i32 iPty = -1;
+    u8 u8Pin;
+    struct vfs_fd *pSlot;
+    struct gj_process *pCaller;
+    struct gj_process *pOwner;
 
-    if (!vfs_ram_fd_ok(i64Fd)) {
+    if (i64Fd < 0 || i64Fd >= (i64)VFS_MAX_FDS) {
         return soft_out(&g_u32SoftCloseOk, &g_u32SoftCloseFail, -LINUX_EBADF);
     }
+    /*
+     * Close the slot read and write use. The global
+     * cursor moves on the other core, so close of the
+     * log write end returned 0 and left the slot.
+     * read(fd 7) then never returned (0.1.788).
+     * No private table: do not close the parent.
+     * Dual DoD B OPEN.
+     */
+    u8Pin = fd_pin_listener_child();
+    if (u8Pin >= VFS_FD_TABS) {
+        return soft_out(&g_u32SoftCloseOk, &g_u32SoftCloseFail, 0);
+    }
+    pCaller = fd_calling_proc();
+    pOwner = g_apFdProc[u8Pin];
+    if (pCaller != NULL && pOwner != NULL && pOwner != pCaller &&
+        pOwner->u32Alive != 0u) {
+        return soft_out(&g_u32SoftCloseOk, &g_u32SoftCloseFail, 0);
+    }
+    pSlot = &g_aFdStore[u8Pin][(u32)i64Fd];
+    if (pSlot->u8Used == 0u) {
+        return soft_out(&g_u32SoftCloseOk, &g_u32SoftCloseFail, -LINUX_EBADF);
+    }
+    g_u8FdTab = u8Pin;
     /* Drop this fd from every epoll interest list before releasing */
     epoll_detach_fd(i64Fd);
-    u8Kind = g_aFds[i64Fd].u8Kind;
-    u8Fl = g_aFds[i64Fd].u8Fl;
+    u8Kind = pSlot->u8Kind;
+    u8Fl = pSlot->u8Fl;
     if (u8Kind == VFS_KIND_PIPE) {
-        u32Pair = g_aFds[i64Fd].u32File;
-        u8End = g_aFds[i64Fd].u8End;
+        u32Pair = pSlot->u32File;
+        u8End = pSlot->u8End;
         iPty = pty_find_by_pipe(u32Pair);
         if (iPty < 0) {
             fd_inh_snap();
@@ -7000,8 +8383,8 @@ vfs_ram_close(i64 i64Fd)
         if (iPty >= 0) {
             pty_close_end(u32Pair, u8End);
         }
-    } else if (g_aFds[i64Fd].u8Kind == VFS_KIND_EVENTFD) {
-        u32 iEv = g_aFds[i64Fd].u32File;
+    } else if (pSlot->u8Kind == VFS_KIND_EVENTFD) {
+        u32 iEv = pSlot->u32File;
 
         if (iEv < VFS_MAX_EVENTFD) {
             (void)thread_wake(&g_aEventCnt[iEv], 1u, 8u);
@@ -7009,37 +8392,37 @@ vfs_ram_close(i64 i64Fd)
             g_aEventUsed[iEv] = 0;
             g_aEventCnt[iEv] = 0;
         }
-    } else if (g_aFds[i64Fd].u8Kind == VFS_KIND_EPOLL) {
-        u32 iEp = g_aFds[i64Fd].u32File;
+    } else if (pSlot->u8Kind == VFS_KIND_EPOLL) {
+        u32 iEp = pSlot->u32File;
 
         if (iEp < VFS_MAX_EPOLL) {
             memset(&g_aEpoll[iEp], 0, sizeof(g_aEpoll[iEp]));
         }
-    } else if (g_aFds[i64Fd].u8Kind == VFS_KIND_TIMERFD) {
-        u32 iT = g_aFds[i64Fd].u32File;
+    } else if (pSlot->u8Kind == VFS_KIND_TIMERFD) {
+        u32 iT = pSlot->u32File;
 
         if (iT < VFS_MAX_TIMERFD) {
             g_aTimerUsed[iT] = 0;
             g_aTimerTicks[iT] = 0;
             g_aTimerInterval[iT] = 0;
         }
-    } else if (g_aFds[i64Fd].u8Kind == VFS_KIND_SIGNALFD) {
-        u32 iS = g_aFds[i64Fd].u32File;
+    } else if (pSlot->u8Kind == VFS_KIND_SIGNALFD) {
+        u32 iS = pSlot->u32File;
 
         if (iS < VFS_MAX_SIGNALFD) {
             g_aSigUsed[iS] = 0;
             g_aSigMask[iS] = 0;
             g_aSigPending[iS] = 0;
         }
-    } else if (g_aFds[i64Fd].u8Kind == VFS_KIND_INOTIFY) {
-        u32 iIn = g_aFds[i64Fd].u32File;
+    } else if (pSlot->u8Kind == VFS_KIND_INOTIFY) {
+        u32 iIn = pSlot->u32File;
 
         if (iIn < VFS_MAX_INOTIFY) {
             memset(&g_aInotify[iIn], 0, sizeof(g_aInotify[iIn]));
         }
     }
-    g_aFds[i64Fd].u8Used = 0;
-    g_aFds[i64Fd].u8Fl = 0;
+    pSlot->u8Used = 0;
+    pSlot->u8Fl = 0;
     if (u8Kind == VFS_KIND_PIPE && iPty < 0) {
         pipe_pin_drop(u32Pair, u8End, u8Fl);
         if (u32Pair < VFS_MAX_PIPES) {
@@ -7639,20 +9022,23 @@ vfs_ram_ioctl(i64 i64Fd, u32 u32Cmd, void *pArg)
 static i64
 pipe_alloc_pair(i32 *pFds)
 {
+    struct vfs_fd *pTab;
     u32 iPair;
     i32 iFd0 = -1;
     i32 iFd1 = -1;
     u32 i;
+    u8 u8Pin;
 
-    fd_select_tab();
+    u8Pin = fd_pin_listener_child();
+    if (u8Pin >= VFS_FD_TABS) {
+        return -LINUX_EBADF;
+    }
+    g_u8FdTab = u8Pin;
+    pTab = g_aFdStore[u8Pin];
     if (pFds == NULL) {
         return -LINUX_EFAULT;
     }
-    for (iPair = 0; iPair < VFS_MAX_PIPES; iPair++) {
-        if (!g_aPipes[iPair].u8Used) {
-            break;
-        }
-    }
+    iPair = pipe_claim();
     if (iPair >= VFS_MAX_PIPES) {
         return -24; /* EMFILE */
     }
@@ -7665,7 +9051,7 @@ pipe_alloc_pair(i32 *pFds)
         }
     }
     for (i = 3; i < VFS_MAX_FDS; i++) {
-        if (!g_aFds[i].u8Used) {
+        if (!pTab[i].u8Used) {
             if (iFd0 < 0) {
                 iFd0 = (i32)i;
             } else {
@@ -7675,30 +9061,34 @@ pipe_alloc_pair(i32 *pFds)
         }
     }
     if (iFd0 < 0 || iFd1 < 0) {
+        u64 u64Fl = gj_spin_lock_irqsave(&s_pipeLock);
+
+        memset(&g_aPipes[iPair], 0, sizeof(g_aPipes[iPair]));
+        gj_spin_unlock_irqrestore(&s_pipeLock, u64Fl);
         return -24;
     }
-    memset(&g_aPipes[iPair], 0, sizeof(g_aPipes[iPair]));
-    memset(&g_aPipeScm[iPair], 0, sizeof(g_aPipeScm[iPair]));
-    g_aPipes[iPair].u8Used = 1;
-    g_aPipes[iPair].u8Open[0] = 1;
-    g_aPipes[iPair].u8Open[1] = 1;
 
-    g_aFds[iFd0].u8Used = 1;
-    g_aFds[iFd0].u8Kind = VFS_KIND_PIPE;
-    g_aFds[iFd0].u8End = 0;
-    g_aFds[iFd0].u8Fl = 0;
-    g_aFds[iFd0].u32File = iPair;
-    g_aFds[iFd0].u64Off = 0;
+    pTab[iFd0].u8Used = 1;
+    pTab[iFd0].u8Kind = VFS_KIND_PIPE;
+    pTab[iFd0].u8End = 0;
+    pTab[iFd0].u8Fl = 0;
+    pTab[iFd0].u32File = iPair;
+    pTab[iFd0].u64Off = 0;
 
-    g_aFds[iFd1].u8Used = 1;
-    g_aFds[iFd1].u8Kind = VFS_KIND_PIPE;
-    g_aFds[iFd1].u8End = 1;
-    g_aFds[iFd1].u8Fl = 0;
-    g_aFds[iFd1].u32File = iPair;
-    g_aFds[iFd1].u64Off = 0;
+    pTab[iFd1].u8Used = 1;
+    pTab[iFd1].u8Kind = VFS_KIND_PIPE;
+    pTab[iFd1].u8End = 1;
+    pTab[iFd1].u8Fl = 0;
+    pTab[iFd1].u32File = iPair;
+    pTab[iFd1].u64Off = 0;
 
     pFds[0] = iFd0;
     pFds[1] = iFd1;
+    s_u8LastPairTab = u8Pin;
+    s_i32LastPair0 = iFd0;
+    s_i32LastPair1 = iFd1;
+    s_fdLastPair0 = pTab[iFd0];
+    s_fdLastPair1 = pTab[iFd1];
     return 0;
 }
 
@@ -7770,7 +9160,6 @@ vfs_ram_scm_send_fd(i64 i64Sock, i32 i32Fd)
     struct vfs_pipe_scm *pSlot;
     u32 u32Pipe;
     u8 u8Tail;
-    i32 iPty;
 
     fd_select_tab();
     if (!vfs_ram_fd_ok(i64Sock) || !vfs_ram_fd_ok((i64)i32Fd)) {
@@ -7793,15 +9182,12 @@ vfs_ram_scm_send_fd(i64 i64Sock, i32 i32Fd)
     pSlot->u8Used = 1;
     pSlot->u8Kind = fdPay.u8Kind;
     pSlot->u8End = fdPay.u8End;
-    pSlot->u8Fl = fdPay.u8Fl;
+    pSlot->u8Fl = (u8)(fdPay.u8Fl & (u8)~VFS_FD_FL_PIPEPIN);
     pSlot->u32File = fdPay.u32File;
     g_aPipeScm[u32Pipe].u8N++;
     pty_ref_dup(&fdPay);
-    if (fdPay.u8Kind == VFS_KIND_PIPE && fdPay.u32File < VFS_MAX_PIPES) {
-        iPty = pty_find_by_pipe(fdPay.u32File);
-        if (iPty < 0) {
-            pipe_open_sync(fdPay.u32File);
-        }
+    if (fdPay.u8Kind == VFS_KIND_PIPE) {
+        pipe_ref_inc(fdPay.u32File, fdPay.u8End);
     }
     return 0;
 }
@@ -7813,7 +9199,6 @@ vfs_ram_scm_recv_fd(i64 i64Sock)
     u32 u32Pipe;
     u32 iFd;
     u8 u8Head;
-    i32 iPty;
 
     fd_select_tab();
     if (!vfs_ram_fd_ok(i64Sock)) {
@@ -7846,16 +9231,10 @@ vfs_ram_scm_recv_fd(i64 i64Sock)
     g_aFds[iFd].u8Used = 1;
     g_aFds[iFd].u8Kind = scm.u8Kind;
     g_aFds[iFd].u8End = scm.u8End;
-    g_aFds[iFd].u8Fl = scm.u8Fl;
+    g_aFds[iFd].u8Fl = (u8)(scm.u8Fl & (u8)~VFS_FD_FL_PIPEPIN);
     g_aFds[iFd].u32File = scm.u32File;
     g_aFds[iFd].u64Off = 0;
-    /* send already bumped pty/pipe refs; pending becomes this fd. */
-    if (scm.u8Kind == VFS_KIND_PIPE && scm.u32File < VFS_MAX_PIPES) {
-        iPty = pty_find_by_pipe(scm.u32File);
-        if (iPty < 0) {
-            pipe_open_sync(scm.u32File);
-        }
-    }
+    /* Send took the ref. This fd replaces the queued slot. */
     return (i64)iFd;
 }
 
@@ -7979,15 +9358,10 @@ epoll_ready_mask(i32 i32Fd, u32 u32Want)
             i32 iPtyE = pty_find_by_pipe(pFd->u32File);
             int fHung;
 
-            if (iPtyE < 0) {
-                pipe_open_refresh(pFd->u32File);
-                if (!g_aPipes[pFd->u32File].u8Used) {
-                    return VFS_EPOLLERR;
-                }
-            }
             pPair = &g_aPipes[pFd->u32File];
             u8From = (u8)(1u - pFd->u8End);
             u8To = pFd->u8End;
+            pipe_ref_repair(pFd->u32File);
             fHung = (iPtyE >= 0 && g_aPty[iPtyE].u8Hung != 0) ? 1 : 0;
 
             /* POLLIN iff pipe_peer_readable > 0 (not empty-pipe EOF). */

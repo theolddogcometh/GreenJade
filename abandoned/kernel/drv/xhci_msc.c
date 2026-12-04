@@ -132,20 +132,18 @@
 
 #define XHCI_RING_TRBS   64u
 #define XHCI_MAX_PORTS   32u
-#define XHCI_POLL_SPINS  5000000u
+#define XHCI_POLL_SPINS  500000u
 /*
- * Control poll budgets (soft residual lean · freestanding net first).
- * Historical overnight deepen (SS x100/x38/x72 + 22-26-pass recover) hung
- * G752 before NET/:22. Caps fail-closed in seconds. Soft!=product · G-AC-1.
- * Freestanding MSC SKIP default - residual path only when GJ_XHCI_MSC_PROBE=1.
- * Grep: XHCI_POLL_SPINS_SS_CTRL | soft residual lean | boot hang GET_DESC18
+ * Port scans stay short (0.1.797 hung the G752). Control IN on
+ * a12f still needs a longer poll: 0.1.798 addressed the stick and
+ * never wrote KLOG.TXT. Dual DoD A stays OPEN.
  */
-#define XHCI_POLL_SPINS_SS_CTRL (XHCI_POLL_SPINS * 16u)
+#define XHCI_POLL_SPINS_SS_CTRL (XHCI_POLL_SPINS * 8u)
 #define XHCI_POLL_SPINS_HS_CTRL (XHCI_POLL_SPINS * 4u)
 /* Late Transfer Event grace after primary poll (device still completing). */
-#define XHCI_POLL_SPINS_CTRL_GRACE (XHCI_POLL_SPINS * 6u)
+#define XHCI_POLL_SPINS_CTRL_GRACE (XHCI_POLL_SPINS * 4u)
 /* Second/third SS grace: control IN after device-desc + short-status. */
-#define XHCI_POLL_SPINS_SS_CTRL_EXTRA (XHCI_POLL_SPINS * 10u)
+#define XHCI_POLL_SPINS_SS_CTRL_EXTRA (XHCI_POLL_SPINS * 4u)
 /* Drain must catch already-posted events; 80 was too tight on a12f. */
 #define XHCI_DRAIN_SPINS 4000u
 #define XHCI_MAP_BYTES   (256u * 1024u)
@@ -167,6 +165,7 @@
 #define SCSI_READ_CAPACITY10 0x25u
 #define SCSI_READ10       0x28u
 #define SCSI_WRITE10      0x2Au
+#define SCSI_SYNC_CACHE10 0x35u
 #define MSC_SECTOR        512u
 
 /* FAT / raw log */
@@ -234,6 +233,8 @@ static u8  g_u8ConfigVal;
 static u8  g_fInitTried;
 static u8  g_fHcUp;
 static u8  g_fMscReady;
+/* 1 = boot budgets. Persist retry uses 4 so a late GET_DESC can finish. */
+static u32 g_u32XferSpinMul = 1u;
 static u32 g_u32LastStage; /* see xhci_msc_last_stage() */
 static u32 g_u32LastCc;    /* sticky last xHCI completion code */
 /* Address-path fail code (not overwritten by later EP0 arm Success=1). */
@@ -328,6 +329,9 @@ static u32 g_u32FatSecPerClus;
 static u32 g_u32KlogCluster;
 static u32 g_u32KlogSize; /* preallocated file size */
 static u8  g_fKlogLocated;
+/* Absolute disk LBA of GJ-PERSIST/logs/klog.txt (PLBA.TXT). 0 = none. */
+static u32 g_u32PersistLba;
+static u32 g_u32PersistBytes;
 
 /* ---- low-level helpers -------------------------------------------------- */
 static inline void
@@ -568,6 +572,21 @@ xhci_wait_event(u32 u32WantType, u32 *pCode, u32 *pSlot, u64 *pParam,
 {
     u32 iSpin;
     u32 u32Tail;
+
+    /*
+     * Persist retry only. Control-class budgets wait longer after the
+     * stick has had time to settle. Short event drains stay short.
+     */
+    if (g_u32XferSpinMul > 1u && u32Spins >= XHCI_POLL_SPINS) {
+        u32 u32Mul = g_u32XferSpinMul;
+
+        if (u32Mul > 4u) {
+            u32Mul = 4u;
+        }
+        if (u32Spins <= (0xffffffffu / u32Mul)) {
+            u32Spins *= u32Mul;
+        }
+    }
 
     /*
      * Final residual window (false-TO class Soft!=product stage-11/13/15):
@@ -3257,7 +3276,7 @@ xhci_ctrl(const struct usb_setup *pSetup, void *pData, u16 u16Len, int fIn)
                                                                          *       soft-continue after
                                                                          *       ctrl PASS late16
                                                                          */
-                                                                        xhci_settle(5000000u);
+                                                                        xhci_settle(500000u);
                                                                         xhci_drain_events(288u);
                                                                         u32EpStPass =
                                                                             xhci_ep0_sample(
@@ -3372,7 +3391,17 @@ xhci_bulk(int fIn, gj_paddr_t paBuf, u32 cb)
     xfer_enqueue(pRing, pIdx, pCycle, paRing, (u64)paBuf, cb,
                  (XHCI_TRB_TYPE_NORMAL << 10) | XHCI_TRB_IOC);
     doorbell_ep(g_u8SlotId, u8Dci);
-    return xhci_wait_xfer(XHCI_POLL_SPINS);
+    /*
+     * BOT data is slower than a command completion on this stick.
+     * Success returns as soon as the event lands. A short budget
+     * made READ CAPACITY look like a timeout after Address Device.
+     */
+    {
+        u32 u32BulkSpins = (g_u8PortSpeed >= 4u) ? XHCI_POLL_SPINS_SS_CTRL
+                                                 : XHCI_POLL_SPINS_HS_CTRL;
+
+        return xhci_wait_xfer(u32BulkSpins);
+    }
 }
 
 /* ---- context helpers ---------------------------------------------------- */
@@ -3980,7 +4009,7 @@ xhci_port_reset_ex(u8 u8Port, int fPreferWarm)
                              XHCI_PORTSC_PP);
 
     /* PED can take a long time on SS sticks after cold PR (a12f). */
-    for (iSpin = 0; iSpin < 20000000u; iSpin++) {
+    for (iSpin = 0; iSpin < 2000000u; iSpin++) {
         u32Ps = portsc_read(u8Port);
         if ((u32Ps & XHCI_PORTSC_PED) != 0) {
             break;
@@ -4545,7 +4574,7 @@ xhci_try_promote_ss(void)
     }
     portsc_write(g_u8PortId, (u32Ps & XHCI_PORTSC_PRESERVE) |
                                  XHCI_PORTSC_CHANGE | XHCI_PORTSC_PP);
-    for (iSpin = 0; iSpin < 20000000u; iSpin++) {
+    for (iSpin = 0; iSpin < 2000000u; iSpin++) {
         u32Ps = portsc_read(g_u8PortId);
         if ((u32Ps & XHCI_PORTSC_PED) != 0) {
             break;
@@ -4970,7 +4999,7 @@ xhci_get_device_descriptor(u8 *pDev)
         }
     }
     /* SS (p21 s4): longer pre-GET_DESC settle than HS companion. */
-    xhci_settle((g_u8PortSpeed >= 4u) ? 5000000u : 1000000u);
+    xhci_settle((g_u8PortSpeed >= 4u) ? 500000u : 100000u);
     xhci_ep0_prepare_for_get_desc();
     xhci_drain_events(32u);
     fSsPath = (g_u8PortSpeed >= 4u) ? 1 : 0;
@@ -6828,12 +6857,24 @@ msc_read_capacity(void)
     u32 u32Lba;
     u32 u32Bsz;
 
+    memset(aData, 0, sizeof(aData));
     kprintf("msc: progress bot_capacity begin\n");
-    memset(aCdb, 0, sizeof(aCdb));
-    aCdb[0] = SCSI_READ_CAPACITY10;
-    if (msc_bot(aCdb, 10, aData, 8, 1) != 0) {
-        kprintf("msc: progress bot_capacity FAIL\n");
-        return -1;
+    {
+        u32 nTry;
+
+        for (nTry = 0; nTry < 4u; nTry++) {
+            memset(aCdb, 0, sizeof(aCdb));
+            aCdb[0] = SCSI_READ_CAPACITY10;
+            if (msc_bot(aCdb, 10, aData, 8, 1) == 0) {
+                break;
+            }
+            kprintf("msc: READ CAPACITY retry %u\n", (unsigned)nTry);
+            xhci_settle(400000u);
+            if (nTry + 1u == 4u) {
+                kprintf("msc: progress bot_capacity FAIL\n");
+                return -1;
+            }
+        }
     }
     u32Lba = ((u32)aData[0] << 24) | ((u32)aData[1] << 16) |
              ((u32)aData[2] << 8) | (u32)aData[3];
@@ -6891,6 +6932,36 @@ msc_write10(u32 u32Lba, const void *pBuf, u32 cSectors)
     aCdb[7] = (u8)((cSectors >> 8) & 0xffu);
     aCdb[8] = (u8)(cSectors & 0xffu);
     return msc_bot(aCdb, 10, (void *)(uintptr_t)pBuf, cb, 0);
+}
+
+/*
+ * Flush the stick write cache. A WRITE(10) that only hits RAM is gone
+ * when the port resets on the way back to Ubuntu. Number of blocks is
+ * the range just written, not the whole 29 GiB stick.
+ */
+static int
+msc_sync_cache_lba(u32 u32Lba, u32 u32Blocks)
+{
+    u8 aCdb[10];
+
+    if (u32Blocks == 0u) {
+        return -1;
+    }
+    memset(aCdb, 0, sizeof(aCdb));
+    aCdb[0] = SCSI_SYNC_CACHE10;
+    aCdb[2] = (u8)((u32Lba >> 24) & 0xffu);
+    aCdb[3] = (u8)((u32Lba >> 16) & 0xffu);
+    aCdb[4] = (u8)((u32Lba >> 8) & 0xffu);
+    aCdb[5] = (u8)(u32Lba & 0xffu);
+    aCdb[7] = (u8)((u32Blocks >> 8) & 0xffu);
+    aCdb[8] = (u8)(u32Blocks & 0xffu);
+    if (msc_bot(aCdb, 10, NULL, 0, 0) != 0) {
+        kprintf("stick: sync cache FAIL lba=%u\n", (unsigned)u32Lba);
+        return -1;
+    }
+    kprintf("stick: sync cache PASS lba=%u blocks=%u\n",
+            (unsigned)u32Lba, (unsigned)u32Blocks);
+    return 0;
 }
 
 /* ---- FAT32 locate KLOG.TXT ---------------------------------------------- */
@@ -7081,10 +7152,60 @@ fat_locate_klog(void)
         }
     }
     /* KLOG.TXT */
-    if (fat_find_in_dir(u32Clus, "KLOG    ", "TXT", &u32Clus, &u32Sz, &fDir) !=
-            0 ||
-        fDir != 0) {
-        return -1;
+    {
+        u32 u32Dir = u32Clus;
+
+        if (fat_find_in_dir(u32Dir, "KLOG    ", "TXT", &u32Clus, &u32Sz,
+                            &fDir) != 0 ||
+            fDir != 0) {
+            return -1;
+        }
+        g_u32PersistLba = 0u;
+        g_u32PersistBytes = 0u;
+        if (fat_find_in_dir(u32Dir, "PLBA    ", "TXT", &u32Dir, &u32Sz,
+                            &fDir) == 0 &&
+            fDir == 0) {
+            u8 aPlba[MSC_SECTOR];
+            u32 u32LbaFile;
+            u32 i;
+            u32 u32LbaVal = 0u;
+            u32 u32NbVal = 0u;
+
+            u32LbaFile = fat_cluster_to_lba(u32Dir);
+            if (msc_read10(u32LbaFile, aPlba, 1) == 0) {
+                for (i = 0; i + 8u < MSC_SECTOR; i++) {
+                    if (aPlba[i] == 'l' && aPlba[i + 1u] == 'b' &&
+                        aPlba[i + 2u] == 'a' && aPlba[i + 3u] == '=') {
+                        u32 j = i + 4u;
+                        while (j < MSC_SECTOR && aPlba[j] >= (u8)'0' &&
+                               aPlba[j] <= (u8)'9') {
+                            u32LbaVal = u32LbaVal * 10u +
+                                        (u32)(aPlba[j] - (u8)'0');
+                            j++;
+                        }
+                    }
+                    if (aPlba[i] == 'n' && aPlba[i + 1u] == 'b' &&
+                        aPlba[i + 2u] == 'y' && aPlba[i + 3u] == 't' &&
+                        aPlba[i + 4u] == 'e' && aPlba[i + 5u] == 's' &&
+                        aPlba[i + 6u] == '=') {
+                        u32 j = i + 7u;
+                        while (j < MSC_SECTOR && aPlba[j] >= (u8)'0' &&
+                               aPlba[j] <= (u8)'9') {
+                            u32NbVal = u32NbVal * 10u +
+                                       (u32)(aPlba[j] - (u8)'0');
+                            j++;
+                        }
+                    }
+                }
+                if (u32LbaVal != 0u && u32NbVal != 0u) {
+                    g_u32PersistLba = u32LbaVal;
+                    g_u32PersistBytes = u32NbVal;
+                    kprintf("stick: persist lba=%u bytes=%u\n",
+                            (unsigned)g_u32PersistLba,
+                            (unsigned)g_u32PersistBytes);
+                }
+            }
+        }
     }
 
     g_u32KlogCluster = u32Clus;
@@ -7253,6 +7374,11 @@ static int
 xhci_find_and_map(u8 *pBus, u8 *pSlot, u8 *pFunc)
 {
     u8 u8Bus;
+
+    /* Retry must not map BAR0 a second time. The first map stays. */
+    if (g_pCap != NULL && g_pOp != NULL && g_u8CapLen >= 0x20u) {
+        return 0;
+    }
     u8 u8Slot;
     u8 u8Func;
 
@@ -7930,6 +8056,31 @@ xhci_msc_init(void)
 }
 
 int
+xhci_msc_retry_if_needed(void)
+{
+#if !GJ_XHCI_MSC_PROBE
+    return 0;
+#else
+    if (g_fMscReady != 0) {
+        return 1;
+    }
+    if (g_fInitTried == 0) {
+        return 0;
+    }
+    /*
+     * One later pass. The first often dies in GET_DESC while the
+     * stick is still settling. Wait longer on this pass only.
+     */
+    g_fInitTried = 0;
+    g_u32XferSpinMul = 4u;
+    kprintf("xhci: persist retry mul=4\n");
+    (void)xhci_msc_init();
+    g_u32XferSpinMul = 1u;
+    return g_fMscReady != 0 ? 1 : 0;
+#endif
+}
+
+int
 xhci_msc_stick_log_ready(void)
 {
     return g_fMscReady != 0 ? 1 : 0;
@@ -8028,8 +8179,54 @@ xhci_msc_stick_log_write(const void *pBuf, u32 cb)
 
     if (g_fKlogLocated != 0) {
         if (fat_write_klog(pBuf, cb) == 0) {
-            kprintf("stick: log write PASS bytes=%u path=KLOG.TXT\n",
-                    (unsigned)(cb > g_u32KlogSize ? g_u32KlogSize : cb));
+            u32 u32Pay = cb > g_u32KlogSize ? g_u32KlogSize : cb;
+            u32 u32Off = 0u;
+            u32 u32Secs;
+            u8 aRb[MSC_SECTOR];
+            u32 u32KlogLba = fat_cluster_to_lba(g_u32KlogCluster);
+
+            if (msc_read10(u32KlogLba, aRb, 1) == 0) {
+                kprintf("stick: klog readback %02x %02x %02x %02x\n",
+                        (unsigned)aRb[0], (unsigned)aRb[1],
+                        (unsigned)aRb[2], (unsigned)aRb[3]);
+            } else {
+                kprintf("stick: klog readback FAIL lba=%u\n",
+                        (unsigned)u32KlogLba);
+            }
+            u32Secs = (u32Pay + MSC_SECTOR - 1u) / MSC_SECTOR;
+            if (u32Secs == 0u) {
+                u32Secs = 1u;
+            }
+            (void)msc_sync_cache_lba(u32KlogLba, u32Secs);
+
+            if (g_u32PersistLba != 0u && g_u32PersistBytes != 0u) {
+                if (u32Pay > g_u32PersistBytes) {
+                    u32Pay = g_u32PersistBytes;
+                }
+                while (u32Off < u32Pay) {
+                    u8 aSec[MSC_SECTOR];
+                    u32 u32Chunk = u32Pay - u32Off;
+
+                    if (u32Chunk > MSC_SECTOR) {
+                        u32Chunk = MSC_SECTOR;
+                    }
+                    memset(aSec, 0, sizeof(aSec));
+                    memcpy(aSec, (const u8 *)pBuf + u32Off, u32Chunk);
+                    if (msc_write10(g_u32PersistLba + (u32Off / MSC_SECTOR),
+                                    aSec, 1) != 0) {
+                        kprintf("stick: persist write FAIL lba=%u\n",
+                                (unsigned)(g_u32PersistLba +
+                                           (u32Off / MSC_SECTOR)));
+                        break;
+                    }
+                    u32Off += u32Chunk;
+                }
+                (void)msc_sync_cache_lba(g_u32PersistLba, u32Secs);
+            }
+            kprintf("stick: log write PASS bytes=%u path=KLOG.TXT "
+                    "persist_lba=%u\n",
+                    (unsigned)(cb > g_u32KlogSize ? g_u32KlogSize : cb),
+                    (unsigned)g_u32PersistLba);
             return 0;
         }
         kprintf("stick: log write FAT soft FAIL; try raw\n");

@@ -284,6 +284,26 @@ static u32 g_lcnTcpEstabGen[LCN_TCP_MAX];
 
 /* User fd -> canonical tcp/lo fd (-1 free). Refcount is indexed by canon fd. */
 static i64 g_ai64LcnCanon[LCN_ALIAS_MAX];
+/*
+ * dup2(newsock, 0/1/2) is one global name. Init's write(1) of the
+ * 37-byte banner became the first :22 payload on 0.1.604 after the
+ * sshd child installed that name. Only the installing PCB may resolve
+ * it. Dual DoD B OPEN.
+ */
+static struct gj_process *g_apStdioOwner[LCN_ALIAS_STDIO];
+/*
+ * Second live session. The global stdio row stays
+ * with the first owner. This PCB resolves privately.
+ * Dual DoD B OPEN.
+ */
+#define LCN_PRIV_STDIO 16u
+struct lcn_priv_stdio {
+	struct gj_process *pProc;
+	i64 aCanon[LCN_ALIAS_STDIO];
+	u8 u8Hold[LCN_ALIAS_STDIO];
+	u8 u8Used;
+};
+static struct lcn_priv_stdio g_aPrivStdio[LCN_PRIV_STDIO];
 static u16 g_au16LcnRef[LCN_ALIAS_MAX];
 static u8 g_u8LcnAliasInit;
 
@@ -1590,6 +1610,155 @@ lcn_msg_first_iov(u64 u64Msg, u64 *pBase, u64 *pLen)
 	return 0;
 }
 
+static struct gj_process *
+lcn_caller_proc(void)
+{
+	struct gj_thread *pThr;
+
+	pThr = thread_current();
+	if (pThr == NULL) {
+		return NULL;
+	}
+	return pThr->pProc;
+}
+
+static void
+lcn_stdio_owner_set(i64 i64Fd, struct gj_process *pOwner)
+{
+	if (i64Fd < 0 || i64Fd >= (i64)LCN_ALIAS_STDIO) {
+		return;
+	}
+	g_apStdioOwner[i64Fd] = pOwner;
+}
+
+/* Live owner only. A finished session must not keep the row. */
+static struct gj_process *
+lcn_stdio_owner_live(i64 i64Fd)
+{
+	struct gj_process *pOwn;
+
+	if (i64Fd < 0 || i64Fd >= (i64)LCN_ALIAS_STDIO) {
+		return NULL;
+	}
+	pOwn = g_apStdioOwner[i64Fd];
+	if (pOwn == NULL) {
+		return NULL;
+	}
+	if (pOwn->u32Alive == 0u) {
+		g_apStdioOwner[i64Fd] = NULL;
+		return NULL;
+	}
+	return pOwn;
+}
+
+static struct lcn_priv_stdio *
+lcn_priv_slot(struct gj_process *pProc, int fCreate)
+{
+	u32 u32I;
+	struct lcn_priv_stdio *pFree;
+
+	if (pProc == NULL) {
+		return NULL;
+	}
+	pFree = NULL;
+	for (u32I = 0; u32I < LCN_PRIV_STDIO; u32I++) {
+		struct lcn_priv_stdio *pSlot = &g_aPrivStdio[u32I];
+		u32 u32Fd;
+
+		if (pSlot->u8Used != 0u && pSlot->pProc == pProc) {
+			return pSlot;
+		}
+		/*
+		 * A finished session kept the slot. Free the
+		 * record only. Do not drop the ref here: the
+		 * accept fd number may already belong to the
+		 * next connection (0.1.790 read EBADF).
+		 * Dual DoD B OPEN.
+		 */
+		if (pSlot->u8Used != 0u && pSlot->pProc != NULL &&
+		    pSlot->pProc->u32Alive == 0u) {
+			for (u32Fd = 0; u32Fd < LCN_ALIAS_STDIO; u32Fd++) {
+				pSlot->aCanon[u32Fd] = -1;
+				pSlot->u8Hold[u32Fd] = 0u;
+			}
+			pSlot->u8Used = 0u;
+			pSlot->pProc = NULL;
+		}
+		if (pSlot->u8Used == 0u && pFree == NULL) {
+			pFree = pSlot;
+		}
+	}
+	if (fCreate == 0 || pFree == NULL) {
+		return NULL;
+	}
+	pFree->u8Used = 1u;
+	pFree->pProc = pProc;
+	for (u32I = 0; u32I < LCN_ALIAS_STDIO; u32I++) {
+		pFree->aCanon[u32I] = -1;
+		pFree->u8Hold[u32I] = 0u;
+	}
+	return pFree;
+}
+
+/* Private stdio canon, or -1. Does not touch the global row. */
+static i64
+lcn_priv_get(struct gj_process *pProc, i64 i64Fd)
+{
+	struct lcn_priv_stdio *pSlot;
+
+	if (i64Fd < 0 || i64Fd >= (i64)LCN_ALIAS_STDIO) {
+		return -1;
+	}
+	pSlot = lcn_priv_slot(pProc, 0);
+	if (pSlot == NULL) {
+		return -1;
+	}
+	return pSlot->aCanon[i64Fd];
+}
+
+static void
+lcn_priv_set(struct gj_process *pProc, i64 i64Fd, i64 i64Canon, int fHold)
+{
+	struct lcn_priv_stdio *pSlot;
+
+	if (i64Fd < 0 || i64Fd >= (i64)LCN_ALIAS_STDIO) {
+		return;
+	}
+	pSlot = lcn_priv_slot(pProc, 1);
+	if (pSlot == NULL) {
+		return;
+	}
+	pSlot->aCanon[i64Fd] = i64Canon;
+	pSlot->u8Hold[i64Fd] = (fHold != 0) ? 1u : 0u;
+}
+
+/* Drop this PCB's private stdio name. 1 if a hold ref was released. */
+static int
+lcn_priv_clear(struct gj_process *pProc, i64 i64Fd)
+{
+	struct lcn_priv_stdio *pSlot;
+	i64 i64Canon;
+	int fHold;
+
+	if (i64Fd < 0 || i64Fd >= (i64)LCN_ALIAS_STDIO) {
+		return 0;
+	}
+	pSlot = lcn_priv_slot(pProc, 0);
+	if (pSlot == NULL || pSlot->aCanon[i64Fd] < 0) {
+		return 0;
+	}
+	i64Canon = pSlot->aCanon[i64Fd];
+	fHold = (pSlot->u8Hold[i64Fd] != 0u) ? 1 : 0;
+	pSlot->aCanon[i64Fd] = -1;
+	pSlot->u8Hold[i64Fd] = 0u;
+	if (fHold != 0 && i64Canon >= 0 && i64Canon < (i64)LCN_ALIAS_MAX &&
+	    g_au16LcnRef[i64Canon] > 0u) {
+		g_au16LcnRef[i64Canon] =
+		    (u16)(g_au16LcnRef[i64Canon] - 1u);
+	}
+	return fHold;
+}
+
 static void
 lcn_alias_init(void)
 {
@@ -1603,6 +1772,9 @@ lcn_alias_init(void)
 		g_ai64LcnCanon[u32Fd] = -1;
 		g_au16LcnRef[u32Fd] = 0;
 	}
+	for (u32Fd = 0; u32Fd < LCN_ALIAS_STDIO; u32Fd++) {
+		g_apStdioOwner[u32Fd] = NULL;
+	}
 }
 
 /** Canonical tcp/lo fd for a user fd (identity if not aliased). */
@@ -1610,11 +1782,35 @@ static i64
 lcn_fd_resolve(i64 i64Fd)
 {
 	lcn_alias_init();
+	if (i64Fd >= 0 && i64Fd < (i64)LCN_ALIAS_STDIO) {
+		i64 i64Priv = lcn_priv_get(lcn_caller_proc(), i64Fd);
+
+		if (i64Priv >= 0) {
+			return i64Priv;
+		}
+	}
 	if (i64Fd >= 0 && i64Fd < (i64)LCN_ALIAS_MAX &&
 	    g_ai64LcnCanon[i64Fd] >= 0) {
+		/*
+		 * Stdio names belong to the PCB that dup2'd the newsock
+		 * there. Any other PCB keeps the real fd (serial for 1).
+		 * Dual DoD B OPEN.
+		 */
+		if (i64Fd < (i64)LCN_ALIAS_STDIO &&
+		    g_apStdioOwner[i64Fd] != NULL &&
+		    lcn_caller_proc() != g_apStdioOwner[i64Fd]) {
+			return i64Fd;
+		}
 		return g_ai64LcnCanon[i64Fd];
 	}
 	return i64Fd;
+}
+
+/* Dup2'd socket name (0/1/2) -> the tcp/lo fd. Identity if none. */
+i64
+gj_linux_cold_fd_canon(i64 i64Fd)
+{
+	return lcn_fd_resolve(i64Fd);
 }
 
 /** Count this live canonical fd as one user name (socket/accept/dup2). */
@@ -1722,12 +1918,15 @@ lcn_alias_drop(i64 i64User, i64 *pCanon, int *pfLast)
 				/* Leftover extra name only; canon identity stays. */
 				g_au16LcnRef[i64User] = 0;
 				g_ai64LcnCanon[i64User] = -1;
+				lcn_stdio_owner_set(i64User, NULL);
 			} else if (g_au16LcnRef[i64Canon] == 0u) {
 				g_ai64LcnCanon[i64User] = -1;
+				lcn_stdio_owner_set(i64User, NULL);
 			}
 			fLast = (g_au16LcnRef[i64Canon] == 0u) ? 1 : 0;
 		} else {
 			g_ai64LcnCanon[i64User] = -1;
+			lcn_stdio_owner_set(i64User, NULL);
 			fLast = 1;
 		}
 		if (pCanon != NULL) {
@@ -4187,6 +4386,15 @@ lcn_close_user(i64 i64User)
 
 	lcn_alias_init();
 	/*
+	 * Private stdio name of this PCB. Do not drop the other
+	 * session's global row. Dual DoD B OPEN.
+	 */
+	if (i64User >= 0 && i64User < (i64)LCN_ALIAS_STDIO &&
+	    lcn_priv_get(lcn_caller_proc(), i64User) >= 0) {
+		(void)lcn_priv_clear(lcn_caller_proc(), i64User);
+		return 0;
+	}
+	/*
 	 * Live identity (canon[fd]==fd) before drop. Vacated newsock
 	 * close is not this — extra-hold stays until child closefrom.
 	 */
@@ -4356,7 +4564,14 @@ gj_linux_cold_dup2(struct gj_linux_regs *pRegs)
 		if (pRegs->u64Nr != (u64)LINUX_NR_dup) {
 			i64New = (i64)pRegs->u64Arg1;
 			lcn_alias_init();
-			if (i64New >= 0 && i64New < (i64)LCN_ALIAS_MAX &&
+			if (i64New >= 0 && i64New < (i64)LCN_ALIAS_STDIO &&
+			    lcn_priv_get(lcn_caller_proc(), i64New) >= 0) {
+				(void)lcn_priv_clear(lcn_caller_proc(), i64New);
+			} else if (i64New >= 0 && i64New < (i64)LCN_ALIAS_STDIO &&
+			    lcn_stdio_owner_live(i64New) != NULL &&
+			    lcn_stdio_owner_live(i64New) != lcn_caller_proc()) {
+				/* Other live session owns this stdio name. */
+			} else if (i64New >= 0 && i64New < (i64)LCN_ALIAS_MAX &&
 			    (g_ai64LcnCanon[i64New] >= 0 ||
 			     gj_linux_cold_fd_ok(i64New) != 0)) {
 				(void)lcn_close_user(i64New);
@@ -4388,6 +4603,26 @@ gj_linux_cold_dup2(struct gj_linux_regs *pRegs)
 	lcn_alias_seed(i64Canon);
 
 	/*
+	 * Two clients. Do not close or replace the first
+	 * session's stdio canon. This PCB keeps a private
+	 * name. Dual DoD B OPEN.
+	 */
+	if (i64New < (i64)LCN_ALIAS_STDIO) {
+		struct gj_process *pCaller = lcn_caller_proc();
+		struct gj_process *pOwn = lcn_stdio_owner_live(i64New);
+
+		if (pOwn != NULL && pCaller != NULL && pOwn != pCaller) {
+			if (i64Canon >= 0 && i64Canon < (i64)LCN_ALIAS_MAX &&
+			    g_au16LcnRef[i64Canon] < 0xffffu) {
+				g_au16LcnRef[i64Canon] =
+				    (u16)(g_au16LcnRef[i64Canon] + 1u);
+			}
+			lcn_priv_set(pCaller, i64New, i64Canon, 1);
+			return i64New;
+		}
+	}
+
+	/*
 	 * Linux dup2 closes newfd first when it is already open. Serial
 	 * 0/1/2 that are not cold-net names are not in this table. Do not
 	 * close the identity row just seeded for dup()->canon.
@@ -4406,6 +4641,10 @@ gj_linux_cold_dup2(struct gj_linux_regs *pRegs)
 			g_au16LcnRef[i64Canon] =
 			    (u16)(g_au16LcnRef[i64Canon] + 1u);
 		}
+	}
+	/* 0/1/2 are visible only to this PCB. Init keeps serial. */
+	if (i64New < (i64)LCN_ALIAS_STDIO) {
+		lcn_stdio_owner_set(i64New, lcn_caller_proc());
 	}
 	/* dup2(accepted, 0/1/2): vacate identity so later dup(0) is HOT. */
 	if (i64New < (i64)LCN_ALIAS_STDIO && i64New != i64Canon) {
@@ -4566,6 +4805,82 @@ gj_linux_cold_fork_dup_names(void)
 			"Dual_DoD_B_OPEN=1)\n",
 			(unsigned)cBumped);
 	}
+}
+
+void
+gj_linux_cold_fork_stdio(struct gj_process *pChild, struct gj_process *pSrc)
+{
+	struct lcn_priv_stdio *pFrom;
+	struct lcn_priv_stdio *pTo;
+	u32 u32Fd;
+
+	if (pChild == NULL || pSrc == NULL || pChild == pSrc) {
+		return;
+	}
+	pFrom = lcn_priv_slot(pSrc, 0);
+	if (pFrom == NULL) {
+		return;
+	}
+	pTo = lcn_priv_slot(pChild, 1);
+	if (pTo == NULL || pTo == pFrom) {
+		return;
+	}
+	/*
+	 * The parent kept the newsock private because
+	 * another session owns stdio. The postauth child
+	 * has to see that socket. The hold is dropped
+	 * when this child exits, not when a later accept
+	 * reuses the fd number. Dual DoD B OPEN.
+	 */
+	for (u32Fd = 0; u32Fd < LCN_ALIAS_STDIO; u32Fd++) {
+		i64 i64Canon = pFrom->aCanon[u32Fd];
+
+		if (i64Canon < 0) {
+			continue;
+		}
+		pTo->aCanon[u32Fd] = i64Canon;
+		pTo->u8Hold[u32Fd] = 1u;
+		if (i64Canon < (i64)LCN_ALIAS_MAX &&
+		    g_au16LcnRef[i64Canon] < 0xffffu) {
+			g_au16LcnRef[i64Canon] =
+			    (u16)(g_au16LcnRef[i64Canon] + 1u);
+		}
+	}
+}
+
+void
+gj_linux_cold_exit_stdio(struct gj_process *pProc)
+{
+	struct lcn_priv_stdio *pSlot;
+	u32 u32Fd;
+
+	if (pProc == NULL) {
+		return;
+	}
+	pSlot = lcn_priv_slot(pProc, 0);
+	if (pSlot == NULL) {
+		return;
+	}
+	/*
+	 * Drop the private hold while this process still
+	 * owns the socket. A later dec reused the fd number
+	 * and the next banner read returned EBADF (0.1.790).
+	 * Dual DoD B OPEN.
+	 */
+	for (u32Fd = 0; u32Fd < LCN_ALIAS_STDIO; u32Fd++) {
+		i64 i64Canon = pSlot->aCanon[u32Fd];
+
+		if (pSlot->u8Hold[u32Fd] != 0u && i64Canon >= 0 &&
+		    i64Canon < (i64)LCN_ALIAS_MAX &&
+		    g_au16LcnRef[i64Canon] > 0u) {
+			g_au16LcnRef[i64Canon] =
+			    (u16)(g_au16LcnRef[i64Canon] - 1u);
+		}
+		pSlot->aCanon[u32Fd] = -1;
+		pSlot->u8Hold[u32Fd] = 0u;
+	}
+	pSlot->u8Used = 0u;
+	pSlot->pProc = NULL;
 }
 
 void

@@ -13,7 +13,7 @@ CFLAGS   := -std=c11 -ffreestanding -fno-builtin -fno-stack-protector \
             -fno-pic -mno-red-zone -mcmodel=kernel \
             -mno-sse -mno-sse2 -mno-mmx -mgeneral-regs-only \
             -Wall -Wextra -Werror \
-            -Ikernel/include -Iuser/vulkan_icd/include \
+            -Ikernel/include -Iabandoned/kernel/include -Iuser/vulkan_icd/include \
             -Iuser/vulkan_icd/include/vulkan \
             -DGJ_VK_KERNEL_SMOKE=1 \
             -DGJ_ARCH_X86_64=1 \
@@ -39,6 +39,7 @@ C_SRCS := \
 	kernel/lib/string.c \
 	kernel/lib/stdio_k.c \
 	kernel/lib/klog_ring.c \
+	abandoned/kernel/drv/xhci_msc.c \
 	kernel/mm/pmm.c \
 	kernel/mm/vmm.c \
 	kernel/mm/kheap.c \
@@ -101,6 +102,7 @@ C_SRCS := \
 	kernel/syscall/linux_dispatch.c \
 	kernel/syscall/linux_hot.c \
 	kernel/syscall/entry_bridge.c \
+	kernel/trace/ktrace.c \
 	kernel/syscall/cold_ipc.c \
 	kernel/syscall/protonrt_cold_link.c \
 kernel/syscall/linux_cold_net.c \
@@ -632,7 +634,7 @@ $(XHCI_UDX_BIN): user/drivers/xhci_udx/xhci_udx.c \
 	@mkdir -p $(dir $@) $(BUILD)/user/drivers
 	$(CC) $(UDX_FS_CFLAGS) -c -o $(BUILD)/user/drivers/xhci_udx.crt0.o \
 		user/drivers/xhci_udx/crt0.S
-	$(CC) $(UDX_FS_CFLAGS) -c -o $(BUILD)/user/drivers/xhci_udx.o \
+	$(CC) $(UDX_FS_CFLAGS) -DGJ_XHCI_MSC_PROBE=1 -c -o $(BUILD)/user/drivers/xhci_udx.o \
 		user/drivers/xhci_udx/xhci_udx.c
 	$(LD) $(USER_LDFLAGS) -o $@ $(BUILD)/user/drivers/xhci_udx.crt0.o \
 		$(BUILD)/user/drivers/xhci_udx.o \

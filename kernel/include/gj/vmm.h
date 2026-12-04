@@ -184,6 +184,12 @@ gj_status_t vmm_as_clone_user_pages(u64 u64SrcCr3, u64 u64DstCr3, u32 u32Max,
  */
 gj_status_t vmm_cow_break_page(gj_vaddr_t va);
 
+/*
+ * Instruction fetch on a present user page that is not writable.
+ * Clear NX so the fetch can resume. Writable pages stay NX.
+ */
+gj_status_t vmm_fix_user_exec(gj_vaddr_t va);
+
 /** CR3 of the boot/kernel template address space (never as_destroy this). */
 u64 vmm_kernel_cr3(void);
 

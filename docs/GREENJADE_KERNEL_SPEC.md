@@ -408,7 +408,9 @@ A boot that cannot prove two physical cores prints `smp: floor reject` and halts
 | Scheduler | Per-CPU runqueues or equivalent; load balance |
 | IPI | Reschedule, TLB shootdown, panic stop |
 | Sync | Documented locking model for caps, PMM, IPC (no “add SMP later rewrite”) |
-| Affinity | SMT siblings stay in one trust domain. Kernel and user do not share a core. |
+| Affinity | SMT siblings stay in one trust domain. Kernel and user do not share a core. Same-core TONTOU stays open. |
+
+The floor closes the cross-hyperthread channel. It leaves TONTOU open. TONTOU (Interrupt Injection; Daniël Trujillo and Mengjia Yan, USENIX Security 2026) is a same-core window: a timer interrupt after a branch-predictor wipe, and before the next branch uses that state, can retrain the predictor. Syscalls and the local timer still enter the kernel on a user core. This tree does not issue IBPB, IBRS, or STIBP. When a barrier is added, that barrier and the first branch that relies on it run with interrupts masked. The open item is [TODO.md](TODO.md) M5. It is not a fly stamp and it is not Dual DoD close.
 
 `rtl8168_udx` and `xhci_udx` are user threads. They run on a user core. The scheduler does not pin them to the boot CPU. A user thread may sit on CPU 0 only until a user core is ready to run it.
 
@@ -814,7 +816,7 @@ No “must match Linux by importing Linux.”
 | **License** | **MIT OR Apache-2.0** dual; no GPL |
 | **Firmware** | **UEFI** primary |
 | **RAM** | **≥ 1 TiB** design/test bar |
-| **CPU** | **≥2 physical cores**. SMT siblings of one core do not count. Siblings stay both kernel or both user. |
+| **CPU** | **≥2 physical cores**. SMT siblings of one core do not count. Siblings stay both kernel or both user. Same-core TONTOU stays open (§5.4, TODO M5). |
 | **Storage** | NVMe/SATA/virtio + **SCSI/SAS** |
 | **IP method** | Clean-room / rewrite-out |
 | **OOP** | **Not a goal** |

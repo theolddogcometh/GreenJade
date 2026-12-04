@@ -65,6 +65,7 @@
 #include <gj/io_uring.h>
 #include <gj/kheap.h>
 #include <gj/klog.h>
+#include <gj/ktrace.h>
 #include <gj/linux_abi.h>
 #include <gj/linux_dispatch.h>
 #include <gj/memobj.h>
@@ -8271,6 +8272,7 @@ kmain(u32 paMb2Info)
     kprintf("GreenJade M0\n");
     /* Assurance: L3 identity - greppable main: image version= · test what you fly */
     kprintf("main: image version=%s\n", GJ_IMAGE_VERSION);
+    gj_ktrace_boot_selftest();
     kprintf("boot: source=MULTIBOOT2 mb2=0x%x kernel_end=0x%lx\n", paMb2Info,
             (unsigned long)(gj_vaddr_t)__kernel_end);
     /* User bring-up maps start at 0x4000000; BSS must stay below */
@@ -8407,6 +8409,7 @@ kmain_uefi(struct gj_boot_info *pInfo)
     kprintf("GreenJade M0\n");
     /* Assurance: L3 identity - greppable main: image version= · test what you fly */
     kprintf("main: image version=%s\n", GJ_IMAGE_VERSION);
+    gj_ktrace_boot_selftest();
     kprintf("boot: source=UEFI kernel_end=0x%lx rsdp=0x%lx map=0x%lx bytes=%lu\n",
             (unsigned long)(gj_vaddr_t)__kernel_end,
             (unsigned long)(pInfo != NULL ? pInfo->u64Rsdp : 0),

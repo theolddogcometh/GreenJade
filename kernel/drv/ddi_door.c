@@ -1057,22 +1057,55 @@ ddi_class_owner_is_busy(u8 u8Bus, u8 u8Slot, u8 u8Func,
     return 0;
 }
 
+/* Product NIC thread takes the 8168 claim from an inventory map. */
+static int
+ddi_rtl_udx_takes_8168(u16 u16Vend, u16 u16Dev)
+{
+    struct gj_thread *pThr;
+    const char *szTag;
+
+    if (u16Vend != DDI_SOFT_RTL_VEND || u16Dev != DDI_SOFT_RTL_DEV) {
+        return 0;
+    }
+    pThr = thread_current();
+    if (pThr == NULL) {
+        return 0;
+    }
+    szTag = thread_soft_tag_get(pThr->u32Id);
+    if (szTag == NULL) {
+        return 0;
+    }
+    return strcmp(szTag, "rtl8168_udx") == 0;
+}
+
 static void
 ddi_class_owner_claim(u8 u8Bus, u8 u8Slot, u8 u8Func,
                       struct gj_process *pProc)
 {
     u32 i;
     u32 iFree = DDI_CLASS_OWNER_MAX;
+    int fTake = 0;
 
     if (pProc == NULL) {
         return;
+    }
+    for (i = 0u; i < GJ_DDI_SOFT_DEV_MAX; i++) {
+        if (g_aDev[i].u8Bus == u8Bus &&
+            g_aDev[i].u8Slot == u8Slot &&
+            g_aDev[i].u8Func == u8Func &&
+            g_aDev[i].u16Vend == DDI_SOFT_RTL_VEND &&
+            g_aDev[i].u16Dev == DDI_SOFT_RTL_DEV) {
+            fTake = ddi_rtl_udx_takes_8168(g_aDev[i].u16Vend,
+                                           g_aDev[i].u16Dev);
+            break;
+        }
     }
     for (i = 0u; i < DDI_CLASS_OWNER_MAX; i++) {
         if (g_aClassOwner[i].u8Used != 0u &&
             g_aClassOwner[i].u8Bus == u8Bus &&
             g_aClassOwner[i].u8Slot == u8Slot &&
             g_aClassOwner[i].u8Func == u8Func) {
-            if (g_aClassOwner[i].pOwner == NULL) {
+            if (g_aClassOwner[i].pOwner == NULL || fTake != 0) {
                 g_aClassOwner[i].pOwner = pProc;
             }
             return;
@@ -4863,13 +4896,17 @@ ddi_door_syscall(u32 u32Op, u64 u64Arg1, u64 u64Arg2, u64 u64Arg3)
          * Same-process re-MAP of a live grant stays idempotent below.
          */
         if (g_aHandle[iSlot].pProc != NULL && pProc != NULL &&
-            g_aHandle[iSlot].pProc != pProc) {
+            g_aHandle[iSlot].pProc != pProc &&
+            ddi_rtl_udx_takes_8168(g_aDev[u32Idx].u16Vend,
+                                   g_aDev[u32Idx].u16Dev) == 0) {
             ddi_class_owner_busy_lamp(g_aDev[u32Idx].u8Bus,
                                       g_aDev[u32Idx].u8Slot,
                                       g_aDev[u32Idx].u8Func);
             return GJ_ERR_BUSY;
         }
-        if (ddi_class_owner_is_busy(g_aDev[u32Idx].u8Bus,
+        if (ddi_rtl_udx_takes_8168(g_aDev[u32Idx].u16Vend,
+                                   g_aDev[u32Idx].u16Dev) == 0 &&
+            ddi_class_owner_is_busy(g_aDev[u32Idx].u8Bus,
                                     g_aDev[u32Idx].u8Slot,
                                     g_aDev[u32Idx].u8Func, pProc)) {
             return GJ_ERR_BUSY;
@@ -6104,7 +6141,9 @@ ddi_door_syscall(u32 u32Op, u64 u64Arg1, u64 u64Arg2, u64 u64Arg3)
                 return GJ_ERR_NODEV;
             }
             /* Do not steal ChipCmd while another process holds MAP_BAR. */
-            if (ddi_class_owner_is_busy(g_aDev[u32Idx].u8Bus,
+            if (ddi_rtl_udx_takes_8168(g_aDev[u32Idx].u16Vend,
+                                       g_aDev[u32Idx].u16Dev) == 0 &&
+                ddi_class_owner_is_busy(g_aDev[u32Idx].u8Bus,
                                         g_aDev[u32Idx].u8Slot,
                                         g_aDev[u32Idx].u8Func,
                                         ddi_caller_proc())) {

@@ -249,9 +249,12 @@ Honesty (product honesty on hwtest img — Soft!=product · G-AC-1)
 EOF
 
 cat >"$persist_dir/logs/README.txt" <<'EOF'
-Drop serial captures here, e.g.:
-  picocom -b 115200 /dev/ttyUSB0 | tee logs/serial-$(date -u +%Y%m%dT%H%MZ).txt
+The kernel overwrites logs/klog.txt (128 KiB) while it runs.
+The same bytes are on the GREENJADE ESP as EFI/GREENJADE/KLOG.TXT.
+A log file is not Dual DoD A close.
 EOF
+# Non-zero so mke2fs -d allocates real blocks (a hole has no LBA to overwrite).
+dd if=/dev/zero bs=1024 count=128 status=none | tr '\0' 'K' >"$persist_dir/logs/klog.txt"
 
 # SSH materials: DUT sshd_config + jay keys + lab-host enable (persist helper).
 chmod +x scripts/hwtest-sshd-enable.sh
@@ -410,8 +413,8 @@ UDX product hosts (userspace; Soft!=product · G-AC-1 — pack != TX/RX/BOT):
 sshd pack path (Soft!=product — pack/embed != Dual DoD B close):
       ESP user/sshd.elf (OpenSSH DUT when present; sshd_gj abandoned)
       Dual DoD B close is host interactive SSH login (rtl8168_udx hop)
-Freestanding class SKIP (default; residual opt-in only — not product):
-      kernel rtl8168 / xhci_msc · GJ_RTL8168_PROBE=0 · GJ_XHCI_MSC_PROBE=0
+Freestanding class (not product):
+      rtl8168 SKIP (GJ_RTL8168_PROBE=0). xhci_msc opt-in (GJ_XHCI_MSC_PROBE=1) writes GJ-PERSIST/logs. A log file is not Dual DoD A.
 Linux modules (host-collected; Soft!=product; G-AC-1):
       ESP:  /linux-drivers/modules/r8169.ko  (UEFI handoff; D4 media path)
       full: mount -L GJ-PERSIST → linux-drivers/modules/ + NEEDED-DRIVERS.txt
@@ -769,7 +772,7 @@ echo "make-hwtest-img: udx dual_land=${dual_land} persist ddi_host=${persist_ddi
 echo "make-hwtest-img: udx dual_land byte_match=${byte_match_st} ddi_host=${_bm_ddi} rtl8168_udx=${_bm_rtl} xhci_udx=${_bm_xhci} n=${byte_match_n}/3"
 echo "make-hwtest-img: product_host density=${product_host_n}/${product_host_total} (Soft!=product; denser non-empty honesty)"
 echo "make-hwtest-img: sshd pack=${sshd_pack} bytes=${sshd_bytes} (Soft!=product; pack/embed != Dual DoD B close)"
-echo "make-hwtest-img: freestanding class SKIP (GJ_RTL8168_PROBE=0 · GJ_XHCI_MSC_PROBE=0 residual opt-in)"
+echo "make-hwtest-img: freestanding class rtl8168 SKIP (GJ_RTL8168_PROBE=0) xhci_msc opt-in (GJ_XHCI_MSC_PROBE=1 persist log; not Dual DoD A)"
 echo "make-hwtest-img: soft residual udx pack ddi_host=${ddi_pack} rtl8168_udx=${rtl_pack} xhci_udx=${xhci_pack}"
 echo "make-hwtest-img: soft residual udx dual_land=${dual_land} product_host=ddi_host+rtl8168_udx+xhci_udx"
 echo "make-hwtest-img: soft residual udx dual_land byte_match=${byte_match_st} ddi_host=${_bm_ddi} rtl8168_udx=${_bm_rtl} xhci_udx=${_bm_xhci}"
@@ -835,6 +838,17 @@ if [ "$PERSIST_FS" = "ext4" ]; then
 	if [ "$raw_sz" -ne "$PERSIST_BYTES" ]; then
 		echo "make-hwtest-img: FAIL persist raw size $raw_sz != $PERSIST_BYTES" >&2
 		exit 1
+	fi
+	plba_blk=$(debugfs -R "blocks /logs/klog.txt" "$persist_raw" 2>/dev/null | awk '{print $1}')
+	plba_bs=$(debugfs -R "stats" "$persist_raw" 2>/dev/null | awk -F: '/Block size:/ {gsub(/ /,"",$2); print $2; exit}')
+	if [ -n "${plba_blk:-}" ] && [ -n "${plba_bs:-}" ]; then
+		plba_lba=$((PERSIST_START_SECT + plba_blk * (plba_bs / 512)))
+		printf 'lba=%s\nnbytes=131072\n' "$plba_lba" >"${TMPDIR:-/tmp}/gj-plba.$$"
+		mcopy -o -i "$out@@$ESP_OFF" "${TMPDIR:-/tmp}/gj-plba.$$" ::/EFI/GREENJADE/PLBA.TXT
+		rm -f "${TMPDIR:-/tmp}/gj-plba.$$"
+		echo "make-hwtest-img: persist klog lba=$plba_lba"
+	else
+		echo "make-hwtest-img: warn: persist klog LBA not recorded"
 	fi
 	dd if="$persist_raw" of="$out" bs=512 seek="$PERSIST_START_SECT" count="$PERSIST_SECTS" \
 		conv=notrunc status=none
@@ -948,7 +962,7 @@ echo "  G752:   EFI/GREENJADE/LAPTOP.txt · DRIVERS.txt · NEEDED-DRIVERS.txt ·
 echo "  UDX:    ddi_host=${ddi_pack}(${ddi_bytes}B) rtl8168_udx=${rtl_pack}(${rtl_bytes}B) xhci_udx=${xhci_pack}(${xhci_bytes}B)"
 echo "  dual:   dual_land=${dual_land} persist ddi=${persist_ddi} rtl=${persist_rtl} xhci=${persist_xhci} n=${persist_drv_n}"
 echo "  sshd:   pack=${sshd_pack}(${sshd_bytes}B) ESP user/sshd.elf (embed live spawn separate; Soft!=product)"
-echo "  class:  freestanding SKIP default (GJ_RTL8168_PROBE=0 · GJ_XHCI_MSC_PROBE=0)"
+echo "  class:  rtl8168 SKIP (GJ_RTL8168_PROBE=0) · xhci_msc opt-in (GJ_XHCI_MSC_PROBE=1 persist log; not Dual DoD A)"
 echo "  Linux:  GJ-PERSIST/linux-drivers/ (full tree) + ESP /linux-drivers/modules/r8169.ko"
 echo "  fw:     ESP /linux-drivers/firmware/rtl_nic/rtl8168*.fw (media honesty); runtime HIT = kernel embed"
 echo "  D4:     UEFI soft media handoff (source=media) when .ko staged; Soft!=product · G-AC-1"

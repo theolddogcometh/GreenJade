@@ -8363,11 +8363,21 @@ main(int argc, char **argv)
      * Never USBCMD.RS=1. Dual DoD A stays OPEN.
      */
     xhci_udx_product_status_hold_boot();
+#if GJ_XHCI_MSC_PROBE
+    /*
+     * Persist log owns the xHCI controller (USBCMD.RS=1).
+     * Do not halt it. Dual DoD A stays OPEN.
+     */
+    udx_printk("xhci_udx: persist klog owns xHCI skip product program "
+               "dual_dod_a=OPEN\n");
+    st = UDX_OK;
+#else
     udx_printk("xhci_udx: freestanding main option3=1 "
                "prefer_real_ddi=1 product=UDX+ABI id=8086:a12f "
                "chain=SCAN,GET,OPEN,MAP_BAR dual_dod_a=OPEN "
                "freestanding_msc=SKIP Soft!=product G-AC-1\n");
     st = xhci_udx_freestanding_start();
+#endif
     udx_printk("xhci_udx: freestanding main done st=%d "
                "product_prog_path=1 dual_dod_a=OPEN Soft!=product "
                "need=usbcmd_rs doorbell=OPEN irq_bind=%s never_rs=1 "

@@ -121,6 +121,7 @@
  */
 #include <gj/fb_console.h>
 #include <gj/klog.h>
+#include <gj/ktrace.h>
 #include <gj/net_door.h>
 #include <gj/net_eth.h>
 #include <gj/net_l2.h>
@@ -702,6 +703,30 @@ net_tcp_ssh_post_auth(void)
 		}
 		if (g_aT[i].u8PostAuth != 0u &&
 		    g_aT[i].u8State == ST_ESTABLISHED) {
+			return 1;
+		}
+	}
+	return 0;
+}
+
+/*
+ * SSH banner is about 22 bytes; a minimum above that is after the banner
+ * was accepted. Dual DoD B OPEN.
+ */
+int
+net_tcp_ssh_txapp_past(u32 u32Min)
+{
+	u32 i;
+
+	for (i = 0; i < TCP_MAX; i++) {
+		if (g_aT[i].u8Used == 0u || g_aT[i].u8IsLoop != 0u) {
+			continue;
+		}
+		if (g_aT[i].u16Lport != (u16)TCP_SOFT_SSH_PORT) {
+			continue;
+		}
+		if (g_aT[i].u8State == ST_ESTABLISHED &&
+		    g_aT[i].u32TxApp > u32Min) {
 			return 1;
 		}
 	}
@@ -1835,6 +1860,37 @@ tcp_cksum(const u8 *pIp, const u8 *pTcp, u32 cbTcp)
 	return (u16)~sum;
 }
 
+/* Same 12-byte pseudo-header as tcp_cksum, plus the TCP segment with
+ * its checksum bytes still in the frame. Folded 0 or 0xffff is valid.
+ */
+static u16
+tcp_cksum_fold(const u8 *pIp, const u8 *pTcp, u32 cbTcp)
+{
+	u32 u32Sum = 0;
+	u32 iWord;
+	u8 aPh[12];
+
+	memcpy(aPh, pIp + 12, 4);
+	memcpy(aPh + 4, pIp + 16, 4);
+	aPh[8] = 0;
+	aPh[9] = 6;
+	aPh[10] = (u8)(cbTcp >> 8);
+	aPh[11] = (u8)cbTcp;
+	for (iWord = 0; iWord < 12; iWord += 2) {
+		u32Sum += (u16)((aPh[iWord] << 8) | aPh[iWord + 1]);
+	}
+	for (iWord = 0; iWord + 1 < cbTcp; iWord += 2) {
+		u32Sum += (u16)((pTcp[iWord] << 8) | pTcp[iWord + 1]);
+	}
+	if (cbTcp & 1u) {
+		u32Sum += (u16)(pTcp[cbTcp - 1] << 8);
+	}
+	while (u32Sum >> 16) {
+		u32Sum = (u32Sum & 0xffffu) + (u32Sum >> 16);
+	}
+	return (u16)u32Sum;
+}
+
 static i64
 slot_to_fd(u32 s)
 {
@@ -2065,14 +2121,8 @@ tcp_tx_raw(u32 s, u8 flags, u32 seq, const u8 *pPay, u32 cbPay)
 	aOut[13] = 0x00;
 	pIp = aOut + 14;
 	pIp[0] = 0x45;
+	/* SYN and SYN-ACK: 20-byte hdr, same as non-UDX. No MSS option. */
 	cbTcp = 20u + cbPay;
-	/*
-	 * UDX SYN/SYN-ACK: MSS option so the peer does not fall back to
-	 * 536. Four bytes, data offset 6. No window scale. Dual DoD B OPEN.
-	 */
-	if ((flags & FL_SYN) != 0 && tcp_udx_l2_live() != 0) {
-		cbTcp = 24u + cbPay;
-	}
 	cbIp = 20u + cbTcp;
 	pIp[2] = (u8)(cbIp >> 8);
 	pIp[3] = (u8)cbIp;
@@ -2112,16 +2162,7 @@ tcp_tx_raw(u32 s, u8 flags, u32 seq, const u8 *pPay, u32 cbPay)
 		pTcp[10] = (u8)(ack >> 8);
 		pTcp[11] = (u8)ack;
 	}
-	if ((flags & FL_SYN) != 0 && tcp_udx_l2_live() != 0 &&
-	    cbTcp >= 24u + cbPay) {
-		pTcp[12] = (6 << 4); /* 24-byte hdr: MSS */
-		pTcp[20] = 2;
-		pTcp[21] = 4;
-		pTcp[22] = (u8)(tcp_udx_mss_now() >> 8);
-		pTcp[23] = (u8)(tcp_udx_mss_now() & 0xffu);
-	} else {
-		pTcp[12] = (5 << 4); /* data offset = 5 (20-byte hdr) */
-	}
+	pTcp[12] = (5 << 4); /* data offset = 5 (20-byte hdr) */
 	pTcp[13] = flags;
 	wnd = (u16)(TCP_RX_MAX - g_aT[s].u32RxLen);
 	if (wnd > TCP_WND) {
@@ -2138,6 +2179,28 @@ tcp_tx_raw(u32 s, u8 flags, u32 seq, const u8 *pPay, u32 cbPay)
 	csum = tcp_cksum(pIp, pTcp, cbTcp);
 	pTcp[16] = (u8)(csum >> 8);
 	pTcp[17] = (u8)(csum & 0xffu);
+	/*
+	 * 0.1.654 sent two copies and the peer
+	 * never ACKed. Record seq, ack, and the
+	 * fold of the stored checksum. fold 0 or
+	 * 0xffff means this buffer is consistent.
+	 * Dual DoD B OPEN.
+	 */
+	if (cbPay >= 8u && pPay != 0 &&
+	    memcmp(pPay, "SSH-2.0-", 8) == 0) {
+		static u8 s_u8Ban22;
+		u16 u16Fold;
+
+		if (s_u8Ban22 < 2u) {
+			s_u8Ban22++;
+			u16Fold = tcp_cksum_fold(pIp, pTcp, cbTcp);
+			kprintf("net_tcp: ban22 seq=%u ack=%u wnd=%u "
+			    "csum=%u fold=%u iplen=%u fl=%u\n",
+			    seq, g_aT[s].u32RcvNxt, (unsigned)wnd,
+			    (unsigned)csum, (unsigned)u16Fold,
+			    (unsigned)cbIp, (unsigned)flags);
+		}
+	}
 	cbTot = 14u + cbIp;
 	/* Min Ethernet frame 60 for L2; rtl8168 pads too - be explicit. */
 	if (cbTot < 60u) {
@@ -2525,6 +2588,18 @@ tcp_tx(u32 s, u8 flags, const u8 *pPay, u32 cbPay)
 			g_aT[s].u8RtxValid = 1;
 			g_aT[s].u8RtxSyn = 0;
 			tcp_rtx_mark_landed(s);
+			/*
+			 * The NIC drains every queued frame in one service.
+			 * Poll did not run again before the client gave up
+			 * on 0.1.653, so the banner left once. Queue a
+			 * second copy in this send. Dual DoD B OPEN.
+			 */
+			if (g_aT[s].u16Lport == (u16)TCP_SOFT_SSH_PORT &&
+			    pPay != 0 && n >= 8u &&
+			    memcmp(pPay, "SSH-2.0-", 8) == 0) {
+				(void)tcp_tx_raw(s, (u8)(FL_ACK | FL_PSH), seq,
+				    pPay, n);
+			}
 			if (s_u8Kex22ArmOnce == 0u &&
 			    g_aT[s].u16Lport == (u16)TCP_SOFT_SSH_PORT &&
 			    pPay != 0 &&
@@ -3455,6 +3530,8 @@ net_tcp_acceptq_estab22(void)
 	return 0;
 }
 
+static u8 s_u8Ident22Acked;
+
 int
 net_tcp_ident22_owed(void)
 {
@@ -3479,6 +3556,18 @@ net_tcp_ident22_waiting_any(void)
 		}
 	}
 	return 0;
+}
+
+int
+net_tcp_ident22_acked(void)
+{
+	if (s_u8Ident22Acked == 0u) {
+		return 0;
+	}
+	if (net_tcp_ident22_waiting_any() != 0) {
+		return 0;
+	}
+	return 1;
 }
 
 i64
@@ -4160,6 +4249,23 @@ net_tcp_send(i64 fd, const void *pBuf, size_t cb)
 	 * path after peer FIN). FIN_WAIT* / LAST_ACK / SHUT_WR / RST reject.
 	 * Userspace/ABI residual: SHUT_WR -> -EPIPE. Soft!=product.
 	 */
+	if (g_aT[s].u16Lport == (u16)TCP_SOFT_SSH_PORT &&
+	    (g_aT[s].u8ShutWr != 0u || g_aT[s].u8RstSeen != 0u ||
+	     (g_aT[s].u8State != ST_ESTABLISHED &&
+	      g_aT[s].u8State != ST_CLOSE_WAIT) ||
+	     g_aT[s].u8FinSent != 0u)) {
+		static u8 s_u8Epipe22;
+
+		if (s_u8Epipe22 == 0u) {
+			s_u8Epipe22 = 1u;
+			kprintf("net_tcp: epipe22 shut=%u rst=%u st=%u "
+			    "fin=%u\n",
+			    (unsigned)g_aT[s].u8ShutWr,
+			    (unsigned)g_aT[s].u8RstSeen,
+			    (unsigned)g_aT[s].u8State,
+			    (unsigned)g_aT[s].u8FinSent);
+		}
+	}
 	if (g_aT[s].u8ShutWr != 0u || g_aT[s].u8RstSeen != 0u) {
 		tcp_soft_bump(&g_soft.u64SendFail);
 		tcp_soft_maybe_log(0);
@@ -5201,6 +5307,33 @@ net_tcp_input(const u8 *pFrame, u32 cb)
 	}
 
 	if (flags & FL_RST) {
+		u32 u32CbTcp;
+		u16 u16Fold;
+		int fRstOk;
+
+		/*
+		 * Ignore unless the checksum folds to 0 or 0xffff and the
+		 * sequence is in window. Too short to check, or cs<0: do
+		 * not kill the TCB. Dual DoD B OPEN.
+		 */
+		fRstOk = 0;
+		if (cs >= 0 && ihl >= 20u && doff >= 20u &&
+		    (u32)ip_tot >= (u32)ihl + doff &&
+		    cb >= 14u + (u32)ip_tot) {
+			u32CbTcp = (u32)ip_tot - (u32)ihl;
+			u16Fold = tcp_cksum_fold(pIp, pTcp, u32CbTcp);
+			if ((u16Fold == 0u || u16Fold == 0xffffu) &&
+			    (u32)(seq - g_aT[cs].u32RcvNxt) <
+				(g_aT[cs].u16PeerWnd != 0u
+				     ? (u32)g_aT[cs].u16PeerWnd
+				     : (u32)TCP_WND)) {
+				fRstOk = 1;
+			}
+		}
+		if (fRstOk == 0) {
+			tcp_unlock();
+			return 1;
+		}
 		tcp_soft_bump(&g_soft.u64InputRst);
 		if (cs >= 0) {
 			/*
@@ -5215,6 +5348,26 @@ net_tcp_input(const u8 *pFrame, u32 cb)
 				tcp_drop_syn_rcvd((u32)cs);
 			} else {
 				g_aT[cs].u8RstSeen = 1;
+				if (g_aT[cs].u16Lport == (u16)TCP_SOFT_SSH_PORT) {
+					static u8 s_u8Rst22;
+
+					if (s_u8Rst22 == 0u) {
+						s_u8Rst22 = 1u;
+						/*
+						 * 0.1.660 matched the banner
+						 * ACK and still took this
+						 * segment. Record ports and
+						 * length. Dual DoD B OPEN.
+						 */
+						kprintf("net_tcp: rst22 seq=%u "
+						    "ack=%u sp=%u dp=%u fl=%u "
+						    "pay=%u doff=%u\n",
+						    seq, ack, (unsigned)sport,
+						    (unsigned)dport,
+						    (unsigned)flags, pay_len,
+						    doff);
+					}
+				}
 				g_aT[cs].u8RtxValid = 0;
 				g_aT[cs].u8RtxSyn = 0;
 				g_aT[cs].u8RtxBusy = 0;
@@ -5363,6 +5516,9 @@ net_tcp_input(const u8 *pFrame, u32 cb)
 		}
 		g_aT[ns].u8State = ST_SYN_RCVD;
 		g_aT[ns].u16Lport = dport;
+		if (dport == (u16)TCP_SOFT_SSH_PORT) {
+			s_u8Ident22Acked = 0u;
+		}
 		g_aT[ns].u16Rport = sport;
 		memcpy(g_aT[ns].aRip, pIp + 12, 4);
 		memcpy(g_aT[ns].aRmac, pFrame + 6, 6);
@@ -5413,16 +5569,35 @@ net_tcp_input(const u8 *pFrame, u32 cb)
 			static u8 s_u8SynAckOnce;
 
 			if (s_u8SynAckOnce == 0u) {
+				u32 u32WireIsn;
+				u32 u32WireAck;
+
 				s_u8SynAckOnce = 1u;
-				/* Stall debug: nTx<0 = bounce busy; nTx>=0 kicked. */
-				kprintf("net_tcp: synack :22 nTx=%d tx=%u "
-					"busy=%u kick=%u rx=%u state=%u "
-					"Dual_DoD_B_OPEN\n",
+				/* tcp_tx advances SndNxt only after the SYN lands. */
+				if (nTx >= 0) {
+					u32WireIsn = g_aT[ns].u32SndNxt - 1u;
+				} else {
+					u32WireIsn = g_aT[ns].u32SndNxt;
+				}
+				u32WireAck = g_aT[ns].u32RcvNxt;
+				kprintf("net_tcp: synack :22 nTx=%d "
+					"mac=%02x:%02x:%02x:%02x:%02x:%02x "
+					"rip=%u.%u.%u.%u rport=%u isn=%u "
+					"ack=%u state=%u Dual_DoD_B_OPEN\n",
 					nTx,
-					virtio_net_tx_count(),
-					virtio_net_tx_busy_count(),
-					virtio_net_kick_count(),
-					virtio_net_rx_count(),
+					(unsigned)g_aT[ns].aRmac[0],
+					(unsigned)g_aT[ns].aRmac[1],
+					(unsigned)g_aT[ns].aRmac[2],
+					(unsigned)g_aT[ns].aRmac[3],
+					(unsigned)g_aT[ns].aRmac[4],
+					(unsigned)g_aT[ns].aRmac[5],
+					(unsigned)g_aT[ns].aRip[0],
+					(unsigned)g_aT[ns].aRip[1],
+					(unsigned)g_aT[ns].aRip[2],
+					(unsigned)g_aT[ns].aRip[3],
+					(unsigned)g_aT[ns].u16Rport,
+					(unsigned)u32WireIsn,
+					(unsigned)u32WireAck,
 					(unsigned)g_aT[ns].u8State);
 			}
 		}
@@ -5615,15 +5790,29 @@ net_tcp_input(const u8 *pFrame, u32 cb)
 			 * no DUT SSH-2.0. Client ACK found the :22 AcceptQ
 			 * child; SndNxt/RtxSeq/SndUna still lagged the wire
 			 * ISN so the three exact compares missed.
+			 * A wild ack must not become the banner sequence.
 			 */
 			u32SynOk = 1;
-			if (g_aT[cs].u32SndNxt < ack) {
+			if (ack > g_aT[cs].u32SndNxt &&
+			    (u32)(ack - g_aT[cs].u32SndUna) <= 64u) {
 				g_aT[cs].u32SndNxt = ack;
 			}
 		}
 		if (u32SynOk != 0u) {
+			static u8 s_u8Estab22Wake;
+
 			g_aT[cs].u8State = ST_ESTABLISHED;
 			g_aT[cs].u32SndUna = ack;
+			/* SndUna == ack; later una wake misses. Every transition. */
+			vfs_ram_poll_kick_after_auth();
+			if (s_u8Estab22Wake == 0u) {
+				s_u8Estab22Wake = 1u;
+				kprintf("net_tcp: estab :22 wake Dual_DoD_B_OPEN\n");
+				/* The inject return will schedule sshd now that :22 is established.
+				 * ktrace prints the syscalls that run after that. */
+				gj_ktrace_set(1u);
+			}
+			thread_yield_request();
 			/* Handshake done - stop SYN-ACK rtx. Ident is never-landed. */
 			g_aT[cs].u8RtxSyn = 0;
 			g_aT[cs].u8RtxValid = 0;
@@ -5752,13 +5941,16 @@ net_tcp_input(const u8 *pFrame, u32 cb)
 					    (u16)TCP_SOFT_SSH_PORT) {
 						static u8 s_u8IdentAck;
 
-						if (s_u8IdentAck == 0u &&
-						    g_aT[cs].u32RtxSeq <=
-							(0x1000u + (u32)cs * 0x100u +
-							 1u)) {
-							s_u8IdentAck = 1u;
-							kprintf("net_tcp: ident22 "
-							    "ack una=%u\n", ack);
+						if (g_aT[cs].u32RtxSeq <=
+						    (0x1000u + (u32)cs * 0x100u +
+						     1u)) {
+							s_u8Ident22Acked = 1u;
+							if (s_u8IdentAck == 0u) {
+								s_u8IdentAck = 1u;
+								kprintf("net_tcp: ident22 "
+								    "ack una=%u\n",
+								    ack);
+							}
 						}
 					}
 					g_aT[cs].u8RtxValid = 0;
@@ -5795,9 +5987,10 @@ net_tcp_input(const u8 *pFrame, u32 cb)
 			if (s_u8Rx22N < 4u) {
 				s_u8Rx22N++;
 				kprintf("net_tcp: rx22 pay=%u cb=%u seq=%u "
-				    "nxt=%u st=%u\n",
+				    "nxt=%u st=%u fl=%u\n",
 				    pay_len, cb, seq, g_aT[cs].u32RcvNxt,
-				    (unsigned)g_aT[cs].u8State);
+				    (unsigned)g_aT[cs].u8State,
+				    (unsigned)flags);
 			}
 		}
 		if (pay_len != 0u &&
@@ -5856,8 +6049,51 @@ net_tcp_input(const u8 *pFrame, u32 cb)
 			}
 		}
 		if (flags & FL_FIN) {
-			if (seq == g_aT[cs].u32RcvNxt ||
-			    seq + pay_len == g_aT[cs].u32RcvNxt) {
+			int fSkipIdentFin;
+
+			/*
+			 * Client ident is not a close. After the
+			 * accept, seq+pay == RcvNxt, so a FIN bit on
+			 * SSH-2.0- adds one. Banner ACK is then past
+			 * the bytes taken and Linux RSTs. Dual DoD B
+			 * OPEN. Bare FIN still consumes. FIN plus
+			 * other data still consumes. Not global.
+			 */
+			fSkipIdentFin = 0;
+			if (dport == (u16)TCP_SOFT_SSH_PORT &&
+			    pay_len >= 8u &&
+			    pay_off + 8u <= cb &&
+			    memcmp(pFrame + pay_off, "SSH-2.0-", 8) == 0) {
+				fSkipIdentFin = 1;
+			}
+			/*
+			 * 0.1.657 took a pay=0 FIN at the
+			 * ident end before the banner was
+			 * ACKed. The banner ACK was then one
+			 * past and Linux RSTed. A later bare
+			 * FIN still counts. Dual DoD B OPEN.
+			 */
+			if (fSkipIdentFin == 0 &&
+			    dport == (u16)TCP_SOFT_SSH_PORT &&
+			    pay_len == 0u &&
+			    s_u8Ident22Acked == 0u) {
+				fSkipIdentFin = 1;
+			}
+			if (fSkipIdentFin == 0 &&
+			    (seq == g_aT[cs].u32RcvNxt ||
+			     seq + pay_len == g_aT[cs].u32RcvNxt)) {
+				if (dport == (u16)TCP_SOFT_SSH_PORT) {
+					static u8 s_u8Fin22;
+
+					if (s_u8Fin22 == 0u) {
+						s_u8Fin22 = 1u;
+						kprintf("net_tcp: fin22 seq=%u "
+						    "pay=%u nxt=%u fl=%u\n",
+						    seq, pay_len,
+						    g_aT[cs].u32RcvNxt,
+						    (unsigned)flags);
+					}
+				}
 				g_aT[cs].u32RcvNxt++;
 				tcp_soft_bump(&g_soft.u64InputFin);
 				if (g_aT[cs].u8State == ST_ESTABLISHED ||
@@ -6222,6 +6458,58 @@ tcp_status_pin(void)
 	fb_console_hold(TCP_STATUS_HOLD, aHold);
 }
 
+/*
+ * The rtx walk can skip a landed banner (phase, interval, or a silent
+ * full skip while any TX copy is still pending). Send that SSH-2.0-
+ * segment again while the peer has not ACKed it. 20 ms between copies.
+ * No schedule. Dual DoD B OPEN.
+ */
+static void
+tcp_ident22_resend(u32 u32Now)
+{
+	u32 u32S;
+
+	for (u32S = 0; u32S < TCP_MAX; u32S++) {
+		u32 u32Seq;
+		u32 u32Len;
+		int nTx;
+
+		if (tcp_slot_ident22_waiting(u32S) == 0) {
+			continue;
+		}
+		if (tcp_slot_ident22_never_enq(u32S) != 0) {
+			continue;
+		}
+		if (g_aT[u32S].u8RtxSyn != 0u || g_aT[u32S].u8RtxValid == 0u) {
+			continue;
+		}
+		u32Len = g_aT[u32S].u32RtxLen;
+		if (u32Len < 8u || u32Len > (u32)TCP_MSS) {
+			continue;
+		}
+		if (memcmp(g_aT[u32S].aRtx, "SSH-2.0-", 8) != 0) {
+			continue;
+		}
+		if ((u32Now - g_aT[u32S].u32RtxTick) < 20u) {
+			continue;
+		}
+		u32Seq = g_aT[u32S].u32RtxSeq;
+		/* Tick first: tcp_tx_raw drops g_lockT around net_l2_tx. */
+		g_aT[u32S].u32RtxTick = u32Now;
+		nTx = tcp_tx_raw(u32S, (u8)(FL_ACK | FL_PSH), u32Seq,
+		    g_aT[u32S].aRtx, u32Len);
+		if (g_aT[u32S].u8Used == 0u || g_aT[u32S].u32RtxSeq != u32Seq) {
+			return;
+		}
+		if (nTx > 0) {
+			g_aT[u32S].u32RtxCount++;
+			g_u32Rtx++;
+		}
+		/* One copy per poll so a second :22 waits. */
+		return;
+	}
+}
+
 void
 net_tcp_poll(void)
 {
@@ -6231,6 +6519,7 @@ net_tcp_poll(void)
 	u32 cTw = 0;
 
 	tcp_lock();
+	tcp_ident22_resend(t);
 	trace72_poll();
 	tcp_soft_bump(&g_soft.u64PollTicks);
 	/* Fresh per-poll stamp budget (hot residual stays silent regardless). */

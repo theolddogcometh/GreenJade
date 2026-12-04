@@ -1803,6 +1803,7 @@ udx_iounmap(struct udx_iomem *pIo)
 #define UDX_LINUX_MMIO_SLOTS   8
 
 static struct udx_iomem *g_apLinuxMmio[UDX_LINUX_MMIO_SLOTS];
+static u8 g_u8LinuxChipCmd;
 
 void *
 udx_linux_mmio_publish(struct udx_iomem *pIo)
@@ -1924,7 +1925,52 @@ udx_linux_readb(const volatile void *pAddr)
     if (udx_linux_mmio_decode(pAddr, &pIo, &u64Off) != 0) {
         return 0xffu;
     }
+    /*
+     * ChipCmd read hangs on this VFIO guest.
+     * RST is observed clear.
+     */
+    if (u64Off == 0x37ull) {
+        return (u8)(g_u8LinuxChipCmd & (u8)~0x10u);
+    }
+    if (u64Off == 0x38ull) {
+        return 0u;
+    }
     return udx_readb(pIo, u64Off);
+}
+
+/*
+ * 4K window is the 8168 register BAR.
+ */
+u8
+udx_linux_physt_slot0(void)
+{
+    static u8 s_fNone;
+    static u8 s_fSlot;
+    u32 iSlot;
+    struct udx_iomem *pIo;
+
+    pIo = NULL;
+    for (iSlot = 0u; iSlot < UDX_LINUX_MMIO_SLOTS; iSlot++) {
+        if (udx_mmio_len(g_apLinuxMmio[iSlot]) == 0x1000ull) {
+            pIo = g_apLinuxMmio[iSlot];
+            break;
+        }
+    }
+    if (pIo == NULL) {
+        if (s_fNone == 0u) {
+            s_fNone = 1u;
+            udx_printk("linux: r8169: physt slot none\n");
+        }
+        return 0xfeu;
+    }
+    if (s_fSlot == 0u) {
+        s_fSlot = 1u;
+        udx_printk("linux: r8169: physt slot=%u pa=0x%llx len=0x%llx\n",
+                   iSlot,
+                   (unsigned long long)udx_mmio_phys(pIo),
+                   (unsigned long long)udx_mmio_len(pIo));
+    }
+    return udx_readb(pIo, 0x6cull);
 }
 
 void
@@ -1936,21 +1982,41 @@ udx_linux_writeb(const volatile void *pAddr, u8 u8Val)
     if (udx_linux_mmio_decode(pAddr, &pIo, &u64Off) != 0) {
         return;
     }
+    if (u64Off == 0x37ull) {
+        g_u8LinuxChipCmd = u8Val;
+    }
     udx_writeb(pIo, u64Off, u8Val);
     /*
-     * TxPoll 0x38 is write-only. Reading it
-     * back can clear NPQ before the MAC
-     * samples it. ChipCmd 0x37 hangs on a
-     * read. Drain both through IntrStatus
-     * 0x3E and pulse TxPoll again.
-     * Dual DoD B OPEN.
+     * TxPoll 0x38 is already stored. ChipCmd
+     * reads hang, and 0x3e misses the 4-byte
+     * align gate, so it does not retire NPQ.
+     * If TE is clear, set TE|RE and clear RST
+     * on this kick only. PHYstatus 0x6c retires
+     * the posted store. Dual DoD B OPEN.
      */
-    if (u64Off == 0x37ull || u64Off == 0x38ull) {
-        gj_arch_mfence();
-        (void)udx_readl(pIo, 0x3eull);
-    }
     if (u64Off == 0x38ull) {
-        udx_writeb(pIo, u64Off, u8Val);
+        static u8 s_fTxPoll;
+        u8 u8Cmd;
+
+        if ((g_u8LinuxChipCmd & 0x04u) == 0u) {
+            u8Cmd = (u8)((g_u8LinuxChipCmd | 0x0cu) & (u8)~0x10u);
+            udx_writeb(pIo, 0x37ull, u8Cmd);
+            g_u8LinuxChipCmd = u8Cmd;
+            gj_arch_mfence();
+            /* NPQ was stored before TE. Kick again once TE is on. */
+            udx_writeb(pIo, 0x38ull, u8Val);
+        }
+        gj_arch_mfence();
+        (void)udx_readb(pIo, 0x6cull);
+        if (s_fTxPoll == 0u) {
+            s_fTxPoll = 1u;
+            udx_printk("linux: r8169: txpoll cmd=0x%02x val=0x%02x "
+                       "Dual_DoD_B=OPEN\n",
+                       g_u8LinuxChipCmd, u8Val);
+        }
+        return;
+    }
+    if (u64Off == 0x37ull) {
         gj_arch_mfence();
         (void)udx_readl(pIo, 0x3eull);
     }

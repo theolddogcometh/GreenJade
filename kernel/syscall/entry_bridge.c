@@ -70,6 +70,7 @@
  * Soft!=product; dual MIT OR Apache-2.0; G-AC-1; Pure C11.
  */
 #include <gj/klog.h>
+#include <gj/ktrace.h>
 #include <gj/syscall.h>
 #include <gj/thread.h>
 #include <gj/types.h>
@@ -264,8 +265,8 @@ entry_bridge_soft_native_shape(u64 u64Nr)
     if (u64Nr >= (u64)GJ_SYS_GPU_PRESENT && u64Nr <= (u64)GJ_SYS_SESSION) {
         return 1u;
     }
-    /* NET / PLATFORM / NOTIFY / DDI / YIELD / EXIT / DEBUG_LOG */
-    if (u64Nr >= (u64)GJ_SYS_NET && u64Nr <= (u64)GJ_SYS_DEBUG_LOG) {
+    /* NET / PLATFORM / NOTIFY / DDI / YIELD / EXIT / DEBUG_LOG / KTRACE */
+    if (u64Nr >= (u64)GJ_SYS_NET && u64Nr <= (u64)GJ_SYS_KTRACE) {
         return 1u;
     }
     return 0u;
@@ -1249,8 +1250,11 @@ gj_syscall_entry_asm_bridge(struct gj_syscall_regs *pRegs)
      */
     entry_bridge_soft_residual_maybe_once();
 
-    /* Personality route + hot/cold live entirely in gj_syscall_dispatch. */
+    /* Personality route + hot/cold live entirely in gj_syscall_dispatch.
+     * ktrace is off until GJ_SYS_KTRACE. It does not rewrite the frame. */
+    gj_ktrace_note_enter(pRegs);
     gj_syscall_dispatch(pRegs);
+    gj_ktrace_note_ret(pRegs);
 
     /*
      * Soft post-handoff: dispatch returned with i64Ret filled for sysret.

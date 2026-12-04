@@ -12,8 +12,9 @@
  * deepen tick -> yield-request -> preempt_check observability.
  *
  * Mono source preference (APIC/x2APIC armed):
- *   mono/jiffies advance from timer_tick_apic only; timer_tick EOIs PIC
- *   but never increments jiffies while g_fApicSource is set.
+ *   mono/jiffies advance from timer_tick_apic. timer_tick EOIs the PIC.
+ *   If the LAPIC tick did not arrive since the previous IRQ0, one PIT
+ *   IRQ advances one jiffy so a halted vCPU's sleep can finish.
  * Honesty: full x2APIC ICR/timer replace of the 8259+PIT product path
  * remains PARTIAL when the hardware path is incomplete (xAPIC timer
  * handoff alone != complete x2APIC ICR/timer replace).
@@ -90,6 +91,7 @@
  */
 #include <gj/apic.h>
 #include <gj/cap.h>
+#include <gj/cpu.h>
 #include <gj/futex.h>
 #include <gj/idt.h>
 #include <gj/klog.h>
@@ -182,6 +184,9 @@ static u64          g_u64QuantumTicks;
 /* Soft mono source accounting */
 static u64          g_u64PitTicks;
 static u64          g_u64ApicMonoTicks;
+/* Last APIC mono count observed by IRQ0, and consecutive missed ticks. */
+static u64          g_u64PitSeenApic;
+static u8           g_u8PitMiss;
 static u64          g_u64SourceSwitch;
 static u64          g_u64PitDemotions;      /* PIT->APIC soft demotions */
 static u64          g_u64MonoPrefLogs;      /* mono preference soft log emits */
@@ -280,13 +285,56 @@ revoke_hygiene_tick(void)
     }
 }
 
+/*
+ * Slots stay so timer_tick can still wake them. This sleep does not
+ * fill one: it stays on this CPU. schedule from this sleep did not
+ * return on 0.1.610 or 0.1.611. The wait is hlt. The periodic local
+ * APIC wakes it. Deadline stays off. Dual DoD B OPEN.
+ */
+#define TIMER_SLEEP_TAG 1u
+
+struct timer_sleep_slot {
+    struct gj_thread *pThr;
+    u64 u64Deadline;
+    u8 u8Live;
+    u8 u8Obj;
+};
+
+static struct timer_sleep_slot g_aTimerSleep[GJ_MAX_THREADS];
+
+static void
+timer_sleep_wake_due(void)
+{
+    u64 u64Now;
+    u32 i;
+
+    if (!g_fTimerReady) {
+        return;
+    }
+    u64Now = timer_mono_nsec();
+    for (i = 0; i < GJ_MAX_THREADS; i++) {
+        struct timer_sleep_slot *pSlot;
+
+        pSlot = &g_aTimerSleep[i];
+        if (pSlot->u8Live == 0u || pSlot->pThr == NULL) {
+            continue;
+        }
+        if (u64Now < pSlot->u64Deadline) {
+            continue;
+        }
+        pSlot->u8Live = 0u;
+        (void)thread_wake(&pSlot->u8Obj, TIMER_SLEEP_TAG, 1u);
+        pSlot->pThr = NULL;
+    }
+}
+
 void
 timer_tick(void)
 {
     /*
-     * Mono preference: when APIC/x2APIC timer source is armed, jiffies/mono
-     * advance only from timer_tick_apic. PIT IRQ0 is soft-fallback only -
-     * still EOI the PIC if a stray IRQ arrives, but do not advance mono.
+     * While the LAPIC tick is arriving, IRQ0 only EOIs the PIC.
+     * Two IRQ0s with no LAPIC tick mean HLT ate that IRQ, so one
+     * PIT interrupt advances one jiffy via timer_tick_apic.
      *
      * H1 / Dual DoD B residual (Soft!=product):
      *   NEVER call net_eth_poll on this IRQ stack.
@@ -305,9 +353,27 @@ timer_tick(void)
         timer_soft_inc(&g_u64SoftFutexCoupled);
         quantum_tick();
         revoke_hygiene_tick();
-    } else {
+        timer_sleep_wake_due();
+        g_u8PitMiss = 0;
+    } else if (g_u64ApicMonoTicks != g_u64PitSeenApic) {
+        /* LAPIC is ticking. This IRQ0 must not move the clock. */
+        g_u8PitMiss = 0;
         g_u64SoftPitStray++;
+    } else {
+        /*
+         * Two IRQ0s and no LAPIC tick: HLT swallowed the APIC IRQ.
+         * Advance one jiffy. A single gap is just phase skew.
+         * Dual DoD A/B OPEN.
+         */
+        g_u8PitMiss++;
+        if (g_u8PitMiss >= 2u) {
+            g_u8PitMiss = 0;
+            timer_tick_apic();
+        } else {
+            g_u64SoftPitStray++;
+        }
     }
+    g_u64PitSeenApic = g_u64ApicMonoTicks;
     outb(PIC1_CMD, PIC_EOI);
     /* H1: net_eth_poll never - run-loop only (Dual DoD B residual). */
 }
@@ -328,6 +394,7 @@ timer_tick_apic(void)
     timer_soft_inc(&g_u64SoftFutexCoupled);
     quantum_tick();
     revoke_hygiene_tick();
+    timer_sleep_wake_due();
     /* H1: net_eth_poll never - run-loop only (see timer_tick Dual DoD B). */
 }
 
@@ -339,6 +406,7 @@ timer_tick_local(void)
      * tick so the clock is not counted once per CPU. H1: no eth poll.
      */
     quantum_note(thread_ts_tick_local());
+    timer_sleep_wake_due();
 }
 
 void
@@ -477,6 +545,8 @@ timer_init(void)
     g_u64NsecPerTick = 1000000000ull / (u64)GJ_TIMER_HZ;
     g_u64PitTicks = 0;
     g_u64ApicMonoTicks = 0;
+    g_u64PitSeenApic = 0;
+    g_u8PitMiss = 0;
     g_u64SourceSwitch = 0;
     g_u64PitDemotions = 0;
     g_u64MonoPrefLogs = 0;
@@ -1304,26 +1374,62 @@ void
 timer_sleep_until(u64 u64DeadlineMonoNsec)
 {
     u32 u32Guard;
+    u32 u32Cap;
+    u64 u64TickSeen;
+    u64 u64TickNow;
+    u64 u64Now;
 
     timer_soft_inc(&g_u64SoftSleepCalls);
     if (!g_fTimerReady) {
         return;
     }
     if (u64DeadlineMonoNsec == 0) {
-        __asm__ volatile ("sti; hlt");
+        __asm__ volatile ("sti; pause" ::: "memory");
+        return;
+    }
+    if (timer_mono_nsec() >= u64DeadlineMonoNsec) {
         return;
     }
     /*
-     * Stay on this CPU. Yielding never comes back while an
-     * established :22 session is preferred, so the auth-fail
-     * delay never ends. The timer IRQ advances the clock and
-     * returns to this HLT. Cap the spins so a huge timespec
-     * still returns. Dual DoD B OPEN.
+     * Stay here. thread_yield and thread_block both failed to
+     * return while the NIC was still in iomap. hlt waits for the
+     * periodic local APIC. Deadline stays off. 32 local ticks
+     * is the cap. The 0.1.649 one-tick break called the door
+     * walker from this loop, the banner never left, and ping
+     * stopped. Do not break out. Do not yield from here.
+     * Dual DoD B OPEN.
      */
-    for (u32Guard = 0;
-         timer_mono_nsec() < u64DeadlineMonoNsec && u32Guard < 32u;
-         u32Guard++) {
+    u32Guard = 0;
+    u32Cap = 32u;
+    u64TickSeen = apic_timer_ticks_cpu(cpu_id());
+    /*
+     * 0.1.663 wrote a valid banner after the client
+     * had given up. A short sleep that misses the
+     * mono clock sat for this whole cap, and the NIC
+     * kept the user core. Long waits stay at 32.
+     * No yield and no TCP poll from here.
+     * Dual DoD B OPEN.
+     */
+    u64Now = timer_mono_nsec();
+    if (u64DeadlineMonoNsec > u64Now &&
+        (u64DeadlineMonoNsec - u64Now) <= 50000000ull) {
+        u32Cap = 2u;
+    }
+    while (timer_mono_nsec() < u64DeadlineMonoNsec && u32Guard < u32Cap) {
         __asm__ volatile ("sti; hlt" ::: "memory");
+        u64TickNow = apic_timer_ticks_cpu(cpu_id());
+        if (u64TickNow != u64TickSeen) {
+            u64TickSeen = u64TickNow;
+            u32Guard++;
+        }
+    }
+    if (u32Guard >= u32Cap && u32Cap < 32u) {
+        static u8 s_u8ShortCap;
+
+        if (s_u8ShortCap == 0u) {
+            s_u8ShortCap = 1u;
+            kprintf("timer: short cap\n");
+        }
     }
     if (u32Guard >= 32u) {
         timer_soft_inc(&g_u64SoftSleepGuard);

@@ -1081,6 +1081,8 @@ x2apic_enable(void)
             (unsigned long)g_u64SoftPeakEnabledSlots,
             (unsigned)X2APIC_SOFT_DEEPEN_WAVE);
     x2apic_soft_maybe_once();
+    /* x2APIC entry can drop the TSC-deadline arm. Put it back. */
+    apic_timer_rearm();
     return 0;
 }
 

@@ -41,7 +41,9 @@
  */
 #include <gj/arch.h>
 #include <gj/console.h>
+#include <gj/cpu.h>
 #include <gj/klog.h>
+#include <gj/spinlock.h>
 #include <gj/types.h>
 #include <stdarg.h>
 
@@ -641,6 +643,41 @@ kprintf_inv(const char *szFmt, ...)
     va_end(vaArgs);
 }
 
+/* Two CPUs were tearing one UART line. */
+static struct gj_spinlock s_KpfLineLock = GJ_SPINLOCK_INIT;
+static u32 s_u32KpfLineCpu = 0xffffffffu;
+static int s_nKpfLineNest;
+static u64 s_u64KpfLineFlags;
+
+static void
+kpf_line_enter(void)
+{
+    u32 u32Cpu;
+
+    u32Cpu = cpu_id();
+    if (s_nKpfLineNest > 0 && s_u32KpfLineCpu == u32Cpu) {
+        s_nKpfLineNest++;
+        return;
+    }
+    s_u64KpfLineFlags = gj_spin_lock_irqsave(&s_KpfLineLock);
+    s_u32KpfLineCpu = u32Cpu;
+    s_nKpfLineNest = 1;
+}
+
+static void
+kpf_line_leave(void)
+{
+    if (s_nKpfLineNest <= 0) {
+        return;
+    }
+    s_nKpfLineNest--;
+    if (s_nKpfLineNest > 0) {
+        return;
+    }
+    s_u32KpfLineCpu = 0xffffffffu;
+    gj_spin_unlock_irqrestore(&s_KpfLineLock, s_u64KpfLineFlags);
+}
+
 void
 kprintf(const char *szFmt, ...)
 {
@@ -662,6 +699,7 @@ kprintf(const char *szFmt, ...)
         kpf_soft_inc(&g_u64SoftDepthSkip);
         return;
     }
+    kpf_line_enter();
     g_nKpfDepth++;
     if (g_nKpfDepth > g_nKpfDepthHi) {
         g_nKpfDepthHi = g_nKpfDepth;
@@ -671,6 +709,7 @@ kprintf(const char *szFmt, ...)
         kpf_soft_inc(&g_u64SoftNullFmt);
         kprintf_soft_maybe_log();
         g_nKpfDepth--;
+        kpf_line_leave();
         return;
     }
 
@@ -678,6 +717,7 @@ kprintf(const char *szFmt, ...)
         kpf_soft_inc(&g_u64SoftEmptyFmt);
         kprintf_soft_maybe_log();
         g_nKpfDepth--;
+        kpf_line_leave();
         return;
     }
 
@@ -817,6 +857,7 @@ kprintf(const char *szFmt, ...)
 
     kprintf_soft_maybe_log();
     g_nKpfDepth--;
+    kpf_line_leave();
 }
 
 void

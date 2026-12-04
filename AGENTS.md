@@ -15,10 +15,10 @@ in chat.
 | **G-AC-1** | No Linux `.ko` runs **in the kernel** as product. |
 | **Product drivers** | Linux-shaped **userspace** over hot+cold ABI / doors / **DDI·UDX**. `rtl8168_udx` and `xhci_udx` are user threads on a user core. They are not pinned to the kernel core. |
 | **Soft≠product** | Soft lamps, catalogs, ksym, L1 `assurance-check` **PASS** ≠ product close. |
-| **Freestanding class** | `GJ_RTL8168_PROBE=0` · `GJ_XHCI_MSC_PROBE=0`. Tree in `./abandoned` is not linked. |
+| **Freestanding class** | `GJ_RTL8168_PROBE=0`. `GJ_XHCI_MSC_PROBE=1` links `abandoned/kernel/drv/xhci_msc.c` for the named GJ-PERSIST/logs write. Not Dual DoD A. A log file is not close. |
 | **T0 net** | **virtio-net** on QEMU. Laptop wire is **`rtl8168_udx`**. |
-| **CPU floor** | At least two physical cores: two single-core packages, or one package with two cores. One core with SMT on does not count (cross-hyperthread side channel; security rank 1). SMT siblings stay both kernel or both user. Kernel and user do not share a core. A boot that cannot prove two physical cores prints `smp: floor reject` and halts. Lab VFIO is `-smp sockets=1,cores=2,threads=1`. QEMU `-smp cores=1,threads=2` is the halt. |
-| **Dual DoD A** | USB via `xhci_udx`. **OPEN** until host USB path. Scratchpad ≠ close. Never `USBCMD.RS=1` unless the operator named that experiment. |
+| **CPU floor** | At least two physical cores: two single-core packages, or one package with two cores. One core with SMT on does not count (cross-hyperthread side channel; security rank 1). SMT siblings stay both kernel or both user. Kernel and user do not share a core. That floor leaves same-core TONTOU open (USENIX Security 2026 interrupt injection): a predictor barrier, when added, runs with the first dependent branch and with interrupts masked. Not a stamp. See [docs/GREENJADE_KERNEL_SPEC.md](docs/GREENJADE_KERNEL_SPEC.md) §5.4. A boot that cannot prove two physical cores prints `smp: floor reject` and halts. Lab VFIO is `-smp sockets=1,cores=2,threads=1`. QEMU `-smp cores=1,threads=2` is the halt. |
+| **Dual DoD A** | USB via `xhci_udx`. **OPEN** until host USB path. Scratchpad ≠ close. Operator named **GJ-PERSIST/logs** (2026-12-03): `USBCMD.RS=1` is allowed for that write. A log file on the stick is not Dual DoD A close. |
 | **Dual DoD B** | NIC + stack + sshd. **OPEN** until host **interactive SSH login**. Banner / ARP / ping / PK_OK / SUCCESS are proven-class, not close. |
 | **0.2.0** | Reserved. Do not ship. Operator close (2026-09-09): **Linux-ABI net** + **SSH shell login** + **file transfer** + **USB drive write**. Not live dash, GPU, Steam, or bar3. |
 | **Fly stamp** | `GJ_IMAGE_VERSION` in `kernel/include/gj/config.h`. Do **not invent the next N**. Bump only on a real flashable cut the operator asked for. Bump ⇒ FLYLOG entry (`--prestamp` heading if the early hook is live) BEFORE `make hwtest-img`; packer is sole FLYLOG writer; one commit `fly <stamp>: ...` after the honesty audit. |
@@ -36,7 +36,7 @@ Goal: a **pure C11 microkernel TCB** that hosts **Linux-shaped apps and drivers 
 | **1 Linux ABI** | Userspace personality owns cold NRs; **real** Linux apps (BSD OpenSSH, dash, later Steam) can `socket`/`poll`/`fork`/`exec`/`pty` | NR-table counts, dispatch-soft catalogs, re-linking `abandoned/user/sshd` |
 | **2 UDX datapath** | Laptop NIC/USB via `rtl8168_udx` / `xhci_udx` | inject, bind lamps, TE\|RE as Dual DoD close |
 | **3 Dual DoD B** | Host **interactive SSH login** on **10.200.125.50** via a **Linux-ABI sshd** (OpenSSH-portable BSD, or Dropbear MIT) | banner / PK_OK / SUCCESS / `true`; RFC 4254 in abandoned `sshd_gj` |
-| **4 Dual DoD A** | Host USB path (`xhci_udx`). RS-off until named | scratchpad |
+| **4 Dual DoD A** | Host USB path (`xhci_udx`). RS may be set to write `GJ-PERSIST/logs` | scratchpad; a log file ≠ close |
 | **5 Live dash** | Interactive `/bin/sh` (own plan; isolate today) | isolate SKIP |
 | **6 GPU/input** | Userspace present + input; ICD **not** in kernel `C_SRCS` | vk kernel smoke |
 | **7 Steam client** | Client process on GJ | media READY |
@@ -50,7 +50,7 @@ LCN inherit so parent `close(newsock)` is not last-ref, then
 `execve /usr/libexec/sshd-session` (then `sshd-auth`) until `SSH-2.0`.
 PTY / dash `/bin/sh` are later. Dual DoD **B** still needs host interactive
 login. Playbook: [docs/OVERNIGHT.md](docs/OVERNIGHT.md). No stamp invent.
-No GOP un-isolate. No `USBCMD.RS=1`. Do not re-link `abandoned/user/sshd`.
+No GOP un-isolate. `USBCMD.RS=1` is allowed only to write `GJ-PERSIST/logs`. Do not re-link `abandoned/user/sshd`.
 
 **Stop (off-path unless the operator names it this turn):** exclusive soft deepen · continuum `makefile_max` / `graph_batch*` as work · leftover flybar docs as primary · re-link `abandoned/` · in-kernel class drivers · treating `.ko` as product · agent harvest without a named Dual DoD or workflow · **rewriting SSH in-tree instead of the Linux ABI** · STOP-loop / path-lock farms · stacking virtio+ppoll+inherit in one ELF after an identical hang.
 
@@ -63,7 +63,7 @@ Canonical: [third_party/PROVENANCE.md](third_party/PROVENANCE.md). Persona: `ven
 | Rule | Meaning |
 |------|---------|
 | **Folder** | Non-dual source **only** under `third_party/<license>/`. |
-| **Trees** | `apache-2.0/openssl` · `bsd/{dash,openssh,tcsh}` · `licenseref-zsh/zsh` · `public-domain/ed25519` |
+| **Trees** | `apache-2.0/openssl` · `bsd/{dash,openssh,tcsh,openbsd-ktrace}` · `licenseref-zsh/zsh` · `public-domain/ed25519` |
 | **Dual trees** | `kernel/` `user/` `scripts/` `abandoned/` `.grok/` — SPDX **MIT OR Apache-2.0** only |
 | **Glue** | `user/openssh/` `user/dash/` `scripts/openssl-gj-perl/` are **GJ dual**, not vendor |
 | **Import** | No GPL / LGPL / AGPL / CDDL. Each vendor tree needs `NOTICE` + upstream license file |
@@ -121,7 +121,7 @@ real shell (the flash-deny hook blocks it from Grok). Override only if the
 |------|------|------|
 | Agent | `honesty-auditor` | Read-only verdicts. Soft≠product, G-AC-1, Dual DoD wording, stamp match, vendor-license folder law. |
 | Agent | `hwtest-packer` | May run `make`. Must not flash. Must not edit product sources unless the task named the file. |
-| Agent | `hw-vm` | Laptop VFIO QEMU. Stop with monitor **`quit`**, never kill the qemu pid / `pkill -f`. Must not flash, netplan apply, or `USBCMD.RS=1`. |
+| Agent | `hw-vm` | Laptop VFIO QEMU. Stop with monitor **`quit`**, never kill the qemu pid / `pkill -f`. Must not flash or netplan apply. Must not set `USBCMD.RS=1` during a VFIO session. Persist log writes are bare-metal work, not this agent. |
 | Agent | `pr-writer` | Patreon + X **only on major milestones**. Stills from `media/` (logo/mascot) or `image_edit` thereof. Never publish. |
 | Persona | `fail-closed` | No claim without extracted-object or host-probe evidence. |
 | Persona | `vendor-license` | Non-dual source only under `third_party/<license>/`. `make license` is the gate. |

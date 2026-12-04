@@ -4039,6 +4039,16 @@ trap_dispatch(struct gj_trap_frame *pFrame)
                         (unsigned long)u64VaPage, u32ThrId);
             }
         } else {
+            /*
+             * Fetch of a present read-only user page. The NIC
+             * thread parked here and the third command's output
+             * never left. Clear NX once and resume.
+             * Dual DoD B OPEN.
+             */
+            if (((u64Err >> 4) & 1ull) != 0ull && (u64Err & 1ull) != 0ull &&
+                vmm_fix_user_exec((gj_vaddr_t)u64PfCr2) == GJ_OK) {
+                return;
+            }
             g_trapStats.u64PfCowSkip++;
             if (fPfLog) {
                 /* Grep: trap: #PF soft cow skip */
@@ -4075,7 +4085,7 @@ trap_dispatch(struct gj_trap_frame *pFrame)
             thread_block(&g_chKeepLivePfPark, 1u);
             for (;;) {
                 schedule();
-                __asm__ volatile ("sti; hlt" ::: "memory");
+                __asm__ volatile ("sti\n\thlt\n\t" ::: "memory");
                 thread_block(&g_chKeepLivePfPark, 1u);
             }
         }

@@ -10,3 +10,4 @@ Not GreenJade dual MIT OR Apache-2.0 product source. See
 | `openbsd-less/` | OpenBSD `usr.bin/less` (git `a3806324923c…`). `more` is this binary | Less License |
 | `openssh/` | OpenSSH-portable 10.5p1 | BSD-2-Clause AND BSD-3-Clause AND ISC |
 | `tcsh/` | tcsh 6.24.16 | BSD-3-Clause |
+| `openbsd-ktrace/` | OpenBSD `ktrace` / `kdump` / `ktrace.h` (not linked; kernel tracer is original) | BSD-3-Clause |

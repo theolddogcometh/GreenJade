@@ -45,11 +45,11 @@ Specs: [Architecture](GREENJADE_KERNEL_SPEC.md) · [Design complete](DESIGN_SPEC
 | **Soft ≠ product** | Soft lamps / soft bridges / soft ksym **≠** product close |
 | **G-AC-1** | No Linux `.ko` runs **in kernel** as product |
 | **Freestanding rtl** | **SKIP** default (`GJ_RTL8168_PROBE=0`) — not Dual DoD **B** · tree in `./abandoned` |
-| **Freestanding USB** | **SKIP** default (`GJ_XHCI_MSC_PROBE=0`) — not Dual DoD **A** · tree in `./abandoned` |
+| **Freestanding USB** | **OPT-IN** (`GJ_XHCI_MSC_PROBE=1`) links `xhci_msc.c` for GJ-PERSIST/logs. Not Dual DoD **A**. **0.1.800** left `KLOG.TXT` zeros |
 | **Soft `.ko` init** | Abandoned in-kernel linux_*_soft → `./abandoned` — **G-AC-1** |
-| **Dual DoD A** | **OPEN** — `xhci_udx` RS-off (177 host `PASS rs=0`); USB path OPEN |
-| **Dual DoD B** | **OPEN** for **interactive login**. **0.1.479** VFIO host (not a flash): scripted login shell (`shell request accepted`, `#` prompt, `GJHELLO`, exit 0, 0.4 s) and sftp/scp put+get hash match (7 B and 4096 B; scp get was a second SSH). First transfer boot missed `Authenticated`. USB write not run. ≠ Dual DoD B close ≠ **0.2.0** |
-| **T0 product net** | **virtio-net** on QEMU; laptop 8168 BAR unprogrammed until a userspace NIC ELF |
+| **Dual DoD A** | **OPEN**. `USBCMD.RS=1` is allowed only for the named GJ-PERSIST/logs write. **0.1.800** did not write the log files. A log file is not close |
+| **Dual DoD B** | **OPEN** until host interactive SSH login. Current host record is [FLYLOG.md](FLYLOG.md). `GJ_RTL8168_UDX_LAUNCH=1`. Banner, ping, one command, and UDP klog are not close. ≠ **0.2.0** |
+| **T0 product net** | **virtio-net** on QEMU. Laptop wire is `rtl8168_udx` (`GJ_RTL8168_UDX_LAUNCH=1`) |
 | **Bar3** | [STEAM_BAR3_STATUS.md](STEAM_BAR3_STATUS.md) only (**OPEN**) |
 | **Next stamp** | Do not invent a further N. Current record is [FLYLOG.md](FLYLOG.md). **0.2.0** reserved until Linux-ABI net + SSH shell login + file transfer + USB write |
 
@@ -59,7 +59,7 @@ Specs: [Architecture](GREENJADE_KERNEL_SPEC.md) · [Design complete](DESIGN_SPEC
 |------|---------|
 | **G-AC-1** | **No Linux `.ko` binary runs in the kernel** as product (no `init_module`-style product AC, no GPL in-tree). |
 | **Product drivers** | **Linux-shaped** drivers in **userspace** over **hot + cold** Linux ABI / doors / **DDI·UDX** (caps for MMIO/IRQ/DMA). |
-| **Freestanding class drivers** | **Not product.** Default **SKIP**: `GJ_XHCI_MSC_PROBE=0` (USB) · **`GJ_RTL8168_PROBE=0`** (NIC). Opt-in residual only. |
+| **Freestanding class drivers** | **Not product.** NIC stays SKIP (`GJ_RTL8168_PROBE=0`). USB MSC is opt-in (`GJ_XHCI_MSC_PROBE=1`) for the named stick-log write only. |
 | **Soft kernel `.ko` path** | Lab/eng only (ksym, soft layout). **`RUN_INIT=0` / `freestanding_no_exec`** = do not execute `.ko` init **in kernel** — not “never use Linux drivers.” |
 | **T0 product net** | **virtio-net** on QEMU/CI. Laptop wire is **UDX** (`rtl8168_udx`). |
 
@@ -69,12 +69,12 @@ Specs: [Architecture](GREENJADE_KERNEL_SPEC.md) · [Design complete](DESIGN_SPEC
 
 | # | DoD | Class | Status | Close when |
 |---|-----|-------|--------|------------|
-| **A** | **Linux-shaped USB** (laptop) | C1/C2 UDX | **OPEN** (xhci **RS-off**; scratchpad SKIP ≠ close) | Close when host **USB path** on the DUT. Scratchpad / clamp / RS-off ≠ close. Never `USBCMD.RS=1` unless the operator named that experiment. **Not** freestanding MSC. **Not** `usb_storage.ko` init in kernel. |
-| **B** | **Linux-shaped NIC** (laptop) | C1/C2 UDX | **OPEN** (interactive login OPEN; see DUT STATUS row for the latest host note) | Close when host **interactive SSH login** on lab **10.200.125.50**. Banner / KEX / NEWKEYS / ACCEPT / continue-list / PK_OK / SUCCESS / `true` exit 0 / sftp Connected / pwd ≠ login. UDP klog ≠ login. In-tree `rtl8168_udx` **not launched** (`GJ_RTL8168_UDX_LAUNCH=0`); 8168 BAR unprogrammed until a userspace NIC ELF. **Not** freestanding rtl. **Not** in-kernel `r8169.ko`. Soft lamps alone ≠ close. |
+| **A** | **Linux-shaped USB** (laptop) | C1/C2 UDX | **OPEN** | Close when host **USB path** on the DUT. Scratchpad ≠ close. `USBCMD.RS=1` is allowed only for the named GJ-PERSIST/logs write. A log file is not close. **Not** `usb_storage.ko` in kernel. |
+| **B** | **Linux-shaped NIC** (laptop) | C1/C2 UDX | **OPEN** | Close when host **interactive SSH login** on lab **10.200.125.50**. Banner / ping / one command / UDP klog ≠ login. `rtl8168_udx` is launched (`GJ_RTL8168_UDX_LAUNCH=1`). **Not** freestanding rtl. **Not** in-kernel `r8169.ko`. |
 
 **Defaults (honesty):**
-- `GJ_XHCI_MSC_PROBE=0` · **`GJ_RTL8168_PROBE=0`** — freestanding class SKIP.
-- Abandoned in-kernel rtl/xhci_msc/linux_*_soft → `./abandoned` (not linked). **WIRE** is UDX.
+- `GJ_XHCI_MSC_PROBE=1` for the named GJ-PERSIST/logs write · **`GJ_RTL8168_PROBE=0`**.
+- `xhci_msc.c` is linked for that write. Other abandoned class drivers stay unlinked. **WIRE** is UDX. A stick log is not Dual DoD A.
 - STATUS title: `STATUS (static) v…` (test what you fly).
 
 **FAULT classes (assurance hazards):** H1–H4 still apply (no IRQ `net_eth_poll`; clone death order; stamp storms). Freestanding **R0 residual is not a product track.**
@@ -467,6 +467,7 @@ Exclusive deepen shipped greppable soft product surfaces for the open list — *
 ## M5 — Hardening + appliance profile
 
 - [ ] Stack protector / fortify-style flags as feasible freestanding
+- [ ] Branch-predictor barrier on a privilege change. TONTOU / Interrupt Injection (Trujillo and Yan, USENIX Security 2026) is a same-core timer interrupt in the gap after the wipe. The two-core rule leaves that window open. The barrier and the first branch that relies on it run with interrupts masked. Not a fly stamp. Not Dual DoD. Spec: [GREENJADE_KERNEL_SPEC.md](GREENJADE_KERNEL_SPEC.md) §5.4.
 - [ ] KASLR (basic)
 - [ ] IOMMU story documented; enable when HW/QEMU allows
 - [ ] Signed driver bundles (design + stub)

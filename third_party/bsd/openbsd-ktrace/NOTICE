@@ -1,0 +1,31 @@
+GreenJade third-party vendor notice
+===================================
+
+Package:          OpenBSD ktrace(1) / kdump(1) and sys/sys/ktrace.h
+Role:             Reference sources for the ktrace record types. Not linked.
+Upstream:         https://github.com/openbsd/src
+Commit:           d60cc263cd788faca593c83337a33ecd50372bdb (master HEAD at fetch)
+Fetched:          2026-11-13
+
+Raw base:
+  https://raw.githubusercontent.com/openbsd/src/d60cc263cd788faca593c83337a33ecd50372bdb
+
+Files:
+  sys/sys/ktrace.h          ktrace.h
+  usr.bin/ktrace/ktrace.c   ktrace.c
+  usr.bin/kdump/kdump.c     kdump.c
+
+License:          BSD-3-Clause (UCB Regents; per-file headers)
+SPDX (imported):  BSD-3-Clause
+
+File SHA-256 (this snapshot):
+  ktrace.h  0d99b9545eb80a63f5fb6f4e91ffd9ae59a7c4587257d4a5c9bb30864a682aaf
+  ktrace.c  8cbf83c48f2976161b261e0508e551bf7d5fa753e711eceadfe359e8fe176529
+  kdump.c   ff4e2950434b8a144b7b3ccd705a3ddb03df04e3bb0656b20c450ec6d0ecaf05
+
+Not linked. The kernel tracer in kernel/trace/ktrace.c is original
+GreenJade MIT OR Apache-2.0. It records KTR_SYSCALL (1) and KTR_SYSRET (2)
+as text. It does not compile these BSD files into the TCB.
+
+Omitted: kdump ioctl tables, mksubr, and the rest of usr.bin/kdump.
+No GPL. Dual DoD A/B OPEN.

@@ -171,6 +171,7 @@ i64 net_tcp_getpeername(i64 i64Fd, void *pAddr, u32 *pLen);
  */
 int net_tcp_ssh_past_kex(void);
 int net_tcp_ssh_post_auth(void);
+int net_tcp_ssh_txapp_past(u32 u32Min);
 
 /**
  * Nonzero if fd is a live net_tcp socket.
@@ -212,6 +213,13 @@ int net_tcp_ident22_owed(void);
  * Dual DoD B OPEN.
  */
 int net_tcp_ident22_waiting_any(void);
+
+/**
+ * 1 after the peer ACKed the SSH-2.0 banner.
+ * 0 again on a new :22 SYN, and while ident is
+ * still waiting. Dual DoD B OPEN.
+ */
+int net_tcp_ident22_acked(void);
 
 /**
  * Demux IPv4 TCP frame (full eth frame from net_eth_poll run-loop).

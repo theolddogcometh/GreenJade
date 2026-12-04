@@ -260,3 +260,28 @@ void cpu_gs_init(struct gj_cpu *pCpu);
  * cpu_enter_user copies this onto the child TCB before sysretq.
  */
 void cpu_fork_capture_user_gprs(u32 u32Thr);
+
+/*
+ * TSC-deadline stays off. apic_timer_hz forces g_fTscDeadline = 0 and
+ * programs a periodic local APIC (LAPIC_TIMER_PERIODIC, bit 17, vector
+ * 48, mask bit clear). The AP local-timer path does the same when
+ * g_fTscDeadline is 0. Do not set the deadline flag and do not arm
+ * IA32_TSC_DEADLINE. The old freeze was HLT while LVTT was in
+ * TSC-deadline mode (bit 18, guest LVTT 0x40030, IRR empty, host thread
+ * time flat). That mode is not programmed now. scheduler_run and
+ * scheduler_run_ap call this once when pick_next is the idle thread or
+ * the current thread, then the for(;;) loop returns to schedule. One
+ * periodic LAPIC interrupt (PIT on the boot CPU as well) resumes the
+ * instruction after hlt. timer_sleep_until is a different function and
+ * stays sti; pause. 0.1.610 and 0.1.611: do not put thread_yield,
+ * thread_block, or schedule into this idle helper. Dual DoD A and B
+ * stay OPEN.
+ */
+static inline void
+cpu_idle_hlt(void)
+{
+    __asm__ volatile (
+        "sti\n\t"
+        "hlt\n\t"
+        ::: "memory");
+}

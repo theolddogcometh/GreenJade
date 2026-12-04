@@ -13,6 +13,7 @@
 #include <linux/phy.h>
 #include <linux/types.h>
 #include <udx/dma.h>
+#include <udx/mmio.h>
 #if defined(UDX_HOST_LIBC)
 #include <fcntl.h>
 #include <time.h>
@@ -144,7 +145,10 @@ udx_linux_link_poll(void)
     static u32 s_u32N;
     static int s_nLast = -1;
     static u32 s_u32Kick;
+    static u8 s_u8LastPhyst;
+    static int s_nPhystN;
     struct phy_device *pPhy;
+    u8 u8Physt;
     int nLink;
     int nMac;
 
@@ -152,9 +156,6 @@ udx_linux_link_poll(void)
         return;
     }
     s_u32N++;
-    if (s_nLast >= 0 && (s_u32N & 31u) != 0u) {
-        return;
-    }
     pPhy = g_pLinuxDev->phydev;
     gj_phy_read_status(pPhy);
     nLink = (pPhy->link != 0) ? 1 : 0;
@@ -163,17 +164,31 @@ udx_linux_link_poll(void)
         extern int gj_mac_link_apply(struct phy_device *, struct net_device *)
             __attribute__((weak));
 
+        /* Kick every 8th sample, at most 16, so autoneg is not
+         * restarted four times in one burst. */
         if (gj_mac_link_apply != NULL) {
             nMac = gj_mac_link_apply(pPhy, g_pLinuxDev);
             if (nMac > 0) {
                 nLink = 1;
-            } else if (nMac == 0 && s_u32Kick < 4u) {
+            } else if (nMac == 0 && (s_u32N & 7u) == 1u && s_u32Kick < 16u) {
                 s_u32Kick++;
                 gj_phy_kick_link(pPhy);
             }
-        } else if (s_u32Kick < 4u) {
+        } else if ((s_u32N & 7u) == 1u && s_u32Kick < 16u) {
             s_u32Kick++;
             gj_phy_kick_link(pPhy);
+        }
+    }
+    /* PHYstatus 0x6c, link bit 0x2. */
+    if (s_nPhystN < 8) {
+        extern u8 udx_linux_physt_slot0(void);
+
+        u8Physt = udx_linux_physt_slot0();
+        if (s_nPhystN == 0 || u8Physt != s_u8LastPhyst) {
+            s_u8LastPhyst = u8Physt;
+            s_nPhystN++;
+            udx_printk("linux: r8169: physt=0x%02x nMac=%d phy=%d\n",
+                       (unsigned)u8Physt, nMac, nLink);
         }
     }
     g_nLinkShown = nLink;
@@ -363,11 +378,34 @@ udx_linux_napi_note(void *pNapi)
 void
 udx_linux_napi_poll(void)
 {
+    static int s_nLast = -2;
+    static unsigned s_uN;
+    int nBudget;
+    int nWork;
+
     if (g_pNapi == NULL || g_pNapi->enabled == 0 || g_pNapi->poll == NULL ||
         g_pNapi->running != 0) {
         return;
     }
-    __napi_schedule(g_pNapi);
+    nBudget = (g_pNapi->weight > 0) ? g_pNapi->weight : 64;
+    if (s_uN == 0u) {
+        udx_printk("linux: r8169: napi enter Dual_DoD_B=OPEN\n");
+    }
+    g_pNapi->running = 1;
+    g_pNapi->scheduled = 1;
+    nWork = g_pNapi->poll(g_pNapi, nBudget);
+    g_pNapi->running = 0;
+    if (nWork < nBudget) {
+        g_pNapi->scheduled = 0;
+    }
+    if (s_uN < 4u || nWork != s_nLast) {
+        udx_printk("linux: r8169: napi work=%d Dual_DoD_B=OPEN\n", nWork);
+    }
+    s_nLast = nWork;
+    if (s_uN < 4u) {
+        s_uN++;
+    }
+    udx_linux_tx_service(g_pNapi->dev);
 }
 
 /*

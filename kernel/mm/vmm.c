@@ -1003,6 +1003,37 @@ cow_ref_drop(gj_paddr_t pa, int fWasCow)
     return 0;
 }
 
+/* Parent already maps pa. Child shares it. 0 = table full. */
+static int
+cow_ref_share(gj_paddr_t pa)
+{
+    i32 iSlot;
+    u32 i;
+
+    pa &= PTE_ADDR_MASK;
+    if (pa == 0) {
+        return 0;
+    }
+    iSlot = cow_ref_find(pa);
+    if (iSlot >= 0) {
+        if (g_aCowRef[iSlot].cRef < 0xffffffffu) {
+            g_aCowRef[iSlot].cRef++;
+        }
+        return 1;
+    }
+    for (i = 0; i < GJ_COW_REF_MAX; i++) {
+        if (g_aCowRef[i].u8Used != 0u) {
+            continue;
+        }
+        g_aCowRef[i].u8Used = 1;
+        g_aCowRef[i].pa = pa;
+        g_aCowRef[i].cRef = 2u;
+        g_cCowLive++;
+        return 1;
+    }
+    return 0;
+}
+
 /* Release one leaf data frame under destroy/unmap/break. */
 static void
 release_leaf_frame(gj_paddr_t pa, int fCow)
@@ -2609,6 +2640,31 @@ va_in_kernel_identity(gj_vaddr_t va)
 }
 
 gj_status_t
+vmm_fix_user_exec(gj_vaddr_t va)
+{
+    u64 *pPte;
+    u64 u64Pte;
+    gj_vaddr_t vaPage;
+
+    vaPage = va & ~(gj_vaddr_t)(GJ_PAGE_SIZE - 1);
+    pPte = walk_pte(vaPage, 0);
+    if (pPte == NULL) {
+        return GJ_ERR_FAULT;
+    }
+    u64Pte = *pPte;
+    if ((u64Pte & PTE_P) == 0ull || (u64Pte & PTE_U) == 0ull) {
+        return GJ_ERR_FAULT;
+    }
+    /* Already executable, or writable: do not invent W+X. */
+    if ((u64Pte & PTE_NX) == 0ull || (u64Pte & PTE_W) != 0ull) {
+        return GJ_ERR_PERM;
+    }
+    *pPte = u64Pte & ~PTE_NX;
+    __asm__ volatile ("invlpg (%0)" :: "r" (vaPage) : "memory");
+    return GJ_OK;
+}
+
+gj_status_t
 vmm_map_page(gj_vaddr_t va, gj_paddr_t pa, u32 u32Prot)
 {
     u64 *pPte;
@@ -3467,10 +3523,59 @@ vmm_as_clone_user_pages(u64 u64SrcCr3, u64 u64DstCr3, u32 u32Max, u32 *pCopied)
                     }
 
                     /*
+                     * Executable, not writable, not COW: share
+                     * the text frame. Sharing every RO page stuck
+                     * the second session (0.1.775). Writable, COW,
+                     * and NX data stay private copies. The fourth
+                     * sshd fork died after 241 private copies.
+                     * Dual DoD B OPEN.
+                     */
+                    if ((u64Pte & PTE_W) == 0 && (u64Pte & PTE_COW) == 0 &&
+                        (u64Pte & PTE_NX) == 0 &&
+                        cow_ref_share(paSrc) != 0) {
+                        u32Prot = GJ_VMM_PROT_READ | GJ_VMM_PROT_USER;
+
+                        if ((u64Pte & PTE_NX) == 0) {
+                            u32Prot |= GJ_VMM_PROT_EXEC;
+                        }
+                        __asm__ volatile("mov %0, %%cr3"
+                                         :
+                                         : "r"(u64DstCr3)
+                                         : "memory");
+                        if (vmm_map_page(va, paSrc, u32Prot) != GJ_OK) {
+                            (void)cow_ref_drop(paSrc, 1);
+                            __asm__ volatile("mov %0, %%cr3"
+                                             :
+                                             : "r"(u64Saved)
+                                             : "memory");
+                            if (pCopied != NULL) {
+                                *pCopied = cCopy;
+                            }
+                            vmm_soft_inc(&g_cSoftCloneNomem);
+                            return GJ_ERR_NOMEM;
+                        }
+                        {
+                            u64 *pLeaf = walk_pte(va, 0);
+
+                            if (pLeaf != NULL && (*pLeaf & PTE_P) != 0) {
+                                *pLeaf |= PTE_COW;
+                                *pLeaf &= ~PTE_W;
+                            }
+                        }
+                        cCopy++;
+                        cCow++;
+                        __asm__ volatile("mov %0, %%cr3"
+                                         :
+                                         : "r"(u64SrcCr3)
+                                         : "memory");
+                        continue;
+                    }
+
+                    /*
                      * Writable / already-COW: private W copy in the child.
                      * RO+COW share left the child unable to store (banner)
                      * unless a later #PF break actually retargeted its PT.
-                     * Parent is not demoted. Read-only: private RO copy.
+                     * Parent is not demoted.
                      */
                     paDst = pmm_alloc();
                     if (paDst == 0) {

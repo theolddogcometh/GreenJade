@@ -930,13 +930,14 @@ current_personality(void)
 }
 
 /**
- * Private UDX/net band (480-486). Always native so LINUX UDX does not
+ * Private UDX/net band (480-487). Always native so LINUX UDX does not
  * steal gettimeofday/getrusage/sysinfo/klogctl (96/98/99/103).
+ * 487 is GJ_SYS_KTRACE.
  */
 static int
 nr_gj_private_door_p(u64 u64Nr)
 {
-    if (u64Nr >= 480ull && u64Nr <= 486ull) {
+    if (u64Nr >= 480ull && u64Nr <= 487ull) {
         return 1;
     }
     return 0;

@@ -165,6 +165,7 @@
 #include <gj/error.h>
 #include <gj/hda.h>
 #include <gj/klog.h>
+#include <gj/ktrace.h>
 #include <gj/iommu.h>
 #include <gj/net_door.h>
 #include <gj/pci_caps.h>
@@ -2683,6 +2684,38 @@ gj_native_syscall_dispatch(struct gj_syscall_regs *pRegs)
     pRegs->i64Ret = GJ_ERR_NOSUPPORT;
 
     switch (pRegs->u64Nr) {
+    case GJ_SYS_KTRACE: {
+        char aPull[512];
+        i64 nPull;
+        u32 u32Op;
+
+        u32Op = (u32)pRegs->u64Arg0;
+        if (u32Op == 1u) {
+            gj_ktrace_set(1u);
+            pRegs->i64Ret = 0;
+        } else if (u32Op == 0u) {
+            gj_ktrace_set(0u);
+            pRegs->i64Ret = 0;
+        } else if (u32Op == 2u) {
+            nPull = gj_ktrace_pull(aPull, (u32)sizeof(aPull));
+            if (nPull > 0 && pRegs->u64Arg1 != 0u) {
+                u32 cbCopy;
+
+                cbCopy = (u32)nPull;
+                if (pRegs->u64Arg2 != 0u && pRegs->u64Arg2 < (u64)cbCopy) {
+                    cbCopy = (u32)pRegs->u64Arg2;
+                }
+                if (native_copy_out(pRegs->u64Arg1, aPull, cbCopy) != 0) {
+                    pRegs->i64Ret = GJ_ERR_FAULT;
+                    break;
+                }
+            }
+            pRegs->i64Ret = nPull;
+        } else {
+            pRegs->i64Ret = GJ_ERR_INVAL;
+        }
+        break;
+    }
     case GJ_SYS_DEBUG_LOG: {
         char aKbuf[128];
         u64 u64Len = pRegs->u64Arg1;

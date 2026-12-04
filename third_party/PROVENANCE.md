@@ -30,6 +30,7 @@ This is not legal advice. Dual DoD A/B stay **OPEN**.
 | Product `/bin/less` and `/bin/more` | `third_party/bsd/openbsd-less` + `user/less` glue | **Less License** (BSD-2-Clause shape; GPL offer not taken); glue **MIT OR Apache-2.0** | yes (`make less`; one ELF, both names) |
 | zsh / tcsh | `third_party/licenseref-zsh/zsh`, `third_party/bsd/tcsh` | LicenseRef-zsh / BSD-3-Clause | **no** (vendor only; not in `C_SRCS`) |
 | `sshd_gj` | `abandoned/user/sshd/` (GJ dual only) | MIT OR Apache-2.0 | **no** (abandoned, not linked) |
+| ktrace facility | `kernel/trace/ktrace.c` (original) | MIT OR Apache-2.0 | yes (kernel). BSD sources are **not** linked |
 | Abandoned Ed25519 | `third_party/public-domain/ed25519/` | Public Domain | **no** (not next to GJ dual sources) |
 | `scripts/openssl-gj-perl/` | original GJ `FindBin` / `IPC::Cmd` / `Time::Piece` stand-ins | **MIT OR Apache-2.0** | host Configure only; **not** Perl’s dual GPL/Artistic modules; not in libcrypto |
 | Host-collected `.ko` | `scripts/collect-linux-drivers.sh` → ESP leftover | often **GPL binaries** | **not** kernel-linked (**G-AC-1**). No GPL **source** in this tree |
@@ -49,6 +50,7 @@ Packed rootfs must carry vendor texts under `/usr/share/licenses/`
 | `third_party/licenseref-zsh/zsh/` | https://www.zsh.org/pub/zsh-5.9.2.tar.xz | LicenseRef-zsh (MIT-like; `LICENCE`) | 5.9.2 / tag `zsh-5.9.2` (2026-08-14) | sha256 `36fa734374b44783582cec09bcd67822e2f992c779ec1624ab5596df078d2f81` (tarball; matches zsh.org SHA256SUM) | Official zsh.org. Omitted GPL completions / `config.guess` / `config.sub`. **Not linked.** |
 | `third_party/bsd/tcsh/` | https://astron.com/pub/tcsh/tcsh-6.24.16.tar.gz | BSD-3-Clause | 6.24.16 / tag `TCSH6_24_16` (2026-08-14) | sha256 `4208cf4630fb64d91d81987f854f9570a5a0e8a001a92827def37d0ed8f37364` (tarball) | Official astron.com. Omitted GPL: `acaux/config.guess`, `acaux/config.sub`, `nls/pl/`. **Not linked.** |
 | `third_party/bsd/openssh/` | https://cdn.openbsd.org/pub/OpenBSD/OpenSSH/portable/openssh-10.5p1.tar.gz | BSD/ISC (`LICENCE`; “OpenSSH contains no GPL code.”) | 10.5p1 (2026-08-21) | sha256 `d44d28a839ea9daf969cc69150fde59910b2b39361dad81a3bd6cbd19218db11` (tarball) | Official portable. Omitted GPL Autoconf: `config.guess`, `config.sub`. Product SSH on Linux ABI. libcrypto = `third_party/apache-2.0/openssl`. |
+| `third_party/bsd/openbsd-ktrace/` | https://github.com/openbsd/src `sys/sys/ktrace.h`, `usr.bin/ktrace/ktrace.c`, `usr.bin/kdump/kdump.c` @ `d60cc263cd788faca593c83337a33ecd50372bdb` | BSD-3-Clause | fetched 2026-11-13 | see `NOTICE` per-file SHA-256 | OpenBSD ktrace. **Not linked.** Kernel facility is original GJ `kernel/trace/ktrace.c` (`GJ_SYS_KTRACE` 487). |
 | `third_party/apache-2.0/openssl/` | https://github.com/openssl/openssl/releases/download/openssl-3.5.7/openssl-3.5.7.tar.gz | Apache-2.0 (`LICENSE.txt`) | 3.5.7 LTS (2026-08-21) | sha256 `a8c0d28a529ca480f9f36cf5792e2cd21984552a3c8e4aa11a24aa31aeac98e8` (tarball) | Official 3.5 LTS (EOL 2030). OpenSSH 10.5 needs ECC/P-521. Omitted GPL-dual: `external/perl/Text-Template-1.56/`. Empty upstream submodule dirs (`oqs-provider`, `wycheproof`, …) have **no source** imported. |
 | `third_party/public-domain/ed25519/` | OpenSSH portable `ed25519.c` / SUPERCOP `crypto_sign/ed25519/ref` | Public Domain | OpenBSD `ed25519.c,v 1.8 2026/06/14` / git `ecbf552d8286468e88e6c75d9c090c2f8c60ec7b` | sha256 `ac65b7840b922f11d7618320714f5cf22bd6cece8efab146e9688c70ffbe9895` (upstream raw) | Bernstein, Duif, Lange, Schwabe, Yang. **Not** dual-licensed GJ. Moved out of `abandoned/user/sshd/src/`. SHA-512 backend stays GJ dual in `abandoned/user/sshd/src/ssh_crypto.c`. |
 
@@ -90,6 +92,7 @@ and are not linked.
 | zsh | **OK** | LicenseRef-zsh |
 | tcsh | **OK** | BSD-3-Clause |
 | openssh | **OK** | BSD/ISC |
+| openbsd-ktrace | **OK** | BSD-3-Clause |
 | openssl | **OK** | Apache-2.0 |
 | ed25519 | **OK** | Public Domain |
 

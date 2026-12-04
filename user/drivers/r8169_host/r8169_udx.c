@@ -10,7 +10,7 @@
 #include <stdint.h>
 
 #include <gj/string.h>
-#include <gj/syscalls.h>
+#include <linux/delay.h>
 #include <linux/module.h>
 #include <linux/netdevice.h>
 #include <udx/host.h>
@@ -129,7 +129,9 @@ r8169_udx_c_entry(void)
 {
     udx_status_t stBind;
     int nMod;
+    unsigned nSpin;
 
+    nSpin = 0;
     udx_printk("linux: r8169: live elf Dual_DoD_B=OPEN\n");
     if (udx_init() != UDX_OK) {
         udx_printk("linux: r8169: udx_init FAIL\n");
@@ -149,15 +151,47 @@ r8169_udx_c_entry(void)
                 if (nReady < 0) {
                     udx_printk("linux: r8169: ready FAIL %ld\n", (long)nReady);
                 } else {
+                    extern u8 udx_linux_physt_slot0(void);
+                    u8 u8Physt;
+
+                    u8Physt = udx_linux_physt_slot0();
+                    udx_printk("linux: r8169: physt=0x%02x Dual_DoD_B=OPEN\n",
+                               (unsigned)u8Physt);
                     udx_printk("linux: r8169: ready=1 Dual_DoD_B=OPEN\n");
                 }
             }
         }
     }
     for (;;) {
-        udx_run();
-        udx_linux_napi_poll();
-        udx_linux_link_poll();
-        gj_yield();
+        extern u8 udx_linux_physt_slot0(void);
+        u8 u8Physt;
+        struct {
+            int64_t i64Sec;
+            int64_t i64Nsec;
+        } tsSleep;
+        long i64Sl;
+
+        u8Physt = udx_linux_physt_slot0();
+        if ((u8Physt & 0x02u) == 0u) {
+            udx_linux_link_poll();
+            if ((nSpin++ & 0xffffu) == 0u) {
+                udx_printk("linux: r8169: physt=0x%02x spin Dual_DoD_B=OPEN\n",
+                           (unsigned)u8Physt);
+            }
+        } else {
+            udx_linux_napi_poll();
+        }
+        /*
+         * One poll, then block. A tight loop here was the user
+         * core at 100% host CPU. 10 ms matches GJ_TIMER_HZ.
+         * Dual DoD B OPEN.
+         */
+        tsSleep.i64Sec = 0;
+        tsSleep.i64Nsec = 10000000;
+        __asm__ volatile ("syscall"
+                          : "=a"(i64Sl)
+                          : "a"(35), "D"(&tsSleep), "S"(0)
+                          : "rcx", "r11", "memory");
+        (void)i64Sl;
     }
 }

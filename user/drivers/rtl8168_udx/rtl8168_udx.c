@@ -10280,11 +10280,11 @@ main(int argc, char **argv)
 }
 
 /*
- * user.ld ENTRY(_start). Freestanding native process (no host crt0).
- * Success: main parks (keep_live); failure: gj_exit(nonzero).
+ * Called from crt0.S (_start) after the stack is aligned.
+ * Success: main parks (keep_live). Failure: gj_exit.
  */
 void
-_start(void)
+rtl8168_udx_c_entry(void)
 {
     int n;
 

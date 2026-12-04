@@ -176,7 +176,7 @@ extern char gj_xhci_udx_elf_blob_end[] __attribute__((weak));
 
 /* Forward: wait table lives later; soft census snapshots used/zombie/free. */
 #ifndef GJ_WAIT_SLOTS
-#define GJ_WAIT_SLOTS 64u
+#define GJ_WAIT_SLOTS 128u
 #endif
 #define GJ_WAIT_PID_BASE 100u
 /* Soft fork stub pool (shell pipelines later; not product process table). */
@@ -1865,6 +1865,7 @@ process_wait_register(struct gj_process *pChild, u32 u32Ppid)
         }
     }
     u32ParentPid = u32Ppid ? u32Ppid : 1u;
+retry_wait_slot:
     for (i = 0; i < GJ_WAIT_SLOTS; i++) {
         if (!g_aWait[i].u8Used) {
             pid = g_u32NextPid++;
@@ -1890,6 +1891,44 @@ process_wait_register(struct gj_process *pChild, u32 u32Ppid)
             kprintf("process: wait register pid=%u ppid=%u\n", pid,
                     g_aWait[i].u32Ppid);
             return pid;
+        }
+    }
+    /*
+     * 0.1.795: 80 registers, 15 reaps, then
+     * reg_fail and the second exec had no shell.
+     * A zombie whose parent is already dead will
+     * not be waited. Free those and try once.
+     * Dual DoD B OPEN.
+     */
+    {
+        u32 u32Freed = 0;
+
+        for (i = 0; i < GJ_WAIT_SLOTS; i++) {
+            struct gj_process *pPar;
+
+            if (!g_aWait[i].u8Used || g_aWait[i].u8Zombie == 0u) {
+                continue;
+            }
+            pPar = (g_aWait[i].pProc != NULL) ? g_aWait[i].pProc->pParent
+                                              : NULL;
+            if (pPar == NULL) {
+                pPar = process_soft_parent_pcb_of_pid(g_aWait[i].u32Ppid);
+            }
+            if (pPar != NULL && pPar->u32Alive != 0u) {
+                continue;
+            }
+            g_aWait[i].u8Used = 0;
+            g_aWait[i].u8Zombie = 0;
+            g_aWait[i].u8Reaped = 0;
+            g_aWait[i].u32Exit = 0;
+            g_aWait[i].u32Pid = 0;
+            g_aWait[i].u32Ppid = 0;
+            g_aWait[i].pProc = NULL;
+            u32Freed++;
+        }
+        if (u32Freed != 0u) {
+            kprintf("process: wait orphan free n=%u\n", u32Freed);
+            goto retry_wait_slot;
         }
     }
     process_soft_inc(&g_u32SoftWaitRegFull);
@@ -2647,6 +2686,7 @@ process_death(struct gj_process *pProc, u32 u32ExitCode)
      * Grep: thr_live=1 | product_hosts=UDX | dual_dod=OPEN
      * Grep: thread: exit_process
      */
+    gj_linux_cold_exit_stdio(pProc);
     pProc->u32Alive = 0;
     cThrEx = process_death_thr_exit_siblings(pProc);
     g_u64DeathThrExit += (u64)cThrEx;
@@ -3475,6 +3515,7 @@ process_fork_inherit_fds(struct gj_process *pChild, struct gj_process *pSrc)
         pChild->pParent = pSrc;
     }
     gj_linux_cold_fork_dup_names();
+    gj_linux_cold_fork_stdio(pChild, pSrc);
     vfs_ram_fork_dup_fds(pChild);
     gj_linux_hot_cred_fork(pSrc, pChild);
 }
@@ -3918,7 +3959,7 @@ process_linux_fork(u32 u32Ppid, int fExitNow)
     }
     if (i >= GJ_FORK_STUBS) {
         process_soft_inc(&g_u32SoftForkFull);
-        kprintf_inv("process: soft fork full stubs=%u EAGAIN\n", GJ_FORK_STUBS);
+        kprintf("process: soft fork full stubs=%u EAGAIN\n", GJ_FORK_STUBS);
         return -11; /* EAGAIN */
     }
     memset(&g_aForkStub[i], 0, sizeof(g_aForkStub[i]));
@@ -4059,7 +4100,7 @@ process_linux_fork(u32 u32Ppid, int fExitNow)
         g_aForkUsed[i] = 0;
         process_soft_inc(&g_u32SoftForkRegFail);
         process_soft_inc(&g_u32SoftForkFull);
-        kprintf_inv("process: soft fork reg_fail ENOMEM soft\n");
+        kprintf("process: soft fork reg_fail ENOMEM soft\n");
         return -12; /* ENOMEM */
     }
     g_u32SoftLastForkPid = pid;

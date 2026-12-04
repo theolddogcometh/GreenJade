@@ -46,7 +46,7 @@
  *
  * Native doors/net residual lean (Soft!=product; G-AC-1; dual MIT OR Apache-2.0)
  * -----------------------------------------------------------------------------
- * UDX/net private band 480-486 (unused by Linux x86_64: catalog max 471,
+ * UDX/net private band 480-487 (unused by Linux x86_64: catalog max 471,
  * GJ_LINUX_NR_TABLE 512, x32 starts 512). LINUX 96/98/99/103 stay
  * gettimeofday / getrusage / sysinfo / klogctl so UDX can be LINUX.
  *   GJ_SYS_NET            480  - netstackd + UDX ETH_INJECT (net_door)
@@ -56,7 +56,10 @@
  *   GJ_SYS_YIELD          484  - park
  *   GJ_SYS_EXIT           485  - teardown
  *   GJ_SYS_DEBUG_LOG      486  - printk on LINUX
+ *   GJ_SYS_KTRACE         487  - syscall enter/return text log (off until op 1)
  * These NRs always route native (any personality). Soft residual != product.
+ * OpenBSD ktrace sources stay under third_party/bsd/openbsd-ktrace/ and
+ * are not linked. kernel/trace/ktrace.c is original MIT OR Apache-2.0.
  *
  * Related headers
  * ---------------
@@ -79,6 +82,7 @@
 
 /* Diagnostics / scheduling — YIELD=484 EXIT=485 DEBUG_LOG=486 (not Linux 0/1/2). */
 #define GJ_SYS_DEBUG_LOG   486  /* arg0=user buf, arg1=len -> bytes written */
+#define GJ_SYS_KTRACE      487  /* arg0=op 1 on, 0 off, 2 pull */
 #define GJ_SYS_YIELD       484  /* voluntary reschedule */
 #define GJ_SYS_EXIT        485  /* terminate current thread/process */
 

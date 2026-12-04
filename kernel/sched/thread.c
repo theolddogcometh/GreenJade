@@ -79,6 +79,7 @@
 #include <gj/fb_console.h>
 #include <gj/futex.h>
 #include <gj/gdt.h>
+#include <gj/config.h>
 #include <gj/klog.h>
 #include <gj/memobj.h>
 #include <gj/platform_power.h>
@@ -95,6 +96,7 @@
 #include <gj/timer.h>
 #include <gj/user_access.h>
 #include <gj/vmm.h>
+#include <gj/vfs_ram.h>
 
 extern void switch_context(u64 *pOldRsp, u64 u64NewRsp);
 
@@ -219,6 +221,13 @@ static u64 g_u64SoftYieldReq;      /* thread_yield_request */
 static u64 g_u64SoftYieldPendHit;  /* yield_pending returned true */
 static u64 g_u64SoftSchedEnter;    /* schedule() entries */
 static u32 g_u32SchedNest;         /* 1 in schedule_body; 0 across switch */
+/*
+ * 1 after pCurrent is the next thread and this
+ * CPU is still on the old stack. schedule()
+ * returns without saving that stack into the
+ * child. Dual DoD B OPEN.
+ */
+static u8 s_afSwitchArm[GJ_CPU_STATIC_MAX];
 static u64 g_u64SoftSchedSelf;     /* same-thr early return */
 static u64 g_u64SoftSchedSwitch;   /* real switch_context */
 static u64 g_u64SoftSchedSpin;     /* blocked self-spin path used */
@@ -1464,11 +1473,40 @@ thr_is_userish(const struct gj_thread *pThr)
 }
 
 /*
+ * 0.1.664 reloaded a non-canonical pProc and #GP'd
+ * on u64Cr3 (thr 63, after the banner ACK). NULL
+ * and that pointer are both unusable. Canonical
+ * low and high halves stay usable. Dual DoD B OPEN.
+ */
+static struct gj_process *
+thr_proc_ok(struct gj_process *pProc)
+{
+    u64 u64P;
+
+    u64P = (u64)(gj_vaddr_t)pProc;
+    /*
+     * Bits 63:47 all 0 or all 1. Heap PCBs are
+     * the high half (0xffff8000...). Rejecting
+     * those exited the boot thread. A non-canonical
+     * value is the 0.1.664 #GP. Dual DoD B OPEN.
+     */
+    if (u64P < 0x1000ull) {
+        return NULL;
+    }
+    u64P >>= 47;
+    if (u64P != 0ull && u64P != 0x1ffffull) {
+        return NULL;
+    }
+    return pProc;
+}
+
+/*
  * User enter / yield-resume is dead only if the PCB is gone or death-marked.
  * Native kthreads may have PCB cr3==0 (G-AS-1 kernel-identity inherit) and
  * are still runnable. UDX/LINUX user thr with a published process AS are
  * not dead — schedule must switch them to that child CR3. LINUX still
- * refuses cr3==0 (H3 clone_vm / sshd private AS). Dual DoD B OPEN.
+ * refuses cr3==0 (H3 clone_vm / sshd private AS). A non-canonical pProc
+ * is not a dead PCB. Dual DoD B OPEN.
  */
 static int
 thr_user_as_dead(const struct gj_thread *pThr)
@@ -1478,7 +1516,10 @@ thr_user_as_dead(const struct gj_thread *pThr)
     if (pThr == NULL || pThr->pProc == NULL) {
         return 1;
     }
-    pProc = pThr->pProc;
+    pProc = thr_proc_ok(pThr->pProc);
+    if (pProc == NULL) {
+        return 0;
+    }
     if (pProc->u32Alive == 0) {
         return 1;
     }
@@ -1506,7 +1547,8 @@ thr_wants_process_cr3(const struct gj_thread *pThr)
     if (thr_is_userish(pThr) != 0) {
         return 1;
     }
-    if (pThr->pProc != NULL && pThr->pProc->u32Personality != 0u) {
+    if (thr_proc_ok(pThr->pProc) != NULL &&
+        thr_proc_ok(pThr->pProc)->u32Personality != 0u) {
         return 1;
     }
     return 0;
@@ -1519,8 +1561,8 @@ thr_load_own_cr3(struct gj_thread *pThr)
         return;
     }
     cpu_load_cr3(pThr->u64Cr3);
-    if (pThr->pProc != NULL) {
-        vmm_set_anon_cursor(&pThr->pProc->u64AnonNext);
+    if (thr_proc_ok(pThr->pProc) != NULL) {
+        vmm_set_anon_cursor(&thr_proc_ok(pThr->pProc)->u64AnonNext);
     } else {
         vmm_set_anon_cursor(NULL);
     }
@@ -1552,26 +1594,51 @@ static void
 thr_user_as_activate(struct gj_thread *pThr)
 {
     u64 u64Child;
+    struct gj_process *pProc;
+    static u8 s_u8BadProc;
 
     if (pThr == NULL) {
         return;
     }
-    u64Child = (pThr->pProc != NULL) ? pThr->pProc->u64Cr3 : 0ull;
+    /*
+     * 0.1.664 #GP'd here on a non-canonical pProc
+     * after ident22 ack. The thread CR3 was
+     * snapshotted at create. Load that. Do not
+     * put a user thread on kernel CR3.
+     * Dual DoD B OPEN.
+     */
+    pProc = thr_proc_ok(pThr->pProc);
+    if (pThr->pProc != NULL && pProc == NULL && s_u8BadProc == 0u) {
+        s_u8BadProc = 1u;
+        kprintf("sched: pproc bad thr=%u ptr=0x%lx cr3=0x%lx\n",
+                pThr->u32Id,
+                (unsigned long)(u64)(gj_vaddr_t)pThr->pProc,
+                (unsigned long)pThr->u64Cr3);
+    }
+    u64Child = (pProc != NULL) ? pProc->u64Cr3 : 0ull;
 
     if (thr_wants_process_cr3(pThr) != 0) {
         if (u64Child != 0) {
             pThr->u64Cr3 = u64Child;
-            process_as_activate(pThr->pProc);
+            process_as_activate(pProc);
             return;
         }
-        if (pThr->u64Cr3 != 0) {
+        if ((pThr->u64Cr3 >> 47) == 0ull && pThr->u64Cr3 >= 0x1000ull) {
             thr_load_own_cr3(pThr);
             return;
         }
-        if (pThr->pProc != NULL) {
-            process_as_activate(pThr->pProc);
+        if (pProc != NULL) {
+            process_as_activate(pProc);
             return;
         }
+        /*
+         * No process pointer and no thread CR3.
+         * Kernel CR3 is the old path for that
+         * thread. Exiting it stopped the boot
+         * before the NIC probe. The NIC still
+         * takes the saved-CR3 path above.
+         * Dual DoD B OPEN.
+         */
         thr_load_kernel_cr3(pThr);
         return;
     }
@@ -1583,7 +1650,20 @@ thr_user_as_activate(struct gj_thread *pThr)
 static void
 thread_trampoline(void)
 {
-    struct gj_thread *pThr = thread_current();
+    struct gj_thread *pThr;
+    u32 u32Cpu;
+
+    /*
+     * The switcher armed this CPU and does not
+     * return here. Drop it before the first
+     * yield or schedule() never runs the child.
+     * Dual DoD B OPEN.
+     */
+    u32Cpu = cpu_id();
+    if (u32Cpu < GJ_CPU_STATIC_MAX) {
+        s_afSwitchArm[u32Cpu] = 0u;
+    }
+    pThr = thread_current();
 
     if (pThr != NULL &&
         (pThr->u32Flags & (GJ_THR_F_USER_ENTRY | GJ_THR_F_USER32_ENTRY)) !=
@@ -1906,8 +1986,24 @@ thread_current(void)
     return cpu_current_thread();
 }
 
-u32
-thread_create(struct gj_process *pProc, void (*pfn)(void *), void *pArg)
+/* Not a wait object. Holds a slot off the run queue. */
+static u8 s_u8ThrHold;
+
+static void
+thread_slot_publish(struct gj_thread *pThr)
+{
+    if (pThr == NULL) {
+        return;
+    }
+    pThr->pBlockObj = NULL;
+    pThr->u32BlockTag = 0;
+    pThr->u32State = GJ_THR_RUNNABLE;
+    sched_soft_note_ready();
+}
+
+static u32
+thread_slot_create(struct gj_process *pProc, void (*pfn)(void *), void *pArg,
+                    int fHold)
 {
     u32 iThr;
     struct gj_thread *pThr;
@@ -1938,8 +2034,18 @@ thread_create(struct gj_process *pProc, void (*pfn)(void *), void *pArg)
     g_aThrLastPick[iThr] = 0;
     g_aThrSoftTag[iThr][0] = '\0';
     pThr->u32Id = g_u32NextId++;
-    pThr->u32State = GJ_THR_RUNNABLE;
-    sched_soft_note_ready();
+    /*
+     * CPU0 pick_next ran a fork child while its
+     * switch rsp was still 0, then again after the
+     * rsp existed and before USER_ENTRY. The
+     * trampoline took the kthread path and
+     * thread_exit'd it. Fork 113 never syscall'd
+     * and the monitor stayed in poll. Stay blocked
+     * until the caller publishes. Dual DoD B OPEN.
+     */
+    pThr->pBlockObj = &s_u8ThrHold;
+    pThr->u32BlockTag = 0x43525445u;
+    pThr->u32State = GJ_THR_BLOCKED;
     pThr->pProc = pProc;
     /*
      * pfn==NULL user threads (UDX/LINUX/native USER) and LINUX kthreads
@@ -1956,10 +2062,19 @@ thread_create(struct gj_process *pProc, void (*pfn)(void *), void *pArg)
     thr_plant_kstack_canary(pThr);
     /* u32SysUserValid left 0 - no mid-syscall state until first SYSCALL */
     thr_build_initial_rsp(pThr);
+    if (fHold == 0) {
+        thread_slot_publish(pThr);
+    }
     g_u64SoftCreateOk++;
     kprintf_inv("sched: create thr %u kstack=0x%lx sz=%u\n", pThr->u32Id,
             (unsigned long)pThr->u64KstackTop, GJ_THR_KSTACK_SIZE);
     return pThr->u32Id;
+}
+
+u32
+thread_create(struct gj_process *pProc, void (*pfn)(void *), void *pArg)
+{
+    return thread_slot_create(pProc, pfn, pArg, 0);
 }
 
 /*
@@ -2217,7 +2332,7 @@ thread_create_user(struct gj_process *pProc, u64 u64Entry, u64 u64Stack)
     if (u64Entry == 0 || u64Stack == 0) {
         return 0;
     }
-    u32Id = thread_create(pProc, NULL, NULL);
+    u32Id = thread_slot_create(pProc, NULL, NULL, 1);
     if (u32Id == 0) {
         return 0;
     }
@@ -2257,9 +2372,24 @@ thread_create_user(struct gj_process *pProc, u64 u64Entry, u64 u64Stack)
         struct gj_thread *pCur = thread_current();
 
         if (pCur != NULL) {
+            const char *szPar;
+
             thread_set_qos(u32Id, thread_get_qos(pCur->u32Id));
+            szPar = thread_soft_tag_get(pCur->u32Id);
+            /*
+             * Publish already makes the child runnable.
+             * ring3 is invisible to the NIC picker, so
+             * copy sshd before that publish. Dual DoD B OPEN.
+             */
+            if (szPar[0] == 's' && szPar[1] == 's' && szPar[2] == 'h' &&
+                szPar[3] == 'd' &&
+                (szPar[4] == '\0' || szPar[4] == '-')) {
+                thread_soft_tag_set(u32Id, "sshd");
+            }
         }
     }
+    /* User rip, rsp, cpu, and tag exist. CPU0 may pick now. */
+    thread_slot_publish(pThr);
     g_u64SoftCreateUser++;
     kprintf_inv("sched: create user thr %u entry=0x%lx\n", u32Id,
             (unsigned long)u64Entry);
@@ -2275,7 +2405,7 @@ thread_create_user32(struct gj_process *pProc, u64 u64Entry, u64 u64Stack)
     if (u64Entry == 0 || u64Stack == 0) {
         return 0;
     }
-    u32Id = thread_create(pProc, NULL, NULL);
+    u32Id = thread_slot_create(pProc, NULL, NULL, 1);
     if (u32Id == 0) {
         return 0;
     }
@@ -2305,6 +2435,7 @@ thread_create_user32(struct gj_process *pProc, u64 u64Entry, u64 u64Stack)
             thread_set_qos(u32Id, thread_get_qos(pCur->u32Id));
         }
     }
+    thread_slot_publish(pThr);
     g_u64SoftCreateUser32++;
     kprintf_inv("sched: create user32 thr %u entry=0x%lx\n", u32Id,
             (unsigned long)u64Entry);
@@ -2847,6 +2978,51 @@ thread_block(void *pBlockObj, u32 u32Tag)
     sched_soft_note_block();
 }
 
+int
+thread_is_blocked_on(void *pObj, u32 u32Tag)
+{
+    u32 iThr;
+
+    if (pObj == NULL) {
+        return 0;
+    }
+    for (iThr = 0; iThr < GJ_MAX_THREADS; iThr++) {
+        if (g_aThreads[iThr].u32State != GJ_THR_BLOCKED) {
+            continue;
+        }
+        if (g_aThreads[iThr].pBlockObj == pObj &&
+            g_aThreads[iThr].u32BlockTag == u32Tag) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int
+thr_exec_has(const struct gj_process *pProc, const char *szNeedle)
+{
+    const char *sz;
+    u32 u32I;
+
+    if (pProc == NULL || szNeedle == NULL || szNeedle[0] == '\0') {
+        return 0;
+    }
+    sz = pProc->szExecPath;
+    for (u32I = 0; sz[u32I] != '\0'; u32I++) {
+        u32 u32J;
+
+        u32J = 0;
+        while (szNeedle[u32J] != '\0' &&
+               sz[u32I + u32J] == szNeedle[u32J]) {
+            u32J++;
+        }
+        if (szNeedle[u32J] == '\0') {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static u32
 thread_wake_inner(void *pBlockObj, u32 u32Tag, u32 u32Max, int fPipeNote)
 {
@@ -2871,6 +3047,11 @@ thread_wake_inner(void *pBlockObj, u32 u32Tag, u32 u32Max, int fPipeNote)
         pThr->u32BlockTag = 0;
         pThr->u32State = GJ_THR_RUNNABLE;
         thread_ts_on_wake(iThr);
+        /*
+         * Store the flag before the IPI. The other
+         * CPU otherwise sees flag 0 and halts.
+         * Dual DoD B OPEN.
+         */
         if (fPipeNote == 2) {
             /* NIC must run before this waiter is preferred. */
             g_aThrPipeWoke[iThr] = 2u;
@@ -2882,6 +3063,23 @@ thread_wake_inner(void *pBlockObj, u32 u32Tag, u32 u32Max, int fPipeNote)
         } else if (fPipeNote != 0) {
             g_aThrPipeWoke[iThr] = 1u;
             g_aThrPipeObj[iThr] = pBlockObj;
+            /*
+             * sshd-session's 5-byte monitor poll loses
+             * to the listener at flag 1. Flag 3 is this
+             * poller only. The listener stays flag 1.
+             * Dual DoD B OPEN.
+             */
+            if (fPipeNote == 1 &&
+                pBlockObj == vfs_ram_poll_wait_obj() &&
+                thr_exec_has(pThr->pProc, "sshd-session") != 0) {
+                g_aThrPipeWoke[iThr] = 3u;
+            }
+        }
+        __asm__ volatile ("mfence" ::: "memory");
+        if (g_aThrCpu[iThr] != 0xFFu) {
+            thread_resched_cpu((u32)g_aThrCpu[iThr]);
+        } else {
+            thread_resched_cpu(sched_user_ap());
         }
         sched_soft_note_ready();
         g_u64SoftWakeThr++;
@@ -2909,13 +3107,28 @@ thread_wake_inner(void *pBlockObj, u32 u32Tag, u32 u32Max, int fPipeNote)
                 continue;
             }
             g_aThrPipeWoke[iThr] = 3u;
+            /*
+             * Kick only after the banner is acked.
+             * An earlier kick held the monitor in
+             * the pipe exchange. Dual DoD B OPEN.
+             */
+            if (net_tcp_ident22_acked() != 0 &&
+                g_aThrCpu[iThr] != 0xFFu &&
+                g_aThrCpu[iThr] < GJ_CPU_STATIC_MAX) {
+                thread_resched_cpu((u32)g_aThrCpu[iThr]);
+            }
             u32N++;
             u32Up++;
         }
     }
     if (u32N == 0) {
-        g_pWakePendObj = pBlockObj;
-        g_u32WakePendTag = u32Tag;
+        /* A poll wake must not drop a pipe token that nobody has consumed.
+         * Dual DoD B OPEN. */
+        if (g_pWakePendObj == NULL ||
+            (g_pWakePendObj == pBlockObj && g_u32WakePendTag == u32Tag)) {
+            g_pWakePendObj = pBlockObj;
+            g_u32WakePendTag = u32Tag;
+        }
         g_u64SoftWakeNone++;
     } else if (g_pWakePendObj == pBlockObj && g_u32WakePendTag == u32Tag) {
         g_pWakePendObj = NULL;
@@ -3475,6 +3688,264 @@ pick_sshd_live(void)
     return 0;
 }
 
+/* Runnable thr with this tag. No wait-slot walk. */
+static struct gj_thread *
+pick_tagged_runnable(const char *pszTag)
+{
+    u32 iThr;
+
+    if (pszTag == NULL) {
+        return NULL;
+    }
+    for (iThr = 0; iThr < GJ_MAX_THREADS; iThr++) {
+        if (g_aThreads[iThr].u32State != GJ_THR_RUNNABLE) {
+            continue;
+        }
+        if (thr_soft_tag_eq(g_aThrSoftTag[iThr], pszTag) != 0) {
+            return &g_aThreads[iThr];
+        }
+    }
+    return NULL;
+}
+
+/* sshd or sshd-... so a fork child is visible. */
+static int
+pick_tag_sshd_family(u32 iThr)
+{
+    const char *sz;
+
+    if (iThr >= GJ_MAX_THREADS) {
+        return 0;
+    }
+    sz = g_aThrSoftTag[iThr];
+    if (sz[0] != 's' || sz[1] != 's' || sz[2] != 'h' || sz[3] != 'd') {
+        return 0;
+    }
+    return (sz[4] == '\0' || sz[4] == '-') ? 1 : 0;
+}
+
+/*
+ * A fork child is ring3 until the parent tag is copied.
+ * The monitor's process is already its pParent.
+ * Dual DoD B OPEN.
+ */
+static int
+pick_child_of_sshd(u32 iThr)
+{
+    struct gj_process *pPar;
+    u32 i;
+
+    if (g_aThreads[iThr].pProc == NULL) {
+        return 0;
+    }
+    pPar = g_aThreads[iThr].pProc->pParent;
+    if (pPar == NULL || pPar->u32Alive == 0) {
+        return 0;
+    }
+    for (i = 0; i < GJ_MAX_THREADS; i++) {
+        if (g_aThreads[i].pProc != pPar) {
+            continue;
+        }
+        if (g_aThreads[i].u32State == GJ_THR_UNUSED ||
+            g_aThreads[i].u32State == GJ_THR_EXITED) {
+            continue;
+        }
+        if (pick_tag_sshd_family(i) != 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/*
+ * 0.1.627 authenticated, then the session
+ * child never syscall'd. Newest sshd, or a
+ * child of an sshd process. The NIC path
+ * stays on this set. 0.1.628 took any user
+ * thread and the link died. Dual DoD B OPEN.
+ */
+static struct gj_thread *
+pick_sshd_runnable_rr(void)
+{
+    u32 iThr;
+    u32 u32BestId;
+    struct gj_thread *pBest;
+
+    pBest = NULL;
+    u32BestId = 0;
+    for (iThr = 0; iThr < GJ_MAX_THREADS; iThr++) {
+        if (g_aThreads[iThr].u32State != GJ_THR_RUNNABLE) {
+            continue;
+        }
+        /* rsp 0 aborts the switch and the child waits. */
+        if (g_aThreads[iThr].u64Rsp < 0x1000u ||
+            (g_aThreads[iThr].u64Rsp & 7u) != 0u) {
+            continue;
+        }
+        if (g_aThreads[iThr].pProc != NULL &&
+            g_aThreads[iThr].pProc->u32Alive == 0) {
+            continue;
+        }
+        if (pick_tag_sshd_family(iThr) == 0 &&
+            pick_child_of_sshd(iThr) == 0) {
+            continue;
+        }
+        if (pBest != NULL && g_aThreads[iThr].u32Id < u32BestId) {
+            continue;
+        }
+        u32BestId = g_aThreads[iThr].u32Id;
+        pBest = &g_aThreads[iThr];
+    }
+    return pBest;
+}
+
+/*
+ * pCurrent on another CPU is executing that
+ * stack. Demoting it and switching here is the
+ * rip=0x7 / rip=0x3 smash. A RUNNING thread that
+ * is not current on any CPU is stranded and may
+ * still be made runnable. Dual DoD B OPEN.
+ */
+static int
+thr_is_remote_current(const struct gj_thread *pThr)
+{
+    struct gj_cpu *pHere;
+    u32 u32Cpu;
+
+    if (pThr == NULL) {
+        return 0;
+    }
+    pHere = cpu_current();
+    for (u32Cpu = 0; u32Cpu < GJ_CPU_STATIC_MAX; u32Cpu++) {
+        struct gj_cpu *pCpu;
+
+        pCpu = cpu_for_id(u32Cpu);
+        if (pCpu == NULL || pCpu == pHere) {
+            continue;
+        }
+        if (pCpu->pCurrent == pThr) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/*
+ * Direct child of the blocked monitor. Tag and
+ * alive are not gates. Boot threads are not
+ * children, so the NIC keeps the core.
+ * Dual DoD B OPEN.
+ */
+static struct gj_thread *
+pick_direct_child_runnable(const struct gj_thread *pCur)
+{
+    struct gj_process *pPar;
+    u32 iThr;
+    u32 u32BestId;
+    struct gj_thread *pBest;
+
+    if (pCur == NULL || pCur->pProc == NULL) {
+        return NULL;
+    }
+    pPar = pCur->pProc;
+    pBest = NULL;
+    u32BestId = 0;
+    for (iThr = 0; iThr < GJ_MAX_THREADS; iThr++) {
+        struct gj_thread *pThr = &g_aThreads[iThr];
+
+        if (pThr->u32State != GJ_THR_RUNNABLE) {
+            continue;
+        }
+        if (pThr->u64Rsp < 0x1000u || (pThr->u64Rsp & 7u) != 0u) {
+            continue;
+        }
+        if (pThr->pProc == NULL || pThr->pProc->pParent != pPar) {
+            continue;
+        }
+        if (pick_thr_is_rtl_udx(iThr) != 0) {
+            continue;
+        }
+        if (pBest != NULL && pThr->u32Id < u32BestId) {
+            continue;
+        }
+        u32BestId = pThr->u32Id;
+        pBest = pThr;
+    }
+    return pBest;
+}
+
+/* Newest child of this process, any state except an empty slot. */
+static struct gj_thread *
+pick_direct_child_newest(const struct gj_thread *pCur)
+{
+    struct gj_process *pPar;
+    u32 iThr;
+    u32 u32BestId;
+    struct gj_thread *pBest;
+
+    if (pCur == NULL || pCur->pProc == NULL) {
+        return NULL;
+    }
+    pPar = pCur->pProc;
+    pBest = NULL;
+    u32BestId = 0;
+    for (iThr = 0; iThr < GJ_MAX_THREADS; iThr++) {
+        struct gj_thread *pThr = &g_aThreads[iThr];
+
+        if (pThr->u32State == GJ_THR_UNUSED) {
+            continue;
+        }
+        if (pThr->pProc == NULL || pThr->pProc->pParent != pPar) {
+            continue;
+        }
+        if (pBest != NULL && pThr->u32Id < u32BestId) {
+            continue;
+        }
+        u32BestId = pThr->u32Id;
+        pBest = pThr;
+    }
+    return pBest;
+}
+
+/* Newer thread exists and was not selected. A few lines, then stop. */
+static void
+pick_note_user_miss(const struct gj_thread *pCur)
+{
+    static u8 s_u8Miss;
+    u32 iThr;
+    u32 u32BestId;
+    u32 u32Best;
+    u32 u32Alive;
+
+    if (pCur == NULL || s_u8Miss >= 4u) {
+        return;
+    }
+    u32BestId = 0;
+    u32Best = GJ_MAX_THREADS;
+    for (iThr = 0; iThr < GJ_MAX_THREADS; iThr++) {
+        if (g_aThreads[iThr].u32State == GJ_THR_UNUSED) {
+            continue;
+        }
+        if (u32Best < GJ_MAX_THREADS && g_aThreads[iThr].u32Id < u32BestId) {
+            continue;
+        }
+        u32BestId = g_aThreads[iThr].u32Id;
+        u32Best = iThr;
+    }
+    if (u32Best >= GJ_MAX_THREADS || u32BestId <= pCur->u32Id) {
+        return;
+    }
+    s_u8Miss++;
+    u32Alive = 0;
+    if (g_aThreads[u32Best].pProc != NULL) {
+        u32Alive = g_aThreads[u32Best].pProc->u32Alive;
+    }
+    kprintf("sched: user miss thr=%u st=%u rsp=0x%lx fl=0x%x alive=%u tag=%s\n",
+            g_aThreads[u32Best].u32Id, g_aThreads[u32Best].u32State,
+            (unsigned long)g_aThreads[u32Best].u64Rsp,
+            g_aThreads[u32Best].u32Flags, u32Alive, g_aThrSoftTag[u32Best]);
+}
+
 /*
  * Boot/kmain kthread: pfnEntry set, not USER*_ENTRY. BSP idle is kmain
  * (never entered the trampoline, pfnEntry stays NULL).
@@ -3673,8 +4144,19 @@ pick_next(void)
         int fTake;
 
         if (!thr_ok_on_cpu(u32Idx, u32Cpu)) {
-            g_soft.u64PickAffSkip++;
-            continue;
+            /*
+             * A key-state reader is pinned to the
+             * user core with USER_ENTRY clear.
+             * One flag-3 slice. The flag clears
+             * when it is picked. Dual DoD B OPEN.
+             */
+            if (g_aThrPipeWoke[u32Idx] != 3u ||
+                g_aThrCpu[u32Idx] != (u8)u32Cpu ||
+                (pick_tag_sshd_family(u32Idx) == 0 &&
+                 pick_child_of_sshd(u32Idx) == 0)) {
+                g_soft.u64PickAffSkip++;
+                continue;
+            }
         }
         /*
          * Until kmain reaches scheduler_run, an AP user syscall races
@@ -3835,7 +4317,11 @@ pick_next(void)
             if (fDoorPend != 0) {
                 fTake = fRtl;
             } else if (fEstab22 != 0) {
-                fTake = (fRtl == 0);
+                if (fSshdTag != fBestSshdTag) {
+                    fTake = (fSshdTag != 0);
+                } else {
+                    fTake = (fRtl == 0);
+                }
             } else if (fIdentOwed != 0) {
                 fTake = (fRtl == 0);
             } else if (fUserRx != 0) {
@@ -3910,6 +4396,19 @@ pick_next(void)
                 }
                 fTake = 1;
             }
+        }
+        /*
+         * While :22 is not established, a runnable sshd beats
+         * the NIC. The NIC runs once sshd blocks. 0.1.613 and
+         * 0.1.615 interleaved them and hung pick_next.
+         * Dual DoD B OPEN.
+         */
+        if (fSshdLive != 0 && fEstab22 == 0 &&
+            fSshdTag != 0 && fBestSshdTag == 0) {
+            fTake = 1;
+        } else if (fSshdLive != 0 && fEstab22 == 0 &&
+                   fBestSshdTag != 0 && fSshdTag == 0) {
+            fTake = 0;
         }
         if (fTake != 0) {
             pBest = pThr;
@@ -4283,6 +4782,19 @@ static void schedule_body(void);
 void
 schedule(void)
 {
+    u32 u32Cpu;
+
+    /*
+     * pCurrent is already the next thread. This
+     * CPU is still on the old stack. A nested
+     * switch saved that rsp into the child, so
+     * user-entry never cleared. Do not sti: the
+     * outer cli still owns IF. Dual DoD B OPEN.
+     */
+    u32Cpu = cpu_id();
+    if (u32Cpu < GJ_CPU_STATIC_MAX && s_afSwitchArm[u32Cpu] != 0u) {
+        return;
+    }
     schedule_body();
     __asm__ volatile ("sti" ::: "memory");
 }
@@ -4298,6 +4810,20 @@ schedule_body(void)
 
     /* Timer sched_preempt_if_due must not re-enter while pNext is live. */
     g_u32SchedNest = 1u;
+    {
+        u32 u32Cpu = cpu_id();
+
+        /*
+         * Armed window: next is already current,
+         * stack is still the caller's. Do not
+         * save that rsp over the child.
+         * Dual DoD B OPEN.
+         */
+        if (u32Cpu < GJ_CPU_STATIC_MAX && s_afSwitchArm[u32Cpu] != 0u) {
+            g_u32SchedNest = 0u;
+            return;
+        }
+    }
     g_u64SoftSchedEnter++;
     pCur = thread_current();
     if (pCur != NULL && thr_index(pCur) >= GJ_MAX_THREADS) {
@@ -4315,7 +4841,407 @@ schedule_body(void)
         pCur->u32State = GJ_THR_RUNNABLE;
         sched_soft_note_ready();
     }
-    pNext = pick_next();
+    /*
+     * 0.1.623 listened and pinged. The SYN's estab
+     * wake cleared the gate, pick_next ran, and
+     * both CPUs stuck. The host never saw SYN-ACK.
+     * sshd and the NIC keep switching by tag after
+     * that wake. The NIC rotates runnable sshd
+     * threads so the fork child runs. No pick_next.
+     * Dual DoD B OPEN.
+     */
+    pNext = NULL;
+    if (net_eth_icmp_echoes() != 0u &&
+        pCur != NULL &&
+        (pick_thr_is_sshd_tag(thr_index(pCur)) != 0 ||
+         pick_tag_sshd_family(thr_index(pCur)) != 0 ||
+         pick_thr_is_rtl_udx(thr_index(pCur)) != 0)) {
+        if (pick_thr_is_sshd_tag(thr_index(pCur)) != 0 ||
+            pick_tag_sshd_family(thr_index(pCur)) != 0) {
+            /*
+             * poll parks the monitor. The NIC used
+             * to win that switch, and fork 112 never
+             * ran. The child is newer. Dual DoD B OPEN.
+             */
+            if (pCur->u32State == GJ_THR_BLOCKED) {
+                struct gj_thread *pChild;
+
+                /*
+                 * 0.1.629 ran the auth child. The session
+                 * child was not runnable at poll. Publish
+                 * a child still parked on the create hold.
+                 * Other boot threads stay off this path.
+                 * Dual DoD B OPEN.
+                 */
+                pChild = pick_direct_child_newest(pCur);
+                if (pChild != NULL &&
+                    pChild->u32State == GJ_THR_BLOCKED &&
+                    pChild->u32BlockTag == 0x43525445u &&
+                    pChild->u64Rsp >= 0x1000u &&
+                    (pChild->u64Rsp & 7u) == 0u) {
+                    thread_slot_publish(pChild);
+                }
+                /*
+                 * 0.1.672 left this child RUNNING
+                 * with USER_ENTRY still set. Take
+                 * it when it is not current on the
+                 * other CPU. The child-saw print
+                 * held this stack across that take.
+                 * Publishing first dropped the
+                 * command. Switch with no print.
+                 * Dual DoD B OPEN.
+                 */
+                if (pNext == NULL && pChild != NULL &&
+                    pChild != pCur &&
+                    thr_is_remote_current(pChild) == 0 &&
+                    pChild->u64Rsp >= 0x1000u &&
+                    (pChild->u64Rsp & 7u) == 0u &&
+                    (pChild->u32Flags &
+                     (GJ_THR_F_USER_ENTRY | GJ_THR_F_USER32_ENTRY)) != 0 &&
+                    (pChild->u32State == GJ_THR_RUNNABLE ||
+                     pChild->u32State == GJ_THR_RUNNING)) {
+                    pChild->u32State = GJ_THR_RUNNABLE;
+                    pNext = pChild;
+                }
+                /*
+                 * 0.1.630 saw the session child already
+                 * RUNNING with USER_ENTRY still set.
+                 * If it is current on the other CPU it
+                 * is live. Stealing that stack #UD'd
+                 * at rip=0x3 during fork. A stranded
+                 * child is still made runnable.
+                 * Dual DoD B OPEN.
+                 */
+                if (pNext == NULL && pChild != NULL && pChild != pCur &&
+                    pChild->u32State == GJ_THR_RUNNING &&
+                    thr_is_remote_current(pChild) == 0 &&
+                    (pChild->u32Flags &
+                     (GJ_THR_F_USER_ENTRY | GJ_THR_F_USER32_ENTRY)) != 0) {
+                    pChild->u32State = GJ_THR_RUNNABLE;
+                }
+                if (pNext == NULL) {
+                    pNext = pick_direct_child_runnable(pCur);
+                }
+                /*
+                 * 0.1.671 accepted the key. The
+                 * newest child was runnable and
+                 * the direct pick did not run it.
+                 * Take that child when it is not
+                 * current on the other CPU.
+                 * Dual DoD B OPEN.
+                 */
+                if (pNext == NULL && pChild != NULL &&
+                    pChild->u32State == GJ_THR_RUNNABLE &&
+                    thr_is_remote_current(pChild) == 0 &&
+                    pChild->u64Rsp >= 0x1000u &&
+                    (pChild->u64Rsp & 7u) == 0u) {
+                    pNext = pChild;
+                }
+                if (pNext == NULL) {
+                    pNext = pick_sshd_runnable_rr();
+                }
+                if (pNext == NULL) {
+                    pick_note_user_miss(pCur);
+                }
+            }
+            /*
+             * The exiting auth child must run the
+             * key-state reader on this CPU. Only
+             * after accepted :22 payload passed
+             * 64 bytes so the banner enqueue
+             * already happened. Dual DoD B OPEN.
+             */
+            if (pNext == NULL &&
+                net_tcp_ssh_txapp_past(64u) != 0) {
+                u32 iPipe;
+                u32 iHit;
+
+                iHit = GJ_MAX_THREADS;
+                for (iPipe = 0; iPipe < GJ_MAX_THREADS; iPipe++) {
+                    struct gj_thread *pRd;
+
+                    pRd = &g_aThreads[iPipe];
+                    if (pRd->u32State != GJ_THR_RUNNABLE) {
+                        continue;
+                    }
+                    if (g_aThrPipeWoke[iPipe] != 3u) {
+                        continue;
+                    }
+                    /* Poll waiter, not the pipe reader. */
+                    if (g_aThrPipeObj[iPipe] ==
+                        vfs_ram_poll_wait_obj()) {
+                        continue;
+                    }
+                    if (pick_thr_is_rtl_udx(iPipe) != 0) {
+                        continue;
+                    }
+                    if (pick_tag_sshd_family(iPipe) == 0 &&
+                        pick_child_of_sshd(iPipe) == 0) {
+                        continue;
+                    }
+                    if (pRd->u64Rsp < 0x1000u ||
+                        (pRd->u64Rsp & 7u) != 0u) {
+                        continue;
+                    }
+                    if (thr_is_remote_current(pRd) != 0) {
+                        continue;
+                    }
+                    if (g_aThrCpu[iPipe] != (u8)cpu_id()) {
+                        continue;
+                    }
+                    iHit = iPipe;
+                }
+                if (iHit < GJ_MAX_THREADS) {
+                    g_aThrPipeWoke[iHit] = 0;
+                    pNext = &g_aThreads[iHit];
+                }
+            }
+            /*
+             * The banner is not enqueued yet, so
+             * this sshd stays on this CPU. Accept
+             * already cleared the queue. The NIC
+             * on the kernel core still runs.
+             * Dual DoD B OPEN.
+             */
+            if (pNext == NULL &&
+                net_tcp_ident22_owed() != 0 &&
+                pCur->u32State == GJ_THR_RUNNABLE) {
+                struct gj_thread *pSsh;
+                u32 u32Ssh;
+
+                pSsh = pick_sshd_runnable_rr();
+                u32Ssh = thr_index(pSsh);
+                if (pSsh != NULL &&
+                    pSsh != pCur &&
+                    thr_is_remote_current(pSsh) == 0 &&
+                    u32Ssh < GJ_MAX_THREADS &&
+                    g_aThrCpu[u32Ssh] == (u8)cpu_id() &&
+                    pSsh->u64Rsp >= 0x1000u &&
+                    (pSsh->u64Rsp & 7u) == 0u) {
+                    pNext = pSsh;
+                } else {
+                    if (pCur->u32State == GJ_THR_RUNNABLE) {
+                        pCur->u32State = GJ_THR_RUNNING;
+                    }
+                    g_u64SoftSchedSelf++;
+                    g_u32SchedNest = 0u;
+                    return;
+                }
+            }
+            /*
+             * The auth child already woke the log
+             * reader, so the exit must run that
+             * sshd. Dual DoD B OPEN.
+             */
+            if (pNext == NULL &&
+                pCur->u32State == GJ_THR_EXITED) {
+                struct gj_thread *pSsh;
+                u32 u32Ssh;
+
+                pSsh = pick_sshd_runnable_rr();
+                u32Ssh = thr_index(pSsh);
+                if (pSsh != NULL &&
+                    thr_is_remote_current(pSsh) == 0 &&
+                    u32Ssh < GJ_MAX_THREADS &&
+                    g_aThrCpu[u32Ssh] == (u8)cpu_id() &&
+                    pSsh->u64Rsp >= 0x1000u &&
+                    (pSsh->u64Rsp & 7u) == 0u) {
+                    pNext = pSsh;
+                }
+            }
+            /*
+             * A queued frame is pulled on the
+             * next visit. Two pulls, then one
+             * sshd slice, so a stuck close
+             * does not take every schedule.
+             * An empty queue still polls the
+             * NIC every fourth visit.
+             * Dual DoD B OPEN.
+             */
+            if (pNext == NULL &&
+                pCur->u32State == GJ_THR_RUNNABLE &&
+                sched_user_ap() != 0u &&
+                cpu_id() == sched_user_ap()) {
+                static u8 s_u8UserSshRun;
+                static u8 s_u8PendNic;
+                struct gj_thread *pSsh;
+                u32 u32Ssh;
+                int fSshd;
+
+                fSshd = 0;
+                if (net_door_udx_tx_pending() != 0) {
+                    if (s_u8PendNic >= 2u) {
+                        s_u8PendNic = 0u;
+                        fSshd = 1;
+                    } else {
+                        s_u8PendNic++;
+                        s_u8UserSshRun = 0u;
+                    }
+                } else {
+                    s_u8PendNic = 0u;
+                    if (s_u8UserSshRun >= 3u) {
+                        s_u8UserSshRun = 0u;
+                    } else {
+                        s_u8UserSshRun++;
+                        fSshd = 1;
+                    }
+                }
+                if (fSshd != 0) {
+                    pSsh = pick_sshd_runnable_rr();
+                    u32Ssh = thr_index(pSsh);
+                    if (pSsh != NULL &&
+                        pSsh != pCur &&
+                        thr_is_remote_current(pSsh) == 0 &&
+                        u32Ssh < GJ_MAX_THREADS &&
+                        g_aThrCpu[u32Ssh] == (u8)cpu_id() &&
+                        pSsh->u64Rsp >= 0x1000u &&
+                        (pSsh->u64Rsp & 7u) == 0u) {
+                        pNext = pSsh;
+                    } else {
+                        if (pCur->u32State == GJ_THR_RUNNABLE) {
+                            pCur->u32State = GJ_THR_RUNNING;
+                        }
+                        g_u64SoftSchedSelf++;
+                        g_u32SchedNest = 0u;
+                        return;
+                    }
+                }
+            }
+            if (pNext == NULL) {
+                /*
+                 * A RUNNING NIC that is not pCur is
+                 * already on the other CPU. Demoting
+                 * it and switching onto its stack
+                 * #UD'd thr 63 at rip=0x7 during the
+                 * banner pull. Leave RUNNING alone.
+                 * An already-RUNNABLE NIC can still
+                 * be taken. Dual DoD B OPEN.
+                 */
+                pNext = pick_tagged_runnable("rtl8168_udx");
+            }
+        } else {
+            /*
+             * 0.1.634 and 0.1.636 demoted every RUNNING
+             * sshd and the NIC stopped polling. 0.1.662
+             * ACKed the client ident, then sshd issued
+             * no further syscall. A RUNNING sshd is
+             * invisible to the runnable pick. Demote
+             * the newest one when that pick is empty.
+             * A queued frame must not hide the listener
+             * after open(/dev/null). Not the NIC.
+             * Not pick_next. Dual DoD B OPEN.
+             */
+            static u8 s_u8RunSshd;
+            u32 iFresh;
+
+            /*
+             * 0.1.673 left the post-auth child
+             * RUNNING with user-entry set, so
+             * the runnable pick never saw it.
+             * 0.1.675 skipped fresh children
+             * and sshd-auth's nanosleep never
+             * returned. A stranded child is
+             * made runnable first. A thread
+             * current on the other CPU stays.
+             * Dual DoD B OPEN.
+             */
+            for (iFresh = 0; iFresh < GJ_MAX_THREADS; iFresh++) {
+                struct gj_thread *pFresh = &g_aThreads[iFresh];
+
+                if (pFresh == pCur ||
+                    pFresh->u32State != GJ_THR_RUNNING) {
+                    continue;
+                }
+                if (thr_is_remote_current(pFresh) != 0) {
+                    continue;
+                }
+                if ((pFresh->u32Flags &
+                     (GJ_THR_F_USER_ENTRY | GJ_THR_F_USER32_ENTRY)) ==
+                    0) {
+                    continue;
+                }
+                if (pFresh->u64Rsp < 0x1000u ||
+                    (pFresh->u64Rsp & 7u) != 0u) {
+                    continue;
+                }
+                if (pick_thr_is_rtl_udx(iFresh) != 0) {
+                    continue;
+                }
+                if (pick_tag_sshd_family(iFresh) == 0 &&
+                    pick_child_of_sshd(iFresh) == 0) {
+                    continue;
+                }
+                pFresh->u32State = GJ_THR_RUNNABLE;
+            }
+            pNext = pick_sshd_runnable_rr();
+            if (pNext == NULL) {
+                u32 iRun;
+                u32 u32BestId;
+                struct gj_thread *pRun;
+
+                pRun = NULL;
+                u32BestId = 0;
+                for (iRun = 0; iRun < GJ_MAX_THREADS; iRun++) {
+                    struct gj_thread *pThr = &g_aThreads[iRun];
+
+                    if (pThr == pCur ||
+                        pThr->u32State != GJ_THR_RUNNING) {
+                        continue;
+                    }
+                    /*
+                     * Fork runs on the other CPU as
+                     * RUNNING sshd. Demoting it and
+                     * switching here shares that stack.
+                     * 0.1.669 halted at rip=0x3 thr=1.
+                     * Leave a live thread RUNNING.
+                     * Dual DoD B OPEN.
+                     */
+                    if (thr_is_remote_current(pThr) != 0) {
+                        continue;
+                    }
+                    if (pick_thr_is_rtl_udx(iRun) != 0) {
+                        continue;
+                    }
+                    if (pThr->u64Rsp < 0x1000u ||
+                        (pThr->u64Rsp & 7u) != 0u) {
+                        continue;
+                    }
+                    if (pThr->pProc != NULL &&
+                        pThr->pProc->u32Alive == 0) {
+                        continue;
+                    }
+                    if (pick_tag_sshd_family(iRun) == 0 &&
+                        pick_child_of_sshd(iRun) == 0) {
+                        continue;
+                    }
+                    if (pRun != NULL && pThr->u32Id < u32BestId) {
+                        continue;
+                    }
+                    u32BestId = pThr->u32Id;
+                    pRun = pThr;
+                }
+                if (pRun != NULL) {
+                    pRun->u32State = GJ_THR_RUNNABLE;
+                    if (s_u8RunSshd == 0u) {
+                        s_u8RunSshd = 1u;
+                        kprintf("sched: run sshd\n");
+                    }
+                    pNext = pick_sshd_runnable_rr();
+                }
+            }
+        }
+        if (pNext == NULL) {
+            if (pCur->u32State == GJ_THR_RUNNABLE) {
+                pCur->u32State = GJ_THR_RUNNING;
+            }
+            g_u64SoftSchedSelf++;
+            g_u32SchedNest = 0u;
+            return;
+        }
+    }
+    if (pNext == NULL) {
+        pNext = pick_next();
+    }
     if (pNext == NULL) {
         if (pCur != NULL && pCur->u32State == GJ_THR_RUNNABLE) {
             pCur->u32State = GJ_THR_RUNNING;
@@ -4341,12 +5267,36 @@ schedule_body(void)
             int fRunRtl = 0;
 
             /*
+             * Self-pick of sshd used to mark it RUNNING and
+             * pick again. The second pick cannot see it, so
+             * the NIC took the core and never gave it back.
+             * 0.1.616 and 0.1.617 stopped at openat. Return.
+             * Dual DoD B OPEN.
+             */
+            if (pCur != NULL &&
+                pick_thr_is_sshd_tag(thr_index(pCur)) != 0 &&
+                net_tcp_acceptq_estab22() == 0) {
+                if (pCur->u32State == GJ_THR_RUNNABLE) {
+                    pCur->u32State = GJ_THR_RUNNING;
+                }
+                g_u64SoftSchedSelf++;
+                g_u32SchedNest = 0u;
+                return;
+            }
+            /*
              * A queued :22 frame was still in the door
              * until the client FIN. Self-continue slept
              * here until that interrupt. Poll instead.
              * Dual DoD B OPEN.
              */
-            if (pCur != NULL && net_door_udx_tx_pending() != 0u) {
+            /*
+             * Do not pull the NIC under sshd before :22 exists.
+             * That steal ran once on 0.1.616 and the NIC never
+             * yielded the user core. Dual DoD B OPEN.
+             */
+            if (pCur != NULL && net_door_udx_tx_pending() != 0u &&
+                (pick_thr_is_sshd_tag(thr_index(pCur)) == 0 ||
+                 net_tcp_acceptq_estab22() != 0)) {
                 u32 iRtl;
 
                 for (iRtl = 0; iRtl < GJ_MAX_THREADS; iRtl++) {
@@ -4354,13 +5304,241 @@ schedule_body(void)
                         continue;
                     }
                     if (&g_aThreads[iRtl] == pCur) {
+                        struct gj_thread *pSsh;
+
                         /*
-                         * 0.1.474 and 0.1.475 left this
-                         * yield to run sshd. Both boots
-                         * stopped after the 165-byte
-                         * monitor write. Return.
+                         * 0.1.670 forked and transmitted
+                         * the banner after the client
+                         * timed out. While the ident is
+                         * still owed and :22 is up, run
+                         * a runnable sshd that is not
+                         * current on the other CPU.
+                         * After the enqueue, stay here
+                         * so this NIC can transmit.
                          * Dual DoD B OPEN.
                          */
+                        pSsh = NULL;
+                        if (net_tcp_ident22_owed() != 0 &&
+                            net_tcp_acceptq_estab22() != 0) {
+                            pSsh = pick_sshd_runnable_rr();
+                        }
+                        /*
+                         * After the banner ACK the
+                         * monitor can sit RUNNING and
+                         * not current. The runnable
+                         * pick never sees it, so the
+                         * post-auth fork never starts.
+                         * Demote one stranded sshd on
+                         * this CPU. Not the NIC.
+                         * Dual DoD B OPEN.
+                         */
+                        if (pSsh == NULL &&
+                            net_tcp_ident22_acked() != 0) {
+                            u32 iStrand;
+
+                            for (iStrand = 0; iStrand < GJ_MAX_THREADS;
+                                 iStrand++) {
+                                struct gj_thread *pStrand;
+
+                                pStrand = &g_aThreads[iStrand];
+                                if (pStrand == pCur ||
+                                    pStrand->u32State != GJ_THR_RUNNING) {
+                                    continue;
+                                }
+                                if (thr_is_remote_current(pStrand) != 0) {
+                                    continue;
+                                }
+                                if ((pStrand->u32Flags &
+                                     (GJ_THR_F_USER_ENTRY |
+                                      GJ_THR_F_USER32_ENTRY)) != 0) {
+                                    continue;
+                                }
+                                if (pStrand->u64Rsp < 0x1000u ||
+                                    (pStrand->u64Rsp & 7u) != 0u) {
+                                    continue;
+                                }
+                                if (pick_thr_is_rtl_udx(iStrand) != 0) {
+                                    continue;
+                                }
+                                if (pick_tag_sshd_family(iStrand) == 0 &&
+                                    pick_child_of_sshd(iStrand) == 0) {
+                                    continue;
+                                }
+                                if (g_aThrCpu[iStrand] != (u8)cpu_id()) {
+                                    continue;
+                                }
+                                pStrand->u32State = GJ_THR_RUNNABLE;
+                                break;
+                            }
+                        }
+                        /*
+                         * One pick. A fresh child runs
+                         * here only when this CPU may
+                         * enter it. Otherwise wake the
+                         * user core. An already-entered
+                         * sshd gets a slice only after
+                         * the banner ACK, and only on
+                         * the CPU it is pinned to.
+                         * Dual DoD B OPEN.
+                         */
+                        if (pSsh == NULL &&
+                            net_tcp_ident22_owed() == 0 &&
+                            net_tcp_acceptq_estab22() != 0) {
+                            struct gj_thread *pFresh;
+                            u32 u32Fresh;
+
+                            pFresh = pick_sshd_runnable_rr();
+                            if (pFresh != NULL) {
+                                u32Fresh = thr_index(pFresh);
+                                if (u32Fresh < GJ_MAX_THREADS &&
+                                    (pFresh->u32Flags &
+                                     (GJ_THR_F_USER_ENTRY |
+                                      GJ_THR_F_USER32_ENTRY)) != 0) {
+                                    if (thr_ok_on_cpu(u32Fresh,
+                                                      cpu_id()) != 0) {
+                                        pSsh = pFresh;
+                                    } else {
+                                        thread_resched_cpu(sched_user_ap());
+                                    }
+                                } else if (u32Fresh < GJ_MAX_THREADS &&
+                                           net_tcp_ident22_acked() != 0 &&
+                                           g_aThrCpu[u32Fresh] ==
+                                               (u8)cpu_id()) {
+                                    pSsh = pFresh;
+                                }
+                            }
+                        }
+                        if (pSsh != NULL &&
+                            thr_is_remote_current(pSsh) == 0) {
+                            pNext = pSsh;
+                            fRunRtl = 1;
+                            break;
+                        }
+                        /*
+                         * The listener is the earlier
+                         * flag-3 sshd, so the slice goes
+                         * to the newest one.
+                         * Dual DoD B OPEN.
+                         */
+                        {
+                            u32 iPipe;
+                            u32 iHit;
+
+                            iHit = GJ_MAX_THREADS;
+                            for (iPipe = 0; iPipe < GJ_MAX_THREADS;
+                                 iPipe++) {
+                                struct gj_thread *pRd;
+
+                                pRd = &g_aThreads[iPipe];
+                                if (pRd->u32State != GJ_THR_RUNNABLE) {
+                                    continue;
+                                }
+                                if (g_aThrPipeWoke[iPipe] != 3u) {
+                                    continue;
+                                }
+                                /* Poll waiter, not the pipe reader. */
+                                if (g_aThrPipeObj[iPipe] ==
+                                    vfs_ram_poll_wait_obj()) {
+                                    continue;
+                                }
+                                if (pick_thr_is_rtl_udx(iPipe) != 0) {
+                                    continue;
+                                }
+                                if (pick_tag_sshd_family(iPipe) == 0 &&
+                                    pick_child_of_sshd(iPipe) == 0) {
+                                    continue;
+                                }
+                                if (pRd->u64Rsp < 0x1000u ||
+                                    (pRd->u64Rsp & 7u) != 0u) {
+                                    continue;
+                                }
+                                if (thr_is_remote_current(pRd) != 0) {
+                                    continue;
+                                }
+                                if (g_aThrCpu[iPipe] != (u8)cpu_id()) {
+                                    continue;
+                                }
+                                iHit = iPipe;
+                            }
+                            if (iHit < GJ_MAX_THREADS) {
+                                g_aThrPipeWoke[iHit] = 0;
+                                pNext = &g_aThreads[iHit];
+                                fRunRtl = 1;
+                                break;
+                            }
+                        }
+                        /*
+                         * The key-state reader can still
+                         * be BLOCKED with bytes already
+                         * in its pipe. Wake did not mark
+                         * it. One slice. Dual DoD B OPEN.
+                         */
+                        {
+                            u32 iBlk;
+                            u32 iHit;
+
+                            iHit = GJ_MAX_THREADS;
+                            for (iBlk = 0; iBlk < GJ_MAX_THREADS; iBlk++) {
+                                struct gj_thread *pRd;
+
+                                pRd = &g_aThreads[iBlk];
+                                if (pRd == pCur ||
+                                    pRd->u32State != GJ_THR_BLOCKED) {
+                                    continue;
+                                }
+                                if (vfs_ram_pipe_readable(pRd->pBlockObj) ==
+                                    0) {
+                                    continue;
+                                }
+                                if (pick_thr_is_rtl_udx(iBlk) != 0) {
+                                    continue;
+                                }
+                                if (pick_tag_sshd_family(iBlk) == 0 &&
+                                    pick_child_of_sshd(iBlk) == 0) {
+                                    continue;
+                                }
+                                if (pRd->u64Rsp < 0x1000u ||
+                                    (pRd->u64Rsp & 7u) != 0u) {
+                                    continue;
+                                }
+                                if (thr_is_remote_current(pRd) != 0) {
+                                    continue;
+                                }
+                                if (g_aThrCpu[iBlk] != (u8)cpu_id()) {
+                                    /*
+                                     * Reader is on the user core.
+                                     * The NIC runs on the other one.
+                                     * Only after the banner ack.
+                                     * Dual DoD B OPEN.
+                                     */
+                                    if (net_tcp_ident22_acked() != 0 &&
+                                        g_aThrCpu[iBlk] != 0xFFu &&
+                                        g_aThrCpu[iBlk] < GJ_CPU_STATIC_MAX) {
+                                        void *pObj;
+
+                                        pObj = pRd->pBlockObj;
+                                        pRd->pBlockObj = NULL;
+                                        pRd->u32BlockTag = 0;
+                                        pRd->u32State = GJ_THR_RUNNABLE;
+                                        g_aThrPipeObj[iBlk] = pObj;
+                                        g_aThrPipeWoke[iBlk] = 3u;
+                                        __asm__ volatile ("mfence" ::: "memory");
+                                        thread_resched_cpu((u32)g_aThrCpu[iBlk]);
+                                    }
+                                    continue;
+                                }
+                                iHit = iBlk;
+                            }
+                            if (iHit < GJ_MAX_THREADS) {
+                                g_aThreads[iHit].pBlockObj = NULL;
+                                g_aThreads[iHit].u32BlockTag = 0;
+                                g_aThreads[iHit].u32State = GJ_THR_RUNNABLE;
+                                g_aThrPipeWoke[iHit] = 0;
+                                pNext = &g_aThreads[iHit];
+                                fRunRtl = 1;
+                                break;
+                            }
+                        }
                         if (pCur->u32State == GJ_THR_RUNNABLE) {
                             pCur->u32State = GJ_THR_RUNNING;
                         }
@@ -4369,6 +5547,69 @@ schedule_body(void)
                         return;
                     }
                     if (g_aThreads[iRtl].u32State == GJ_THR_RUNNABLE) {
+                        /*
+                         * The key-state write schedules
+                         * so the blocked reader can run.
+                         * Taking the NIC here left read
+                         * on the monitor pipe parked.
+                         * Dual DoD B OPEN.
+                         */
+                        if (g_fPipeSched != 0) {
+                            u32 iPipe;
+                            struct gj_thread *pPipe;
+                            int fFar;
+
+                            pPipe = NULL;
+                            fFar = 0;
+                            for (iPipe = 0; iPipe < GJ_MAX_THREADS;
+                                 iPipe++) {
+                                struct gj_thread *pRd;
+                                u8 u8Woke;
+
+                                pRd = &g_aThreads[iPipe];
+                                if (pRd->u32State != GJ_THR_RUNNABLE) {
+                                    continue;
+                                }
+                                if (thr_is_remote_current(pRd) != 0) {
+                                    continue;
+                                }
+                                u8Woke = g_aThrPipeWoke[iPipe];
+                                if (u8Woke != 1u && u8Woke != 3u) {
+                                    continue;
+                                }
+                                if (pick_thr_is_rtl_udx(iPipe) != 0) {
+                                    continue;
+                                }
+                                if (pick_tag_sshd_family(iPipe) == 0 &&
+                                    pick_child_of_sshd(iPipe) == 0) {
+                                    continue;
+                                }
+                                if (pRd->u64Rsp < 0x1000u ||
+                                    (pRd->u64Rsp & 7u) != 0u) {
+                                    continue;
+                                }
+                                if (g_aThrCpu[iPipe] != (u8)cpu_id()) {
+                                    if (g_aThrCpu[iPipe] <
+                                        GJ_CPU_STATIC_MAX) {
+                                        thread_resched_cpu(
+                                            (u32)g_aThrCpu[iPipe]);
+                                        fFar = 1;
+                                    }
+                                    continue;
+                                }
+                                if (pPipe == NULL || u8Woke == 3u) {
+                                    pPipe = pRd;
+                                }
+                            }
+                            if (pPipe != NULL) {
+                                pNext = pPipe;
+                                fRunRtl = 1;
+                                break;
+                            }
+                            if (fFar != 0) {
+                                break;
+                            }
+                        }
                         pNext = &g_aThreads[iRtl];
                         fRunRtl = 1;
                         break;
@@ -4385,13 +5626,13 @@ schedule_body(void)
                     /* Timer frame. Do not sleep here. */
                 } else if (timer_ready()) {
                     /*
-                     * KVM does not deliver the LAPIC timer while
-                     * halted, and the NIC is polled from
-                     * scheduler_run. hlt never returns, so RX stops.
-                     * pause with IF=1. Dual DoD A/B OPEN.
+                     * hlt until the periodic local APIC.
+                     * Deadline stays off. 0.1.636 stole
+                     * this sleep for sshd and the wire
+                     * stopped. Dual DoD A/B OPEN.
                      */
                     cpu_preempt_inc();
-                    __asm__ volatile ("sti; pause" ::: "memory");
+                    cpu_idle_hlt();
                     cpu_preempt_dec();
                 } else {
                     __asm__ volatile ("pause");
@@ -4407,6 +5648,21 @@ schedule_body(void)
         }
     }
 
+    /*
+     * Last check before this CPU leaves its
+     * stack. pNext can still be the forking
+     * sshd, marked runnable by its own
+     * schedule_body. Do not switch onto it.
+     * Dual DoD B OPEN.
+     */
+    if (thr_is_remote_current(pNext) != 0) {
+        if (pCur != NULL && pCur->u32State == GJ_THR_RUNNABLE) {
+            pCur->u32State = GJ_THR_RUNNING;
+        }
+        g_u64SoftSchedSelf++;
+        g_u32SchedNest = 0u;
+        return;
+    }
     if (pCur != NULL) {
         u32 u32CurIdx;
 
@@ -4440,12 +5696,43 @@ schedule_body(void)
                                     ? pNext->u64Rsp
                                     : 0u),
                 (void *)pCur);
+        if (pCur != NULL && pCur->u32State == GJ_THR_RUNNABLE) {
+            pCur->u32State = GJ_THR_RUNNING;
+        }
         g_u32SchedNest = 0u;
         return;
     }
     if (pCur != NULL && thr_index(pCur) >= GJ_MAX_THREADS) {
         kprintf("sched: bad cur %p\n", (void *)pCur);
         pCur = NULL;
+    }
+    if (thr_is_remote_current(pNext) != 0) {
+        if (pCur != NULL && pCur->u32State == GJ_THR_RUNNABLE) {
+            pCur->u32State = GJ_THR_RUNNING;
+        }
+        g_u32SchedNest = 0u;
+        return;
+    }
+    /*
+     * Fresh ring3 is pinned to the user core.
+     * Entering it on the kernel core does not
+     * reach a syscall. Leave it runnable and
+     * wake that core. Dual DoD B OPEN.
+     */
+    {
+        u32 u32Next = thr_index(pNext);
+
+        if (u32Next < GJ_MAX_THREADS &&
+            (pNext->u32Flags &
+             (GJ_THR_F_USER_ENTRY | GJ_THR_F_USER32_ENTRY)) != 0 &&
+            thr_ok_on_cpu(u32Next, cpu_id()) == 0) {
+            if (pCur != NULL && pCur->u32State == GJ_THR_RUNNABLE) {
+                pCur->u32State = GJ_THR_RUNNING;
+            }
+            thread_resched_cpu(sched_user_ap());
+            g_u32SchedNest = 0u;
+            return;
+        }
     }
     pNext->u32State = GJ_THR_RUNNING;
     sched_soft_note_run();
@@ -4461,6 +5748,20 @@ schedule_body(void)
      * Keep TSS.RSP0 on the dedicated IRQ stack so a parked thr's aKstack is
      * never the ring-3 interrupt stack of another thr.
      */
+    /*
+     * Other CPU must see pCurrent before the
+     * switch or both load this stack. Until
+     * trampoline or the resume below, schedule
+     * must not save the old rsp into pNext.
+     * Dual DoD B OPEN.
+     */
+    {
+        u32 u32Cpu = cpu_id();
+
+        if (u32Cpu < GJ_CPU_STATIC_MAX) {
+            s_afSwitchArm[u32Cpu] = 1u;
+        }
+    }
     cpu_set_current_thread(pNext);
     tss_use_irq_rsp0();
     u64KerCr3 = vmm_kernel_cr3() ? vmm_kernel_cr3() : cpu_read_cr3();
@@ -4482,6 +5783,14 @@ schedule_body(void)
     } else {
         switch_context(&pCur->u64Rsp, pNext->u64Rsp);
     }
+    {
+        u32 u32Cpu = cpu_id();
+
+        /* Resumed on our stack. The fresh path clears this in trampoline. */
+        if (u32Cpu < GJ_CPU_STATIC_MAX) {
+            s_afSwitchArm[u32Cpu] = 0u;
+        }
+    }
 
     /* Resumed on this thr's stack (locals are this schedule() invocation). */
     pNow = thread_current();
@@ -4497,7 +5806,7 @@ schedule_body(void)
      * not dead. UDX user with a process AS switches to child CR3 below.
      * LINUX still refuses cr3==0. Dual DoD B OPEN.
      */
-    if (pNow->pProc != NULL && thr_user_as_dead(pNow) != 0) {
+    if (thr_proc_ok(pNow->pProc) != NULL && thr_user_as_dead(pNow) != 0) {
         int fUserish = thr_is_userish(pNow);
         const char *pszClass;
 
@@ -4535,11 +5844,15 @@ schedule_body(void)
         g_u32SchedNest = 0u;
         return;
     }
-    if (thr_wants_process_cr3(pNow) != 0 && pNow->pProc != NULL &&
-        pNow->pProc->u64Cr3 != 0) {
-        g_u64SoftSchedAsAct++;
-    } else if (thr_wants_process_cr3(pNow) != 0 && pNow->u64Cr3 != 0) {
-        g_u64SoftSchedCr3Own++;
+    {
+        struct gj_process *pAs = thr_proc_ok(pNow->pProc);
+
+        if (thr_wants_process_cr3(pNow) != 0 && pAs != NULL &&
+            pAs->u64Cr3 != 0) {
+            g_u64SoftSchedAsAct++;
+        } else if (thr_wants_process_cr3(pNow) != 0 && pNow->u64Cr3 != 0) {
+            g_u64SoftSchedCr3Own++;
+        }
     }
     thr_user_as_activate(pNow);
     /* Restore this thr's SYSCALL return target, then its SYSCALL kstack. */
@@ -4559,11 +5872,69 @@ sched_preempt_if_due(void)
     if (g_u32SchedNest != 0u) {
         return;
     }
+    {
+        u32 u32Cpu = cpu_id();
+
+        if (u32Cpu < GJ_CPU_STATIC_MAX && s_afSwitchArm[u32Cpu] != 0u) {
+            return;
+        }
+    }
     if (cpu_preempt_depth() != 0u) {
         return;
     }
+    /*
+     * Syscall exit was switching to the NIC
+     * before the next userspace instruction.
+     * The listener stopped after dup. Leave
+     * this yield for the NIC. Dual DoD B OPEN.
+     */
+    {
+        struct gj_thread *pCur = thread_current();
+        u32 u32Idx;
+
+        if (pCur != NULL) {
+            u32Idx = thr_index(pCur);
+            if (pick_tag_sshd_family(u32Idx) != 0 ||
+                pick_child_of_sshd(u32Idx) != 0) {
+                return;
+            }
+        }
+    }
     if (thread_yield_pending() == 0) {
         return;
+    }
+    /*
+     * NIC probe keeps the user core until an echo has
+     * been answered. After that, sshd and the NIC
+     * switch by tag, including the SYN-ACK wake.
+     * The yield tick is already cleared.
+     * Dual DoD B OPEN.
+     */
+    {
+        struct gj_thread *pCur = thread_current();
+
+        if (pCur != NULL &&
+            pick_thr_is_rtl_udx(thr_index(pCur)) != 0 &&
+            net_tcp_acceptq_estab22() == 0) {
+            /*
+             * After one echo, schedule_body switches to
+             * a runnable sshd by tag. That path does not
+             * call pick_next. 0.1.619 hung in the walk.
+             * 0.1.634 entered here for a RUNNING sshd
+             * and the wire poll stopped. Dual DoD B OPEN.
+             */
+            if (net_eth_icmp_echoes() == 0u ||
+                (pick_tagged_runnable("sshd") == NULL &&
+                 pick_sshd_runnable_rr() == NULL)) {
+                return;
+            }
+        }
+        /*
+         * 0.1.623 held sshd here after estab because
+         * SYN-ACK does not bump bytes_tx. The NIC
+         * never transmitted it. Let the yield switch
+         * by tag. Dual DoD B OPEN.
+         */
     }
     /* Timer iretq restores the interrupted RFLAGS. Do not sti here. */
     schedule_body();
@@ -4642,6 +6013,14 @@ thread_exit(void)
      * switch. schedule() itself must not refuse. Dual DoD A/B OPEN.
      */
     g_u32SchedNest = 0u;
+    {
+        u32 u32Cpu = cpu_id();
+
+        /* Bad switch exits the published next. Let schedule() run. */
+        if (u32Cpu < GJ_CPU_STATIC_MAX) {
+            s_afSwitchArm[u32Cpu] = 0u;
+        }
+    }
     g_u64SoftExitN++;
     if (pThr != NULL && thr_index(pThr) >= GJ_MAX_THREADS) {
         pThr = NULL;
@@ -4660,7 +6039,7 @@ thread_exit(void)
     for (;;) {
         /* schedule() returns only when this thr is still current.
          * sti so a timer can switch to someone runnable. */
-        __asm__ volatile ("sti; hlt" ::: "memory");
+        cpu_idle_hlt();
     }
 }
 
@@ -4710,6 +6089,53 @@ scheduler_run(void)
     for (;;) {
         /* Full thr stack - H1 poll own; never IRQ. virtio/UDX later same. */
         sched_thr_net_eth_poll();
+#if GJ_XHCI_MSC_PROBE
+        {
+            static u64 s_u64PersistTick;
+            static u32 s_u32PersistLen;
+            static u8 s_u8PersistRetry;
+            static u8 s_aPersist[4u * 1024u];
+            extern int xhci_msc_stick_log_ready(void);
+            extern int xhci_msc_stick_log_write(const void *pBuf, u32 cb);
+            extern int xhci_msc_retry_if_needed(void);
+            u64 u64Now;
+            u32 u32Len;
+            u32 u32Off;
+
+            /*
+             * Idle HLT makes a loop counter take hours to fire.
+             * 0.1.799 never wrote the stick. Use the 100 Hz tick.
+             * Two retries: about 2 s, then about 15 s if still down.
+             */
+            u64Now = apic_timer_ticks();
+            if (s_u8PersistRetry < 2u &&
+                xhci_msc_stick_log_ready() == 0 &&
+                ((s_u8PersistRetry == 0u && u64Now >= 200ull) ||
+                 (s_u8PersistRetry == 1u && u64Now >= 1500ull))) {
+                s_u8PersistRetry++;
+                (void)xhci_msc_retry_if_needed();
+            }
+            /* A 32 KiB stick write on this loop stalled the NIC. */
+            if (u64Now - s_u64PersistTick >= 100ull &&
+                xhci_msc_stick_log_ready() != 0) {
+                s_u64PersistTick = u64Now;
+                u32Len = klog_len();
+                if (u32Len == s_u32PersistLen) {
+                    u32Len = 0u;
+                }
+                s_u32PersistLen = klog_len();
+                u32Off = 0u;
+                if (u32Len > (u32)sizeof(s_aPersist)) {
+                    u32Off = u32Len - (u32)sizeof(s_aPersist);
+                    u32Len = (u32)sizeof(s_aPersist);
+                }
+                if (u32Len != 0u &&
+                    klog_copy(u32Off, s_aPersist, u32Len) == u32Len) {
+                    (void)xhci_msc_stick_log_write(s_aPersist, u32Len);
+                }
+            }
+        }
+#endif
         session_input_poll(); /* fan-in virtio-input for session */
         /*
          * Do not poll the 8042 here. A stuck OBF looks like
@@ -4724,8 +6150,8 @@ scheduler_run(void)
             struct gj_thread *pIdle = cpu_idle(cpu_id());
 
             if (pNext == pIdle || pNext == thread_current()) {
-                /* Same KVM hlt stall as schedule_body. Keep polling. */
-                __asm__ volatile ("sti; pause" ::: "memory");
+                /* hlt does not wake on this KVM. Stay in guest mode. */
+                cpu_idle_hlt();
             } else {
                 __asm__ volatile ("pause");
             }
@@ -4771,8 +6197,8 @@ scheduler_run_ap(void)
             struct gj_thread *pNext = pick_next();
 
             if (pNext == pIdle || pNext == thread_current()) {
-                /* Bare HLT stays asleep if schedule() left IF clear. */
-                __asm__ volatile ("sti; hlt" ::: "memory");
+                /* Same as the BSP: hlt is not resumed here. */
+                cpu_idle_hlt();
             } else {
                 __asm__ volatile ("pause");
             }

@@ -228,6 +228,9 @@ i64 gj_linux_cold_close(struct gj_linux_regs *pRegs);
  */
 int gj_linux_cold_fd_ok(i64 i64Fd);
 
+/* Dup2 name -> canonical tcp/lo fd. Same fd if it is not an alias. */
+i64 gj_linux_cold_fd_canon(i64 i64Fd);
+
 /**
  * 1 iff accepted ESTAB in net_tcp 96..111 whose LCN name is vacated
  * (canon[fd] < 0). 0 for listen, live identity (canon[fd]==fd), non-tcp.
@@ -261,6 +264,12 @@ i64 gj_linux_cold_dup2(struct gj_linux_regs *pRegs);
 void gj_linux_cold_fork_dup_names(void);
 
 struct gj_process;
+
+/* Child inherits the parent's private stdio socket. */
+void gj_linux_cold_fork_stdio(struct gj_process *pChild,
+			      struct gj_process *pSrc);
+/* Drop this process's private stdio hold at death. */
+void gj_linux_cold_exit_stdio(struct gj_process *pProc);
 
 /**
  * linux_execve image replace: drop this process's extra-hold leftover on

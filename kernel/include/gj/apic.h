@@ -111,6 +111,9 @@ void apic_timer_hz(u32 u32Hz);
  */
 void apic_timer_start_local(void);
 
+/** Re-program this CPU's timer after an x2APIC enable. No-op in periodic mode. */
+void apic_timer_rearm(void);
+
 /** Cumulative APIC timer IRQ ticks on the BSP (mono-driving path). */
 u64  apic_timer_ticks(void);
 

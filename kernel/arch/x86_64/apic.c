@@ -98,8 +98,11 @@
 #define LAPIC_ICR_HIGH     0x310u
 #define LAPIC_SVR_ENABLE   (1u << 8)
 #define LAPIC_TIMER_PERIODIC (1u << 17)
+#define LAPIC_TIMER_TSCDEADLINE (1u << 18)
 #define LAPIC_TIMER_MASKED   (1u << 16)
 #define LAPIC_TIMER_ONESHOT  0u
+#define IA32_TSC_DEADLINE_MSR 0x6E0u
+#define IA32_PLATFORM_INFO_MSR 0xCEu
 #define LAPIC_TIMER_VEC    48u
 #define LAPIC_IPI_RESCHED_VEC GJ_APIC_IPI_RESCHED_VEC
 #define LAPIC_IPI_TLB_VEC     GJ_APIC_IPI_TLB_VEC
@@ -166,6 +169,9 @@ static volatile u64   g_aCpuTicks[GJ_CPU_STATIC_MAX];
 static u64            g_u64BusHz;      /* timer counts per second (after /16) */
 static u64            g_u64NsecPerTick;
 static u32            g_u32PeriodInit;
+static int            g_fTscDeadline;
+static u64            g_u64TscPerTick;
+static u32            g_u32TscSrc;
 
 /* Soft cal observability (sticky). */
 static u32            g_u32CalStatus = GJ_APIC_CAL_NONE;
@@ -928,6 +934,179 @@ apic_soft_inventory(const char *szVia)
             (unsigned)APIC_H1_NET_ETH_POLL_FROM);
 }
 
+/* Kept; not used to select the mono clock. */
+__attribute__((unused)) static u8
+apic_inb(u16 u16Port)
+{
+    u8 u8Val;
+
+    __asm__ volatile ("inb %1, %0" : "=a"(u8Val) : "Nd"(u16Port));
+    return u8Val;
+}
+
+__attribute__((unused)) static void
+apic_outb(u16 u16Port, u8 u8Val)
+{
+    __asm__ volatile ("outb %0, %1" : : "a"(u8Val), "Nd"(u16Port));
+}
+
+static u64 apic_rdtsc(void);
+
+/*
+ * Channel 2, mode 0. Channel 0 stays the 100 Hz tick.
+ * QEMU 8.2 -cpu host returns zeros for CPUID 0x15 and 0x16, and KVM's
+ * PLATFORM_INFO guest value has no non-turbo ratio, so this count is
+ * the rate those leaves do not provide. 1193182 Hz is the 8254 clock.
+ */
+__attribute__((unused)) static u64
+apic_tsc_from_pit(void)
+{
+    u8 u8Gate;
+    u8 u8Lo;
+    u8 u8Hi;
+    u16 u16A;
+    u16 u16B;
+    u32 u32Spins;
+    u32 u32Delta;
+    u64 u64T0;
+    u64 u64T1;
+    u64 u64Hz;
+
+    u8Gate = apic_inb(0x61);
+    apic_outb(0x61, (u8)((u8Gate & (u8)~0x02u) | 0x01u));
+    apic_outb(0x43, 0xB0);
+    apic_outb(0x42, 0xFF);
+    apic_outb(0x42, 0xFF);
+
+    u8Hi = 0;
+    u16A = 0;
+    u32Spins = 0;
+    do {
+        apic_outb(0x43, 0x80);
+        u8Lo = apic_inb(0x42);
+        u8Hi = apic_inb(0x42);
+        u16A = (u16)u8Lo | ((u16)u8Hi << 8);
+        u32Spins++;
+    } while (u8Hi != 0xFFu && u32Spins < 100000u);
+
+    u64T0 = apic_rdtsc();
+    u16B = u16A;
+    if (u8Hi == 0xFFu) {
+        u32Spins = 0;
+        do {
+            apic_outb(0x43, 0x80);
+            u8Lo = apic_inb(0x42);
+            u8Hi = apic_inb(0x42);
+            u16B = (u16)u8Lo | ((u16)u8Hi << 8);
+            u32Spins++;
+        } while ((u16)(u16A - u16B) < 5000u && u16B <= u16A &&
+                 u32Spins < 2000000u);
+    }
+    u64T1 = apic_rdtsc();
+    apic_outb(0x61, u8Gate);
+
+    if (u16B > u16A || u64T1 <= u64T0) {
+        return 0;
+    }
+    u32Delta = (u32)(u16A - u16B);
+    if (u32Delta < 1000u) {
+        return 0;
+    }
+    u64Hz = (u64T1 - u64T0) * 1193182ull / (u64)u32Delta;
+    if (u64Hz < 100000000ull || u64Hz > 10000000000ull) {
+        return 0;
+    }
+    return u64Hz;
+}
+
+__attribute__((unused)) static u64
+apic_tsc_hz(void)
+{
+    u32 u32A;
+    u32 u32B;
+    u32 u32C;
+    u32 u32D;
+    u64 u64Plat;
+    u32 u32Ratio;
+    u64 u64Hz;
+
+    g_u32TscSrc = 0;
+    u32A = 0x15u;
+    u32C = 0;
+    __asm__ volatile ("cpuid"
+                      : "+a"(u32A), "=b"(u32B), "+c"(u32C), "=d"(u32D));
+    if (u32A != 0u && u32B != 0u && u32C != 0u) {
+        g_u32TscSrc = 1u;
+        return ((u64)u32C * (u64)u32B) / (u64)u32A;
+    }
+    u32A = 0x16u;
+    u32C = 0;
+    __asm__ volatile ("cpuid"
+                      : "+a"(u32A), "=b"(u32B), "+c"(u32C), "=d"(u32D));
+    if (u32A != 0u) {
+        g_u32TscSrc = 2u;
+        return (u64)u32A * 1000000ull;
+    }
+    u64Plat = rdmsr(IA32_PLATFORM_INFO_MSR);
+    u32Ratio = (u32)((u64Plat >> 8) & 0xffu);
+    if (u32Ratio != 0u) {
+        g_u32TscSrc = 3u;
+        return (u64)u32Ratio * 100000000ull;
+    }
+    u64Hz = apic_tsc_from_pit();
+    if (u64Hz != 0ull) {
+        g_u32TscSrc = 4u;
+    }
+    return u64Hz;
+}
+
+__attribute__((unused)) static int
+apic_tsc_deadline_supported(void)
+{
+    u32 u32A;
+    u32 u32B;
+    u32 u32C;
+    u32 u32D;
+
+    u32A = 1u;
+    u32C = 0;
+    __asm__ volatile ("cpuid"
+                      : "+a"(u32A), "=b"(u32B), "+c"(u32C), "=d"(u32D));
+    return (u32C & (1u << 24)) != 0u ? 1 : 0;
+}
+
+static u64
+apic_rdtsc(void)
+{
+    u32 u32Lo;
+    u32 u32Hi;
+
+    __asm__ volatile ("rdtsc" : "=a"(u32Lo), "=d"(u32Hi));
+    return ((u64)u32Hi << 32) | u32Lo;
+}
+
+static void
+apic_deadline_arm(void)
+{
+    u64 u64Now;
+
+    if (g_fTscDeadline == 0 || g_u64TscPerTick == 0ull) {
+        return;
+    }
+    u64Now = apic_rdtsc();
+    wrmsr(IA32_TSC_DEADLINE_MSR, u64Now + g_u64TscPerTick);
+}
+
+void
+apic_timer_rearm(void)
+{
+    if (g_fTscDeadline == 0) {
+        return;
+    }
+    lapic_w(LAPIC_TIMER_LVT, LAPIC_TIMER_TSCDEADLINE | LAPIC_TIMER_VEC);
+    apic_deadline_arm();
+}
+
 void
 apic_timer_irq(void)
 {
@@ -978,6 +1157,8 @@ apic_timer_irq(void)
         lapic_w(LAPIC_EOI, 0);
         apic_soft_inc64(&g_u64SoftEoiMmio);
     }
+    /* One-shot. The next deadline is what lets KVM wake HLT. */
+    apic_deadline_arm();
     /* net_eth_poll: never - run-loop only (H1 Dual DoD B residual). */
     /* Soft!=product · dual_dod_b_irq_safe · no_net_eth_poll on timer IRQ. */
 }
@@ -1482,6 +1663,7 @@ void
 apic_timer_hz(u32 u32Hz)
 {
     u32 u32Init;
+    int fDead;
 
     if (!g_fReady || u32Hz == 0) {
         apic_soft_inc64(&g_u64SoftTimerHzSkip);
@@ -1507,18 +1689,28 @@ apic_timer_hz(u32 u32Hz)
     g_u32PeriodInit = u32Init;
     g_u64NsecPerTick = 1000000000ull / (u64)u32Hz;
 
+    /*
+     * TSC-deadline does not wake HLT on this KVM (-cpu host). Do not
+     * arm it and do not hand mono to the APIC. g_fTscDeadline stays 0
+     * so the periodic LAPIC runs and PIT keeps the clock.
+     * Dual DoD A/B stay OPEN.
+     */
+    g_fTscDeadline = 0;
+    fDead = 0;
+
     lapic_w(LAPIC_TIMER_DIV, LAPIC_DIV_16);
     lapic_w(LAPIC_TIMER_INIT, u32Init);
     lapic_w(LAPIC_TIMER_LVT, LAPIC_TIMER_PERIODIC | LAPIC_TIMER_VEC);
 
     if (g_fCalibrated) {
-        timer_set_apic_source(g_u64NsecPerTick);
-        kprintf("apic: timer %u Hz init=%u nsec/tick=%lu bus_hz=%lu (mono=APIC)\n",
+        kprintf("apic: timer %u Hz init=%u nsec/tick=%lu bus_hz=%lu (mono=PIT)\n",
                 u32Hz, u32Init, (unsigned long)g_u64NsecPerTick,
                 (unsigned long)g_u64BusHz);
     } else {
-        kprintf("apic: timer ~%u Hz init=%u (uncalibrated status=%u)\n",
-                u32Hz, u32Init, (unsigned)g_u32CalStatus);
+        kprintf("apic: timer ~%u Hz init=%u (uncalibrated status=%u "
+                "deadline=%d src=%u)\n",
+                u32Hz, u32Init, (unsigned)g_u32CalStatus, fDead,
+                (unsigned)g_u32TscSrc);
     }
     /* Wave 12: full soft inventory after periodic program (PASS when cal OK). */
     apic_soft_inventory("timer_hz");
@@ -1686,6 +1878,11 @@ apic_timer_start_local(void)
         g_pLapic = (volatile u32 *)(gj_vaddr_t)(u64Base & 0xfffff000ull);
     }
     lapic_w(LAPIC_SVR, LAPIC_SVR_ENABLE | 0xFFu);
+    if (g_fTscDeadline != 0) {
+        lapic_w(LAPIC_TIMER_LVT, LAPIC_TIMER_TSCDEADLINE | LAPIC_TIMER_VEC);
+        apic_deadline_arm();
+        return;
+    }
     lapic_w(LAPIC_TIMER_DIV, LAPIC_DIV_16);
     lapic_w(LAPIC_TIMER_INIT, u32Init);
     lapic_w(LAPIC_TIMER_LVT, LAPIC_TIMER_PERIODIC | LAPIC_TIMER_VEC);

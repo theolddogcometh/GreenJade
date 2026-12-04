@@ -2626,7 +2626,8 @@ gj_linux_hot_getsockname(struct gj_linux_regs *pRegs)
     if (pRegs == NULL) {
         return -LINUX_EINVAL;
     }
-    i64Fd = (i64)pRegs->u64Arg0;
+    /* dup2(accepted, 0) is an alias, not a tcp slot. */
+    i64Fd = gj_linux_cold_fd_canon((i64)pRegs->u64Arg0);
     if (!hot_sock_fd_gate(i64Fd, &fTcp)) {
         return -LINUX_EBADF;
     }
@@ -2698,7 +2699,7 @@ gj_linux_hot_getpeername(struct gj_linux_regs *pRegs)
     if (pRegs == NULL) {
         return -LINUX_EINVAL;
     }
-    i64Fd = (i64)pRegs->u64Arg0;
+    i64Fd = gj_linux_cold_fd_canon((i64)pRegs->u64Arg0);
     if (!hot_sock_fd_gate(i64Fd, &fTcp)) {
         return -LINUX_EBADF;
     }
@@ -5639,50 +5640,61 @@ gj_linux_hot_mmap(struct gj_linux_regs *pRegs)
          * Success returns mapped VA. MAP_ANONYMOUS path is separate below.
          * Non-ram / unsupported fd types stay ENOSYS (product vfs door OPEN).
          */
-        if (pProc != NULL && vfs_ram_fd_ok(i64Fd)) {
+        if (pProc != NULL) {
+            struct gj_process *pSave;
+            int fOk;
+
+            /* fd_select_tab uses the thread PCB. Bind the caller first. */
+            pSave = hot_bind_calling_user();
+            fOk = vfs_ram_fd_ok(i64Fd);
             /* Linux mmap: offset must be page-aligned (4 KiB). */
-            if ((u64Off & 0xfffull) != 0) {
+            if (fOk != 0 && (u64Off & 0xfffull) != 0) {
+                hot_unbind_calling_user(pSave);
                 return -LINUX_EINVAL;
             }
-            va = memobj_map_file_fd(pProc, i64Fd, u64Addr,
-                                    (size_t)u64Len, u32VmmProt, fFixed,
-                                    u64Off);
-            if (va != 0) {
-                g_u64ResMmapFilePass++;
-                /*
-                 * Greppable: linux_hot: mmap file soft PASS
-                 * greppable: linux_hot: residual mmap lean
-                 * Soft!=product · G-AC-1 · once-lamp only (no stamp storms).
-                 */
-                if (g_fResMmapLeanOnce == 0u) {
-                    g_fResMmapLeanOnce = 1u;
-                    kprintf_inv("linux_hot: mmap file soft PASS va=0x%lx "
-                            "fd=%ld len=%lu off=0x%lx\n",
-                            (unsigned long)va, (long)i64Fd,
-                            (unsigned long)u64Len, (unsigned long)u64Off);
-                    kprintf_inv("linux_hot: residual mmap lean via=file_pass "
-                            "va=0x%lx fd=%ld len=%lu pass=%lu enosys=%lu "
-                            "fixed=%d page_round=%lu Soft!=product G-AC-1\n",
-                            (unsigned long)va, (long)i64Fd,
-                            (unsigned long)u64Len,
-                            (unsigned long)g_u64ResMmapFilePass,
-                            (unsigned long)g_u64ResMmapFileEnosys,
-                            fFixed,
-                            (unsigned long)g_u64ResMmapPageRound);
-                    hot_residual_lean_once("mmap_file_pass");
+            if (fOk != 0) {
+                va = memobj_map_file_fd(pProc, i64Fd, u64Addr,
+                                        (size_t)u64Len, u32VmmProt, fFixed,
+                                        u64Off);
+                hot_unbind_calling_user(pSave);
+                if (va != 0) {
+                    g_u64ResMmapFilePass++;
+                    /*
+                     * Greppable: linux_hot: mmap file soft PASS
+                     * greppable: linux_hot: residual mmap lean
+                     * Soft!=product · G-AC-1 · once-lamp only (no stamp storms).
+                     */
+                    if (g_fResMmapLeanOnce == 0u) {
+                        g_fResMmapLeanOnce = 1u;
+                        kprintf_inv("linux_hot: mmap file soft PASS va=0x%lx "
+                                "fd=%ld len=%lu off=0x%lx\n",
+                                (unsigned long)va, (long)i64Fd,
+                                (unsigned long)u64Len, (unsigned long)u64Off);
+                        kprintf_inv("linux_hot: residual mmap lean via=file_pass "
+                                "va=0x%lx fd=%ld len=%lu pass=%lu enosys=%lu "
+                                "fixed=%d page_round=%lu Soft!=product G-AC-1\n",
+                                (unsigned long)va, (long)i64Fd,
+                                (unsigned long)u64Len,
+                                (unsigned long)g_u64ResMmapFilePass,
+                                (unsigned long)g_u64ResMmapFileEnosys,
+                                fFixed,
+                                (unsigned long)g_u64ResMmapPageRound);
+                        hot_residual_lean_once("mmap_file_pass");
+                    }
+                    return (i64)va;
                 }
-                return (i64)va;
+                /*
+                 * ram fd present but snapshot/map failed (OOM, non-regular,
+                 * region full, > GJ_MEMOBJ_MAX_PAGES). Not a permanent
+                 * ENOSYS-only path - soft miss with proper errno.
+                 */
+                kprintf_inv("linux_hot: mmap file soft FAIL fd=%ld len=%lu "
+                        "off=0x%lx (ENOMEM soft)\n",
+                        (long)i64Fd, (unsigned long)u64Len,
+                        (unsigned long)u64Off);
+                return -LINUX_ENOMEM;
             }
-            /*
-             * ram fd present but snapshot/map failed (OOM, non-regular,
-             * region full, > GJ_MEMOBJ_MAX_PAGES). Not a permanent
-             * ENOSYS-only path - soft miss with proper errno.
-             */
-            kprintf_inv("linux_hot: mmap file soft FAIL fd=%ld len=%lu "
-                    "off=0x%lx (ENOMEM soft)\n",
-                    (long)i64Fd, (unsigned long)u64Len,
-                    (unsigned long)u64Off);
-            return -LINUX_ENOMEM;
+            hot_unbind_calling_user(pSave);
         }
         /*
          * Greppable: linux_hot: mmap file soft ENOSYS (non-vfs_ram / no proc)
@@ -6074,6 +6086,16 @@ sleep_timespec(const struct linux_timespec *pTs)
         u64Deadline = timer_mono_nsec() + u64Delta;
         timer_sleep_until(u64Deadline);
         g_u64MonoNsec = timer_mono_nsec();
+        /*
+         * Banner retransmit walk runs from net_tcp_poll. ICMP does not
+         * call it. 0.1.651 polled while the ident was still owed, before
+         * enqueue, and the banner never left. Poll only after enqueue.
+         * This is after hlt returns. No yield. Dual DoD B stays OPEN.
+         */
+        if (net_tcp_ident22_waiting_any() != 0 &&
+            net_tcp_ident22_owed() == 0) {
+            net_tcp_poll();
+        }
     } else {
         g_u64MonoNsec += u64Delta;
     }

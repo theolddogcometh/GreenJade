@@ -311,6 +311,8 @@ void thread_exit(void);
  * pBlockObj + u32Tag form the wake key; see EXCEPT_TAG_* for exception port.
  */
 void thread_block(void *pBlockObj, u32 u32Tag);
+/* 1 if some thread is BLOCKED on this object and tag. */
+int thread_is_blocked_on(void *pObj, u32 u32Tag);
 
 /**
  * Drop flag 4 on the current thread. A finished pty child

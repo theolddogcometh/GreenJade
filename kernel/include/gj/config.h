@@ -40,10 +40,11 @@
  * greppable: GJ_IMAGE_VERSION | test what you fly | v0.1. | 0.2.0
  */
 #ifndef GJ_IMAGE_VERSION
-/* Fly cut: user NIC and xHCI leave
- * the kernel core for the user core.
- * Dual DoD A/B OPEN. */
-#define GJ_IMAGE_VERSION  "0.1.566"
+/* Fly cut: stick log on the 100 Hz tick.
+ * Two later retries wait longer, then
+ * the write is synced. Dual DoD A and B
+ * stay OPEN. */
+#define GJ_IMAGE_VERSION  "0.1.800"
 
 /* 1: GOP fast log keeps linux: r8169 /
  * register_netdev / exec. Other soft
@@ -68,7 +69,8 @@
  * greppable: GJ_XHCI_MSC_PROBE Soft!=product freestanding USB SKIP
  */
 #ifndef GJ_XHCI_MSC_PROBE
-#define GJ_XHCI_MSC_PROBE  0
+/* Operator 2026-12-03: write GJ-PERSIST/logs. Dual DoD A stays OPEN. */
+#define GJ_XHCI_MSC_PROBE  1
 #endif
 
 /*

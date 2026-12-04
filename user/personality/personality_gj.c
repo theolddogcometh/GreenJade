@@ -83,6 +83,7 @@
 _Static_assert(GJ_SYS_YIELD == 484, "GJ_SYS_YIELD");
 _Static_assert(GJ_SYS_EXIT == 485, "GJ_SYS_EXIT");
 _Static_assert(GJ_SYS_DEBUG_LOG == 486, "GJ_SYS_DEBUG_LOG");
+_Static_assert(GJ_SYS_KTRACE == 487, "GJ_SYS_KTRACE");
 
 /*
  * gj_linux_regs wire size is 64 bytes (8 x u64; i64Ret at offset 56).

@@ -53,6 +53,7 @@ extern "C" {
 
 /* Diagnostics / scheduling — private band (not Linux read/write/open). */
 #define GJ_SYS_DEBUG_LOG         486  /* arg0=user buf arg1=len → bytes written */
+#define GJ_SYS_KTRACE            487  /* arg0=op 1 on, 0 off, 2 pull; BSD ktrace is not linked */
 #define GJ_SYS_YIELD             484  /* voluntary reschedule; args ignored */
 #define GJ_SYS_EXIT              485  /* arg0=status; terminate current task */
 
@@ -656,6 +657,15 @@ static inline void gj_exit(int code)
 static inline long gj_debug_log(const char *sz, long cb)
 {
     return gj_syscall2(GJ_SYS_DEBUG_LOG, (long)(uintptr_t)sz, cb);
+}
+/**
+ * Syscall trace (GJ_SYS_KTRACE). op 1 enables, 0 disables, 2 copies the
+ * text log into pBuf. OpenBSD ktrace(1) is reference-only under
+ * third_party/bsd/openbsd-ktrace/ and is not this call.
+ */
+static inline long gj_ktrace(long op, void *pBuf, long cb)
+{
+    return gj_syscall3(GJ_SYS_KTRACE, op, (long)(uintptr_t)pBuf, cb);
 }
 
 /* Door IPC (cold server / protonrt path) */

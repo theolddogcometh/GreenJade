@@ -2563,9 +2563,10 @@ status: Dual DoD A and B OPEN. Stick log files were not written. MSC did not bec
 
 
 
+
 ## 0.1.801
 date: 2026-12-15
-commit: e533d5b0c-dirty
+commit: 4033b9f8e-dirty
 elf-sha256: b5fd1983a74621bc7314b2a91b696f363b9e12f22e83b92cc2f1abbef42b46c5
-score: Listener reaps the sshd session parent. The previous ELF on the laptop answered ping and a typed ssh -tt. This 0.1.801 image is packed for the operator to flash and has not booted yet.
-status: Dual DoD A and B OPEN. Packed, not flashed, not booted as 0.1.801.
+score: Hardware USB boot. UDP port 9 returned one 1400-byte window: image version 0.1.801, UEFI, GOP 1920x1080. Ping was 2/2 to 10.200.125.50, neighbor 2c:56:dc:0b:6a:13. SSH reached the server and the hwtest and lab keys were refused. The next UDP window timed out and ping went to 0/2.
+status: Dual DoD A and B OPEN. Hardware boot proved the stamp. Login was not completed.

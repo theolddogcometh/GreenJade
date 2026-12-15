@@ -559,6 +559,9 @@ static struct tcp_sock g_aT[TCP_MAX];
 /* sshd-session + poll rtx + input ACK share slots; no other lock. */
 static struct gj_spinlock g_lockT = GJ_SPINLOCK_INIT;
 static u32 g_u32LockHeld;
+static u8 s_u8Fin22Kick;
+static u8 s_u8Acc2Wake;
+static u8 s_u8Syn22N;
 static u32 g_u32Accepts;
 
 static void
@@ -599,7 +602,6 @@ tcp_lastseg_keep(u32 u32S, u32 u32Seq)
  */
 #define TCP_SSH_SMALL_MAX 128u
 /* POLLOUT stand-in: >SMALL_MAX <MSS so 500–900 B EAGAIN is honest. Not 0 (229). */
-#define TCP_SSH_POLLOUT_PROBE 512u
 
 static int tcp_slot_ident22_waiting(u32 u32S);
 static int tcp_slot_ident22_never_enq(u32 u32S);
@@ -710,6 +712,35 @@ net_tcp_ssh_post_auth(void)
 }
 
 /*
+ * Peer FIN drops ESTABLISHED, so post_auth goes false.
+ * The ppoll yield after that does not return, and the
+ * session never sees CLOSE_WAIT as POLLIN.
+ */
+int
+net_tcp_ssh_peer_fin(void)
+{
+	u32 i;
+
+	for (i = 0; i < TCP_MAX; i++) {
+		u8 u8St;
+
+		if (g_aT[i].u8Used == 0u || g_aT[i].u8IsLoop != 0u) {
+			continue;
+		}
+		if (g_aT[i].u16Lport != (u16)TCP_SOFT_SSH_PORT) {
+			continue;
+		}
+		u8St = g_aT[i].u8State;
+		if (u8St == ST_CLOSE_WAIT || u8St == ST_FIN_WAIT1 ||
+		    u8St == ST_FIN_WAIT2 || u8St == ST_TIME_WAIT ||
+		    u8St == ST_LAST_ACK) {
+			return 1;
+		}
+	}
+	return 0;
+}
+
+/*
  * SSH banner is about 22 bytes; a minimum above that is after the banner
  * was accepted. Dual DoD B OPEN.
  */
@@ -760,6 +791,8 @@ net_tcp_ssh_past_kex(void)
 	}
 	return 0;
 }
+
+#define TCP_SSH_POLLOUT_PROBE 512u
 
 /*
  * POLLOUT while UDX :22 unacked: probe >SMALL_MAX so unique next-seq
@@ -3394,6 +3427,25 @@ net_tcp_poll_mask(i64 i64Fd, u32 u32Want)
 				u32 u32Una = pSock->u32SndNxt - pSock->u32SndUna;
 				u32 u32Sent = pSock->u32SndNxt -
 					(0x1000u + u32Slot * 0x100u);
+
+				/*
+				 * The 7dd71d56 hang polls after 2090
+				 * sent bytes. 3000 never flips, so
+				 * in-flight data strips POLLOUT and
+				 * the channel confirm is not written.
+				 * 1900 is past the pre-accept 1666.
+				 */
+				if (pSock->u8PostAuth == 0u &&
+				    pSock->u32TxApp > 1900u) {
+					static u8 s_u8Post1900;
+
+					pSock->u8PostAuth = 1u;
+					if (s_u8Post1900 == 0u) {
+						s_u8Post1900 = 1u;
+						kprintf("net_tcp: postauth tx=%u\n",
+						        (unsigned)pSock->u32TxApp);
+					}
+				}
 				/*
 				 * After the server send passes userauth,
 				 * the channel confirm is queued and ppoll
@@ -5449,6 +5501,15 @@ net_tcp_input(const u8 *pFrame, u32 cb)
 	 * drop the ghost 4-tuple so a new SYN can mint. Live ESTABLISHED
 	 * is KEX — tcp_slot_reclaim22 is 0. Dual DoD B OPEN.
 	 */
+	if ((flags & FL_SYN) && !(flags & FL_ACK) &&
+	    dport == (u16)TCP_SOFT_SSH_PORT) {
+		if (s_u8Syn22N < 3u) {
+			s_u8Syn22N++;
+			kprintf("net_tcp: syn22 n=%u sport=%u cs=%d ls=%d\n",
+			        (unsigned)s_u8Syn22N, (unsigned)sport, cs, ls);
+		}
+	}
+
 	if ((flags & FL_SYN) && !(flags & FL_ACK) && cs >= 0 &&
 	    tcp_slot_reclaim22((u32)cs) != 0) {
 		memset(&g_aT[cs], 0, sizeof(g_aT[cs]));
@@ -5474,6 +5535,11 @@ net_tcp_input(const u8 *pFrame, u32 cb)
 		}
 		if (g_aT[ls].u8Pending >= g_aT[ls].u8Backlog) {
 			tcp_soft_bump(&g_soft.u64InputSynDrop);
+			if (dport == (u16)TCP_SOFT_SSH_PORT && s_u8Syn22N == 2u) {
+				kprintf("net_tcp: syn22 drop pend=%u back=%u\n",
+				        (unsigned)g_aT[ls].u8Pending,
+				        (unsigned)g_aT[ls].u8Backlog);
+			}
 			/* Grep: net_tcp: soft syn_drop - ONE line (no wave). */
 			if (tcp_soft_event_ok()) {
 				kprintf_inv("net_tcp: soft syn_drop port=%u "
@@ -5619,6 +5685,20 @@ net_tcp_input(const u8 *pFrame, u32 cb)
 		 * second eth_syn lamp the same way 42-48 froze after
 		 * eth_estab. Dual DoD B OPEN.
 		 */
+		if (s_u8Syn22N == 2u && dport == (u16)TCP_SOFT_SSH_PORT) {
+			kprintf("net_tcp: syn22 tx=%d pend=%u\n",
+			        nTx, (unsigned)g_aT[ls].u8Pending);
+		}
+		/*
+		 * The listener is parked on its poll key.
+		 * The handshake ACK is still in the ring.
+		 * Wake it so this ppoll drains that ACK
+		 * and accept sees the new child.
+		 */
+		if (nTx >= 0 && s_u8Syn22N >= 2u &&
+		    dport == (u16)TCP_SOFT_SSH_PORT) {
+			vfs_ram_poll_kick_after_auth();
+		}
 		(void)nTx;
 		(void)u32Isn;
 		(void)u32Ack;
@@ -5820,6 +5900,13 @@ net_tcp_input(const u8 *pFrame, u32 cb)
 			g_aT[cs].u8RtxBusyN = 0;
 			g_aT[cs].u32RtxCount = 0;
 			g_u32Accepts++;
+			if (g_u32Accepts >= 2u) {
+				s_u8Acc2Wake = 1u;
+				if (g_u32Accepts <= 4u) {
+					kprintf("net_tcp: estab22 n=%u\n",
+					        (unsigned)g_u32Accepts);
+				}
+			}
 			/*
 			 * One ident writer: sshd SEND owns SSH-2.0-GreenJade_sshd.
 			 * Gap C kernel banner spent the first data seq so
@@ -6099,6 +6186,16 @@ net_tcp_input(const u8 *pFrame, u32 cb)
 				if (g_aT[cs].u8State == ST_ESTABLISHED ||
 				    g_aT[cs].u8State == ST_SYN_RCVD) {
 					g_aT[cs].u8State = ST_CLOSE_WAIT;
+					/*
+					 * The session ppoll is parked on
+					 * the poll word after exit-status.
+					 * Kick after this function drops
+					 * the TCP lock, or the poller
+					 * spins inside poll_mask.
+					 */
+					if (dport == (u16)TCP_SOFT_SSH_PORT) {
+						s_u8Fin22Kick = 1u;
+					}
 					/* Leftover last-seg must not rtx after peer FIN. */
 					if (g_aT[cs].u8RtxValid != 0u &&
 					    g_aT[cs].u8RtxSyn == 0u &&
@@ -6124,6 +6221,20 @@ net_tcp_input(const u8 *pFrame, u32 cb)
 		}
 	}
 	tcp_unlock();
+	if (s_u8Acc2Wake != 0u) {
+		s_u8Acc2Wake = 0u;
+		thread_boost_sshd_listen();
+		schedule();
+	}
+	if (s_u8Fin22Kick != 0u) {
+		s_u8Fin22Kick = 0u;
+		/*
+		 * Only a blocked session poller. Waking the
+		 * listener IPIs the user core and the session
+		 * ppoll, already running, never returns.
+		 */
+		thread_wake_sshd_session_poll();
+	}
 	return 1;
 }
 

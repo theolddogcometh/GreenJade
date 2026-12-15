@@ -3132,7 +3132,28 @@ pty_write(struct vfs_fd *pFd, const void *pBuf, u32 u32Cb)
         }
         u32Done++;
     }
-    if (u32Pipe < VFS_MAX_PIPES) {
+    if (u32Pipe < VFS_MAX_PIPES && pFd->u8End != 0 && u32Done > 0) {
+        static u8 s_u8PtyOut;
+
+        /*
+         * Slave output is ring 1. The session ppoll
+         * sits on the global poll word or that ring's
+         * key. Flag 0 lost the user core, so write(1)
+         * never returned and the client saw nothing.
+         * Flag 3 is one slice. KEX does not write a pty.
+         */
+        if (s_u8PtyOut == 0u) {
+            s_u8PtyOut = 1u;
+            kprintf("vfs: pty out n=%u len=%u\n",
+                    (unsigned)u32Done,
+                    (unsigned)g_aPipes[u32Pipe].u32Len[1]);
+        }
+        (void)thread_wake_pipe_data(&g_aPipes[u32Pipe], VFS_PIPE_TAG_RD,
+                                    8u);
+        if (poll_wake_end(&g_aPipes[u32Pipe], 1u, 0) == 0u) {
+            (void)thread_wake_pipe_data(&g_u32PollWait, VFS_POLL_TAG, 8u);
+        }
+    } else if (u32Pipe < VFS_MAX_PIPES) {
         (void)thread_wake(&g_aPipes[u32Pipe], VFS_PIPE_TAG_RD, 8u);
         vfs_ram_poll_kick();
     }
@@ -3147,20 +3168,28 @@ pty_write(struct vfs_fd *pFd, const void *pBuf, u32 u32Cb)
     if (pFd->u8End != 0 && u32Done > 0 &&
         (pFd->u8Fl & VFS_FD_FL_NONBLOCK) == 0u &&
         thread_current() != NULL && g_fVfsParkOk != 0u) {
+        struct gj_thread *pSlave = thread_current();
+
+        /*
+         * Read the ring before this thread blocks.
+         * A blocked slave is not a runnable child,
+         * so the session ppoll stops yielding to it.
+         */
+        if (pSlave != NULL && pSlave->pProc != NULL) {
+            thread_note_pipe_data_proc(pSlave->pProc->pParent);
+        }
+        schedule();
         while (u32Pipe < VFS_MAX_PIPES &&
                g_aPipes[u32Pipe].u8Used != 0 &&
                g_aPipes[u32Pipe].u8Open[0] != 0 &&
                g_aPipes[u32Pipe].u32Len[1] != 0u) {
-            struct gj_thread *pSlave = thread_current();
-
-            /*
-             * 0.1.438 blocked here and the session
-             * stayed inside the TCP send yield.
-             * Flag 3 on that runnable parent.
-             * Dual DoD B OPEN.
-             */
+            pSlave = thread_current();
             if (pSlave != NULL && pSlave->pProc != NULL) {
                 thread_note_pipe_data_proc(pSlave->pProc->pParent);
+            }
+            if (poll_wake_end(&g_aPipes[u32Pipe], 1u, 0) == 0u) {
+                (void)thread_wake_pipe_data(&g_u32PollWait,
+                                            VFS_POLL_TAG, 8u);
             }
             thread_block(&g_aPipes[u32Pipe], VFS_PIPE_TAG_WR);
             schedule();
@@ -3317,7 +3346,16 @@ pty_close_end(u32 u32Pipe, u8 u8End)
     }
     (void)thread_wake(&g_aPipes[u32Pipe], VFS_PIPE_TAG_RD, 8u);
     (void)thread_wake(&g_aPipes[u32Pipe], VFS_PIPE_TAG_WR, 8u);
-    vfs_ram_poll_kick();
+    /*
+     * Slave close is the command exit. The session
+     * ppoll is on this ring's key or the global word.
+     * Flag 0 left that ppoll parked, so the client
+     * kept the output and never saw the process end.
+     */
+    if (poll_wake_end(&g_aPipes[u32Pipe], 0u, 0) == 0u &&
+        poll_wake_end(&g_aPipes[u32Pipe], 1u, 0) == 0u) {
+        (void)thread_wake_pipe_data(&g_u32PollWait, VFS_POLL_TAG, 8u);
+    }
     if (g_aPipes[u32Pipe].u8Open[0] == 0 && g_aPipes[u32Pipe].u8Open[1] == 0) {
         if (g_i32CttyPty == iPty) {
             g_i32CttyPty = -1;
@@ -5315,6 +5353,21 @@ vfs_ram_poll_kick_after_auth(void)
      * Door-pending stays NIC. Dual DoD B OPEN.
      */
     (void)thread_wake_pipe_data(&g_u32PollWait, VFS_POLL_TAG, 8u);
+    /*
+     * The session blocks on its poll key. The global
+     * word wake does not resume that ppoll.
+     */
+    {
+        u32 iKey;
+
+        for (iKey = 0; iKey < 8u; iKey++) {
+            if (g_aPollKey[iKey].u8Used == 0u) {
+                continue;
+            }
+            (void)thread_wake_pipe_data(&g_aPollKey[iKey].u32Self,
+                                        VFS_POLL_TAG, 1u);
+        }
+    }
 }
 
 static void
@@ -5537,7 +5590,11 @@ poll_wake_end(struct vfs_pipe_pair *pPair, u8 u8End, int fOut)
         }
         pKey = &g_aPollKey[u8Key];
         pKey->u8Armed = 1u;
-        (void)thread_wake(&pKey->u32Self, VFS_POLL_TAG, 1u);
+        /*
+         * Flag 0 loses the user core to the listener.
+         * Flag 3 is the poller with bytes waiting.
+         */
+        (void)thread_wake_pipe_data(&pKey->u32Self, VFS_POLL_TAG, 1u);
         u32N++;
     }
     return u32N;
@@ -7574,6 +7631,58 @@ pipe_write_held_by_other(u32 u32Pair, u8 u8End, struct gj_process *pSelf)
     return 0;
 }
 
+static i64
+vfs_self_pipe_end_fd(u32 u32Pair, u8 u8End)
+{
+    struct gj_process *pOwn;
+    u8 u8Tab;
+    u32 u32F;
+
+    pOwn = fd_calling_proc();
+    if (pOwn == NULL || u8End > 1u) {
+        return -1;
+    }
+    u8Tab = fd_tab_of(pOwn);
+    if (u8Tab >= VFS_FD_TABS) {
+        return -1;
+    }
+    for (u32F = 0; u32F < VFS_MAX_FDS; u32F++) {
+        struct vfs_fd *pSlot = &g_aFdStore[u8Tab][u32F];
+
+        if (pSlot->u8Used == 0u || pSlot->u8Kind != VFS_KIND_PIPE) {
+            continue;
+        }
+        if (pSlot->u32File == u32Pair && pSlot->u8End == u8End) {
+            return (i64)u32F;
+        }
+    }
+    return -1;
+}
+
+static void
+vfs_note_read_block_fd8(i64 i64Fd, const struct vfs_fd *pFd,
+                        u32 u32L0, u32 u32L1, u8 u8O0, u8 u8O1)
+{
+    static u8 s_u8Once;
+    u8 u8Wr;
+    i64 i64Hold;
+
+    if (i64Fd != 8 || s_u8Once != 0u || pFd == NULL) {
+        return;
+    }
+    s_u8Once = 1u;
+    u8Wr = (u8)(1u - pFd->u8End);
+    i64Hold = -1;
+    if (pFd->u8Kind == VFS_KIND_PIPE) {
+        i64Hold = vfs_self_pipe_end_fd(pFd->u32File, u8Wr);
+    }
+    kprintf("vfs: read block fd=8 kind=%u file=%u end=%u "
+            "l0=%u l1=%u o0=%u o1=%u hold=%ld\n",
+            (unsigned)pFd->u8Kind, (unsigned)pFd->u32File,
+            (unsigned)pFd->u8End, (unsigned)u32L0, (unsigned)u32L1,
+            (unsigned)u8O0, (unsigned)u8O1, (long)i64Hold);
+}
+
 i64
 vfs_ram_read(i64 i64Fd, void *pBuf, size_t cb)
 {
@@ -7599,6 +7708,15 @@ vfs_ram_read(i64 i64Fd, void *pBuf, size_t cb)
     }
     if (pFd->u8Used == 0u) {
         return vfs_rw_out(&g_u32SoftReadOk, &g_u32SoftReadFail, &g_u64SoftBytesRead, -9);
+    }
+    if (i64Fd == 8 && pFd->u8Kind != VFS_KIND_PIPE) {
+        static u8 s_u8RdMiss8;
+
+        if (s_u8RdMiss8 == 0u) {
+            s_u8RdMiss8 = 1u;
+            kprintf("vfs: read miss pipe fd=8 kind=%u len=%lu\n",
+                    (unsigned)pFd->u8Kind, (unsigned long)cb);
+        }
     }
     pFile = &g_aFiles[pFd->u32File];
 
@@ -7650,6 +7768,7 @@ vfs_ram_read(i64 i64Fd, void *pBuf, size_t cb)
                 return vfs_rw_out(&g_u32SoftReadOk, &g_u32SoftReadFail,
                                       &g_u64SoftBytesRead, -11);
             }
+            vfs_note_read_block_fd8(i64Fd, pFd, 0u, 0u, 0u, 0u);
             thread_block(&g_aEventCnt[iEv], 1u);
             schedule();
             if (!g_aEventUsed[iEv]) {
@@ -7694,6 +7813,7 @@ vfs_ram_read(i64 i64Fd, void *pBuf, size_t cb)
                 return vfs_rw_out(&g_u32SoftReadOk, &g_u32SoftReadFail,
                                       &g_u64SoftBytesRead, -11);
             }
+            vfs_note_read_block_fd8(i64Fd, pFd, 0u, 0u, 0u, 0u);
             thread_block(&g_aSigPending[iS], 1u);
             schedule();
             if (!g_aSigUsed[iS]) {
@@ -7829,6 +7949,9 @@ vfs_ram_read(i64 i64Fd, void *pBuf, size_t cb)
                     return vfs_rw_out(&g_u32SoftReadOk, &g_u32SoftReadFail,
                                           &g_u64SoftBytesRead, -11);
                 }
+                vfs_note_read_block_fd8(i64Fd, pFd,
+                                        pPair->u32Len[0], pPair->u32Len[1],
+                                        pPair->u8Open[0], pPair->u8Open[1]);
                 thread_block(pPair, VFS_PIPE_TAG_RD);
                 {
                     struct gj_thread *pThr;
@@ -7868,6 +7991,9 @@ vfs_ram_read(i64 i64Fd, void *pBuf, size_t cb)
                                           &g_u64SoftBytesRead,
                                           -LINUX_EAGAIN);
                     }
+                    vfs_note_read_block_fd8(i64Fd, pFd,
+                                            pPair->u32Len[0], pPair->u32Len[1],
+                                            pPair->u8Open[0], pPair->u8Open[1]);
                     thread_block(pPair, VFS_PIPE_TAG_RD);
                     {
                         struct gj_thread *pThr = thread_current();
@@ -7920,6 +8046,9 @@ vfs_ram_read(i64 i64Fd, void *pBuf, size_t cb)
                 return vfs_rw_out(&g_u32SoftReadOk, &g_u32SoftReadFail,
                                       &g_u64SoftBytesRead, -LINUX_EAGAIN);
             }
+            vfs_note_read_block_fd8(i64Fd, pFd,
+                                    pPair->u32Len[0], pPair->u32Len[1],
+                                    pPair->u8Open[0], pPair->u8Open[1]);
             thread_block(pPair, VFS_PIPE_TAG_RD);
             {
                 struct gj_thread *pThr;
@@ -8111,6 +8240,17 @@ vfs_ram_write(i64 i64Fd, const void *pBuf, size_t cb)
         return vfs_rw_out(&g_u32SoftWriteOk, &g_u32SoftWriteFail,
                           &g_u64SoftBytesWrite, -9);
     }
+    if (i64Fd <= 15 && pFd->u8Kind != VFS_KIND_PIPE) {
+        static u32 s_u32WrMiss;
+        u32 u32Bit = 1u << (u32)i64Fd;
+
+        if ((s_u32WrMiss & u32Bit) == 0u) {
+            s_u32WrMiss |= u32Bit;
+            kprintf("vfs: write miss pipe fd=%ld kind=%u len=%lu\n",
+                    (long)i64Fd, (unsigned)pFd->u8Kind,
+                    (unsigned long)cb);
+        }
+    }
     pFile = &g_aFiles[pFd->u32File];
 
     if (pFd->u8Kind == VFS_KIND_RAM &&
@@ -8239,7 +8379,29 @@ vfs_ram_write(i64 i64Fd, const void *pBuf, size_t cb)
              * Dual DoD B OPEN.
              */
             if (u32Done < 160u) {
-                (void)thread_wake_pipe(pPair, VFS_PIPE_TAG_RD, 8u);
+                /*
+                 * The pty answer is 5 then 22 bytes on the
+                 * monitor socket. Flag 1 loses the user core
+                 * to every other user thread, so the child
+                 * stays in read and the monitor poll never
+                 * returns. Flag 3 is one slice, and only
+                 * once a pty is open. KEX stays flag 1.
+                 * Do not schedule here: the writer still has
+                 * to pass both fds before the child runs.
+                 */
+                if (i64Fd > 2 && vfs_ram_pty_in_use() != 0) {
+                    static u8 s_u8PtyWake;
+
+                    if (s_u8PtyWake == 0u) {
+                        s_u8PtyWake = 1u;
+                        kprintf("vfs: pty wake fd=%ld len=%u\n",
+                                (long)i64Fd, (unsigned)u32Done);
+                    }
+                    (void)thread_wake_pipe_data(pPair, VFS_PIPE_TAG_RD,
+                                                8u);
+                } else {
+                    (void)thread_wake_pipe(pPair, VFS_PIPE_TAG_RD, 8u);
+                }
             }
             if (u32Done >= 160u && pPair->u32Len[u8To] >= 400u) {
                 (void)thread_wake_pipe_data_run(pPair, VFS_PIPE_TAG_RD, 8u);
@@ -8254,6 +8416,31 @@ vfs_ram_write(i64 i64Fd, const void *pBuf, size_t cb)
              */
             if (poll_wake_end(pPair, u8To, 0) == 0u) {
                 (void)thread_wake_pipe(&g_u32PollWait, VFS_POLL_TAG, 8u);
+            }
+            /*
+             * echo writes 9 bytes on fd 1 and exits.
+             * The session ppoll is blocked on its poll
+             * key, so a pair wake and a global-word wake
+             * both miss it. Run that waiter before the
+             * child reaches exit_group.
+             */
+            if (i64Fd <= 2 && u32Done < 160u) {
+                static u8 s_u8Stdout;
+
+                if (s_u8Stdout == 0u) {
+                    s_u8Stdout = 1u;
+                    kprintf("vfs: stdout fd=%ld pair=%u end=%u "
+                            "len=%u nwait=%u\n",
+                            (long)i64Fd, (unsigned)pFd->u32File,
+                            (unsigned)u8To,
+                            (unsigned)pPair->u32Len[u8To],
+                            (unsigned)pPair->u8NWait[u8To]);
+                }
+                /*
+                 * poll_wake_end marked the session poller
+                 * flag 3. schedule here, not the listener.
+                 */
+                schedule();
             }
         }
         return vfs_rw_out(&g_u32SoftWriteOk, &g_u32SoftWriteFail, &g_u64SoftBytesWrite, (i64)u32Done);
@@ -9367,6 +9554,20 @@ epoll_ready_mask(i32 i32Fd, u32 u32Want)
             /* POLLIN iff pipe_peer_readable > 0 (not empty-pipe EOF). */
             if ((u32Req & VFS_EPOLLIN) && pipe_peer_readable(pFd) > 0) {
                 u32Got |= VFS_EPOLLIN;
+            }
+            if (iPtyE < 0 && pPair->u32Len[u8From] > 0u &&
+                pPair->u8NWait[u8From] != 0u && i32Fd >= 10) {
+                static u8 s_u8PollPipe;
+
+                if (s_u8PollPipe == 0u) {
+                    s_u8PollPipe = 1u;
+                    kprintf("vfs: poll pipe fd=%d pair=%u end=%u "
+                            "len=%u got=0x%x\n",
+                            (int)i32Fd, (unsigned)pFd->u32File,
+                            (unsigned)pFd->u8End,
+                            (unsigned)pPair->u32Len[u8From],
+                            (unsigned)u32Got);
+                }
             }
             if (iPtyE >= 0 && pFd->u8End == 0 && g_aPty[iPtyE].u8Pkt != 0 &&
                 g_aPty[iPtyE].u8PktStat != 0) {

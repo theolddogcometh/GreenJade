@@ -2030,6 +2030,10 @@ thread_slot_create(struct gj_process *pProc, void (*pfn)(void *), void *pArg,
     g_aTsLeft[iThr] = 2;
     g_aTsWait[iThr] = 0;
     g_aThrQos[iThr] = GJ_QOS_NORMAL;
+    /* A reused slot kept flag 4. That flag loses every
+     * pick, so a later fork child never reached exec. */
+    g_aThrPipeWoke[iThr] = 0;
+    g_aThrPipeObj[iThr] = NULL;
     g_aThrBoost[iThr] = 0;
     g_aThrLastPick[iThr] = 0;
     g_aThrSoftTag[iThr][0] = '\0';
@@ -2388,8 +2392,12 @@ thread_create_user(struct gj_process *pProc, u64 u64Entry, u64 u64Stack)
             }
         }
     }
-    /* User rip, rsp, cpu, and tag exist. CPU0 may pick now. */
+    /* User rip, rsp, cpu, and tag exist. Publish makes it
+     * runnable and does not wake the user core. A later
+     * fork sat there until the parent pty-polled and
+     * returned, and /bin/sh was never exec'd. */
     thread_slot_publish(pThr);
+    thread_resched_cpu(sched_user_ap());
     g_u64SoftCreateUser++;
     kprintf_inv("sched: create user thr %u entry=0x%lx\n", u32Id,
             (unsigned long)u64Entry);
@@ -3188,6 +3196,169 @@ thread_wake_pipe_data_run(void *pBlockObj, u32 u32Tag, u32 u32Max)
 {
     /* Poller only. A blocked KEX reader must not take this. */
     return thread_wake_inner(pBlockObj, u32Tag, u32Max, 4);
+}
+
+void
+thread_wake_sshd_session_poll(void)
+{
+    u32 iThr;
+
+    for (iThr = 0; iThr < GJ_MAX_THREADS; iThr++) {
+        struct gj_thread *pThr = &g_aThreads[iThr];
+
+        if (pThr->u32State != GJ_THR_BLOCKED) {
+            continue;
+        }
+        /* VFS_POLL_TAG. A running ppoll is not blocked. */
+        if (pThr->u32BlockTag != 1u) {
+            continue;
+        }
+        if (thr_exec_has(pThr->pProc, "sshd-session") == 0) {
+            continue;
+        }
+        pThr->pBlockObj = NULL;
+        pThr->u32BlockTag = 0;
+        pThr->u32State = GJ_THR_RUNNABLE;
+        g_aThrPipeWoke[iThr] = 3u;
+        thread_ts_on_wake(iThr);
+        if (g_aThrCpu[iThr] != 0xFFu) {
+            thread_resched_cpu((u32)g_aThrCpu[iThr]);
+        }
+        return;
+    }
+}
+
+void
+thread_wake_sshd_session_poll_all(void)
+{
+    u32 iThr;
+
+    /*
+     * A pty command exits while the session ppoll
+     * is parked. One wake can hit the monitor.
+     * Every blocked session poll has to run so
+     * the SIGCHLD handler can reap. Dual DoD B OPEN.
+     */
+    for (iThr = 0; iThr < GJ_MAX_THREADS; iThr++) {
+        struct gj_thread *pThr = &g_aThreads[iThr];
+
+        if (thr_exec_has(pThr->pProc, "sshd-session") == 0) {
+            continue;
+        }
+        if (pThr->u32State == GJ_THR_BLOCKED &&
+            pThr->u32BlockTag == 1u) {
+            pThr->pBlockObj = NULL;
+            pThr->u32BlockTag = 0;
+            pThr->u32State = GJ_THR_RUNNABLE;
+        } else if (pThr->u32State == GJ_THR_RUNNABLE &&
+                   (g_aThrPipeWoke[iThr] == 2u ||
+                    g_aThrPipeWoke[iThr] == 4u)) {
+            /* A yielded ppoll is runnable and loses the pick. */
+        } else {
+            continue;
+        }
+        g_aThrPipeWoke[iThr] = 3u;
+        thread_ts_on_wake(iThr);
+        if (g_aThrCpu[iThr] != 0xFFu) {
+            thread_resched_cpu((u32)g_aThrCpu[iThr]);
+        }
+    }
+}
+
+void
+thread_wake_sshd_listen_poll(void)
+{
+    u32 iThr;
+    static u8 s_u8Note;
+
+    for (iThr = 0; iThr < GJ_MAX_THREADS; iThr++) {
+        struct gj_thread *pThr = &g_aThreads[iThr];
+
+        if (pThr->u32State == GJ_THR_UNUSED ||
+            pThr->u32State == GJ_THR_EXITED) {
+            continue;
+        }
+        if (pThr->pProc != NULL && pThr->pProc->u32Alive == 0u) {
+            continue;
+        }
+        if (thr_exec_has(pThr->pProc, "sshd-session") != 0) {
+            if (s_u8Note == 0u) {
+                s_u8Note = 1u;
+                kprintf("sched: listen held st=%u\n",
+                        pThr->u32State);
+            }
+            return;
+        }
+    }
+    for (iThr = 0; iThr < GJ_MAX_THREADS; iThr++) {
+        struct gj_thread *pThr = &g_aThreads[iThr];
+
+        if (pThr->u32State != GJ_THR_BLOCKED ||
+            pThr->u32BlockTag != 1u) {
+            continue;
+        }
+        if (thr_exec_has(pThr->pProc, "sshd-session") != 0 ||
+            thr_exec_has(pThr->pProc, "sshd-auth") != 0 ||
+            thr_exec_has(pThr->pProc, "sshd") == 0) {
+            continue;
+        }
+        pThr->pBlockObj = NULL;
+        pThr->u32BlockTag = 0;
+        pThr->u32State = GJ_THR_RUNNABLE;
+        g_aThrPipeWoke[iThr] = 3u;
+        thread_ts_on_wake(iThr);
+        if (g_aThrCpu[iThr] != 0xFFu) {
+            thread_resched_cpu((u32)g_aThrCpu[iThr]);
+        }
+        if (s_u8Note < 2u) {
+            s_u8Note = 2u;
+            kprintf("sched: listen wake thr=%u\n", pThr->u32Id);
+        }
+        return;
+    }
+}
+
+void
+thread_boost_sshd_listen(void)
+{
+    u32 iThr;
+    static u8 s_u8Once;
+
+    for (iThr = 0; iThr < GJ_MAX_THREADS; iThr++) {
+        struct gj_thread *pThr = &g_aThreads[iThr];
+
+        u32 u32Was;
+
+        if (thr_exec_has(pThr->pProc, "sshd-session") != 0 ||
+            thr_exec_has(pThr->pProc, "sshd-auth") != 0 ||
+            thr_exec_has(pThr->pProc, "sshd") == 0) {
+            continue;
+        }
+        u32Was = pThr->u32State;
+        if (pThr->u32State == GJ_THR_BLOCKED &&
+            pThr->u32BlockTag == 1u) {
+            pThr->pBlockObj = NULL;
+            pThr->u32BlockTag = 0;
+            pThr->u32State = GJ_THR_RUNNABLE;
+        } else if (pThr->u32State != GJ_THR_RUNNABLE &&
+                   pThr->u32State != GJ_THR_RUNNING) {
+            continue;
+        }
+        g_aThrPipeWoke[iThr] = 3u;
+        thread_ts_on_wake(iThr);
+        __asm__ volatile ("mfence" ::: "memory");
+        if (g_aThrCpu[iThr] != 0xFFu) {
+            thread_resched_cpu((u32)g_aThrCpu[iThr]);
+        } else {
+            thread_resched_cpu(sched_user_ap());
+        }
+        if (s_u8Once < 3u) {
+            s_u8Once++;
+            kprintf("sched: listen boost thr=%u st=%u\n",
+                    pThr->u32Id, u32Was);
+        }
+        return;
+    }
 }
 
 u32
@@ -4021,8 +4192,10 @@ pick_next(void)
     int fBestPipeData = 0;
     int fBestPipeAfter = 0;
     int fBestSigChld = 0;
+    int fBestListenZ = 0;
     static u8 s_u8SigPick;
     static u32 s_u32SigPid;
+    static u8 s_u8ListenZPick;
 
     if (u32Cpu >= GJ_CPU_STATIC_MAX) {
         u32Cpu = 0;
@@ -4087,6 +4260,7 @@ pick_next(void)
             s_u8Rx22User = 1u;
             kprintf("sched: rx22 alt\n");
         }
+        thread_wake_sshd_listen_poll();
     }
     /* Live :22 ESTAB whose ident is not enqueued. Dual DoD B OPEN. */
     fIdentOwed = (fSshdLive != 0 && net_tcp_ident22_owed() != 0) ? 1 : 0;
@@ -4141,6 +4315,7 @@ pick_next(void)
         int fPipeData;
         int fPipeAfter;
         int fSigChld;
+        int fListenZ;
         int fTake;
 
         if (!thr_ok_on_cpu(u32Idx, u32Cpu)) {
@@ -4235,11 +4410,34 @@ pick_next(void)
                 fSigChld = 1;
             }
         }
+        /*
+         * The listening sshd is not a wait-table child, so
+         * pid_of is 0 and fSigChld stays off. Its session
+         * zombie still names this PCB as pParent.
+         */
+        /*
+         * Prefer the listener for as long as its session
+         * zombie exists. A four-pick cap let the first
+         * VFIO reap run and left the next parent unreaped
+         * while napi held the core.
+         */
+        fListenZ = 0;
+        if (pThr->pProc != NULL &&
+            pThr->pProc->u32Alive != 0u &&
+            thr_exec_has(pThr->pProc, "sshd-session") == 0 &&
+            thr_exec_has(pThr->pProc, "sshd-auth") == 0 &&
+            thr_exec_has(pThr->pProc, "sshd") != 0 &&
+            process_wait_zombie_for_proc(pThr->pProc) != 0u) {
+            fListenZ = 1;
+        }
         fBoot = pick_thr_is_boot_kthread(pThr);
         fDrvUser = pick_thr_is_driver_user(pThr, u32Idx);
         fTake = 0;
         if (pBest == NULL) {
             fTake = 1;
+        } else if (fListenZ != fBestListenZ) {
+            /* Reap the session zombie before the driver cascade. */
+            fTake = (fListenZ != 0);
         } else if (fYieldAfter != 0 && fPtyNicTurn != 0 &&
                    fRtl != fBestRtl) {
             /*
@@ -4279,6 +4477,15 @@ pick_next(void)
              * Dual DoD B OPEN.
              */
             fTake = (fSigChld != 0);
+        } else if (fEstab22 != 0 && fDoorPend == 0 &&
+                   fSshdTag != fBestSshdTag) {
+            /*
+             * An untaken :22 child is established.
+             * The listener has to accept it. A PTY
+             * poll kept the core and the next
+             * connection never reached accept.
+             */
+            fTake = (fSshdTag != 0);
         } else if (fPipeWait2 != 0 && fRtl != fBestRtl) {
             /* NIC once, then the waiter is promoted. Dual DoD B OPEN. */
             fTake = (fRtl != 0);
@@ -4403,8 +4610,12 @@ pick_next(void)
          * 0.1.615 interleaved them and hung pick_next.
          * Dual DoD B OPEN.
          */
-        if (fSshdLive != 0 && fEstab22 == 0 &&
-            fSshdTag != 0 && fBestSshdTag == 0) {
+        if (fListenZ != 0 && fBestListenZ == 0) {
+            fTake = 1;
+        } else if (fBestListenZ != 0 && fListenZ == 0) {
+            fTake = 0;
+        } else if (fSshdLive != 0 && fEstab22 == 0 &&
+                   fSshdTag != 0 && fBestSshdTag == 0) {
             fTake = 1;
         } else if (fSshdLive != 0 && fEstab22 == 0 &&
                    fBestSshdTag != 0 && fSshdTag == 0) {
@@ -4427,7 +4638,12 @@ pick_next(void)
             fBestPipeData = fPipeData;
             fBestPipeAfter = fPipeAfter;
             fBestSigChld = fSigChld;
+            fBestListenZ = fListenZ;
         }
+    }
+    if (fBestListenZ != 0 && s_u8ListenZPick == 0u) {
+        s_u8ListenZPick = 1u;
+        kprintf("sched: listen zombie pick\n");
     }
     if (fBestSigChld != 0 && pBest != NULL && pBest->pProc != NULL) {
         u32 u32P = process_wait_pid_of(pBest->pProc);
@@ -4720,6 +4936,16 @@ thread_save_sys_user(struct gj_thread *pThr)
     }
     pCpu = cpu_current();
     if (pCpu == NULL) {
+        return;
+    }
+    /*
+     * The CPU slot holds the last SYSCALL return. Copying it onto a
+     * thread that is not that syscall stamps a foreign RIP. The NIC
+     * thread was left runnable with a resume inside another image's
+     * bytes at the same virtual address.
+     */
+    if (pCpu->u32SyscallOwner == 0u ||
+        pCpu->u32SyscallOwner != pThr->u32Id) {
         return;
     }
     pThr->u64SysUserRip = pCpu->u64UserRip;
@@ -5993,12 +6219,13 @@ thread_yield_pending(void)
 
 /* Timer iret frame was not a CPU frame. Do not iretq it. */
 void
-timer_iret_retire(void)
+timer_iret_retire(u64 u64Rip)
 {
     struct gj_thread *pThr = thread_current();
 
-    kprintf("timer: bad iret retire thr=%u\n",
-            pThr != NULL ? pThr->u32Id : 0u);
+    kprintf("timer: bad iret retire thr=%u rip=0x%lx\n",
+            pThr != NULL ? pThr->u32Id : 0u,
+            (unsigned long)u64Rip);
     thread_exit();
 }
 
@@ -6094,6 +6321,8 @@ scheduler_run(void)
             static u64 s_u64PersistTick;
             static u32 s_u32PersistLen;
             static u8 s_u8PersistRetry;
+            static u8 s_u8PersistOpenOnce;
+            static const char s_szPersistOpen[] = "open";
             static u8 s_aPersist[4u * 1024u];
             extern int xhci_msc_stick_log_ready(void);
             extern int xhci_msc_stick_log_write(const void *pBuf, u32 cb);
@@ -6114,6 +6343,13 @@ scheduler_run(void)
                  (s_u8PersistRetry == 1u && u64Now >= 1500ull))) {
                 s_u8PersistRetry++;
                 (void)xhci_msc_retry_if_needed();
+            }
+            if (s_u8PersistOpenOnce == 0u &&
+                s_u8PersistRetry >= 2u &&
+                xhci_msc_stick_log_ready() == 0) {
+                s_u8PersistOpenOnce = 1u;
+                (void)xhci_msc_stick_log_write(s_szPersistOpen,
+                                               (u32)(sizeof(s_szPersistOpen) - 1u));
             }
             /* A 32 KiB stick write on this loop stalled the NIC. */
             if (u64Now - s_u64PersistTick >= 100ull &&

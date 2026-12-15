@@ -68,6 +68,7 @@
 #include <gj/linux_dispatch.h>
 #include <gj/syscall.h>
 #include <gj/thread.h>
+#include <gj/user_access.h>
 #include <gj/wow64.h>
 
 typedef i64 (*gj_linux_hot_fn_t)(struct gj_linux_regs *pRegs);
@@ -1603,6 +1604,27 @@ sshd_sys_note(struct gj_linux_regs *pRegs)
             (unsigned long)pRegs->u64Nr,
             (unsigned long)pRegs->u64Arg0,
             (long)pRegs->i64Ret);
+    if (pRegs->u64Nr == 1u && pRegs->u64Arg0 == 2u &&
+        pRegs->i64Ret > 0 && pRegs->i64Ret <= 160) {
+        static u32 s_u32Stderr;
+        char aBuf[161];
+        u32 n;
+        u32 i;
+
+        if (s_u32Stderr < 8u) {
+            n = (u32)pRegs->i64Ret;
+            if (copy_from_user(aBuf, pRegs->u64Arg1, n) == GJ_OK) {
+                aBuf[n] = '\0';
+                for (i = 0; i < n; i++) {
+                    if (aBuf[i] == '\n' || aBuf[i] == '\r') {
+                        aBuf[i] = ' ';
+                    }
+                }
+                s_u32Stderr++;
+                kprintf("sshd: stderr %s\n", aBuf);
+            }
+        }
+    }
     g_u32SshdSysRet++;
 }
 

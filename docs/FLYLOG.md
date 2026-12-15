@@ -2560,3 +2560,11 @@ commit: 3886824e1-dirty
 elf-sha256: efc3a9a35bd961e24b7a244223ea58ea435459cc9acccde5571b936d1297da37
 score: Laptop boot of this image. Ping 2/2 (718 ms, 72.5 ms). UDP port 9, one window: image 0.1.800. A second window: port 21 SuperSpeed, 8-byte device descriptor PASS, 18-byte GET_DESCRIPTOR timed out (ctrl TO, endpoint Running, dequeue stayed on the first TRB). After shutdown EFI/GREENJADE/KLOG.TXT was still 128 KiB of zeros and GJ-PERSIST/logs/klog.txt was still 128 KiB of K. Firmware BOOT.LOG updated and ends at the memory map. The stick reports write cache disabled.
 status: Dual DoD A and B OPEN. Stick log files were not written. MSC did not become ready.
+
+
+## 0.1.801
+date: 2026-12-15
+commit: 413585f81-dirty
+elf-sha256: b5fd1983a74621bc7314b2a91b696f363b9e12f22e83b92cc2f1abbef42b46c5
+score: Listener reaps the sshd session parent. The previous ELF on the laptop answered ping and a typed ssh -tt. This 0.1.801 image is packed for the operator to flash and has not booted yet.
+status: Dual DoD A and B OPEN. Packed, not flashed, not booted as 0.1.801.

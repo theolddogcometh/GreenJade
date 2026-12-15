@@ -543,6 +543,8 @@ int process_wait_pid_registered(u32 u32Pid);
  */
 u32 process_wait_live_count(u32 u32Ppid);
 u32 process_wait_zombie_count(u32 u32Ppid);
+/* Zombies whose pParent is this PCB. The listener is not a wait-table child, so its pid_of is 0. */
+u32 process_wait_zombie_for_proc(struct gj_process *pParent);
 
 /**
  * Soft: reparent unreaped children of u32OldPpid onto u32NewPpid (init=1).

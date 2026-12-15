@@ -1983,6 +1983,38 @@ process_wait_clear_sigchld(struct gj_process *pParent, u32 u32Ppid)
     pParent->u64SigPending &= ~(1ull << GJ_SIGCHLD);
 }
 
+/*
+ * 1 when this PCB is the listening sshd. A session or
+ * auth child contains "sshd-" and is not the listener.
+ * The listener stays parked in ppoll, so its session
+ * zombie never reaches wait4.
+ */
+static int
+process_parent_is_listen_sshd(const struct gj_process *pParent)
+{
+    const char *sz;
+    u32 i;
+    int fSshd;
+
+    if (pParent == NULL) {
+        return 0;
+    }
+    sz = pParent->szExecPath;
+    fSshd = 0;
+    for (i = 0; sz[i] != '\0' && i + 6u < 128u; i++) {
+        if (sz[i] != 's' || sz[i + 1] != 's' ||
+            sz[i + 2] != 'h' || sz[i + 3] != 'd') {
+            continue;
+        }
+        if (sz[i + 4] == '-' &&
+            (sz[i + 5] == 's' || sz[i + 5] == 'a')) {
+            return 0;
+        }
+        fSshd = 1;
+    }
+    return fSshd;
+}
+
 void
 process_wait_note_exit(struct gj_process *pChild, u32 u32Code)
 {
@@ -2004,39 +2036,77 @@ process_wait_note_exit(struct gj_process *pChild, u32 u32Code)
     pChild->u32ExitCode = u32Code;
     pChild->u32Alive = 0;
     pParent = pChild->pParent;
-    for (i = 0; i < GJ_WAIT_SLOTS; i++) {
-        if (g_aWait[i].u8Used && g_aWait[i].pProc == pChild) {
-            /* Soft: re-note updates exit code even if already zombie. */
-            if (!g_aWait[i].u8Zombie) {
-                g_u64WaitZombie++;
-                process_soft_inc(&g_u32SoftWaitZombie);
-            }
-            g_aWait[i].u8Zombie = 1;
-            g_aWait[i].u32Exit = u32Code;
-            if (pParent == NULL) {
-                pParent = process_soft_parent_pcb_of_pid(g_aWait[i].u32Ppid);
-            }
-            kprintf("process: zombie pid=%u code=%u\n", g_aWait[i].u32Pid,
-                    u32Code);
-            break;
-        }
-    }
-    process_wait_pend_sigchld(pParent);
-    /*
-     * Parked session ppoll does not see the zombie.
-     * Wake it. A yielded ppoll is already runnable
-     * and is picked below. Dual DoD B OPEN.
-     */
-    if (pParent != NULL) {
-        u64 u64H = pParent->aSigHandler[GJ_SIGCHLD];
+    {
+        u32 u32Ppid = 0;
 
-        if (u64H >= GJ_USER_VA_BASE && u64H < GJ_USER_VA_END) {
+        for (i = 0; i < GJ_WAIT_SLOTS; i++) {
+            if (g_aWait[i].u8Used && g_aWait[i].pProc == pChild) {
+                /* Soft: re-note updates exit code even if already zombie. */
+                if (!g_aWait[i].u8Zombie) {
+                    g_u64WaitZombie++;
+                    process_soft_inc(&g_u32SoftWaitZombie);
+                }
+                g_aWait[i].u8Zombie = 1;
+                g_aWait[i].u32Exit = u32Code;
+                u32Ppid = g_aWait[i].u32Ppid;
+                if (pParent == NULL) {
+                    pParent = process_soft_parent_pcb_of_pid(u32Ppid);
+                }
+                kprintf("process: zombie pid=%u code=%u\n", g_aWait[i].u32Pid,
+                        u32Code);
+                break;
+            }
+        }
+        /*
+         * Fork's PCB link can be the monitor. The
+         * session that installed SIGCHLD is the ppid.
+         * Dual DoD B OPEN.
+         */
+        if (u32Ppid != 0u &&
+            (pParent == NULL ||
+             pParent->aSigHandler[GJ_SIGCHLD] < GJ_USER_VA_BASE ||
+             pParent->aSigHandler[GJ_SIGCHLD] >= GJ_USER_VA_END)) {
+            struct gj_process *pByPid;
+
+            pByPid = process_soft_parent_pcb_of_pid(u32Ppid);
+            if (pByPid != NULL) {
+                pParent = pByPid;
+            }
+        }
+        process_wait_pend_sigchld(pParent);
+        /*
+         * Parked session ppoll does not see the zombie.
+         * SIG_DFL still has to wake: the pty HUP sits
+         * until that ppoll runs the handler. SIG_IGN
+         * stays quiet. Dual DoD B OPEN.
+         */
+        if (pParent != NULL &&
+            pParent->aSigHandler[GJ_SIGCHLD] != 1ull) {
             static u8 s_u8SigWake;
+            u64 u64H = pParent->aSigHandler[GJ_SIGCHLD];
 
             (void)vfs_ram_poll_kick_after_auth();
-            if (s_u8SigWake == 0u) {
-                s_u8SigWake = 1u;
-                kprintf("process: sigchld wake\n");
+            thread_wake_sshd_session_poll_all();
+            /*
+             * Session exit: the listener is the parent and
+             * it is not a session poll. Wake it so wait4
+             * reaps the zombie. A shell exit stays with
+             * the session.
+             */
+            if (process_parent_is_listen_sshd(pParent) != 0) {
+                static u8 s_u8ListenReap;
+
+                thread_boost_sshd_listen();
+                if (s_u8ListenReap < 4u) {
+                    s_u8ListenReap++;
+                    kprintf("process: listen reap wake ppid=%u\n",
+                            u32Ppid);
+                }
+            }
+            if (s_u8SigWake < 8u) {
+                s_u8SigWake++;
+                kprintf("process: sigchld wake ppid=%u h=0x%lx\n",
+                        u32Ppid, (unsigned long)u64H);
             }
         }
     }
@@ -2390,6 +2460,34 @@ process_wait_live_count(u32 u32Ppid)
             }
         }
         u32N++;
+    }
+    return u32N;
+}
+
+u32
+process_wait_zombie_for_proc(struct gj_process *pParent)
+{
+    u32 i;
+    u32 u32N = 0;
+    u32 u32Pid;
+
+    if (pParent == NULL) {
+        return 0;
+    }
+    u32Pid = process_soft_parent_pid_lookup(pParent);
+    for (i = 0; i < GJ_WAIT_SLOTS; i++) {
+        if (!g_aWait[i].u8Used || g_aWait[i].u8Reaped ||
+            !g_aWait[i].u8Zombie) {
+            continue;
+        }
+        if (g_aWait[i].pProc != NULL &&
+            g_aWait[i].pProc->pParent == pParent) {
+            u32N++;
+            continue;
+        }
+        if (u32Pid != 0u && g_aWait[i].u32Ppid == u32Pid) {
+            u32N++;
+        }
     }
     return u32N;
 }

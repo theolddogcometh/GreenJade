@@ -354,6 +354,28 @@ u32  thread_wake_pipe_data(void *pBlockObj, u32 u32Tag, u32 u32Max);
 u32  thread_wake_pipe_data_run(void *pBlockObj, u32 u32Tag, u32 u32Max);
 
 /**
+ * Wake one blocked sshd-session poller. Do not wake the
+ * listener, and do not schedule from the caller: an IPI
+ * while that session is already inside ppoll drops it.
+ */
+void thread_wake_sshd_session_poll(void);
+void thread_wake_sshd_session_poll_all(void);
+
+/**
+ * Wake the listener poll when no sshd-session is
+ * alive. A new :22 SYN must not sit until the
+ * parked listen ppoll times out.
+ */
+void thread_wake_sshd_listen_poll(void);
+
+/**
+ * Run the listener after a second :22 is established.
+ * It may be blocked in ppoll, or runnable inside a
+ * yield that the NIC never gives back.
+ */
+void thread_boost_sshd_listen(void);
+
+/**
  * Current thread wants one pick after the NIC drains a full TX queue.
  * Door-pending still runs the NIC. Dual DoD B OPEN.
  */

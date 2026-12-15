@@ -8462,9 +8462,14 @@ kmain_uefi(struct gj_boot_info *pInfo)
         u64 cb;
         gj_paddr_t pa;
 
+        /*
+         * ACPI reclaim holds the MADT. Donating it here lets the page
+         * allocator zero it before smp_init_from_rsdp. OVMF then looks
+         * like one core and the floor halt fires. Leave it reserved.
+         */
         if (u32T != EFI_MT_CONVENTIONAL && u32T != EFI_MT_LOADER_CODE &&
             u32T != EFI_MT_LOADER_DATA && u32T != EFI_MT_BS_CODE &&
-            u32T != EFI_MT_BS_DATA && u32T != EFI_MT_ACPI_RECLAIM) {
+            u32T != EFI_MT_BS_DATA) {
             continue;
         }
         cb = pMd->u64Pages * 4096ull;

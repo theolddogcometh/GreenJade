@@ -119,6 +119,8 @@ struct gj_cpu {
     u64                 u64UserR13;     /* +72 */
     u64                 u64UserR14;     /* +80 */
     u64                 u64UserR15;     /* +88 */
+    /* Not an asm offset. 0 means this CPU is not inside a SYSCALL. */
+    u32                 u32SyscallOwner;
     u32                 u32CpuId;
     u32                 u32Online;      /* 1 once GS published for this slot */
     u8                  aSyscallStack[GJ_SYSCALL_STACK_SIZE]

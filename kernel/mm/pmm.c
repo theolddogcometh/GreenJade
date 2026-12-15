@@ -1878,10 +1878,40 @@ pmm_release_high(void)
     pmm_soft_inventory("high_release");
 }
 
+/*
+ * The boot stack lives in a page the freelist also owns. Handing that page
+ * to map_page_copy zeros the frame and the next ret lands in the trampoline.
+ * Drop any popped page that covers the live stack. It stays off the list.
+ */
+static int
+pa_on_live_stack(gj_paddr_t pa)
+{
+    u64 u64Rsp;
+    u64 u64Lo;
+
+    __asm__ volatile("mov %%rsp, %0" : "=r"(u64Rsp));
+    u64Lo = u64Rsp & ~((u64)GJ_PAGE_SIZE - 1ull);
+    if (pa >= u64Lo && pa < u64Lo + 8ull * (u64)GJ_PAGE_SIZE) {
+        return 1;
+    }
+    return 0;
+}
+
 gj_paddr_t
 pmm_alloc(void)
 {
-    return pop_free();
+    u32 n;
+
+    /* One live stack is 8 pages. Two stacks fit under this cap. */
+    for (n = 0u; n < 32u; n++) {
+        gj_paddr_t pa;
+
+        pa = pop_free();
+        if (pa == 0 || pa_on_live_stack(pa) == 0) {
+            return pa;
+        }
+    }
+    return 0;
 }
 
 gj_paddr_t

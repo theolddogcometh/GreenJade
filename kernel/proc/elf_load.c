@@ -2099,6 +2099,23 @@ struct elf64_phdr {
     u64 u64Align;
 } __attribute__((packed));
 
+struct elf64_shdr {
+    u32 u32Name;
+    u32 u32Type;
+    u64 u64Flags;
+    u64 u64Addr;
+    u64 u64Offset;
+    u64 u64Size;
+    u32 u32Link;
+    u32 u32Info;
+    u64 u64Addralign;
+    u64 u64Entsize;
+} __attribute__((packed));
+
+#define SHF_WRITE      0x1ull
+#define SHF_ALLOC      0x2ull
+#define SHF_EXECINSTR  0x4ull
+
 struct elf64_dyn {
     i64 i64Tag;
     u64 u64Val;
@@ -3541,6 +3558,79 @@ elf_exit_stub_install(struct gj_process *pProc, u32 u32Code)
     return fOk;
 }
 
+/*
+ * sshd-session is one RWE PT_LOAD. The section table still marks .text
+ * executable and not writable. Honoring only the phdr made every page
+ * writable, so fork private-copied all of them and the next session
+ * stopped at as_clone_user nomem. A page that contains any writable
+ * section stays writable. No section table keeps the phdr flags.
+ */
+static u32
+elf_page_prot(const void *pImage, u64 cb, const struct elf64_ehdr *pEh,
+              u64 u64Page, u64 u64Bias, u32 u32PhProt)
+{
+    u64 u64ShBytes;
+    u16 i;
+    int fAny;
+    int fW;
+    int fX;
+    u32 u32Prot;
+
+    if (pEh->u16Shnum == 0 ||
+        pEh->u16Shentsize < sizeof(struct elf64_shdr) ||
+        pEh->u64Shoff == 0) {
+        return u32PhProt;
+    }
+    u64ShBytes = (u64)pEh->u16Shnum * (u64)pEh->u16Shentsize;
+    if (pEh->u64Shoff > cb || u64ShBytes > cb - pEh->u64Shoff) {
+        return u32PhProt;
+    }
+    fAny = 0;
+    fW = 0;
+    fX = 0;
+    for (i = 0; i < pEh->u16Shnum; i++) {
+        const struct elf64_shdr *pSh;
+        u64 u64Va;
+        u64 u64End;
+
+        pSh = (const struct elf64_shdr *)((const u8 *)pImage +
+                                          pEh->u64Shoff +
+                                          (u64)i * pEh->u16Shentsize);
+        if ((pSh->u64Flags & SHF_ALLOC) == 0 || pSh->u64Size == 0) {
+            continue;
+        }
+        u64Va = pSh->u64Addr + u64Bias;
+        if (u64Va < pSh->u64Addr && u64Bias != 0) {
+            continue;
+        }
+        u64End = u64Va + pSh->u64Size;
+        if (u64End < u64Va) {
+            continue;
+        }
+        if (u64End <= u64Page || u64Va >= u64Page + (u64)GJ_PAGE_SIZE) {
+            continue;
+        }
+        fAny = 1;
+        if ((pSh->u64Flags & SHF_WRITE) != 0) {
+            fW = 1;
+        }
+        if ((pSh->u64Flags & SHF_EXECINSTR) != 0) {
+            fX = 1;
+        }
+    }
+    if (fAny == 0) {
+        return u32PhProt;
+    }
+    u32Prot = GJ_VMM_PROT_READ;
+    if (fW != 0) {
+        u32Prot |= GJ_VMM_PROT_WRITE;
+    }
+    if (fX != 0) {
+        u32Prot |= GJ_VMM_PROT_EXEC;
+    }
+    return u32Prot;
+}
+
 gj_status_t
 elf_load_image(struct gj_process *pProc, const void *pImage, u64 cb,
                struct gj_elf_info *pInfo)
@@ -3722,7 +3812,9 @@ elf_load_image_bias(struct gj_process *pProc, const void *pImage, u64 cb,
                 memcpy(aTmp + (u64From - u64Page),
                        (const u8 *)pImage + u64SegOff, cbCopy);
             }
-            if (map_page_copy(u64Page, aTmp, GJ_PAGE_SIZE, u32Prot) != GJ_OK) {
+            if (map_page_copy(u64Page, aTmp, GJ_PAGE_SIZE,
+                              elf_page_prot(pImage, cb, pEh, u64Page,
+                                            u64Bias, u32Prot)) != GJ_OK) {
                 elf_soft_inc(&g_u32SoftLoadFail);
                 elf_soft_maybe_once();
                 cpu_load_cr3(u64SavedCr3);

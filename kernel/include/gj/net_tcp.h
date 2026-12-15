@@ -171,6 +171,7 @@ i64 net_tcp_getpeername(i64 i64Fd, void *pAddr, u32 *pLen);
  */
 int net_tcp_ssh_past_kex(void);
 int net_tcp_ssh_post_auth(void);
+int net_tcp_ssh_peer_fin(void);
 int net_tcp_ssh_txapp_past(u32 u32Min);
 
 /**

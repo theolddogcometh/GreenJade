@@ -104,8 +104,12 @@
 #define GJ_VMM_ANON_BASE 0x0000000040000000ull
 #define GJ_VMM_ANON_END  0x0000000080000000ull
 
-/* Shared COW data frames: refcount until last AS drops. */
-#define GJ_COW_REF_MAX 256u
+/*
+ * One slot per shared frame. sshd-session .text is about 860 pages and
+ * two live images can be shared at once. 256 filled before the text
+ * was shared, and the rest was private-copied until nomem.
+ */
+#define GJ_COW_REF_MAX 4096u
 
 struct gj_cow_ref {
     gj_paddr_t pa;
@@ -3564,10 +3568,18 @@ vmm_as_clone_user_pages(u64 u64SrcCr3, u64 u64DstCr3, u32 u32Max, u32 *pCopied)
                         }
                         cCopy++;
                         cCow++;
+                        /*
+                         * Parent must carry PTE_COW too. Destroy frees a
+                         * non-COW leaf with pmm_free, which would drop
+                         * this frame while the child still runs it.
+                         */
+                        pPt[u32I1] |= PTE_COW;
+                        pPt[u32I1] &= ~(u64)PTE_W;
                         __asm__ volatile("mov %0, %%cr3"
                                          :
                                          : "r"(u64SrcCr3)
                                          : "memory");
+                        vmm_tlb_flush_page(va);
                         continue;
                     }
 

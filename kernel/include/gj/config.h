@@ -44,7 +44,7 @@
  * Two later retries wait longer, then
  * the write is synced. Dual DoD A and B
  * stay OPEN. */
-#define GJ_IMAGE_VERSION  "0.1.800"
+#define GJ_IMAGE_VERSION  "0.1.801"
 
 /* 1: GOP fast log keeps linux: r8169 /
  * register_netdev / exec. Other soft
@@ -132,11 +132,14 @@
 #define GJ_HHDM_BASE     0xffff800000000000ull
 
 /*
- * Device MMIO window (UC): PA maps at GJ_DEVICE_MMIO_BASE + PA for the first
- * 512 GiB of physical MMIO. Avoids identity-map collisions with low kernel.
+ * Device MMIO window (UC): PA maps at GJ_DEVICE_MMIO_BASE + PA.
+ * QEMU q35 puts PCI BARs above 512 GiB (virtio common at
+ * 0x380000000000). A 512 GiB cap made vmm_map_device_uc return
+ * GJ_ERR_INVAL for the xHCI BAR. 64 TiB covers that hole.
+ * The VA stays 1 TiB above the HHDM alias of the same PA.
  */
 #define GJ_DEVICE_MMIO_BASE 0xffff810000000000ull
-#define GJ_DEVICE_MMIO_SPAN (512ull << 30)
+#define GJ_DEVICE_MMIO_SPAN (64ull << 40)
 
 /* ------------------------------------------------------------------ */
 /* Cache / SMP soft knobs                                              */

@@ -209,6 +209,8 @@ isr_stub_128:
 .Liret_ok\@:
     iretq
 .Liret_bad\@:
+    /* (%rsp) is the interrupted RIP. Pass it before the stack switch. */
+    mov (%rsp), %rdi
     cli
     lea .Liret_emerg_top(%rip), %rsp
     push $0

@@ -69,6 +69,7 @@
  *
  * Soft!=product; dual MIT OR Apache-2.0; G-AC-1; Pure C11.
  */
+#include <gj/cpu.h>
 #include <gj/klog.h>
 #include <gj/ktrace.h>
 #include <gj/syscall.h>
@@ -1210,6 +1211,13 @@ gj_syscall_entry_asm_bridge(struct gj_syscall_regs *pRegs)
         entry_bridge_soft_residual_maybe_once();
         return;
     }
+    {
+        struct gj_cpu *pCpu = cpu_current();
+
+        if (pCpu != NULL && pCpu->pCurrent != NULL) {
+            pCpu->u32SyscallOwner = pCpu->pCurrent->u32Id;
+        }
+    }
 
     /* Soft last NR + arg snap at LSTAR edge (read-only; never mutates frame). */
     g_u64BridgeSoftLastNr = pRegs->u64Nr;
@@ -1297,4 +1305,11 @@ gj_syscall_entry_asm_bridge(struct gj_syscall_regs *pRegs)
     entry_bridge_soft_residual_handoff_once();
     /* Quantum may have fired during the call. Slice on this thread stack. */
     sched_preempt_if_due();
+    {
+        struct gj_cpu *pCpu = cpu_current();
+
+        if (pCpu != NULL) {
+            pCpu->u32SyscallOwner = 0u;
+        }
+    }
 }

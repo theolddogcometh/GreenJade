@@ -1848,6 +1848,15 @@ trap_dispatch(struct gj_trap_frame *pFrame)
          * FAULT pin). Soft!=product; product halt path already pinned.
          */
         trap_soft_residual_lean();
+        /*
+         * The multi-line banner is below this halt, so it never runs.
+         * One line names the stack and the byte at RIP before we stop.
+         */
+        kprintf("trap: halt regs rsp=0x%lx rax=0x%lx cs=0x%lx byte=0x%02x\n",
+                (unsigned long)pFrame->u64Rsp,
+                (unsigned long)pFrame->u64Rax,
+                (unsigned long)pFrame->u64Cs,
+                (unsigned)*(volatile u8 *)(uintptr_t)pFrame->u64Rip);
         kprintf("trap: kernel fault - halt\n");
         for (;;) {
             __asm__ volatile ("cli; hlt");

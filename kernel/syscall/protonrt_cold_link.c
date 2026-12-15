@@ -790,17 +790,100 @@ protonrt_sigchld_enter_handler(struct gj_process *pProc)
 }
 
 /*
+ * 1 when this process has a user SIGCHLD handler and a zombie
+ * or a pending SIGCHLD. The pty command's ppoll was already
+ * inside the yield when the shell exited. Flag 2 on the way
+ * back loses the core, so the handler never runs.
+ * Dual DoD B OPEN.
+ */
+static int
+protonrt_ppoll_sigchld_due(void)
+{
+    struct gj_process *pProc;
+    u64 u64H;
+    u32 u32Pid;
+
+    pProc = protonrt_calling_user_proc();
+    if (pProc == NULL) {
+        return 0;
+    }
+    u64H = pProc->aSigHandler[GJ_SIGCHLD];
+    if (u64H < GJ_USER_VA_BASE || u64H >= GJ_USER_VA_END) {
+        return 0;
+    }
+    u32Pid = process_wait_pid_of(pProc);
+    if (u32Pid == 0u) {
+        return 0;
+    }
+    if (process_wait_zombie_count(u32Pid) == 0u &&
+        (pProc->u64SigPending & (1ull << GJ_SIGCHLD)) == 0ull) {
+        return 0;
+    }
+    return 1;
+}
+
+/*
  * Two yields so rtl8168_udx l2_poll can ETH_INJECT. Each yield waits
  * until the NIC has run, then this thread is picked again. A bare
  * yield never returns once the TX door is empty, so ppoll never
  * sees POLLOUT for the rest of the key-exchange reply.
- * Do not gate on net_door_udx_ready. Dual DoD B OPEN.
+ * Do not gate on net_door_udx_ready. A waiting SIGCHLD returns
+ * instead of arming flag 2 again. Dual DoD B OPEN.
  */
+/* 1 if this thread is the listening sshd, not a session or auth child. */
+static int
+protonrt_caller_is_listen_sshd(void)
+{
+    struct gj_thread *pThr;
+    const char *sz;
+    u32 u32I;
+    int fSshd;
+
+    pThr = thread_current();
+    if (pThr == NULL || pThr->pProc == NULL) {
+        return 0;
+    }
+    sz = pThr->pProc->szExecPath;
+    fSshd = 0;
+    for (u32I = 0; sz[u32I] != '\0'; u32I++) {
+        if (sz[u32I] == 's' && sz[u32I + 1] == 's' &&
+            sz[u32I + 2] == 'h' && sz[u32I + 3] == 'd') {
+            if (sz[u32I + 4] == '-' && sz[u32I + 5] == 's') {
+                return 0;
+            }
+            if (sz[u32I + 4] == '-' && sz[u32I + 5] == 'a') {
+                return 0;
+            }
+            fSshd = 1;
+        }
+    }
+    return fSshd;
+}
+
 static void
 protonrt_ppoll_yield_rtl(void)
 {
+    if (protonrt_ppoll_sigchld_due() != 0) {
+        return;
+    }
+    /*
+     * The listener is inside this yield while the next
+     * connection is already established. Another yield
+     * clears the boost and accept never runs.
+     */
+    if (net_tcp_acceptq_estab22() != 0 &&
+        protonrt_caller_is_listen_sshd() != 0) {
+        return;
+    }
     thread_note_pipe_woke_self();
     thread_yield();
+    if (protonrt_ppoll_sigchld_due() != 0) {
+        return;
+    }
+    if (net_tcp_acceptq_estab22() != 0 &&
+        protonrt_caller_is_listen_sshd() != 0) {
+        return;
+    }
     thread_note_pipe_woke_self();
     thread_yield();
 }
@@ -1005,6 +1088,90 @@ protonrt_ppoll_mixed(u64 u64Fds, u32 u32Nfds)
         return 1;
     }
     return 0;
+}
+
+/*
+ * 1 iff every fd>=0 is a TCP listener. That ppoll has nothing to
+ * read until AcceptQ is ESTABLISHED. Parking on the poll object lets
+ * the estab kick wake it. A yield here does not return.
+ */
+static int
+protonrt_ppoll_listen_only(u64 u64Fds, u32 u32Nfds)
+{
+    struct gj_process *pSave;
+    u32 i;
+    int fAny;
+
+    if (u64Fds == 0 || u32Nfds == 0) {
+        return 0;
+    }
+    pSave = protonrt_bind_calling_user();
+    fAny = 0;
+    for (i = 0; i < u32Nfds; i++) {
+        i32 i32Fd = 0;
+        u64 u64Base = u64Fds + (u64)i * 8u;
+
+        if (user_range_ok(u64Base, 8)) {
+            if (copy_from_user(&i32Fd, u64Base, 4) != GJ_OK) {
+                protonrt_unbind_calling_user(pSave);
+                return 0;
+            }
+        } else {
+            i32 *pFd = (i32 *)(gj_vaddr_t)u64Base;
+
+            i32Fd = pFd[0];
+        }
+        if (i32Fd < 0) {
+            continue;
+        }
+        fAny = 1;
+        if (net_tcp_is_listen((i64)i32Fd) == 0) {
+            protonrt_unbind_calling_user(pSave);
+            return 0;
+        }
+    }
+    protonrt_unbind_calling_user(pSave);
+    return fAny;
+}
+
+/* First non-listen ppoll sets only. The hung auth poll reuses them. */
+static void
+protonrt_ppoll_log_fds(u64 u64Fds, u32 u32Nfds)
+{
+    static u32 s_u32Logged;
+    struct gj_process *pSave;
+    u32 i;
+
+    if (s_u32Logged >= 24u || u64Fds == 0 || u32Nfds == 0) {
+        return;
+    }
+    s_u32Logged++;
+    pSave = protonrt_bind_calling_user();
+    for (i = 0; i < u32Nfds && i < 8u; i++) {
+        i32 i32Fd = -1;
+        u16 u16Ev = 0;
+        u64 u64Base = u64Fds + (u64)i * 8u;
+
+        if (user_range_ok(u64Base, 8)) {
+            if (copy_from_user(&i32Fd, u64Base, 4) != GJ_OK) {
+                break;
+            }
+            if (copy_from_user(&u16Ev, u64Base + 4, 2) != GJ_OK) {
+                break;
+            }
+        } else {
+            i32Fd = ((i32 *)(gj_vaddr_t)u64Base)[0];
+            u16Ev = ((u16 *)(gj_vaddr_t)u64Base)[2];
+        }
+        kprintf("protonrt: ppoll set=0x%lx fd=%d ev=0x%x listen=%d pipe=%d tcp=%d\n",
+                (unsigned long)u64Fds, (int)i32Fd, (unsigned)u16Ev,
+                (i32Fd >= 0 && net_tcp_is_listen((i64)i32Fd) != 0) ? 1 : 0,
+                (i32Fd >= 0 &&
+                 vfs_ram_fd_poll_parkable((i64)i32Fd) != 0) ? 1 : 0,
+                (i32Fd >= 0 &&
+                 protonrt_fd_cold_net((i64)i32Fd) != 0) ? 1 : 0);
+    }
+    protonrt_unbind_calling_user(pSave);
 }
 
 /*
@@ -3310,45 +3477,14 @@ protonrt_path_base(const char *szPath)
     return szBase;
 }
 
-/*
- * OpenSSH later-wall libexec. vfs_ram seeds 1-byte stubs so stat/X_OK
- * pass; execve must not treat those stubs as a successful image.
- */
-static int
-protonrt_exec_later_wall_path(const char *szPath)
-{
-    const char *szBase;
-
-    if (szPath == NULL || szPath[0] == '\0') {
-        return 0;
-    }
-    if (strcmp(szPath, "/usr/libexec/sshd-session") == 0 ||
-        strcmp(szPath, "/usr/libexec/sshd-auth") == 0) {
-        return 1;
-    }
-    szBase = protonrt_path_base(szPath);
-    if (strcmp(szBase, "sshd-session") == 0 ||
-        strcmp(szBase, "sshd-auth") == 0) {
-        return 1;
-    }
-    return 0;
-}
-
+/* Full path only. g_aExecEmbed already lists each product ELF. */
 static int
 protonrt_exec_embed_path_hit(const char *szPath, const char *szEnt)
 {
     if (szPath == NULL || szEnt == NULL) {
         return 0;
     }
-    if (strcmp(szPath, szEnt) == 0) {
-        return 1;
-    }
-    if (protonrt_exec_later_wall_path(szEnt) == 0) {
-        return 0;
-    }
-    return (strcmp(protonrt_path_base(szPath), protonrt_path_base(szEnt)) == 0)
-               ? 1
-               : 0;
+    return (strcmp(szPath, szEnt) == 0) ? 1 : 0;
 }
 
 /* Handoff rewrote OpenSSH sh -c true/false onto the published vfs stub. */
@@ -3499,12 +3635,6 @@ protonrt_exec_embed(struct gj_linux_regs *pRegs, const char *szPath,
         return -LINUX_EAGAIN;
     } else if (elf_load_image(pExec, pLoad, cbLoad, &elf) != GJ_OK) {
         return -8;
-    } else if (szPath != NULL &&
-               (szPath[0] == '/' && szPath[1] == 'b' && szPath[2] == 'i' &&
-                szPath[3] == 'n' && szPath[4] == '/' && szPath[5] == 's' &&
-                szPath[6] == 'h' && szPath[7] == '\0')) {
-        kprintf("linux: exec /bin/sh entry=0x%llx\n",
-                (unsigned long long)elf.u64Entry);
     }
     pExec->u64ExecEntry = elf.u64Entry;
     pExec->u64LoadBias = elf.u64Bias;
@@ -3568,10 +3698,6 @@ protonrt_exec_embed_try(struct gj_linux_regs *pRegs, const char *szPath)
         }
         return i64Emb;
     }
-    /* Later-wall: never fall through to vfs 1-byte stubs. */
-    if (protonrt_exec_later_wall_path(szPath) != 0) {
-        return -8;
-    }
     return 1;
 }
 
@@ -3626,9 +3752,6 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
         i64 i64Gate;
         u32 u32Need;
         u32 u32Flags;
-        static u8 s_u8SshdOpenat;
-        struct gj_thread *pOpenThr;
-        const char *szOpenTag;
 
         copy_path_at_from_arg(szPath, sizeof(szPath), pRegs->u64Arg1,
                               (i64)pRegs->u64Arg0);
@@ -3637,15 +3760,6 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
         }
         /* a2 flags including O_DIRECTORY (0x10000). No park. */
         u32Flags = (u32)pRegs->u64Arg2;
-        pOpenThr = thread_current();
-        szOpenTag = (pOpenThr != NULL) ?
-            thread_soft_tag_get(pOpenThr->u32Id) : NULL;
-        if (s_u8SshdOpenat < 12u && szOpenTag != NULL &&
-            strstr(szOpenTag, "sshd") != NULL) {
-            kprintf("sshd: openat %s flags=0x%x Dual_DoD_B=OPEN\n",
-                    szPath, u32Flags);
-            s_u8SshdOpenat++;
-        }
         i64Gate = promise_gate_open_flags(u32Flags, 0);
         if (i64Gate != 0) {
             return i64Gate;
@@ -3787,51 +3901,6 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
         break; /* fall through to stub */
 
     case LINUX_NR_write:
-        /*
-         * sshd fatal/error text goes to fd 2. The first two
-         * lines are the boot banner. Later lines are the
-         * session exit 255. Dual DoD B OPEN.
-         */
-        if (pRegs->u64Arg0 == 2ull && pRegs->u64Arg1 != 0 &&
-            pRegs->u64Arg2 != 0) {
-            static u8 s_u8SshdErr2;
-            struct gj_thread *pErrThr = thread_current();
-            const char *szErrTag;
-
-            szErrTag = (pErrThr != NULL) ?
-                thread_soft_tag_get(pErrThr->u32Id) : NULL;
-            if (s_u8SshdErr2 < 24u && szErrTag != NULL &&
-                szErrTag[0] == 's' && szErrTag[1] == 's' &&
-                szErrTag[2] == 'h' && szErrTag[3] == 'd' &&
-                (szErrTag[4] == '\0' || szErrTag[4] == '-')) {
-                char aErr[81];
-                u64 cbErr = pRegs->u64Arg2;
-                u64 iErr;
-
-                if (cbErr > 80u) {
-                    cbErr = 80u;
-                }
-                memset(aErr, 0, sizeof(aErr));
-                if (user_range_ok(pRegs->u64Arg1, cbErr)) {
-                    if (copy_from_user(aErr, pRegs->u64Arg1, (size_t)cbErr) !=
-                        GJ_OK) {
-                        cbErr = 0;
-                    }
-                } else {
-                    memcpy(aErr, (const void *)(gj_vaddr_t)pRegs->u64Arg1,
-                           (size_t)cbErr);
-                }
-                for (iErr = 0; iErr < cbErr; iErr++) {
-                    if (aErr[iErr] == '\n' || aErr[iErr] == '\r') {
-                        aErr[iErr] = ' ';
-                    }
-                }
-                if (cbErr != 0) {
-                    kprintf("sshd: err2 %s\n", aErr);
-                    s_u8SshdErr2++;
-                }
-            }
-        }
         if (protonrt_vfs_ipc_fd((i64)pRegs->u64Arg0)) {
             return protonrt_vfs_write(pRegs, aBuf, sizeof(aBuf));
         }
@@ -4293,6 +4362,10 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
         }
 
         u64J0 = timer_jiffies();
+        if (pRegs->u64Nr == LINUX_NR_ppoll && i64TimeoutMs < 0 &&
+            protonrt_ppoll_listen_only(pRegs->u64Arg0, nfds) == 0) {
+            protonrt_ppoll_log_fds(pRegs->u64Arg0, nfds);
+        }
         for (u32Pass = 0;; u32Pass++) {
             /*
              * Walk pollfds before SIGCHLD EINTR. OpenSSH rt_sigaction(17)
@@ -4333,7 +4406,8 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
                                                          nfds);
                     fMixed = protonrt_ppoll_mixed(pRegs->u64Arg0, nfds);
                 }
-                if (fPipeOnly == 0 && fMixed == 0) {
+                if (fPipeOnly == 0 && fMixed == 0 &&
+                    protonrt_ppoll_sigchld_due() == 0) {
                     /*
                      * Unread :22 is already in the socket. A yield
                      * here gives the NIC the only vCPU and this
@@ -4360,6 +4434,18 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
                             s_u8PpollPost = 1u;
                             kprintf("protonrt: ppoll post\n");
                         }
+                    } else if (net_tcp_ssh_peer_fin() != 0) {
+                        /*
+                         * CLOSE_WAIT is POLLIN. Post-auth
+                         * is only ESTABLISHED, so this
+                         * used to yield and never walk.
+                         */
+                        static u8 s_u8PpollFin;
+
+                        if (s_u8PpollFin == 0u) {
+                            s_u8PpollFin = 1u;
+                            kprintf("protonrt: ppoll fin\n");
+                        }
                     } else if (net_tcp_acceptq_estab22() != 0) {
                         /*
                          * :22 finished ESTAB before listen.
@@ -4372,6 +4458,23 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
                         if (s_u8PpollEstab == 0u) {
                             s_u8PpollEstab = 1u;
                             kprintf("protonrt: ppoll estab22\n");
+                        }
+                    } else if (protonrt_ppoll_listen_only(pRegs->u64Arg0,
+                                                         nfds) != 0 ||
+                               protonrt_ppoll_mixed(pRegs->u64Arg0,
+                                                    nfds) != 0) {
+                        int nPark;
+
+                        /*
+                         * A yield here does not return. The listener
+                         * waits for the estab kick. The session waits
+                         * on the command pipe. Both wake the poll object.
+                         */
+                        nPark = vfs_ram_poll_park();
+                        if (nPark == 0 &&
+                            net_tcp_acceptq_estab22() == 0) {
+                            protonrt_ppoll_yield_rtl();
+                            net_eth_poll();
                         }
                     } else {
                         protonrt_ppoll_yield_rtl();
@@ -4584,6 +4687,9 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
                  */
                 if (u32PidW != 0u) {
                     u32Z = process_wait_zombie_count(u32PidW);
+                } else if (protonrt_caller_is_listen_sshd() != 0) {
+                    /* Listener pid_of is 0. The zombie names its PCB. */
+                    u32Z = process_wait_zombie_for_proc(pProc);
                 }
                 if (u32PidW != 0u && (u32Z != 0u || fPend != 0) &&
                     g_u32PrtSigchldEnterLog < 8u) {
@@ -4594,11 +4700,20 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
                             (unsigned long)pProc->aSigHandler[GJ_SIGCHLD],
                             fMask, (long)i64TimeoutMs, ready);
                 }
-                if (u32PidW != 0u && (u32Z != 0u || fPend != 0) &&
-                    fMask == 0) {
+                /*
+                 * The listener's startup pipe goes EOF when
+                 * the session exits. That ready fd used to
+                 * skip EINTR, so the SIGCHLD handler never
+                 * set its flag and wait4 never ran.
+                 */
+                if ((u32PidW != 0u || u32Z != 0u) &&
+                    (u32Z != 0u || fPend != 0) &&
+                    (fMask == 0 ||
+                     protonrt_caller_is_listen_sshd() != 0)) {
                     if (protonrt_sigchld_enter_handler(pProc) != 0 &&
                         (ready == 0 || fPipePollin == 0 ||
-                         pRegs->u64Nr != LINUX_NR_ppoll)) {
+                         pRegs->u64Nr != LINUX_NR_ppoll ||
+                         protonrt_caller_is_listen_sshd() != 0)) {
                         /*
                          * 0.1.443 kept every ready ppoll and
                          * both boots lost key-verify. Only a
@@ -4675,10 +4790,11 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
                  * Pipe-only poll(-1): park then rtl yield. Yield-before-park
                  * lost the FXP_INIT kick (pin[1] write while sftp had no
                  * waiter). Park with no rtl leaves UDX :22 ACKs unrun so
-                 * unique-small CLOSE STATUS never TX. Mixed TCP+pipe still
-                 * yields (AcceptQ). Dual DoD B OPEN.
+                 * unique-small CLOSE STATUS never TX. A mixed TCP+pipe
+                 * set is the session waiting on the command pipe.
+                 * Yielding there never sees the child's stdout.
                  */
-                if (fPark != 0 && fColdNet == 0) {
+                if (fPark != 0) {
                     /*
                      * Park returns because a pipe write woke us.
                      * A yield here gives the NIC the only vCPU and
@@ -4752,8 +4868,19 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
                  * Empty walk. Yield so rtl can pull.
                  * A confirm return in this function
                  * lost the monitor read after the
-                 * signature. Dual DoD B OPEN.
+                 * signature. Peer FIN must walk again:
+                 * that yield does not return.
+                 * Dual DoD B OPEN.
                  */
+                if (net_tcp_ssh_peer_fin() != 0) {
+                    /*
+                     * A bare continue holds the user
+                     * CPU and the next session child
+                     * never makes a syscall.
+                     */
+                    protonrt_ppoll_yield_rtl();
+                    continue;
+                }
                 protonrt_ppoll_yield_rtl();
                 (void)u32Pass;
                 continue;
@@ -8863,7 +8990,6 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
          * Dash /bin/sh and OpenSSH 10.5 sshd / sshd-session / sshd-auth
          * are kernel embeds (g_aExecEmbed). vfs_ram 32KiB and aImg[16384]
          * cannot hold DUT ELFs. Before vfs. thread_exec_replace only.
-         * Later-wall: sshd-session / sshd-auth never vfs 1-byte stubs.
          */
         if (szPath[0] != '\0') {
             i64 i64Emb = protonrt_exec_embed_try(pRegs, szPath);
@@ -9134,11 +9260,7 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
             }
             return -8; /* ENOEXEC */
         }
-        /* Non-ELF: soft success if path was openable. Later-wall: never
-         * a 1-byte vfs stub as successful execve. fexecve: fd must be ELF. */
-        if (protonrt_exec_later_wall_path(szPath) != 0) {
-            return -8;
-        }
+        /* Non-ELF: soft success if path was openable. fexecve must be ELF. */
         if (fExecFd != 0) {
             return -8;
         }

@@ -233,8 +233,13 @@ static u8  g_u8ConfigVal;
 static u8  g_fInitTried;
 static u8  g_fHcUp;
 static u8  g_fMscReady;
+static int g_nLastXferEv;
+static u32 g_u32LastXferCc;
 /* 1 = boot budgets. Persist retry uses 4 so a late GET_DESC can finish. */
 static u32 g_u32XferSpinMul = 1u;
+/* 1 while SYNCHRONIZE CACHE is in flight. Its first wait
+ * was one budget short of the slowest flush (late tries=4). */
+static u8 g_u8SyncWait;
 static u32 g_u32LastStage; /* see xhci_msc_last_stage() */
 static u32 g_u32LastCc;    /* sticky last xHCI completion code */
 /* Address-path fail code (not overwritten by later EP0 arm Success=1). */
@@ -819,13 +824,42 @@ xhci_wait_xfer(u32 u32Spins)
     int nEv = xhci_wait_event(XHCI_TRB_TYPE_XFER_EVENT, &u32Code, NULL, NULL,
                               u32Spins);
 
+    /*
+     * The 144th one-block flush posts no event inside one
+     * budget. Resetting then comes back as a stall. Keep
+     * waiting for that same transfer before giving up.
+     */
     if (nEv < 0) {
+        u32 u32Try;
+
+        for (u32Try = 0; u32Try < 8u && nEv < 0; u32Try++) {
+            u32Code = 0;
+            nEv = xhci_wait_event(XHCI_TRB_TYPE_XFER_EVENT, &u32Code,
+                                  NULL, NULL, u32Spins);
+        }
+        if (nEv >= 0 && (u32Code == 1u || u32Code == 13u)) {
+            static u8 s_u8Late;
+
+            if (s_u8Late == 0u) {
+                s_u8Late = 1u;
+                kprintf("xhci: xfer late tries=%u\n",
+                        (unsigned)(u32Try + 1u));
+            }
+        }
+    }
+    if (nEv < 0 || (u32Code != 1u && u32Code != 13u)) {
+        static u8 s_u8Bad;
+
+        g_nLastXferEv = nEv;
+        g_u32LastXferCc = u32Code;
+        if (s_u8Bad < 4u) {
+            s_u8Bad++;
+            kprintf("xhci: xfer miss n=%u ev=%d cc=%u\n",
+                    (unsigned)s_u8Bad, nEv, (unsigned)u32Code);
+        }
         return -1;
     }
     /* 1 Success, 13 Short Packet also OK for control/bulk residual */
-    if (u32Code != 1u && u32Code != 13u) {
-        return -1;
-    }
     return 0;
 }
 
@@ -3400,6 +3434,10 @@ xhci_bulk(int fIn, gj_paddr_t paBuf, u32 cb)
         u32 u32BulkSpins = (g_u8PortSpeed >= 4u) ? XHCI_POLL_SPINS_SS_CTRL
                                                  : XHCI_POLL_SPINS_HS_CTRL;
 
+        /* Slowest observed flush needed four more budgets. */
+        if (g_u8SyncWait != 0u && u32BulkSpins <= (0xffffffffu / 6u)) {
+            u32BulkSpins *= 6u;
+        }
         return xhci_wait_xfer(u32BulkSpins);
     }
 }
@@ -4960,8 +4998,10 @@ xhci_ctrl_recover(void)
  *   soft-then-hard 8 ladder -> soft-then-hard 18 ladder.
  *
  * Stage-13 residual (8 OK -> 18 fail -> toward GET_CONFIG stage-15):
- *   After soft-8 PASS: Evaluate only if MPS changed; mid-ring soft-continue
- *   when producer-HC aligned (no Stop+Set TR Deq thrash). Residual-aware
+ *   After soft-8 PASS: Evaluate if MPS changed. If it already matched and
+ *   the 8-byte body is valid, one Evaluate before the 18-byte IN (the
+ *   speed guess is not an EP0 context update). Mid-ring soft-continue
+ *   when producer-HC aligned (no Set TR Deq thrash). Residual-aware
  *   got-length on full desc; after TO: soft-recover (second-pass) -> hard
  *   on deny (not soft-arm first; not thrash ladder grow). Soft!=product.
  * Grep: xhci: get device desc | msc: progress get_desc | stage=11|13
@@ -4973,10 +5013,14 @@ xhci_get_device_descriptor(u8 *pDev)
 {
     struct usb_setup setup;
     u8 aTmp[18];
+    u8 aDesc8[8] = { 0 };
     u16 u16Mps;
     int nTry;
     int fGot8 = 0;
     int fSsPath;
+    int fDesc8Ok = 0;
+    int fDesc18Attempt = 0;
+    int fDesc18AllTo = 1;
 
     if (pDev == NULL) {
         return -1;
@@ -5227,15 +5271,25 @@ xhci_get_device_descriptor(u8 *pDev)
         if (u16Mps != 0) {
             g_u16MaxPkt0 = u16Mps;
         }
+        /* Keep the 8-byte body: later wlen>=18 tries reuse aTmp. */
+        if (aTmp[0] >= 8u && aTmp[1] == USB_DT_DEVICE && u16Mps != 0 &&
+            g_u16MaxPkt0 != 0u) {
+            memcpy(aDesc8, aTmp, 8);
+            fDesc8Ok = 1;
+        }
 
         /*
          * Stage-13 residual (G752: 8-byte OK, 18-byte FAIL) - no thrash:
          *   soft-sync producer to HC deq (ISP residual lag) first.
-         *   MPS changed -> one Evaluate (P0-3 class; never Evaluate when equal).
+         *   MPS changed -> one Evaluate (P0-3 class). Not repeated below.
+         *   MPS match + valid 8-byte body -> one Evaluate before the 18-byte
+         *     IN. Speed-guess MPS can already equal bMaxPacketSize0, so the
+         *     EP0 context was never written. Fail: log, do not return -1.
          *   MPS match + producer-HC aligned (mid-ring after soft-8) -> soft-
          *     continue, NO Stop+Set TR Deq (arm thrash desynced a12f for 18).
          *   Else desync / Halted -> one hard-resync or arm once.
          * Grep: xhci: ep0 mid-ring soft-continue | soft-sync residual | get_desc18
+         *       | ep0 mps evaluate before 18
          */
         xhci_drain_events(64u);
         (void)xhci_ep0_soft_sync_producer();
@@ -5256,6 +5310,8 @@ xhci_get_device_descriptor(u8 *pDev)
             }
             g_u16AddrMps0 = g_u16MaxPkt0; /* freeze; avoid re-Evaluate thrash */
         } else {
+            int fEvalDone = 0;
+
             u32EpSt = xhci_ep0_sample(&u64Deq);
             if (u32EpSt == XHCI_EP_ST_HALTED || u32EpSt == XHCI_EP_ST_ERROR) {
                 kprintf("xhci: after soft-8 state=%u -> hard-resync\n",
@@ -5286,6 +5342,24 @@ xhci_get_device_descriptor(u8 *pDev)
                         xhci_stage_soft_lamp(12u, "EVAL_CTX_EP0");
                         return -1;
                     }
+                    fEvalDone = 1;
+                    if (fDesc8Ok != 0) {
+                        g_u16AddrMps0 = g_u16MaxPkt0;
+                    }
+                }
+            }
+            /*
+             * Equal MPS skipped the changed-MPS Evaluate. One shot before
+             * any 18-byte GET_DESCRIPTOR when the 8-byte body is valid.
+             * Success freezes addr-time MPS. Failure is already logged
+             * inside Evaluate; do not return -1.
+             */
+            if (fDesc8Ok != 0 && fEvalDone == 0) {
+                kprintf("xhci: ep0 mps evaluate before 18 mps=%u\n",
+                        (unsigned)g_u16MaxPkt0);
+                if (xhci_evaluate_ep0_mps() == 0) {
+                    /* freeze; avoid re-Evaluate thrash */
+                    g_u16AddrMps0 = g_u16MaxPkt0;
                 }
             }
         }
@@ -5345,8 +5419,10 @@ xhci_get_device_descriptor(u8 *pDev)
 
             /* Boot-capped: 2 tries/wlen (was 3) - Dual DoD A first. */
             for (nTry = 0; nTry < 2; nTry++) {
+                fDesc18Attempt = 1;
                 memset(pBuf, 0, u16W > 18u ? 64u : 18u);
                 if (xhci_ctrl(&setup, pBuf, u16W, 1) == 0) {
+                    fDesc18AllTo = 0;
                     /* Residual -> actual bytes received on Data stage. */
                     u32Got = xhci_ctrl_got_len(u16W);
                     if (u32Got < 8u && pBuf[0] >= 8u &&
@@ -5395,20 +5471,24 @@ xhci_get_device_descriptor(u8 *pDev)
                             "cc=%u (get_desc18)\n",
                             (unsigned)u16W, (unsigned)nTry,
                             (unsigned)g_u32CtrlFailCc);
+                    /* cc=0 is timeout. Any real completion is not a skip. */
+                    if (g_u32CtrlFailCc != 0u) {
+                        fDesc18AllTo = 0;
+                    }
                 }
                 if (nTry + 1 < 2) {
                     /*
-                     * After TO: one soft-recover (capped 2-3 passes), else
-                     * hard-resync. No multi-million soft-continue ladder -
-                     * that hung boot on stage-13 (v2026.08.04.60).
-                     * Grep: get_desc18 soft-continue|hard-resync|boot hang
+                     * Timeout left EP0 Running with dequeue stuck. Soft
+                     * continue then retried on that ring. Stop, Reset
+                     * Endpoint, and Set TR Dequeue before the next try.
+                     * A real completion code still uses the soft path.
                      */
-                    kprintf("msc: progress get_desc18 recover after TO "
-                            "wlen=%u n=%u cc=%u (stage=13 residual "
-                            "Soft!=product)\n",
-                            (unsigned)u16W, (unsigned)nTry,
-                            (unsigned)g_u32CtrlFailCc);
-                    if (xhci_ep0_soft_recover_after_to("get_desc18") != 0) {
+                    if (g_u32CtrlFailCc == 0u) {
+                        kprintf("xhci: get_desc18 TO reset ep0 before retry "
+                                "wlen=%u\n",
+                                (unsigned)u16W);
+                        xhci_ctrl_recover();
+                    } else if (xhci_ep0_soft_recover_after_to("get_desc18") != 0) {
                         kprintf("msc: progress get_desc18 soft-continue "
                                 "after TO wlen=%u n=%u (stage=13 "
                                 "Soft!=product)\n",
@@ -5425,6 +5505,27 @@ xhci_get_device_descriptor(u8 *pDev)
                 }
             }
         }
+    }
+    /*
+     * Valid 8-byte desc, every full GET_DESCRIPTOR timed out. Soft-continue
+     * left EP0 Running (HC deq stuck). hard_resync stops the ring but does
+     * not put g_u16MaxPkt0 back into the EP0 context, so Evaluate before
+     * GET_CONFIG and freeze addr-time MPS (no second diverge Evaluate).
+     * Bytes 8..16 stay zero (VID/PID may be 0); bNumConfigurations = 1.
+     * Not Dual DoD A.
+     */
+    if (fDesc8Ok != 0 && fDesc18Attempt != 0 && fDesc18AllTo != 0) {
+        (void)xhci_ep0_hard_resync();
+        (void)xhci_evaluate_ep0_mps();
+        g_u16AddrMps0 = g_u16MaxPkt0;
+        memcpy(pDev, aDesc8, 8);
+        memset(pDev + 8, 0, 9u); /* bytes 8..16 */
+        pDev[17] = 1u; /* bNumConfigurations */
+        kprintf("xhci: get_desc18 skip after TO mps=%u\n",
+                (unsigned)g_u16MaxPkt0);
+        kprintf("xhci: get_desc18 skip ep0 mps kept=%u\n",
+                (unsigned)g_u16MaxPkt0);
+        return 0;
     }
     kprintf("xhci: get device desc FAIL stage=13 cc=%u mps0=%u speed=%u "
             "Soft!=product\n",
@@ -6796,8 +6897,114 @@ xhci_enum_msc(void)
 }
 
 /* ---- BOT / SCSI --------------------------------------------------------- */
+static void
+xhci_bulk_ring_reset(int fIn)
+{
+    if (fIn != 0) {
+        if (g_pBulkInRing == NULL || g_paBulkInRing == 0) {
+            return;
+        }
+        ring_link_init(g_pBulkInRing, g_paBulkInRing, 1);
+        g_fBulkInCycle = 1;
+        g_u32BulkInIdx = 0;
+        xhci_clflush_ptr(g_pBulkInRing);
+        xhci_clflush_ptr(&g_pBulkInRing[XHCI_RING_TRBS - 1u]);
+    } else {
+        if (g_pBulkOutRing == NULL || g_paBulkOutRing == 0) {
+            return;
+        }
+        ring_link_init(g_pBulkOutRing, g_paBulkOutRing, 1);
+        g_fBulkOutCycle = 1;
+        g_u32BulkOutIdx = 0;
+        xhci_clflush_ptr(g_pBulkOutRing);
+        xhci_clflush_ptr(&g_pBulkOutRing[XHCI_RING_TRBS - 1u]);
+    }
+}
+
+/*
+ * Stop, reset, and point the HC at a fresh bulk ring.
+ * Leave the software ring alone if the HC rejects the reset.
+ * A rejected Set TR Dequeue left every later write missing.
+ * Do not send control transfers here: those hit EP0 and
+ * the next FAT read failed.
+ */
 static int
-msc_bot(u8 *pCdb, u8 cbCdb, void *pData, u32 cbData, int fIn)
+xhci_bulk_ep_resync(int fIn)
+{
+    u8 u8Ep = fIn != 0 ? g_u8EpIn : g_u8EpOut;
+    u8 u8Dci;
+    u32 u32Code = 0;
+    u32 u32Ctrl;
+    gj_paddr_t paRing = fIn != 0 ? g_paBulkInRing : g_paBulkOutRing;
+
+    if (g_u8SlotId == 0 || u8Ep == 0 || paRing == 0) {
+        return -1;
+    }
+    u8Dci = (u8)(u8Ep * 2u + (fIn != 0 ? 1u : 0u));
+    xhci_drain_events(16u);
+    u32Ctrl = (XHCI_TRB_TYPE_STOP_EP << 10) | ((u32)u8Dci << 16) |
+              ((u32)g_u8SlotId << 24);
+    (void)xhci_cmd(0, 0, u32Ctrl, &u32Code, NULL);
+    xhci_drain_events(8u);
+    /*
+     * Stop leaves the endpoint Stopped. Reset Endpoint
+     * from Stopped is completion code 19. Set TR Dequeue
+     * is the legal command in that state. Halted still
+     * needs Reset Endpoint first.
+     */
+    xhci_bulk_ring_reset(fIn);
+    u32Ctrl = (XHCI_TRB_TYPE_SET_TR_DEQ << 10) | ((u32)u8Dci << 16) |
+              ((u32)g_u8SlotId << 24);
+    if (xhci_cmd((u64)paRing | 1ull, 0, u32Ctrl, &u32Code, NULL) != 0) {
+        u32Ctrl = (XHCI_TRB_TYPE_RESET_EP << 10) | ((u32)u8Dci << 16) |
+                  ((u32)g_u8SlotId << 24);
+        if (xhci_cmd(0, 0, u32Ctrl, &u32Code, NULL) != 0) {
+            static u8 s_u8Rst;
+
+            if (s_u8Rst == 0u) {
+                s_u8Rst = 1u;
+                kprintf("xhci: bulk reset FAIL dci=%u code=%u\n",
+                        (unsigned)u8Dci, (unsigned)u32Code);
+            }
+            return -1;
+        }
+        xhci_drain_events(8u);
+        xhci_bulk_ring_reset(fIn);
+        u32Ctrl = (XHCI_TRB_TYPE_SET_TR_DEQ << 10) | ((u32)u8Dci << 16) |
+                  ((u32)g_u8SlotId << 24);
+        if (xhci_cmd((u64)paRing | 1ull, 0, u32Ctrl, &u32Code, NULL) != 0) {
+            static u8 s_u8Deq;
+
+            if (s_u8Deq == 0u) {
+                s_u8Deq = 1u;
+                kprintf("xhci: bulk deq FAIL dci=%u code=%u\n",
+                        (unsigned)u8Dci, (unsigned)u32Code);
+            }
+            return -1;
+        }
+    }
+    xhci_bulk_ring_reset(fIn);
+    return 0;
+}
+
+/* Transport miss only. A SCSI status stays on the pipe. */
+static int
+msc_bot_recover(void)
+{
+    static u8 s_u8Note;
+
+    if (xhci_bulk_ep_resync(1) != 0 || xhci_bulk_ep_resync(0) != 0) {
+        return -1;
+    }
+    if (s_u8Note < 3u) {
+        s_u8Note++;
+        kprintf("stick: bot recover\n");
+    }
+    return 0;
+}
+
+static int
+msc_bot_try(u8 *pCdb, u8 cbCdb, void *pData, u32 cbData, int fIn)
 {
     struct msc_cbw cbw;
     struct msc_csw csw;
@@ -6843,10 +7050,79 @@ msc_bot(u8 *pCdb, u8 cbCdb, void *pData, u32 cbData, int fIn)
         return -1;
     }
     memcpy(&csw, g_pScratch2, 13);
-    if (csw.u32Signature != CSW_SIGNATURE || csw.u8Status != 0) {
+    if (csw.u32Signature != CSW_SIGNATURE) {
         return -1;
     }
+    if (csw.u8Status != 0) {
+        static u8 s_u8St;
+
+        if (s_u8St == 0u) {
+            s_u8St = 1u;
+            kprintf("stick: csw status=%u\n", (unsigned)csw.u8Status);
+        }
+        /* 2 = phase error. The pipe has to be reset. */
+        if (csw.u8Status == 2u) {
+            return -1;
+        }
+        return -2;
+    }
     return 0;
+}
+
+static void
+msc_bot_clear_halt(void)
+{
+    struct usb_setup setup;
+
+    memset(&setup, 0, sizeof(setup));
+    setup.u8BmRequestType = 0x02u;
+    setup.u8BRequest = USB_REQ_CLEAR_FEATURE;
+    setup.u16WValue = USB_FEAT_ENDPOINT_HALT;
+    setup.u16WIndex = (u16)(g_u8EpIn | 0x80u);
+    (void)xhci_ctrl(&setup, NULL, 0, 0);
+    setup.u16WIndex = (u16)g_u8EpOut;
+    (void)xhci_ctrl(&setup, NULL, 0, 0);
+}
+
+static int
+msc_bot(u8 *pCdb, u8 cbCdb, void *pData, u32 cbData, int fIn)
+{
+    int nTry = msc_bot_try(pCdb, cbCdb, pData, cbData, fIn);
+    struct usb_setup setup;
+    static u8 s_u8Once;
+
+    if (nTry == 0) {
+        return 0;
+    }
+    /* SCSI status: the pipe is intact. Do not reset it. */
+    if (nTry == -2 || g_u8EpIn == 0 || g_u8EpOut == 0 || g_u8SlotId == 0) {
+        return -1;
+    }
+    /*
+     * One timeout, then a stall (cc=6). Clear Halt alone
+     * left the stall in place and later calls filled EP0.
+     * One Bulk-Only Mass Storage Reset, then one retry.
+     */
+    /*
+     * The first reset restored KLOG.TXT. The next stall
+     * was ignored and the log fell onto the raw path.
+     * Two resets, then stop so EP0 is not filled.
+     */
+    if (s_u8Once >= 2u) {
+        return -1;
+    }
+    s_u8Once++;
+    kprintf("stick: msc reset n=%u\n", (unsigned)s_u8Once);
+    memset(&setup, 0, sizeof(setup));
+    setup.u8BmRequestType = 0x21u;
+    setup.u8BRequest = 0xFFu;
+    (void)xhci_ctrl(&setup, NULL, 0, 0);
+    msc_bot_clear_halt();
+    xhci_settle(200000u);
+    if (msc_bot_recover() != 0) {
+        return -1;
+    }
+    return msc_bot_try(pCdb, cbCdb, pData, cbData, fIn) == 0 ? 0 : -1;
 }
 
 static int
@@ -6949,16 +7225,23 @@ msc_sync_cache_lba(u32 u32Lba, u32 u32Blocks)
     }
     memset(aCdb, 0, sizeof(aCdb));
     aCdb[0] = SCSI_SYNC_CACHE10;
+    /* IMMED: return before the media flush. Without it the
+     * one-block command never posted a transfer event, and
+     * the reset that followed came back as a stall. */
+    aCdb[1] = 0x02u;
     aCdb[2] = (u8)((u32Lba >> 24) & 0xffu);
     aCdb[3] = (u8)((u32Lba >> 16) & 0xffu);
     aCdb[4] = (u8)((u32Lba >> 8) & 0xffu);
     aCdb[5] = (u8)(u32Lba & 0xffu);
     aCdb[7] = (u8)((u32Blocks >> 8) & 0xffu);
     aCdb[8] = (u8)(u32Blocks & 0xffu);
+    g_u8SyncWait = 1u;
     if (msc_bot(aCdb, 10, NULL, 0, 0) != 0) {
+        g_u8SyncWait = 0u;
         kprintf("stick: sync cache FAIL lba=%u\n", (unsigned)u32Lba);
         return -1;
     }
+    g_u8SyncWait = 0u;
     kprintf("stick: sync cache PASS lba=%u blocks=%u\n",
             (unsigned)u32Lba, (unsigned)u32Blocks);
     return 0;
@@ -7432,7 +7715,10 @@ xhci_find_and_map(u8 *pBus, u8 *pSlot, u8 *pFunc)
                 if (((u32Bar0 >> 1) & 3u) == 2u) {
                     u32 u32Hi = pci_cfg_read32(u8Bus, u8Slot, u8Func, 0x14);
 
-                    paBar |= ((u64)u32Hi << 32);
+                    /* All-ones upper half is unassigned, not bits 63:32. */
+                    if (u32Hi != 0xffffffffu) {
+                        paBar |= ((u64)u32Hi << 32);
+                    }
                 }
                 if (paBar == 0) {
                     continue;

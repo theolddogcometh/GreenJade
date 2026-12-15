@@ -2564,9 +2564,10 @@ status: Dual DoD A and B OPEN. Stick log files were not written. MSC did not bec
 
 
 
+
 ## 0.1.801
 date: 2026-12-15
-commit: 4033b9f8e-dirty
+commit: b9d431ba6-dirty
 elf-sha256: b5fd1983a74621bc7314b2a91b696f363b9e12f22e83b92cc2f1abbef42b46c5
-score: Hardware USB boot. UDP port 9 returned one 1400-byte window: image version 0.1.801, UEFI, GOP 1920x1080. Ping was 2/2 to 10.200.125.50, neighbor 2c:56:dc:0b:6a:13. SSH reached the server and the hwtest and lab keys were refused. The next UDP window timed out and ping went to 0/2.
-status: Dual DoD A and B OPEN. Hardware boot proved the stamp. Login was not completed.
+score: Hardware USB boot of 0.1.801. After Jason said the laptop was up, ping was 2/2 to 10.200.125.50, neighbor 2c:56:dc:0b:6a:13. ssh root with the hwtest key ran echo GJ_HW_NOW and exited 0. A later ping was 0/2.
+status: Dual DoD A and B OPEN. One remote command completed. Interactive login was not completed. Ping is down.

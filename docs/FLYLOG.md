@@ -2562,9 +2562,10 @@ score: Laptop boot of this image. Ping 2/2 (718 ms, 72.5 ms). UDP port 9, one wi
 status: Dual DoD A and B OPEN. Stick log files were not written. MSC did not become ready.
 
 
+
 ## 0.1.801
 date: 2026-12-15
-commit: 413585f81-dirty
+commit: e533d5b0c-dirty
 elf-sha256: b5fd1983a74621bc7314b2a91b696f363b9e12f22e83b92cc2f1abbef42b46c5
 score: Listener reaps the sshd session parent. The previous ELF on the laptop answered ping and a typed ssh -tt. This 0.1.801 image is packed for the operator to flash and has not booted yet.
 status: Dual DoD A and B OPEN. Packed, not flashed, not booted as 0.1.801.

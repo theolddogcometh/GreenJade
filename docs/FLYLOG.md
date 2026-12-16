@@ -2574,9 +2574,10 @@ status: Dual DoD A and B OPEN. One remote command completed. Interactive login w
 
 
 
+
 ## 0.1.802
 date: 2026-12-16
-commit: 7ac0b4279-dirty
+commit: a6bb83853-dirty
 elf-sha256: 6d9040dd2a687e04f285e6ae6efd1a726ef6286212ca411e9eaac948ce5cb4ca
-score: Stamp bump for a new flash. Sources match 0.1.801 except the version string. This image has not booted.
-status: Dual DoD A and B OPEN. Packed for the operator to flash. Not booted as 0.1.802.
+score: Jason said the hardware test stick was booted. Ping was 2/2 to 10.200.125.50, neighbor 2c:56:dc:0b:6a:13. ssh root with the hwtest key was refused, permission denied (publickey). UDP port 9 returned no window. A later ping was 0/2. The stick on the host is the 0.1.802 pack. logs/klog.txt is still 131072 bytes of K and EFI/GREENJADE/KLOG.TXT is still 131072 zero bytes, both from the pack. The panel version string was not read.
+status: Dual DoD A and B OPEN. The stick log was not written. Interactive login was not completed. Ping is down.

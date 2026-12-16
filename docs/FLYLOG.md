@@ -2576,9 +2576,10 @@ status: Dual DoD A and B OPEN. One remote command completed. Interactive login w
 
 
 
+
 ## 0.1.802
 date: 2026-12-16
-commit: c23f48272-dirty
+commit: 972ba458d-dirty
 elf-sha256: 6d9040dd2a687e04f285e6ae6efd1a726ef6286212ca411e9eaac948ce5cb4ca
-score: Two hardware boots of this image. First: ping 2/2, the hwtest key was refused, UDP port 9 returned no window, later ping 0/2. Stick logs stayed the pack placeholders. Second, after Jason said the stick was booted again: ping 2/2 (460 ms, 294 ms), neighbor 2c:56:dc:0b:6a:13. One ssh of echo GJ_802_NOW was refused, permission denied (publickey). A following ping was 2/2 (314 ms, 147 ms). No UDP pull. The panel version string was not read.
-status: Dual DoD A and B OPEN. The hwtest key was refused on both boots. The stick log was not written on the first boot. Interactive login was not completed. Ping answered after the second SSH.
+score: Two hardware boots of this image. First: ping 2/2, the hwtest key was refused, UDP port 9 returned no window, later ping 0/2. Stick logs stayed the pack placeholders. Second: ping 2/2, the hwtest key was refused, a following ping was 2/2, no UDP pull. A later ping was lost and the neighbor went FAILED. No server banner was read. The panel version string was not read.
+status: Dual DoD A and B OPEN. The hwtest key was refused on both boots. Interactive login was not completed. Ping is down.

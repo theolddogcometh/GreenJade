@@ -2571,3 +2571,12 @@ commit: b9d431ba6-dirty
 elf-sha256: b5fd1983a74621bc7314b2a91b696f363b9e12f22e83b92cc2f1abbef42b46c5
 score: Hardware USB boot of 0.1.801. After Jason said the laptop was up, ping was 2/2 to 10.200.125.50, neighbor 2c:56:dc:0b:6a:13. ssh root with the hwtest key ran echo GJ_HW_NOW and exited 0. A later ping was 0/2.
 status: Dual DoD A and B OPEN. One remote command completed. Interactive login was not completed. Ping is down.
+
+
+
+## 0.1.802
+date: 2026-12-16
+commit: 7ac0b4279-dirty
+elf-sha256: 6d9040dd2a687e04f285e6ae6efd1a726ef6286212ca411e9eaac948ce5cb4ca
+score: Stamp bump for a new flash. Sources match 0.1.801 except the version string. This image has not booted.
+status: Dual DoD A and B OPEN. Packed for the operator to flash. Not booted as 0.1.802.

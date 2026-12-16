@@ -44,7 +44,7 @@
  * Two later retries wait longer, then
  * the write is synced. Dual DoD A and B
  * stay OPEN. */
-#define GJ_IMAGE_VERSION  "0.1.801"
+#define GJ_IMAGE_VERSION  "0.1.802"
 
 /* 1: GOP fast log keeps linux: r8169 /
  * register_netdev / exec. Other soft

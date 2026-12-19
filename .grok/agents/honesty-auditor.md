@@ -42,7 +42,17 @@ Do not `dd`. Do not install USB images.
    `Server listening`. QEMU51 keys (`271 ret=1`, accept, USER fork) are the
    baseline. Identical hang (same last line, no `271 ret=`) twice ⇒ next is
    STOP writers / revert, not PTY/vfork/dash. See `docs/OVERNIGHT.md`.
-8. Vendor-license: confirm non-dual files sit under `third_party/<license>/`
+   When those keys hold, the named next cut is the inherit wall: the parent
+   close of the accepted socket is not the last reference, then exec of
+   `/usr/libexec/sshd-session`. A remote echo, a scripted stdin prompt, a
+   banner, PK_OK, and `Permission denied (publickey)` are not interactive login.
+8. `Permission denied (publickey)` means the banner and key exchange finished.
+   Do not call a missing ESP `/root` the cause when the live keys are seeded
+   in the in-memory filesystem. USB `GET_CONFIG` stage 15 and a pack-time
+   stick log are a separate hole from SSH.
+9. A model plan is not a design and not a source change. Do not adopt a
+   second file server, socket server, or process manager.
+10. Vendor-license: confirm non-dual files sit under `third_party/<license>/`
    (see PROVENANCE.md). `ed25519.c` in `abandoned/` or `user/` is FAIL.
 
 === OUTPUT ===

@@ -35,7 +35,7 @@ Goal: a **pure C11 microkernel TCB** that hosts **Linux-shaped apps and drivers 
 | **0 TCB** | Caps, AS, threads, doors, syscall entry. No class driver, no `.ko` | L1 PASS, SKIP lamps |
 | **1 Linux ABI** | Userspace personality owns cold NRs; **real** Linux apps (BSD OpenSSH, dash, later Steam) can `socket`/`poll`/`fork`/`exec`/`pty` | NR-table counts, dispatch-soft catalogs, re-linking `abandoned/user/sshd` |
 | **2 UDX datapath** | Laptop NIC/USB via `rtl8168_udx` / `xhci_udx` | inject, bind lamps, TE\|RE as Dual DoD close |
-| **3 Dual DoD B** | Host **interactive SSH login** on **10.200.125.50** via a **Linux-ABI sshd** (OpenSSH-portable BSD, or Dropbear MIT) | banner / PK_OK / SUCCESS / `true`; RFC 4254 in abandoned `sshd_gj` |
+| **3 Dual DoD B** | Host **interactive SSH login** on **10.200.125.50** via a **Linux-ABI sshd** (OpenSSH-portable BSD, or Dropbear MIT) | banner / PK_OK / SUCCESS / `true` / remote echo / scripted stdin / `Permission denied (publickey)`; RFC 4254 in abandoned `sshd_gj` |
 | **4 Dual DoD A** | Host USB path (`xhci_udx`). RS may be set to write `GJ-PERSIST/logs` | scratchpad; a log file ≠ close |
 | **5 Live dash** | Interactive `/bin/sh` (own plan; isolate today) | isolate SKIP |
 | **6 GPU/input** | Userspace present + input; ICD **not** in kernel `C_SRCS` | vk kernel smoke |
@@ -52,7 +52,7 @@ PTY / dash `/bin/sh` are later. Dual DoD **B** still needs host interactive
 login. Playbook: [docs/OVERNIGHT.md](docs/OVERNIGHT.md). No stamp invent.
 No GOP un-isolate. `USBCMD.RS=1` is allowed only to write `GJ-PERSIST/logs`. Do not re-link `abandoned/user/sshd`.
 
-**Stop (off-path unless the operator names it this turn):** exclusive soft deepen · continuum `makefile_max` / `graph_batch*` as work · leftover flybar docs as primary · re-link `abandoned/` · in-kernel class drivers · treating `.ko` as product · agent harvest without a named Dual DoD or workflow · **rewriting SSH in-tree instead of the Linux ABI** · STOP-loop / path-lock farms · stacking virtio+ppoll+inherit in one ELF after an identical hang.
+**Stop (off-path unless the operator names it this turn):** exclusive soft deepen · continuum `makefile_max` / `graph_batch*` as work · leftover flybar docs as primary · re-link `abandoned/` · in-kernel class drivers · treating `.ko` as product · agent harvest without a named Dual DoD or workflow · **rewriting SSH in-tree instead of the Linux ABI** · a second file server, socket server, or process manager · adopting a model plan as the design · STOP-loop / path-lock farms · stacking virtio+ppoll+inherit in one ELF after an identical hang.
 
 Do not climb rungs 6–8 while Dual DoD **B** is OPEN.
 
@@ -119,14 +119,15 @@ real shell (the flash-deny hook blocks it from Grok). Override only if the
 
 | Kind | Name | Role |
 |------|------|------|
-| Agent | `honesty-auditor` | Read-only verdicts. Soft≠product, G-AC-1, Dual DoD wording, stamp match, vendor-license folder law. |
+| Agent | `honesty-auditor` | Read-only verdicts. Soft≠product, G-AC-1, Dual DoD wording, stamp match, vendor-license folder law. A model plan is not a design. |
+| Agent | `overnight-writer` | One named product file. Smallest diff that keeps the QEMU51 keys. Does not edit the stamp, FLYLOG, or OpenSSH. |
 | Agent | `hwtest-packer` | May run `make`. Must not flash. Must not edit product sources unless the task named the file. |
 | Agent | `hw-vm` | Laptop VFIO QEMU. Stop with monitor **`quit`**, never kill the qemu pid / `pkill -f`. Must not flash or netplan apply. Must not set `USBCMD.RS=1` during a VFIO session. Persist log writes are bare-metal work, not this agent. |
 | Agent | `pr-writer` | Patreon + X **only on major milestones**. Stills from `media/` (logo/mascot) or `image_edit` thereof. Never publish. |
-| Persona | `fail-closed` | No claim without extracted-object or host-probe evidence. |
+| Persona | `fail-closed` | No claim without extracted-object or host-probe evidence. A remote echo, a scripted prompt, and a publickey refusal are not interactive login. |
 | Persona | `vendor-license` | Non-dual source only under `third_party/<license>/`. `make license` is the gate. |
 | Persona | `no-densify` | No extra lamps, bind dumps, or residual comments unless the task named them. |
-| Persona | `overnight` | One hole, one writer file, QEMU51 baseline, identical-hang cap 2. |
+| Persona | `overnight` | One hole, one writer file, QEMU51 baseline, identical-hang cap 2. When those keys hold, the hole is the inherit wall, then exec of `sshd-session`. |
 | Persona | `m0-ok` | Lab-diary public voice: stamp, evidence, still OPEN. |
 
 If two agents can touch the same path, one of them is wrong. Shard by directory.
@@ -182,8 +183,9 @@ Playbook: [docs/OVERNIGHT.md](docs/OVERNIGHT.md). Persona: `overnight`.
 |------|---------|
 | **Named workflow** | Use `/workflow overnight-sshd`. Do not farm STOP / path-lock `/loop`s. |
 | **One hole** | One sentence. Newest log after `Server listening` names it — not PTY/vfork/dash/listen-not-working/`0x1000000`. |
-| **One writer** | At most one product file per cycle. Two agents on one path ⇒ one is wrong. |
+| **One writer** | At most one product file per cycle. Smallest diff. Two agents on one path ⇒ one is wrong. |
 | **Baseline gate** | Keep QEMU51 keys (`271 ret=1`, accept, USER fork). Losing them is a **regress** — revert that ELF; do not stack another cut. |
+| **Inherit wall** | When those keys hold, the parent close of the accepted socket must leave the child's reference, then exec of `/usr/libexec/sshd-session`. Do not edit OpenSSH. USB stage 15 is a separate hole. |
 | **Hang cap 2** | Two consecutive boots, same hang line, no `271 ret=` after listen → **stop writers**. VFIO wire class is the same cap: `own=` + `rok=0`, serial frozen, no host ping — see **Swarm and fly**. |
 | **One scheduler** | At most one durable coordinator. Prompt must name the **live** hole. STOP at the operator Chicago deadline. |
 | **DUT** | Do not relink `build/openssh-dut` unless the operator named it. Entry **0x4000000**. |

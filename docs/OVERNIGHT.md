@@ -27,12 +27,19 @@ After last `Server listening` a passing T0 boot must still show:
 | no `SSH-2.0` | expected until session exec; Dual DoD B still OPEN |
 
 QEMU51 then last-ref `soft close :22 fd=99` (parent close of newsock). That is the
-**inherit** wall — only after handshake+accept+fork still work.
+**inherit** wall — only after handshake+accept+fork still work. The parent close
+must leave the child's reference. The next exec is `/usr/libexec/sshd-session`.
+Do not edit `third_party/bsd/openssh`. Do not add a file server, a socket server,
+or a process manager. A model plan is not this design.
+
+A remote echo, a scripted stdin prompt, and `Permission denied (publickey)` are
+not interactive login. The publickey refusal means banner and key exchange
+finished. USB `GET_CONFIG` stage 15 is a separate hole.
 
 ## One cycle
 
 1. **One named hole** (one sentence). Not PTY, vfork, dash, listen-not-working, `0x1000000`.
-2. **One writer file.** Parallel writers on the same path are forbidden.
+2. **One writer file.** The smallest diff that keeps the baseline keys. Parallel writers on the same path are forbidden.
 3. **One QEMU id** (`sshdN.log`). Hash `build/greenjade.elf` before the boot.
 4. Score vs baseline keys. **Regress** = baseline had 271/accept/fork and this boot does not.
 5. **Identical-hang cap = 2.** Two consecutive boots with the same last greppable line

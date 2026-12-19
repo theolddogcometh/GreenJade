@@ -12,7 +12,9 @@ Evidence classes (highest first):
 Rules:
 - L1 `make assurance-check` PASS is not Dual DoD close.
 - `build/esp` is not pack proof.
-- Banner `SSH-2.0-GreenJade_sshd`, PK_OK, and USERAUTH_SUCCESS are not interactive login.
+- Banner `SSH-2.0-GreenJade_sshd`, PK_OK, USERAUTH_SUCCESS, a remote echo, and a scripted stdin prompt are not interactive login.
+- `Permission denied (publickey)` means banner and key exchange finished. It is not proof the key file is missing.
+- A model writeup is not product design and not a source change.
 - Scratchpad clamp / RS-off is not Dual DoD A close.
 - Soft lamps, catalogs, and kprintf residuals are not product PASS.
 - Missing, failed, or hand-waved evidence => OPEN or FAIL, never PASS.

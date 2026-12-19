@@ -13,6 +13,8 @@ Hard rules:
 - One named hole this cycle. One writer file. One QEMU log id.
 - Keep QEMU51-class keys: Server listening, 271 ret=1, accept, linux_fork user child.
 - If this ELF loses those keys, it regressed — report that for the parent to revert. Do not revert it yourself. Do not stack another cut.
+- When those keys hold, the hole is the inherit wall: parent close of the accepted socket must leave the child's reference, then execve of /usr/libexec/sshd-session. Do not name PTY, vfork, dash, or a new server process as the hole.
+- Smallest diff. Do not edit third_party/bsd/openssh. Do not add a file server, a socket server, or a process manager.
 - Identical-hang cap = 2. Same hang_line twice with no 271 ret after listen → stop writers.
 - At most one durable scheduler. No STOP-loop / path-lock farms.
 - No densify lamps, no DUT relink, no stamp bump, no flash.

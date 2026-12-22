@@ -7,7 +7,7 @@
 | **Date** | 2026-09-16 |
 | **Status** | Draft (rev 5 — operator lock 2026-09-16: knano `linux/*.h` adapter) |
 | **Law** | Dual **MIT OR Apache-2.0** knano TCB · **G-AC-1** · Soft ≠ product |
-| **Stamp** | Do **not** invent `GJ_IMAGE_VERSION` / **0.2.0**. Do **not** flash. Do **not** `USBCMD.RS=1`. |
+| **Stamp** | Do **not** invent `GJ_IMAGE_VERSION` / **0.2.0**. Do **not** flash. `USBCMD.RS=1` is allowed only for the named `GJ-PERSIST/logs` write (operator 2026-12-03). |
 | **Dual DoD** | **A OPEN** until host USB path on `xhci_udx`. **B OPEN** until host **interactive SSH login** (`ssh -t 10.200.125.50`). Lamps / ARP / ping / banner / PK_OK / SUCCESS ≠ close. |
 
 ---
@@ -20,9 +20,9 @@ Today’s tree still does the opposite of that lock in two places. First, in-tre
 
 This design splits the knano **shim** (dual MIT/Apache) from the **user-disk GPL userspace binary**. It does **not** claim that `pci_iomap` aliases or a thin `udx_netdev` will run unmodified `r8169.c`.
 
-**Operator 2026-09-16:** in-tree `rtl8168_udx` is **retired as the product NIC hop**. Catalog must **not** launch it (unless an operator flag names the residual experiment). Until a Linux-shaped userspace NIC ELF exists, **nobody programs 8168 BAR** (no ChipCmd / no TX Own from this file). Dual DoD **B stays OPEN**. T0 net is **virtio-net**. `xhci_udx` is **not** retired (Dual DoD A, RS-off). `ddi_host` inventory must **not** become the 8168 BAR writer.
+**Operator 2026-09-16 (updated 2026-12-21):** in-tree `user/drivers/rtl8168_udx` (the 10k-line ChipCmd hop) is **retired as the product NIC hop**. Live laptop bring-up now runs the userspace **`r8169_udx`** ELF (`user/drivers/r8169_host/` + `GJ_R8169_SRC`) under catalog tag `rtl8168_udx` (`GJ_RTL8168_UDX_LAUNCH=1` in `config.h`). The default build loads `r8169_udx` from the ESP (`EFI/GREENJADE/drivers/r8169_udx`) so `greenjade.elf` carries no GPL binary and builds from a fresh clone. `GJ_R8169_EMBED=1` restores the kernel incbin as a bring-up override. OVMF load is proven; the G752 load is not yet flown. Dual DoD **B stays OPEN**. T0 net is **virtio-net**. `xhci_udx` is **not** retired (Dual DoD A; `USBCMD.RS=1` allowed only for the named `GJ-PERSIST/logs` write). `ddi_host` inventory must **not** become the 8168 BAR writer.
 
-The **next engineering cycle (M-shim)** is: class-owner exclusive OPEN (xhci still owns a12f; **8168 class slot vacant**), crash Phase-A, dual-license netdev wrap of ops 28–31, spawn skip of `rtl8168_udx`. Adapter is knano-shipped **`user/udx/include/linux/*.h`** wrapping `udx_*` / DDI (KD-11) — not a daemon, not load-time codegen. Dual DoD A/B stay **OPEN**.
+ESP runtime loading of `r8169_udx` is in the default build. Remaining work keeps class-owner exclusive OPEN (`xhci_udx` owns `8086:a12f`; userspace `r8169_udx` takes `10ec:8168`), adds crash Phase-A, and keeps the dual-license adapter **`user/udx/include/linux/*.h`** wrapping `udx_*` / DDI (KD-11) — not a daemon, not load-time codegen. Dual DoD A/B stay **OPEN**.
 
 ---
 
@@ -186,13 +186,13 @@ The in-tree class driver `user/drivers/rtl8168_udx` (**10508** lines) is **retir
 
 | Fact | Meaning |
 |------|---------|
-| Catalog **must not** start `rtl8168_udx` | Default. Residual experiment only if compile-time **`GJ_RTL8168_UDX_LAUNCH=1`** (operator-named; default **0**). |
-| Until a Linux-shaped **userspace NIC ELF** exists | **Nobody programs 8168 BAR.** No ChipCmd. VFIO/DUT **will not** get TX Own from this file. |
-| Dual DoD B | **Stays OPEN** (already OPEN). Missing hop is not a close. |
-| Do **not** delete the 10k lines in this design-doc edit | Later PR may un-embed / delete. Tree may remain **unlaunched**. |
-| Product NIC path | UDX shim + **user-disk** ELF (GPL OK on their disk). knano does not staff an in-tree 8168 replacement. |
+| In-tree `user/drivers/rtl8168_udx` ChipCmd hop | **Retired.** Do not launch that binary (`scripts/stage-udx-drivers.sh` skips it when `GJ_RTL8168_UDX_LAUNCH` is unset in env). |
+| Live NIC slot (`GJ_RTL8168_UDX_LAUNCH=1` in `config.h`) | Launches userspace **`r8169_udx`** under catalog tag `rtl8168_udx`, loaded from the ESP. `GJ_R8169_EMBED=1` is the bring-up override that incbins it. |
+| Dual DoD B | **Stays OPEN** until host interactive SSH login. |
+| Do **not** delete the 10k lines in this design-doc edit | Later PR may delete the retired tree. |
+| Product NIC path | UDX shim + **user-disk / ESP** ELF (`r8169_udx`, GPL OK on their disk). knano does not staff an in-tree 8168 replacement. |
 | `ddi_host` | Inventory. **Must not** become the 8168 BAR writer / class owner. |
-| `xhci_udx` | **Not retired.** Dual DoD A residual. RS-off until the operator names RS-on. |
+| `xhci_udx` | **Not retired.** Dual DoD A residual. `USBCMD.RS=1` allowed only for the named `GJ-PERSIST/logs` write (operator 2026-12-03); a log file is not close. |
 | QEMU T0 | **virtio-net** remains product net. Do not arm `ETH_UDX_READY` on 8168. |
 
 M-shim NIC work in knano is dual-license **netdev wrap** in `user/udx/` only (doors 28–31), plus spawn skip.
@@ -317,26 +317,26 @@ In-tree UDX hosts link static `libudx` + `libgj` + `user/init/user.ld` at `0x400
 
 Pack (later PR): `include/udx/` + **`include/linux/`** (KD-11 wrap of `udx_*`/DDI) + `libudx.a` + `libgj` + `user.ld` + CRT `_start` notes. GPL `.c` is compiled **by the user** with that SDK on their machine. Headers are compile-time; pack is not load-time codegen.
 
-### KD-14 — Class-owner exclusive OPEN; 8168 class slot **vacant** (retired hop)
+### KD-14 — Class-owner exclusive OPEN; userspace `r8169_udx` takes 8168 (retired in-tree hop)
 
 Today OPEN is **not** exclusive (`not_sole_owner=1`). Catalog still *lists* three hosts (`spawn.c:276–293`): `ddi_host_gj`, `rtl8168_udx`, `xhci_udx`. `ddi_host` OPENs both G752 IDs as inventory.
 
-**After operator 2026-09-16:**
+**Current stance (updated 2026-12-21):**
 
 | Process | Catalog role | OPEN of 8168 / a12f |
 |---------|--------------|---------------------|
-| `rtl8168_udx` | `udx_nic` (retired hop) | **Do not launch** (default). If `GJ_RTL8168_UDX_LAUNCH=1`, class owner of 8168 (residual experiment only). |
+| `user/drivers/rtl8168_udx` | retired ChipCmd hop | **Do not launch.** |
+| `r8169_udx` (spawn tag `rtl8168_udx`) | `udx_nic` (class) | **Class owner** of `10ec:8168` (`GJ_RTL8168_UDX_LAUNCH=1` in `config.h`; loaded from the ESP). |
 | `xhci_udx` | `udx_usb_hc` (class) | **Class owner** of `8086:a12f` (not retired) |
 | `ddi_host_gj` | inventory | OPEN allowed; **never** class owner of 8168 or a12f; **must not** become the 8168 BAR writer |
-| User-disk NIC ELF | later | May take vacant 8168 class slot; never concurrent with launched residual |
 
 Identify class owner by spawn flag `u8DdiClassOwner`, **not** by “any OPEN handle.”
 
 **M-shim PR2a:**
 
 1. At most **one class-driver OPEN** per BDF. Second **class** OPEN → **`GJ_ERR_BUSY`** (`error.h:106`, not `GJ_ERR_PERM`).
-2. `ddi_host` OPEN does **not** consume the class-owner slot. After a class owner is live, `ddi_host` **MAP_BAR** of that BDF → `GJ_ERR_BUSY`. SCAN/GET/CFG remain. **Even with 8168 vacant**, `ddi_host` must not take class-owner rights / ChipCmd.
-3. Catalog **skips** `rtl8168_udx` unless `GJ_RTL8168_UDX_LAUNCH=1`. Default: **8168 class slot vacant**; nobody programs BAR.
+2. `ddi_host` OPEN does **not** consume the class-owner slot. After a class owner is live, `ddi_host` **MAP_BAR** of that BDF → `GJ_ERR_BUSY`. SCAN/GET/CFG remain. Even when 8168 has no class owner loaded, `ddi_host` must not take class-owner rights / ChipCmd.
+3. Retired in-tree `user/drivers/rtl8168_udx` is not launched; userspace `r8169_udx` fills the 8168 slot and is loaded from the ESP.
 4. M-load: do not spawn a second **class** host if the slot is held. **Do not** prove M-load by giving `ddi_host` exclusive ownership of 8168.
 5. `.udi` `net_wrap=` is documentation, not a kernel lock.
 
@@ -758,7 +758,7 @@ flowchart TD
   P3 -.-> B
 ```
 
-**Feature flags:** `GJ_RTL8168_PROBE=0` (freestanding, already). **`GJ_RTL8168_UDX_LAUNCH=0`** (default: do not spawn in-tree UDX 8168 hop). Residual experiment = operator sets `=1`. T0 virtio. M-load additive.
+**Feature flags:** `GJ_RTL8168_PROBE=0` (freestanding NIC SKIP). `GJ_XHCI_MSC_PROBE=1` (named `GJ-PERSIST/logs` write only; not Dual DoD A close). `GJ_RTL8168_UDX_LAUNCH=1` in `config.h` spawns ESP-loaded userspace `r8169_udx` under tag `rtl8168_udx`. `GJ_R8169_EMBED=1` is the bring-up override. T0 virtio. M-load additive.
 
 **Rollback:** embed path; virtio T0; revert one PR / one file (overnight).
 

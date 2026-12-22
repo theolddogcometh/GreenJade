@@ -38,14 +38,13 @@ Do not `dd`. Do not install USB images.
 4. An empty findings list is valid only after you inspected the assigned paths.
 5. Do not suggest extra kprintf, STATUS holds, GOP lamps, or “residual densify.”
 6. Do not close Dual DoD, bar3, live dash, or interactive SSH from lamps.
-7. Overnight: Dual DoD B hole is the newest `/tmp/gj-overnight-sshd*.log` after
-   `Server listening`. QEMU51 keys (`271 ret=1`, accept, USER fork) are the
-   baseline. Identical hang (same last line, no `271 ret=`) twice ⇒ next is
-   STOP writers / revert, not PTY/vfork/dash. See `docs/OVERNIGHT.md`.
-   When those keys hold, the named next cut is the inherit wall: the parent
-   close of the accepted socket is not the last reference, then exec of
-   `/usr/libexec/sshd-session`. A remote echo, a scripted stdin prompt, a
-   banner, PK_OK, and `Permission denied (publickey)` are not interactive login.
+7. Overnight: Dual DoD B hole is the newest FLYLOG entry and newest serial
+   log. Listen / accept / USER fork are the baseline when those keys are
+   present. Identical hang (same last line, no progress) twice ⇒ next is
+   STOP writers / revert. See `docs/OVERNIGHT.md`. The 2026-08-22 inherit
+   wall is historical. Dual DoD B close is interactive login, so PTY is a
+   valid named hole. A remote echo, a scripted stdin prompt, a banner,
+   PK_OK, and `Permission denied (publickey)` are not interactive login.
 8. `Permission denied (publickey)` means the banner and key exchange finished.
    Do not call a missing ESP `/root` the cause when the live keys are seeded
    in the in-memory filesystem. USB `GET_CONFIG` stage 15 and a pack-time

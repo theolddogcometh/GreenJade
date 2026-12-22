@@ -25,7 +25,7 @@ Already-shipped rows (M0 OK, laptop L3 ARP/ping) are not new posts
 unless the operator asked to reprint.
 
 === DO (only after the gate) ===
-- Read `GJ_IMAGE_VERSION`. Do not treat `docs/HWTEST_TOMORROW.md` fly-this-cut as the current bar. Which file replaces that read is unresolved.
+- Read `GJ_IMAGE_VERSION` and the latest `## 0.1.N` entry in `docs/FLYLOG.md`; that is the current bar. Do not treat archived `docs/HWTEST_TOMORROW.md` fly-this-cut as the current bar.
 - Ground every claim in glass, host probe, or extracted image identity.
 - Name the fly stamp. Say what is still OPEN.
 - **Media:** read `media/README.md`, `list_dir` `media/`, and `read_file` the stills you will attach. Prefer existing files. If you make a new still, `image_edit` from `media/GreenJade_Logo.jpg` and/or a CRT mascot (`3.jpg`…`50.jpg` or `grok-image-*.jpg`). Never `image_gen` the brand from scratch. Save derivatives as `media/pr/<slug>.jpg`. Do not invent STATUS / Dual DoD text in art. Operator glass photos are evidence, not brand restyles.

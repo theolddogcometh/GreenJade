@@ -943,6 +943,27 @@ nr_gj_private_door_p(u64 u64Nr)
     return 0;
 }
 
+/*
+ * DDI, and every platform op that touches DMA, physical memory or global
+ * IOMMU/CPU state, is reserved for driver hosts. Ops 0, 1 and the op-2
+ * query only report inventory.
+ */
+static int
+nr_gj_driver_only_p(const struct gj_syscall_regs *pRegs)
+{
+    if (pRegs->u64Nr == (u64)GJ_SYS_DDI) {
+        return 1;
+    }
+    if (pRegs->u64Nr != (u64)GJ_SYS_PLATFORM_INFO) {
+        return 0;
+    }
+    if (pRegs->u64Arg0 <= 1ull) {
+        return 0;
+    }
+    return (pRegs->u64Arg0 == 2ull && pRegs->u64Arg1 == 0ull) ? 0 : 1;
+}
+
+/* Reached only from the ring-3 SYSCALL bridge. */
 void
 gj_syscall_dispatch(struct gj_syscall_regs *pRegs)
 {
@@ -981,6 +1002,21 @@ gj_syscall_dispatch(struct gj_syscall_regs *pRegs)
      */
     if (nr_gj_private_door_p(pRegs->u64Nr) != 0) {
         ePers = GJ_PERSONALITY_NATIVE;
+        if (nr_gj_driver_only_p(pRegs) != 0 &&
+            (pThr == NULL || pThr->pProc == NULL ||
+             ddi_door_proc_is_driver(pThr->pProc) == 0)) {
+            static u32 s_cDeny;
+
+            if (s_cDeny < 4u) {
+                s_cDeny++;
+                kprintf("sec: driver_gate deny nr=%lu op=%lu\n",
+                        (unsigned long)pRegs->u64Nr,
+                        (unsigned long)pRegs->u64Arg0);
+            }
+            pRegs->i64Ret = GJ_ERR_PERM;
+            entry_soft_note_complete(pRegs);
+            return;
+        }
     }
     if (ePers == GJ_PERSONALITY_NATIVE) {
         g_entryStats.u64Native++;
@@ -1002,6 +1038,14 @@ gj_syscall_dispatch(struct gj_syscall_regs *pRegs)
     linuxRegs.u64Arg5 = pRegs->u64Arg5;
     gj_linux_syscall_dispatch(&linuxRegs);
     pRegs->i64Ret = linuxRegs.i64Ret;
+    if (linuxRegs.u64Nr == (u64)LINUX_NR_rt_sigreturn) {
+        pRegs->u64Arg0 = linuxRegs.u64Arg0;
+        pRegs->u64Arg1 = linuxRegs.u64Arg1;
+        pRegs->u64Arg2 = linuxRegs.u64Arg2;
+        pRegs->u64Arg3 = linuxRegs.u64Arg3;
+        pRegs->u64Arg4 = linuxRegs.u64Arg4;
+        pRegs->u64Arg5 = linuxRegs.u64Arg5;
+    }
     entry_soft_note_complete(pRegs);
     entry_soft_maybe_once();
 }

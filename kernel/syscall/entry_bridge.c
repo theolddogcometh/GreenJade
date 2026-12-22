@@ -72,6 +72,7 @@
 #include <gj/cpu.h>
 #include <gj/klog.h>
 #include <gj/ktrace.h>
+#include <gj/linux_dispatch.h>
 #include <gj/syscall.h>
 #include <gj/thread.h>
 #include <gj/types.h>
@@ -1305,11 +1306,8 @@ gj_syscall_entry_asm_bridge(struct gj_syscall_regs *pRegs)
     entry_bridge_soft_residual_handoff_once();
     /* Quantum may have fired during the call. Slice on this thread stack. */
     sched_preempt_if_due();
-    {
-        struct gj_cpu *pCpu = cpu_current();
-
-        if (pCpu != NULL) {
-            pCpu->u32SyscallOwner = 0u;
-        }
-    }
+    /* Deliver any pending unblocked Linux user signal via rt_sigframe. */
+    gj_linux_signal_deliver_on_sysret(pRegs);
+    /* Owner stays set until syscall_entry.S cli / sysretq so a timer in
+     * that window can still save this thread's SYSCALL resume state. */
 }

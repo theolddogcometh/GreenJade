@@ -8,7 +8,7 @@
 | **Option B gate** | `GJ_SOFT_R8169_KO_NDO_OPEN` — **default 0** (needs handoff gate 1 + layout confidence) |
 | **Law** | Dual **MIT OR Apache-2.0**; Soft ≠ product; **G-AC-1** (no `.ko` as product AC) |
 | **Companion** | [LINUX_MODULE_PATH.md](LINUX_MODULE_PATH.md) **D7**; [TODO.md](TODO.md) Current track |
-| **Image stamp** | `GJ_IMAGE_VERSION`, recorded in [FLYLOG.md](FLYLOG.md). Dual DoD **A/B OPEN**; never `USBCMD.RS=1`; **0.2.0** reserved. Do not treat a baked N as current. |
+| **Image stamp** | `GJ_IMAGE_VERSION`, recorded in [FLYLOG.md](FLYLOG.md). Dual DoD **A/B OPEN**; `USBCMD.RS=1` only for named GJ-PERSIST/logs; **0.2.0** reserved. Do not treat a baked N as current. |
 
 **Honesty:** Soft-loaded host `.ko` is an engineering path on lab media. It is **not** product AC and **not** bar3. Enabling the handoff gate on a laptop can drop freestanding net until soft open is proven. **Phase-4a hybrid** (**SOFT gate0**) is the pragmatic eng path: Linux driver **hosted**, freestanding **datapath** — still Soft ≠ product / **G-AC-1**. Earlier ICMP proof does **not** close dual DoD **B** (interactive SSH login). No test-panel photo IDs.
 

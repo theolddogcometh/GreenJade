@@ -297,6 +297,9 @@ boot_info_derive_flags(const struct gj_boot_info *pInfo)
         u32Flags |= GJ_BOOT_F_SOFT_MEDIA;
         boot_soft_inc(&g_cSoftDeriveMedia);
     }
+    if (pInfo->u32ModuleCount > 0u) {
+        u32Flags |= GJ_BOOT_F_MODULES;
+    }
     return u32Flags;
 }
 
@@ -1302,6 +1305,73 @@ boot_info_set_global(const struct gj_boot_info *pInfo)
     } else {
         boot_soft_inc(&g_cSoftUnknownPublish);
     }
+}
+
+int
+boot_info_add_module(struct gj_boot_info *pInfo, const char *szName,
+                     u64 u64Phys, u64 u64Bytes)
+{
+    u32 u32Idx;
+    u32 i;
+    struct gj_boot_module *pMod;
+
+    if (pInfo == NULL || szName == NULL || szName[0] == '\0' ||
+        u64Phys == 0ull || u64Bytes == 0ull) {
+        return -1;
+    }
+    if (pInfo->u32ModuleCount >= GJ_BOOT_MOD_MAX) {
+        return -1;
+    }
+    u32Idx = pInfo->u32ModuleCount;
+    pMod = &pInfo->aModules[u32Idx];
+    memset(pMod, 0, sizeof(*pMod));
+    pMod->u64Phys = u64Phys;
+    pMod->u64Bytes = u64Bytes;
+    for (i = 0u; i + 1u < GJ_BOOT_MOD_NAME_MAX && szName[i] != '\0'; i++) {
+        pMod->szName[i] = szName[i];
+    }
+    pMod->szName[i] = '\0';
+    pInfo->u32ModuleCount = u32Idx + 1u;
+    pInfo->u32Flags |= GJ_BOOT_F_MODULES;
+    return 0;
+}
+
+const struct gj_boot_module *
+boot_info_find_module(const struct gj_boot_info *pInfo, const char *szName)
+{
+    u32 i;
+    u32 c;
+
+    if (pInfo == NULL || szName == NULL || szName[0] == '\0') {
+        return NULL;
+    }
+    c = pInfo->u32ModuleCount;
+    if (c > GJ_BOOT_MOD_MAX) {
+        c = GJ_BOOT_MOD_MAX;
+    }
+    for (i = 0u; i < c; i++) {
+        const struct gj_boot_module *pMod = &pInfo->aModules[i];
+        const char *pBase;
+        const char *pScan;
+
+        if (pMod->u64Phys == 0ull || pMod->u64Bytes == 0ull) {
+            continue;
+        }
+        if (strcmp(pMod->szName, szName) == 0) {
+            return pMod;
+        }
+        /* Match trailing path basename (e.g. "/drivers/r8169_udx" -> "r8169_udx"). */
+        pBase = pMod->szName;
+        for (pScan = pMod->szName; *pScan != '\0'; pScan++) {
+            if (*pScan == '/' || *pScan == '\\') {
+                pBase = pScan + 1;
+            }
+        }
+        if (strcmp(pBase, szName) == 0) {
+            return pMod;
+        }
+    }
+    return NULL;
 }
 
 /* Always returns the static global (never NULL). */

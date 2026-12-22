@@ -177,6 +177,7 @@
  * Command on 8086:a12f. Other devices/offsets stay soft-note.
  */
 #include <gj/cap.h>
+#include <gj/config.h>
 #include <gj/ddi_door.h>
 #include <gj/devmgr.h>
 #include <gj/dma_buf.h>
@@ -185,6 +186,7 @@
 #include <gj/irq_msix.h>
 #include <gj/fb_console.h>
 #include <gj/klog.h>
+#include <gj/pci_cfg.h>
 #include <gj/process.h>
 #include <gj/string.h>
 #include <gj/thread.h>
@@ -522,16 +524,19 @@ static u8   g_fSoftFoundXhci; /* dual-DoD 8086:a12f HIT(1)/MISS(2) latch */
 
 static struct gj_ddi_dev_info g_aDev[GJ_DDI_SOFT_DEV_MAX];
 
-/* Soft map-grant residual (one slot per BAR; not product MMIO_FRAME). */
+/* Map-grant slot (one per BAR; backs user BAR maps with a real GJ_CAP_FRAME). */
 struct ddi_soft_map_grant {
     u8  u8Live;
-    u8  u8User;  /* 1 = user-AS map residual */
-    u8  u8Share; /* peer grants sharing this BAR PA (not_sole_owner) */
-    u8  u8Pad;
+    u8  u8User;  /* 1 = user-AS map */
+    u8  u8Share; /* peer grants sharing this BAR PA */
+    u8  u8CapMinted; /* 1 = real GJ_CAP_FRAME installed in opener CNode */
     u32 u32GrantId;
+    u32 u32CapGen;
+    u64 u64CapSlot;
     u64 u64Pa;
     u64 u64Cb;
     u64 u64Va;
+    struct gj_obj_hdr hdrCap;
 };
 
 /* Soft open table: handle id = index+1; 0 = free. */
@@ -558,6 +563,21 @@ static struct {
     u8  u8Func;
     struct gj_process *pOwner;
 } g_aClassOwner[DDI_CLASS_OWNER_MAX];
+/*
+ * Kernel single-owner BDF table (persists across ddi_door_init()).
+ * Prevents xhci_udx or any userspace host from dual-owning a controller
+ * claimed by a kernel persist path (e.g. xhci_msc on 8086:a12f).
+ */
+static struct {
+    u8 u8Used;
+    u8 u8Bus;
+    u8 u8Slot;
+    u8 u8Func;
+    u8 u8Class;
+    u8 u8Subclass;
+} g_aKernelOwner[DDI_CLASS_OWNER_MAX];
+static u32 g_u32BarCapMints;
+static u32 g_u32BarCapRevokes;
 static u8 g_fClassOwnerBusyOnce;
 static u8 g_fPhaseAOnce;
 
@@ -615,7 +635,7 @@ ddi_inl(u16 u16Port)
 }
 
 static u32
-ddi_pci_cfg_read32(u8 u8Bus, u8 u8Slot, u8 u8Func, u8 u8Off)
+ddi_pci_cfg_read32_locked(u8 u8Bus, u8 u8Slot, u8 u8Func, u8 u8Off)
 {
     u32 u32Addr = 0x80000000u | ((u32)u8Bus << 16) | ((u32)u8Slot << 11) |
                   ((u32)u8Func << 8) | ((u32)u8Off & 0xfcu);
@@ -624,14 +644,32 @@ ddi_pci_cfg_read32(u8 u8Bus, u8 u8Slot, u8 u8Func, u8 u8Off)
     return ddi_inl(DDI_PCI_CFG_DATA);
 }
 
+static u32
+ddi_pci_cfg_read32(u8 u8Bus, u8 u8Slot, u8 u8Func, u8 u8Off)
+{
+    u64 u64CfgFlags = gj_pci_cfg_lock();
+    u32 nRet = ddi_pci_cfg_read32_locked(u8Bus, u8Slot, u8Func, u8Off);
+
+    gj_pci_cfg_unlock(u64CfgFlags);
+    return nRet;
+}
+
 static void
-ddi_pci_cfg_write32(u8 u8Bus, u8 u8Slot, u8 u8Func, u8 u8Off, u32 u32Val)
+ddi_pci_cfg_write32_locked(u8 u8Bus, u8 u8Slot, u8 u8Func, u8 u8Off, u32 u32Val)
 {
     u32 u32Addr = 0x80000000u | ((u32)u8Bus << 16) | ((u32)u8Slot << 11) |
                   ((u32)u8Func << 8) | ((u32)u8Off & 0xfcu);
 
     ddi_outl(DDI_PCI_CFG_ADDR, u32Addr);
     ddi_outl(DDI_PCI_CFG_DATA, u32Val);
+}
+
+static void
+ddi_pci_cfg_write32(u8 u8Bus, u8 u8Slot, u8 u8Func, u8 u8Off, u32 u32Val)
+{
+    u64 u64CfgFlags = gj_pci_cfg_lock();
+    ddi_pci_cfg_write32_locked(u8Bus, u8Slot, u8Func, u8Off, u32Val);
+    gj_pci_cfg_unlock(u64CfgFlags);
 }
 
 /*
@@ -643,7 +681,7 @@ ddi_pci_cfg_write32(u8 u8Bus, u8 u8Slot, u8 u8Func, u8 u8Off, u32 u32Val)
  * on phantom.
  */
 static int
-ddi_soft_pci_cmd_mse_bme_rtl(u8 u8Bus, u8 u8Slot, u8 u8Func)
+ddi_soft_pci_cmd_mse_bme_rtl_locked(u8 u8Bus, u8 u8Slot, u8 u8Func)
 {
     u32 u32Id;
     u32 u32Cur;
@@ -689,6 +727,16 @@ ddi_soft_pci_cmd_mse_bme_rtl(u8 u8Bus, u8 u8Slot, u8 u8Func)
     return 0;
 }
 
+static int
+ddi_soft_pci_cmd_mse_bme_rtl(u8 u8Bus, u8 u8Slot, u8 u8Func)
+{
+    u64 u64CfgFlags = gj_pci_cfg_lock();
+    int nRet = ddi_soft_pci_cmd_mse_bme_rtl_locked(u8Bus, u8Slot, u8Func);
+
+    gj_pci_cfg_unlock(u64CfgFlags);
+    return nRet;
+}
+
 /*
  * Phase-A inverse of MAP_BAR MSE|BME: clear Command bits 1|2 for
  * 10ec:8168 only. process_death only (not CLOSE / not live UDX).
@@ -697,7 +745,7 @@ ddi_soft_pci_cmd_mse_bme_rtl(u8 u8Bus, u8 u8Slot, u8 u8Func)
  * other skip, GJ_ERR_IO on phantom.
  */
 static int
-ddi_soft_pci_cmd_clr_bme_rtl(u8 u8Bus, u8 u8Slot, u8 u8Func)
+ddi_soft_pci_cmd_clr_bme_rtl_locked(u8 u8Bus, u8 u8Slot, u8 u8Func)
 {
     u32 u32Id;
     u32 u32Cur;
@@ -734,6 +782,16 @@ ddi_soft_pci_cmd_clr_bme_rtl(u8 u8Bus, u8 u8Slot, u8 u8Func)
     return 0;
 }
 
+static int
+ddi_soft_pci_cmd_clr_bme_rtl(u8 u8Bus, u8 u8Slot, u8 u8Func)
+{
+    u64 u64CfgFlags = gj_pci_cfg_lock();
+    int nRet = ddi_soft_pci_cmd_clr_bme_rtl_locked(u8Bus, u8Slot, u8Func);
+
+    gj_pci_cfg_unlock(u64CfgFlags);
+    return nRet;
+}
+
 /*
  * Soft BAR size probe: write all-1s, read back, restore saved BAR.
  * Restore is mandatory -- the all-1s write is not a product BAR rewrite.
@@ -742,7 +800,7 @@ ddi_soft_pci_cmd_clr_bme_rtl(u8 u8Bus, u8 u8Slot, u8 u8Func)
  * consumes the next dword and probes both halves.
  */
 static void
-ddi_soft_bar_probe_ex(u8 u8Bus, u8 u8Slot, u8 u8Func, u8 u8BarIdx,
+ddi_soft_bar_probe_ex_locked(u8 u8Bus, u8 u8Slot, u8 u8Func, u8 u8BarIdx,
                       u64 *pPa, u64 *pCb, int *pfIo, int *pfMem64)
 {
     u8  u8Off = (u8)(0x10u + (u8BarIdx * 4u));
@@ -836,6 +894,15 @@ ddi_soft_bar_probe_ex(u8 u8Bus, u8 u8Slot, u8 u8Func, u8 u8BarIdx,
     if (pfMem64 != NULL) {
         *pfMem64 = fMem64;
     }
+}
+
+static void
+ddi_soft_bar_probe_ex(u8 u8Bus, u8 u8Slot, u8 u8Func, u8 u8BarIdx,
+                      u64 *pPa, u64 *pCb, int *pfIo, int *pfMem64)
+{
+    u64 u64CfgFlags = gj_pci_cfg_lock();
+    ddi_soft_bar_probe_ex_locked(u8Bus, u8Slot, u8Func, u8BarIdx, pPa, pCb, pfIo, pfMem64);
+    gj_pci_cfg_unlock(u64CfgFlags);
 }
 
 static void
@@ -1033,12 +1100,338 @@ ddi_class_owner_busy_lamp(u8 u8Bus, u8 u8Slot, u8 u8Func)
     }
 }
 
+void
+ddi_door_kernel_claim_bdf(u8 u8Bus, u8 u8Slot, u8 u8Func,
+                          u8 u8Class, u8 u8Subclass)
+{
+    u32 i;
+    u32 iFree = DDI_CLASS_OWNER_MAX;
+
+    for (i = 0u; i < DDI_CLASS_OWNER_MAX; i++) {
+        if (g_aKernelOwner[i].u8Used != 0u &&
+            g_aKernelOwner[i].u8Bus == u8Bus &&
+            g_aKernelOwner[i].u8Slot == u8Slot &&
+            g_aKernelOwner[i].u8Func == u8Func) {
+            return;
+        }
+        if (g_aKernelOwner[i].u8Used == 0u && iFree == DDI_CLASS_OWNER_MAX) {
+            iFree = i;
+        }
+    }
+    if (iFree < DDI_CLASS_OWNER_MAX) {
+        g_aKernelOwner[iFree].u8Used = 1u;
+        g_aKernelOwner[iFree].u8Bus = u8Bus;
+        g_aKernelOwner[iFree].u8Slot = u8Slot;
+        g_aKernelOwner[iFree].u8Func = u8Func;
+        g_aKernelOwner[iFree].u8Class = u8Class;
+        g_aKernelOwner[iFree].u8Subclass = u8Subclass;
+        kprintf("ddi_door: kernel single-owner claim bdf=%02x:%02x.%u "
+                "class=%02x:%02x\n",
+                (unsigned)u8Bus, (unsigned)u8Slot, (unsigned)u8Func,
+                (unsigned)u8Class, (unsigned)u8Subclass);
+    }
+}
+
+int
+ddi_door_any_kernel_owned_class(u8 u8Class, u8 u8Subclass)
+{
+    u32 i;
+
+    for (i = 0u; i < DDI_CLASS_OWNER_MAX; i++) {
+        if (g_aKernelOwner[i].u8Used != 0u &&
+            g_aKernelOwner[i].u8Class == u8Class &&
+            g_aKernelOwner[i].u8Subclass == u8Subclass) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int
+ddi_bdf_is_kernel_owned(u8 u8Bus, u8 u8Slot, u8 u8Func)
+{
+    u32 i;
+
+    for (i = 0u; i < DDI_CLASS_OWNER_MAX; i++) {
+        if (g_aKernelOwner[i].u8Used != 0u &&
+            g_aKernelOwner[i].u8Bus == u8Bus &&
+            g_aKernelOwner[i].u8Slot == u8Slot &&
+            g_aKernelOwner[i].u8Func == u8Func) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void
+ddi_map_grant_mint_cap(struct gj_process *pProc,
+                       struct ddi_soft_map_grant *pGrant)
+{
+    u64 u64Slot;
+    struct gj_cap_ref ref;
+
+    if (pProc == NULL || pProc->pCnode == NULL ||
+        pProc->pCnode->pSlots == NULL || pGrant == NULL ||
+        pGrant->u8CapMinted != 0u) {
+        return;
+    }
+    /* Skip reserved well-known slots 0..3 (ROOT_META, PAGER, NET_UDX, rsv). */
+    for (u64Slot = 4ull; u64Slot < pProc->pCnode->cSlots; u64Slot++) {
+        if (pProc->pCnode->pSlots[u64Slot].u16Type == (u16)GJ_CAP_INVALID) {
+            gj_obj_hdr_init(&pGrant->hdrCap);
+            if (gj_cap_slot_install(pProc->pCnode, u64Slot,
+                                    (u16)GJ_CAP_FRAME,
+                                    (u16)GJ_RIGHTS_DDI_MMIO_HOST,
+                                    &pGrant->hdrCap, &ref) == GJ_OK) {
+                pGrant->u64CapSlot = ref.u64Slot;
+                pGrant->u32CapGen = ref.u32SlotGen;
+                pGrant->u8CapMinted = 1u;
+                if (g_u32BarCapMints < 0xfffffffeu) {
+                    g_u32BarCapMints++;
+                }
+            }
+            return;
+        }
+    }
+}
+
+static void
+ddi_map_grant_revoke_cap(struct gj_process *pProc,
+                         struct ddi_soft_map_grant *pGrant)
+{
+    if (pGrant == NULL || pGrant->u8CapMinted == 0u) {
+        return;
+    }
+    pGrant->hdrCap.u32State = (u32)GJ_OBJ_DEAD;
+    if (pProc != NULL && pProc->pCnode != NULL &&
+        pProc->pCnode->pSlots != NULL &&
+        pGrant->u64CapSlot < pProc->pCnode->cSlots) {
+        struct gj_cap_slot *pSlot =
+            &pProc->pCnode->pSlots[pGrant->u64CapSlot];
+
+        if (pSlot->pObj == &pGrant->hdrCap) {
+            gj_cap_slot_invalidate(pSlot);
+        }
+    }
+    pGrant->u8CapMinted = 0u;
+    if (g_u32BarCapRevokes < 0xfffffffeu) {
+        g_u32BarCapRevokes++;
+    }
+}
+
+/* ---- Driver-host capability and per-device DMA windows ------------------ */
+
+static struct gj_obj_hdr g_hdrDriverCap;
+static int               g_fDriverCapInit;
+
+gj_status_t
+ddi_door_grant_driver_cap(struct gj_process *pProc)
+{
+    struct gj_cap_ref ref;
+
+    if (pProc == NULL || pProc->pCnode == NULL) {
+        return GJ_ERR_INVAL;
+    }
+    if (g_fDriverCapInit == 0) {
+        gj_obj_hdr_init(&g_hdrDriverCap);
+        g_fDriverCapInit = 1;
+    }
+    return gj_cap_slot_install(pProc->pCnode, GJ_CAP_SLOT_DRIVER,
+                               (u16)GJ_CAP_ENDPOINT,
+                               (u16)(GJ_RIGHT_READ | GJ_RIGHT_WRITE),
+                               &g_hdrDriverCap, &ref);
+}
+
+static int
+ddi_driver_slot_held(const struct gj_process *pProc)
+{
+    if (g_fDriverCapInit == 0 || pProc == NULL || pProc->pCnode == NULL ||
+        pProc->pCnode->pSlots == NULL ||
+        pProc->pCnode->cSlots <= GJ_CAP_SLOT_DRIVER) {
+        return 0;
+    }
+    return pProc->pCnode->pSlots[GJ_CAP_SLOT_DRIVER].u16Type ==
+               (u16)GJ_CAP_ENDPOINT &&
+           pProc->pCnode->pSlots[GJ_CAP_SLOT_DRIVER].pObj == &g_hdrDriverCap;
+}
+
+int
+ddi_door_proc_is_driver(const struct gj_process *pProc)
+{
+    return ddi_driver_slot_held(pProc);
+}
+
+void
+ddi_door_drop_driver_cap(struct gj_process *pProc)
+{
+    if (ddi_driver_slot_held(pProc) != 0) {
+        gj_cap_slot_invalidate(&pProc->pCnode->pSlots[GJ_CAP_SLOT_DRIVER]);
+    }
+}
+
+/* [pa, pa+cb) lies inside a DMA_BUF this process allocated through DDI. */
+static int
+ddi_proc_owns_dma_slot(const struct gj_process *pProc, u64 u64Pa, u64 u64Cb)
+{
+    u32 i;
+
+    for (i = 0u; i < GJ_DDI_SOFT_DMA_SLOT_MAX; i++) {
+        u32 u32Handle = g_aDmaSlot[i].u32Handle;
+        u64 u64Base = (u64)g_aDmaSlot[i].pa;
+        u64 u64Len = (u64)g_aDmaSlot[i].cPages * GJ_PAGE_SIZE;
+
+        if (g_aDmaSlot[i].u8Used == 0u || u32Handle == 0u ||
+            u32Handle > GJ_DDI_SOFT_HANDLE_MAX ||
+            g_aHandle[u32Handle - 1u].pProc != pProc) {
+            continue;
+        }
+        if (u64Pa >= u64Base && u64Cb <= u64Len &&
+            u64Pa - u64Base <= u64Len - u64Cb) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+struct ddi_iso_range {
+    u8  u8Bus;
+    u8  u8Slot;
+    u8  u8Func;
+    u64 u64Pa;
+    u64 u64Cb;
+};
+
+static int
+ddi_iso_map_range(void *pCtx)
+{
+    const struct ddi_iso_range *pR = pCtx;
+
+    return iommu_iso_map(pR->u8Bus, pR->u8Slot, pR->u8Func, pR->u64Pa,
+                         pR->u64Cb);
+}
+
+int
+ddi_door_iso_grant(u8 u8Bus, u8 u8Slot, u8 u8Func, struct gj_process *pProc,
+                   u64 u64Pa, u64 u64Cb)
+{
+    struct ddi_iso_range range;
+    const void *pOwner = iommu_iso_owner(u8Bus, u8Slot, u8Func);
+    int nSt;
+
+    if (pOwner == NULL || pProc == NULL || pOwner != (const void *)pProc) {
+        return 0;
+    }
+    range.u8Bus = u8Bus;
+    range.u8Slot = u8Slot;
+    range.u8Func = u8Func;
+    range.u64Pa = u64Pa;
+    range.u64Cb = u64Cb;
+    /*
+     * Drivers re-grant per packet. A page already in the window needs no new
+     * proof: it cannot be recycled while it stays mapped.
+     */
+    if (u64Cb != 0u && u64Cb <= 0x10000ull) {
+        u64 u64At = u64Pa & ~(u64)(GJ_PAGE_SIZE - 1u);
+
+        while (u64At < u64Pa + u64Cb &&
+               iommu_iso_translates(u8Bus, u8Slot, u8Func, u64At) != 0) {
+            u64At += GJ_PAGE_SIZE;
+        }
+        if (u64At >= u64Pa + u64Cb) {
+            return 1;
+        }
+    }
+    if (u64Cb != 0u && ddi_proc_owns_dma_slot(pProc, u64Pa, u64Cb) != 0) {
+        nSt = ddi_iso_map_range(&range);
+    } else {
+        nSt = vmm_with_user_frames(u64Pa, u64Cb, ddi_iso_map_range, &range);
+    }
+    if (nSt != 0) {
+        kprintf("ddi_door: dma window refused bdf=%02x:%02x.%u pa=0x%lx "
+                "cb=0x%lx\n",
+                u8Bus, u8Slot, u8Func, (unsigned long)u64Pa,
+                (unsigned long)u64Cb);
+        return -1;
+    }
+    return 1;
+}
+
+static int
+ddi_iso_nop(void *pCtx)
+{
+    (void)pCtx;
+    return 0;
+}
+
+int
+ddi_door_proc_owns_pa(struct gj_process *pProc, u64 u64Pa, u64 u64Cb)
+{
+    if (pProc == NULL || u64Cb == 0u) {
+        return 0;
+    }
+    if (ddi_proc_owns_dma_slot(pProc, u64Pa, u64Cb) != 0) {
+        return 1;
+    }
+    return vmm_with_user_frames(u64Pa, u64Cb, ddi_iso_nop, NULL) == 0;
+}
+
+/*
+ * Before a driver sees its device's registers, the device moves to its own
+ * empty table. DMA_BUF pages allocated earlier through this process's
+ * handles for the device are mapped back in.
+ */
+static int
+ddi_iso_attach(u8 u8Bus, u8 u8Slot, u8 u8Func, struct gj_process *pProc)
+{
+    u32 i;
+
+    if (ddi_driver_slot_held(pProc) == 0 ||
+        iommu_iso_owner(u8Bus, u8Slot, u8Func) == (const void *)pProc) {
+        return 0;
+    }
+    if (iommu_iso_claim(u8Bus, u8Slot, u8Func, pProc) != 0) {
+        return -1;
+    }
+    for (i = 0u; i < GJ_DDI_SOFT_DMA_SLOT_MAX; i++) {
+        u32 u32Handle = g_aDmaSlot[i].u32Handle;
+        u32 u32Idx;
+
+        if (g_aDmaSlot[i].u8Used == 0u || u32Handle == 0u ||
+            u32Handle > GJ_DDI_SOFT_HANDLE_MAX ||
+            g_aHandle[u32Handle - 1u].pProc != pProc) {
+            continue;
+        }
+        u32Idx = g_aHandle[u32Handle - 1u].u32Idx;
+        if (u32Idx < GJ_DDI_SOFT_DEV_MAX && g_aDev[u32Idx].u8Bus == u8Bus &&
+            g_aDev[u32Idx].u8Slot == u8Slot &&
+            g_aDev[u32Idx].u8Func == u8Func) {
+            (void)iommu_iso_map(u8Bus, u8Slot, u8Func, (u64)g_aDmaSlot[i].pa,
+                                (u64)g_aDmaSlot[i].cPages * GJ_PAGE_SIZE);
+        }
+    }
+    return 0;
+}
+
+/* The claim is going away: empty the table if this process owned it. */
+static void
+ddi_iso_detach(u8 u8Bus, u8 u8Slot, u8 u8Func, const struct gj_process *pProc)
+{
+    if (pProc != NULL &&
+        iommu_iso_owner(u8Bus, u8Slot, u8Func) == (const void *)pProc) {
+        iommu_iso_release(u8Bus, u8Slot, u8Func);
+    }
+}
+
 static int
 ddi_class_owner_is_busy(u8 u8Bus, u8 u8Slot, u8 u8Func,
                         struct gj_process *pProc)
 {
     u32 i;
 
+    if (ddi_bdf_is_kernel_owned(u8Bus, u8Slot, u8Func) != 0) {
+        ddi_class_owner_busy_lamp(u8Bus, u8Slot, u8Func);
+        return 1;
+    }
     for (i = 0u; i < DDI_CLASS_OWNER_MAX; i++) {
         if (g_aClassOwner[i].u8Used == 0u) {
             continue;
@@ -1086,7 +1479,7 @@ ddi_class_owner_claim(u8 u8Bus, u8 u8Slot, u8 u8Func,
     u32 iFree = DDI_CLASS_OWNER_MAX;
     int fTake = 0;
 
-    if (pProc == NULL) {
+    if (pProc == NULL || ddi_bdf_is_kernel_owned(u8Bus, u8Slot, u8Func) != 0) {
         return;
     }
     for (i = 0u; i < GJ_DDI_SOFT_DEV_MAX; i++) {
@@ -1141,6 +1534,7 @@ ddi_class_owner_release_bdf(struct gj_process *pProc, u8 u8Bus, u8 u8Slot,
             memset(&g_aClassOwner[i], 0, sizeof(g_aClassOwner[i]));
         }
     }
+    ddi_iso_detach(u8Bus, u8Slot, u8Func, pProc);
 }
 
 static void
@@ -1156,6 +1550,10 @@ ddi_class_owner_release_proc(struct gj_process *pProc)
             g_aClassOwner[i].pOwner == pProc) {
             memset(&g_aClassOwner[i], 0, sizeof(g_aClassOwner[i]));
         }
+    }
+    for (i = 0u; i < GJ_DDI_SOFT_DEV_MAX; i++) {
+        ddi_iso_detach(g_aDev[i].u8Bus, g_aDev[i].u8Slot, g_aDev[i].u8Func,
+                       pProc);
     }
 }
 
@@ -2762,6 +3160,8 @@ ddi_soft_map_grant_clear_slot(u32 iSlot)
                 cPaForget++;
             }
         }
+        ddi_map_grant_revoke_cap(g_aHandle[iSlot].pProc,
+                                 &g_aHandle[iSlot].aMap[b]);
         memset(&g_aHandle[iSlot].aMap[b], 0, sizeof(g_aHandle[iSlot].aMap[b]));
     }
     /*
@@ -2867,6 +3267,8 @@ ddi_soft_dma_buf_free_handle(u32 u32Handle)
                 cPages = 1u;
             }
             /* DDI-shaped free residual (UDX host foundation; mint OPEN). */
+            iommu_iso_revoke_all((u64)g_aDmaSlot[i].pa,
+                                 (u64)cPages * GJ_PAGE_SIZE);
             dma_buf_ddi_free(g_aDmaSlot[i].pa, cPages);
             if (g_u32SoftDmaDdiPath < 0xfffffffeu) {
                 g_u32SoftDmaDdiPath++;
@@ -3015,6 +3417,8 @@ ddi_phase_a_on_death(struct gj_process *pProc)
         return;
     }
     u32Pid = process_wait_pid_of(pProc);
+    /* AS teardown frees the frames; drop the records that name them. */
+    dma_buf_user_forget(pProc);
     for (i = 0u; i < GJ_DDI_SOFT_HANDLE_MAX; i++) {
         u32 u32Handle;
 
@@ -4911,6 +5315,13 @@ ddi_door_syscall(u32 u32Op, u64 u64Arg1, u64 u64Arg2, u64 u64Arg3)
                                     g_aDev[u32Idx].u8Func, pProc)) {
             return GJ_ERR_BUSY;
         }
+        if (ddi_bdf_is_kernel_owned(g_aDev[u32Idx].u8Bus,
+                                    g_aDev[u32Idx].u8Slot,
+                                    g_aDev[u32Idx].u8Func) == 0 &&
+            ddi_iso_attach(g_aDev[u32Idx].u8Bus, g_aDev[u32Idx].u8Slot,
+                           g_aDev[u32Idx].u8Func, pProc) != 0) {
+            return GJ_ERR_NOMEM;
+        }
 
         /*
          * arg3 dual use (soft functional residual):
@@ -5161,6 +5572,9 @@ ddi_door_syscall(u32 u32Op, u64 u64Arg1, u64 u64Arg2, u64 u64Arg3)
         pGrant->u64Pa = u64Pa;
         pGrant->u64Cb = u64Cb;
         pGrant->u64Va = (u64)vaOut;
+        if (fUserMap != 0) {
+            ddi_map_grant_mint_cap(pProc, pGrant);
+        }
         ddi_class_owner_claim(g_aDev[u32Idx].u8Bus,
                               g_aDev[u32Idx].u8Slot,
                               g_aDev[u32Idx].u8Func, pProc);
@@ -5344,6 +5758,11 @@ ddi_door_syscall(u32 u32Op, u64 u64Arg1, u64 u64Arg2, u64 u64Arg3)
                                 g_aDev[u32Idx].u16Vend,
                                 g_aDev[u32Idx].u16Dev, u64Pa, u64Cb);
 
+        if (ddi_door_iso_grant(bdf.u8Bus, bdf.u8Slot, bdf.u8Func,
+                               ddi_caller_proc(), u64Pa, u64Cb) < 0) {
+            g_u32SoftDmaFail++;
+            return GJ_ERR_PERM;
+        }
         memset(&grant, 0, sizeof(grant));
         stDev = devmgr_soft_dma_window_note(&bdf, u64Pa, u64Cb, 0x3u, &grant);
         stIommu = iommu_window_grant(bdf.u8Bus, bdf.u8Slot, bdf.u8Func,
@@ -5783,6 +6202,14 @@ ddi_door_syscall(u32 u32Op, u64 u64Arg1, u64 u64Arg2, u64 u64Arg3)
         g_aDmaSlot[iSlot].pa = pa;
         g_aDmaSlot[iSlot].paBus = 0;
         g_aDmaSlot[iSlot].u64MapCb = 0ull;
+        if (ddi_door_iso_grant(g_aDev[u32Idx].u8Bus, g_aDev[u32Idx].u8Slot,
+                               g_aDev[u32Idx].u8Func, ddi_caller_proc(),
+                               (u64)pa, (u64)cPages * GJ_PAGE_SIZE) < 0) {
+            dma_buf_ddi_free(pa, cPages);
+            memset(&g_aDmaSlot[iSlot], 0, sizeof(g_aDmaSlot[iSlot]));
+            g_u32SoftDmaBufFail++;
+            return GJ_ERR_NOMEM;
+        }
         g_u32SoftDmaBufOk++;
         ddi_soft_life_or(DDI_SOFT_LIFE_DMA_BUF);
         /*
@@ -5903,6 +6330,8 @@ ddi_door_syscall(u32 u32Op, u64 u64Arg1, u64 u64Arg2, u64 u64Arg3)
          * (not product IOMMU revoke; mint OPEN).
          */
         ddi_soft_dma_slot_unmap((u32)iSlot);
+        iommu_iso_revoke_all((u64)g_aDmaSlot[iSlot].pa,
+                             (u64)cPages * GJ_PAGE_SIZE);
         dma_buf_ddi_free(g_aDmaSlot[iSlot].pa, cPages);
         if (g_u32SoftDmaDdiPath < 0xfffffffeu) {
             g_u32SoftDmaDdiPath++;
@@ -6030,6 +6459,11 @@ ddi_door_syscall(u32 u32Op, u64 u64Arg1, u64 u64Arg2, u64 u64Arg3)
         ddi_dma_note_range_once(bdf.u8Bus, bdf.u8Slot, bdf.u8Func,
                                 g_aDev[u32Idx].u16Vend,
                                 g_aDev[u32Idx].u16Dev, u64Pa, u64Cb);
+        if (ddi_door_iso_grant(bdf.u8Bus, bdf.u8Slot, bdf.u8Func,
+                               ddi_caller_proc(), u64Pa, u64Cb) < 0) {
+            g_u32SoftDmaBufFail++;
+            return GJ_ERR_PERM;
+        }
         memset(&grant, 0, sizeof(grant));
         stDev = devmgr_soft_dma_window_note(&bdf, u64Pa, u64Cb, 0x3u, &grant);
         stIommu = iommu_window_grant(bdf.u8Bus, bdf.u8Slot, bdf.u8Func,
@@ -6157,6 +6591,30 @@ ddi_door_syscall(u32 u32Op, u64 u64Arg1, u64 u64Arg2, u64 u64Arg3)
             }
             /* 0 = 8168 poke, 1 = xHCI skip (USBCMD.RS off). */
             if (nCmd == 0 || nCmd == 1) {
+                return 0;
+            }
+            /*
+             * Any other device may master the bus once its DMA is confined
+             * to the caller's own memory by a live translation unit.
+             */
+            if (iommu_vtd_hw_live() != 0 &&
+                iommu_iso_owner(g_aDev[u32Idx].u8Bus, g_aDev[u32Idx].u8Slot,
+                                g_aDev[u32Idx].u8Func) ==
+                    (const void *)ddi_caller_proc()) {
+                u64 u64CfgFlags = gj_pci_cfg_lock();
+                u32 u32CmdSts = ddi_pci_cfg_read32(g_aDev[u32Idx].u8Bus,
+                                                   g_aDev[u32Idx].u8Slot,
+                                                   g_aDev[u32Idx].u8Func,
+                                                   (u8)DDI_SOFT_CFG_OFF_CMDST);
+
+                /* Status half is write-1-to-clear: write it as zero. */
+                ddi_pci_cfg_write32(g_aDev[u32Idx].u8Bus,
+                                    g_aDev[u32Idx].u8Slot,
+                                    g_aDev[u32Idx].u8Func,
+                                    (u8)DDI_SOFT_CFG_OFF_CMDST,
+                                    (u32CmdSts & 0xffffu) | DDI_PCI_CMD_MEM |
+                                        DDI_PCI_CMD_MASTER);
+                gj_pci_cfg_unlock(u64CfgFlags);
                 return 0;
             }
             /* Other IDs: soft-note below. */

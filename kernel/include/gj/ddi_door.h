@@ -300,3 +300,36 @@ u32  ddi_door_call_count(void);
  * Userspace pfnQuiesce is untrusted; kernel does this.
  */
 void ddi_phase_a_on_death(struct gj_process *pProc);
+
+/**
+ * Record a PCI BDF as kernel single-owner (e.g. xhci_msc persist log owner).
+ * Persists across ddi_door_init(); userspace DDI_OP_MAP_BAR on this BDF
+ * returns GJ_ERR_BUSY so kernel and UDX never dual-own one controller.
+ */
+void ddi_door_kernel_claim_bdf(u8 u8Bus, u8 u8Slot, u8 u8Func,
+                               u8 u8Class, u8 u8Subclass);
+
+/*
+ * Driver-host capability (CNode slot GJ_CAP_SLOT_DRIVER). The kernel installs
+ * it in the userspace driver hosts it launches. Ring-3 GJ_SYS_DDI and the
+ * privileged GJ_SYS_PLATFORM_INFO ops require it. fork() does not copy it;
+ * execve() drops it.
+ */
+gj_status_t ddi_door_grant_driver_cap(struct gj_process *pProc);
+int         ddi_door_proc_is_driver(const struct gj_process *pProc);
+void        ddi_door_drop_driver_cap(struct gj_process *pProc);
+
+/*
+ * Open a DMA window [pa, pa+cb) for a device this process has claimed.
+ * The range must be the process's own DMA_BUF or writable user memory.
+ * Returns 1 mapped, 0 not applicable (device not isolated for this process),
+ * -1 refused.
+ */
+int ddi_door_iso_grant(u8 u8Bus, u8 u8Slot, u8 u8Func,
+                       struct gj_process *pProc, u64 u64Pa, u64 u64Cb);
+
+/* Non-zero if [pa, pa+cb) is the process's DMA_BUF or writable memory. */
+int ddi_door_proc_owns_pa(struct gj_process *pProc, u64 u64Pa, u64 u64Cb);
+
+/** Non-zero when any kernel-owned BDF matches PCI (u8Class, u8Subclass). */
+int  ddi_door_any_kernel_owned_class(u8 u8Class, u8 u8Subclass);

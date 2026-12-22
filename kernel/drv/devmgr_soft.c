@@ -60,6 +60,7 @@
  */
 #include <gj/devmgr.h>
 #include <gj/klog.h>
+#include <gj/pci_cfg.h>
 #include <gj/string.h>
 #include <gj/types.h>
 
@@ -710,19 +711,37 @@ devmgr_pci_cfg_addr(u8 u8Bus, u8 u8Slot, u8 u8Func, u8 u8Off)
 }
 
 static u32
-devmgr_pci_cfg_read32(u8 u8Bus, u8 u8Slot, u8 u8Func, u8 u8Off)
+devmgr_pci_cfg_read32_locked(u8 u8Bus, u8 u8Slot, u8 u8Func, u8 u8Off)
 {
     devmgr_outl(DEVMGR_PCI_CFG_ADDR,
                 devmgr_pci_cfg_addr(u8Bus, u8Slot, u8Func, u8Off));
     return devmgr_inl(DEVMGR_PCI_CFG_DATA);
 }
 
+static u32
+devmgr_pci_cfg_read32(u8 u8Bus, u8 u8Slot, u8 u8Func, u8 u8Off)
+{
+    u64 u64CfgFlags = gj_pci_cfg_lock();
+    u32 nRet = devmgr_pci_cfg_read32_locked(u8Bus, u8Slot, u8Func, u8Off);
+
+    gj_pci_cfg_unlock(u64CfgFlags);
+    return nRet;
+}
+
 static void
-devmgr_pci_cfg_write32(u8 u8Bus, u8 u8Slot, u8 u8Func, u8 u8Off, u32 u32Val)
+devmgr_pci_cfg_write32_locked(u8 u8Bus, u8 u8Slot, u8 u8Func, u8 u8Off, u32 u32Val)
 {
     devmgr_outl(DEVMGR_PCI_CFG_ADDR,
                 devmgr_pci_cfg_addr(u8Bus, u8Slot, u8Func, u8Off));
     devmgr_outl(DEVMGR_PCI_CFG_DATA, u32Val);
+}
+
+static void
+devmgr_pci_cfg_write32(u8 u8Bus, u8 u8Slot, u8 u8Func, u8 u8Off, u32 u32Val)
+{
+    u64 u64CfgFlags = gj_pci_cfg_lock();
+    devmgr_pci_cfg_write32_locked(u8Bus, u8Slot, u8Func, u8Off, u32Val);
+    gj_pci_cfg_unlock(u64CfgFlags);
 }
 
 /**
@@ -731,7 +750,7 @@ devmgr_pci_cfg_write32(u8 u8Bus, u8 u8Slot, u8 u8Func, u8 u8Off, u32 u32Val)
  * On 64-bit, *pSkipNext is set so the caller skips the high dword slot.
  */
 static void
-devmgr_bar_probe(u8 u8Bus, u8 u8Slot, u8 u8Func, u8 u8BarIdx,
+devmgr_bar_probe_locked(u8 u8Bus, u8 u8Slot, u8 u8Func, u8 u8BarIdx,
                  struct gj_devmgr_bar *pBar, int *pSkipNext)
 {
     u8  u8Off;
@@ -835,6 +854,15 @@ devmgr_bar_probe(u8 u8Bus, u8 u8Slot, u8 u8Func, u8 u8BarIdx,
     pBar->u8Is64 = (u8)f64;
     pBar->u64Pa = u64Pa;
     pBar->u64Cb = u64Sz;
+}
+
+static void
+devmgr_bar_probe(u8 u8Bus, u8 u8Slot, u8 u8Func, u8 u8BarIdx,
+                 struct gj_devmgr_bar *pBar, int *pSkipNext)
+{
+    u64 u64CfgFlags = gj_pci_cfg_lock();
+    devmgr_bar_probe_locked(u8Bus, u8Slot, u8Func, u8BarIdx, pBar, pSkipNext);
+    gj_pci_cfg_unlock(u64CfgFlags);
 }
 
 static void

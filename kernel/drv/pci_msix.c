@@ -113,6 +113,7 @@
 #include <gj/irq_msix.h>
 #include <gj/klog.h>
 #include <gj/pci_caps.h>
+#include <gj/pci_cfg.h>
 #include <gj/string.h>
 #include <gj/types.h>
 #include <gj/vmm.h>
@@ -195,7 +196,7 @@ _Static_assert(PCI_MSIX_TABLE_READY_DENSE_MIN ==
                "table_ready denser min must equal denser arms");
 
 static u32
-pci_cfg_read(u8 u8Bus, u8 u8Slot, u8 u8Func, u8 u8Off)
+pci_cfg_read_locked(u8 u8Bus, u8 u8Slot, u8 u8Func, u8 u8Off)
 {
     u32 u32Addr = 0x80000000u | ((u32)u8Bus << 16) | ((u32)u8Slot << 11) |
                   ((u32)u8Func << 8) | (u8Off & 0xfcu);
@@ -204,6 +205,16 @@ pci_cfg_read(u8 u8Bus, u8 u8Slot, u8 u8Func, u8 u8Off)
     __asm__ volatile("outl %0, %1" : : "a"(u32Addr), "Nd"((u16)0xCF8));
     __asm__ volatile("inl %1, %0" : "=a"(u32Val) : "Nd"((u16)0xCFC));
     return u32Val;
+}
+
+static u32
+pci_cfg_read(u8 u8Bus, u8 u8Slot, u8 u8Func, u8 u8Off)
+{
+    u64 u64CfgFlags = gj_pci_cfg_lock();
+    u32 nRet = pci_cfg_read_locked(u8Bus, u8Slot, u8Func, u8Off);
+
+    gj_pci_cfg_unlock(u64CfgFlags);
+    return nRet;
 }
 
 static u8
@@ -223,7 +234,7 @@ pci_cfg_read16(u8 u8Bus, u8 u8Slot, u8 u8Func, u8 u8Off)
 }
 
 static void
-pci_cfg_write16(u8 u8Bus, u8 u8Slot, u8 u8Func, u8 u8Off, u16 u16Val)
+pci_cfg_write16_locked(u8 u8Bus, u8 u8Slot, u8 u8Func, u8 u8Off, u16 u16Val)
 {
     u32 u32Addr = 0x80000000u | ((u32)u8Bus << 16) | ((u32)u8Slot << 11) |
                   ((u32)u8Func << 8) | (u8Off & 0xfcu);
@@ -235,6 +246,14 @@ pci_cfg_write16(u8 u8Bus, u8 u8Slot, u8 u8Func, u8 u8Off, u16 u16Val)
     u32Old = (u32Old & ~(0xffffu << u32Shift)) | ((u32)u16Val << u32Shift);
     __asm__ volatile("outl %0, %1" : : "a"(u32Addr), "Nd"((u16)0xCF8));
     __asm__ volatile("outl %0, %1" : : "a"(u32Old), "Nd"((u16)0xCFC));
+}
+
+static void
+pci_cfg_write16(u8 u8Bus, u8 u8Slot, u8 u8Func, u8 u8Off, u16 u16Val)
+{
+    u64 u64CfgFlags = gj_pci_cfg_lock();
+    pci_cfg_write16_locked(u8Bus, u8Slot, u8Func, u8Off, u16Val);
+    gj_pci_cfg_unlock(u64CfgFlags);
 }
 
 static u64

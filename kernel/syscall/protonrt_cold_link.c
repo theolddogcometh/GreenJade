@@ -99,6 +99,7 @@
  *   in-kernel .ko load is abandoned (G-AC-1). These NRs return -ENOSYS.
  *   Product drivers = userspace UDX over hot+cold ABI.
  */
+#include <gj/ddi_door.h>
 #include <gj/cold_ipc.h>
 #include <gj/config.h>
 #include <gj/cpu.h>
@@ -122,6 +123,7 @@
 #include <gj/thread.h>
 #include <gj/timer.h>
 #include <gj/types.h>
+#include <gj/blob_store.h>
 #include <gj/user_access.h>
 #include <gj/vfs_ram.h>
 #include <gj/vmm.h>
@@ -702,6 +704,14 @@ protonrt_sigchld_enter_handler(struct gj_process *pProc)
                     u32Pid, (unsigned long)u64H);
         }
         return 0;
+    }
+    /* Prefer full Linux x86_64 rt_sigframe delivery on sysret when SA_RESTORER is armed. */
+    if ((pProc->aSigFlags[GJ_SIGCHLD] & GJ_LINUX_SA_RESTORER) != 0ull &&
+        pProc->aSigRestorer[GJ_SIGCHLD] >= GJ_USER_VA_BASE &&
+        pProc->aSigRestorer[GJ_SIGCHLD] < GJ_USER_VA_END) {
+        pProc->u64SigPending |= (1ull << GJ_SIGCHLD);
+        pProc->u64SigForceDeliver |= (1ull << GJ_SIGCHLD);
+        return 1;
     }
     pCpu = cpu_current();
     pCur = thread_current();
@@ -3438,25 +3448,12 @@ copy_path_at_from_arg(char *szOut, size_t cbOut, u64 u64Path, i64 i64Dirfd)
 
 /*
  * Product dash + OpenSSH 10.5 DUT embeds. vfs_ram is 32KiB; aImg[16384]
- * cannot hold 8-11MiB ELFs. Required (not weak). Not gj_sshd_elf_blob.
+ * cannot hold 8-11MiB ELFs. Images come from blob_store (GJ_BLOB_*).
  */
-extern const u8 gj_shell_elf_blob[];
-extern const u8 gj_shell_elf_blob_end[];
-extern const u8 gj_openssh_sshd_session_elf_blob[];
-extern const u8 gj_openssh_sshd_session_elf_blob_end[];
-extern const u8 gj_openssh_sshd_auth_elf_blob[];
-extern const u8 gj_openssh_sshd_auth_elf_blob_end[];
-extern const u8 gj_openssh_sshd_elf_blob[];
-extern const u8 gj_openssh_sshd_elf_blob_end[];
-extern const u8 gj_ls_elf_blob[];
-extern const u8 gj_ls_elf_blob_end[];
-extern const u8 gj_less_elf_blob[];
-extern const u8 gj_less_elf_blob_end[];
 
 struct gj_exec_embed_ent {
     const char *szPath;
-    const u8 *pBlob;
-    const u8 *pEnd;
+    u32 u32Blob; /* GJ_BLOB_* */
 };
 
 static const char *
@@ -3504,22 +3501,20 @@ protonrt_exec_exit_stub_path(const char *szPath)
 }
 
 static const struct gj_exec_embed_ent g_aExecEmbed[] = {
-    { "/usr/libexec/sshd-session", gj_openssh_sshd_session_elf_blob,
-      gj_openssh_sshd_session_elf_blob_end },
-    { "/usr/libexec/sshd-auth", gj_openssh_sshd_auth_elf_blob,
-      gj_openssh_sshd_auth_elf_blob_end },
-    { "/bin/sh", gj_shell_elf_blob, gj_shell_elf_blob_end },
-    { "/bin/dash", gj_shell_elf_blob, gj_shell_elf_blob_end },
-    { "/usr/bin/sh", gj_shell_elf_blob, gj_shell_elf_blob_end },
-    { "/usr/bin/dash", gj_shell_elf_blob, gj_shell_elf_blob_end },
-    { "/usr/sbin/sshd", gj_openssh_sshd_elf_blob, gj_openssh_sshd_elf_blob_end },
-    { "/usr/bin/sshd", gj_openssh_sshd_elf_blob, gj_openssh_sshd_elf_blob_end },
-    { "/bin/ls", gj_ls_elf_blob, gj_ls_elf_blob_end },
-    { "/usr/bin/ls", gj_ls_elf_blob, gj_ls_elf_blob_end },
-    { "/bin/less", gj_less_elf_blob, gj_less_elf_blob_end },
-    { "/bin/more", gj_less_elf_blob, gj_less_elf_blob_end },
-    { "/usr/bin/less", gj_less_elf_blob, gj_less_elf_blob_end },
-    { "/usr/bin/more", gj_less_elf_blob, gj_less_elf_blob_end },
+    { "/usr/libexec/sshd-session", GJ_BLOB_SSHD_SESSION },
+    { "/usr/libexec/sshd-auth", GJ_BLOB_SSHD_AUTH },
+    { "/bin/sh", GJ_BLOB_SHELL },
+    { "/bin/dash", GJ_BLOB_SHELL },
+    { "/usr/bin/sh", GJ_BLOB_SHELL },
+    { "/usr/bin/dash", GJ_BLOB_SHELL },
+    { "/usr/sbin/sshd", GJ_BLOB_SSHD },
+    { "/usr/bin/sshd", GJ_BLOB_SSHD },
+    { "/bin/ls", GJ_BLOB_LS },
+    { "/usr/bin/ls", GJ_BLOB_LS },
+    { "/bin/less", GJ_BLOB_LESS },
+    { "/bin/more", GJ_BLOB_LESS },
+    { "/usr/bin/less", GJ_BLOB_LESS },
+    { "/usr/bin/more", GJ_BLOB_LESS },
 };
 
 /*
@@ -3636,6 +3631,7 @@ protonrt_exec_embed(struct gj_linux_regs *pRegs, const char *szPath,
     } else if (elf_load_image(pExec, pLoad, cbLoad, &elf) != GJ_OK) {
         return -8;
     }
+    ddi_door_drop_driver_cap(pExec);
     pExec->u64ExecEntry = elf.u64Entry;
     pExec->u64LoadBias = elf.u64Bias;
     pExec->u32ExecFlags = elf.u32Flags;
@@ -3678,6 +3674,7 @@ static i64
 protonrt_exec_embed_try(struct gj_linux_regs *pRegs, const char *szPath)
 {
     size_t iEnt;
+    const u8 *pImg;
     u64 cbImg;
     i64 i64Emb;
 
@@ -3690,9 +3687,12 @@ protonrt_exec_embed_try(struct gj_linux_regs *pRegs, const char *szPath)
             0) {
             continue;
         }
-        cbImg = (u64)(g_aExecEmbed[iEnt].pEnd - g_aExecEmbed[iEnt].pBlob);
-        i64Emb = protonrt_exec_embed(pRegs, szPath, g_aExecEmbed[iEnt].pBlob,
-                                     cbImg);
+        pImg = gj_blob_data(g_aExecEmbed[iEnt].u32Blob);
+        if (pImg == NULL) {
+            break; /* this boot carries no image; fall through to vfs */
+        }
+        cbImg = (u64)(gj_blob_data_end(g_aExecEmbed[iEnt].u32Blob) - pImg);
+        i64Emb = protonrt_exec_embed(pRegs, szPath, pImg, cbImg);
         if (i64Emb == 1) {
             return -8; /* ENOEXEC: matched path, blob not ELF */
         }
@@ -8945,9 +8945,6 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
         struct gj_elf_info elf;
         struct gj_elf_info elfInterp;
         struct gj_process *pExec;
-        /* Embedded product ld-gj (optional; prefer when vfs stub is tiny) */
-        extern const u8 gj_ld_gj_elf_blob[];
-        extern const u8 gj_ld_gj_elf_blob_end[];
 
         pExec = protonrt_linux_exec_proc();
         if (pExec == NULL) {
@@ -9063,8 +9060,9 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
                     (void)vfs_ram_close(i64I);
                 }
                 protonrt_unbind_calling_user(pSave);
-                pEmbed = gj_ld_gj_elf_blob;
-                cbEmbed = (u64)(gj_ld_gj_elf_blob_end - gj_ld_gj_elf_blob);
+                /* Packaged product ld-gj; preferred when vfs stub is tiny. */
+                pEmbed = gj_blob_data(GJ_BLOB_LD_GJ);
+                cbEmbed = (u64)(gj_blob_data_end(GJ_BLOB_LD_GJ) - pEmbed);
                 /*
                  * Prefer packaged ld-gj when vfs has only a tiny stub/placeholder
                  * or is non-ELF. Product INTERP path = full freestanding ld-gj.
@@ -9112,6 +9110,9 @@ protonrt_service(struct gj_linux_regs *pRegs, void *pCtx)
             }
             if (elf_load_image(pExec, aImg, (u64)n, &elf) == GJ_OK) {
                 size_t iPath;
+
+                /* A new program image is not the trusted driver. */
+                ddi_door_drop_driver_cap(pExec);
 
                 pExec->u64ExecEntry = elf.u64Entry;
                 pExec->u64LoadBias = elf.u64Bias;

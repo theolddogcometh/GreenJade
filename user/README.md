@@ -15,7 +15,8 @@
 | `udx/` | **UDX** Linux-porter runtime — `make udx` → `build/libudx.a` |
 | `udx/examples/` | Skeleton PCI driver — `make udx-example` → `./build/udx_skeleton` |
 | `drivers/ddi_host_gj/` | Soft DDI host (`GJ_SYS_DDI` 103) for UDX bind residual |
-| `drivers/rtl8168_udx/` | Dual DoD **B** hop NIC host **`10ec:8168`** (OPEN until interactive SSH login; Soft≠product) |
+| `drivers/rtl8168_udx/` | Retired ChipCmd hop. The spawn tag still names this slot; the live ELF is ESP-loaded `r8169_udx`. Dual DoD **B OPEN** |
+| `drivers/r8169_host/` | Userspace r8169 glue. `make` builds `build/user/drivers/r8169_udx` for the ESP; `GJ_R8169_EMBED=1` is the bring-up override that links it into `greenjade.elf` |
 | `drivers/xhci_udx/` | Dual DoD **A** product residual USB host **`8086:a12f`** (OPEN; Soft≠product) |
 | `vulkan_icd/` · `hda_client/` · `scsi_mid/` | ICD / audio / SCSI mid soft paths |
 
@@ -25,8 +26,8 @@ Product progress is **Linux-shaped ABI + DDI/UDX hosts**, not in-kernel freestan
 
 1. **UDX** — clean-room Linux-shaped `probe` / `irq` / `dma` / `mmio` / `quiesce` ([udx/README.md](udx/README.md)).
 2. **DDI soft** — `GJ_SYS_DDI` scan/open/map; soft ≠ product caps ([docs/DDI_SOFT.md](../docs/DDI_SOFT.md)).
-3. **Dual DoD B** — `rtl8168_udx` → kernel `net_tcp` → **OpenSSH** :22 — **OPEN** until host **interactive SSH login**. L3 ARP/ping proven. Banner / PK_OK / SUCCESS ≠ login. `sshd_gj` is abandoned.
-4. **Dual DoD A** — `xhci_udx` product residual — **OPEN** (RS-off; scratchpad ≠ close); freestanding MSC **SKIP**.
+3. **Dual DoD B** — ESP-loaded `r8169_udx` → kernel `net_tcp` → **OpenSSH** :22 — **OPEN** until host **interactive SSH login** (PTY). L3 ARP/ping proven. Banner / PK_OK / SUCCESS / remote echo ≠ login. `sshd_gj` is abandoned.
+4. **Dual DoD A** — `xhci_udx` product residual — **OPEN** (scratchpad ≠ close). `USBCMD.RS=1` is allowed only for the named GJ-PERSIST/logs write. Freestanding MSC is that persist-log exception, not Dual DoD A.
 5. **Host Linux modules** — lab soft load only; **G-AC-1** no `.ko` product AC ([docs/LINUX_MODULE_PATH.md](../docs/LINUX_MODULE_PATH.md)).
 6. **T0 product NIC (QEMU)** remains **virtio-net**. Laptop wire is already **UDX**.
 

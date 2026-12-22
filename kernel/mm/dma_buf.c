@@ -92,7 +92,9 @@
 #include <gj/iommu.h>
 #include <gj/klog.h>
 #include <gj/pmm.h>
+#include <gj/process.h>
 #include <gj/string.h>
+#include <gj/thread.h>
 #include <gj/types.h>
 #include <gj/user_access.h>
 #include <gj/vmm.h>
@@ -1270,6 +1272,7 @@ struct dma_user_map {
     gj_paddr_t pa;
     u32        cPages;
     u8         used;
+    const void *pOwner; /* driver process that mapped it */
 };
 
 static struct dma_user_map g_aDmaUser[DMA_USER_MAP_SLOTS];
@@ -1332,11 +1335,28 @@ dma_buf_user_map(u32 cPages)
         }
     }
     g_u64DmaUserNext = end;
+    {
+        struct gj_thread *pThr = thread_current();
+
+        g_aDmaUser[iSlot].pOwner = (pThr != NULL) ? pThr->pProc : NULL;
+    }
     g_aDmaUser[iSlot].used = 1u;
     g_aDmaUser[iSlot].va = va;
     g_aDmaUser[iSlot].pa = pa;
     g_aDmaUser[iSlot].cPages = cPages;
     return (gj_vaddr_t)va;
+}
+
+void
+dma_buf_user_forget(const void *pOwner)
+{
+    u32 i;
+
+    for (i = 0; i < DMA_USER_MAP_SLOTS; i++) {
+        if (g_aDmaUser[i].used != 0u && g_aDmaUser[i].pOwner == pOwner) {
+            g_aDmaUser[i].used = 0u;
+        }
+    }
 }
 
 int
@@ -1352,11 +1372,20 @@ dma_buf_user_unmap(gj_vaddr_t va, u32 cPages)
         if (cPages != 0u && g_aDmaUser[i].cPages != cPages) {
             continue;
         }
+        {
+            struct gj_thread *pThr = thread_current();
+
+            if (g_aDmaUser[i].pOwner !=
+                (const void *)((pThr != NULL) ? pThr->pProc : NULL)) {
+                continue;
+            }
+        }
         cPages = g_aDmaUser[i].cPages;
         for (iPage = 0; iPage < cPages; iPage++) {
             (void)vmm_unmap_page((gj_vaddr_t)(g_aDmaUser[i].va +
                                               (u64)iPage * 4096ull));
         }
+        iommu_iso_revoke_all((u64)g_aDmaUser[i].pa, (u64)cPages * 4096ull);
         dma_buf_free_pages(g_aDmaUser[i].pa, cPages);
         g_aDmaUser[i].used = 0u;
         g_aDmaUser[i].va = 0;

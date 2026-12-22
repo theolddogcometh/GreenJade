@@ -3237,6 +3237,25 @@ gj_native_syscall_dispatch(struct gj_syscall_regs *pRegs)
             int fReady;
 
             native_soft_inc(&g_nativeDeep.u64PlatIommuWin);
+            /*
+             * An isolated device gets only windows its owner can prove:
+             * the range must be the caller's own writable memory.
+             */
+            if (u64Cb != 0 &&
+                iommu_iso_owner(u8Bus, u8Slot, u8Func) != NULL) {
+                struct gj_thread *pThr5 = thread_current();
+                struct gj_process *pCaller =
+                    (pThr5 != NULL) ? pThr5->pProc : NULL;
+
+                if (ddi_door_iso_grant(u8Bus, u8Slot, u8Func, pCaller, u64Pa,
+                                       u64Cb) != 1) {
+                    pRegs->i64Ret = GJ_ERR_PERM;
+                    break;
+                }
+                /* The device's own table is the cover; identity is moot. */
+                pRegs->i64Ret = (i64)iommu_window_count();
+                break;
+            }
             if (u64Cb == 0) {
                 /* greppable: PLATFORM_INFO op5 iommu_grant FAIL */
                 kprintf("PLATFORM_INFO op5 iommu_grant FAIL inval cb=0 "
@@ -3419,9 +3438,16 @@ gj_native_syscall_dispatch(struct gj_syscall_regs *pRegs)
 
             native_soft_inc(&g_nativeDeep.u64PlatIommuWin);
             /* 4-byte aligned; dig window = force32 low 4 GiB RAM. */
+            struct gj_thread *pThr10 = thread_current();
+
             if (pa == 0 || (pa & 3ull) != 0ull ||
                 pa > 0xfffffffcu) {
                 pRegs->i64Ret = GJ_ERR_INVAL;
+            } else if (pThr10 != NULL && pThr10->pProc != NULL &&
+                       ddi_door_proc_is_driver(pThr10->pProc) != 0 &&
+                       ddi_door_proc_owns_pa(pThr10->pProc, (u64)pa, 4u) == 0) {
+                /* A driver may read back only its own memory. */
+                pRegs->i64Ret = GJ_ERR_PERM;
             } else {
                 va = hhdm_to_virt(pa);
                 u32Val = *(volatile u32 *)(void *)va;

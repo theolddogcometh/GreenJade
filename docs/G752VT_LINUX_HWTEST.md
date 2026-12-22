@@ -117,7 +117,7 @@ sudo make install-hwtest-usb DEV=/dev/sdX   # wipes device; labels GREENJADE + G
 | Labels | ESP **`GREENJADE`** · persist **`GJ-PERSIST`** |
 | DUT | Secure Boot **off** → UEFI USB → `BOOTX64.EFI` |
 | Collect | Mount ESP: `EFI/GREENJADE/BOOT.LOG`, `KLOG.TXT`; mount **`GJ-PERSIST`**: `logs/`, `steam/STATUS` |
-| Expect | Panel `STATUS (static) v${GJ_IMAGE_VERSION}`; Dual DoD A **OPEN** until host USB path; Dual DoD B **OPEN** until interactive SSH login; GOP isolate ON; xhci RS-off (never `USBCMD.RS=1`). **v0.1.184** / **0.1.183** are historical. |
+| Expect | Panel `STATUS (static) v${GJ_IMAGE_VERSION}`; Dual DoD A **OPEN** until host USB path; Dual DoD B **OPEN** until interactive SSH login; GOP isolate ON; `USBCMD.RS=1` only for the named GJ-PERSIST/logs write. **v0.1.184** / **0.1.183** are historical. |
 | **bar3** | Media READY ≠ client — **OPEN** |
 
 ### Stick B — Linux inventory (this map’s source)

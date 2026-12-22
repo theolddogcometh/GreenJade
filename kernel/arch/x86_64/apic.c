@@ -107,7 +107,11 @@
 #define LAPIC_IPI_RESCHED_VEC GJ_APIC_IPI_RESCHED_VEC
 #define LAPIC_IPI_TLB_VEC     GJ_APIC_IPI_TLB_VEC
 #define LAPIC_ICR_PENDING  (1u << 12)
-/* TLB shootdown handshake (single outstanding request). */
+/* TLB shootdown handshake (serialized via s_u32TlbLock; per-CPU bitmasks). */
+static volatile u32        s_u32TlbLock;
+static volatile u32        g_u32TlbPendMask;
+static volatile u32        g_u32TlbDoneMask;
+static volatile u64        g_u64TlbCr3;
 static volatile gj_vaddr_t g_vaTlbShoot;
 static volatile u32        g_u32TlbAck;
 static volatile u32        g_u32TlbExpect;
@@ -1341,21 +1345,10 @@ apic_ipi_resched_irq(void)
     /* Soft!=product · dual_dod_b_irq_safe · h1_irq_eth_forbidden. */
 }
 
-void
-apic_ipi_tlb_irq(void)
+static void
+tlb_local_flush(gj_vaddr_t va)
 {
-    gj_vaddr_t va = g_vaTlbShoot;
-
-    /*
-     * TLB shootdown IPI lean (H1 Dual DoD B residual · Soft!=product):
-     * invlpg/CR3 + ack + EOI only - never net_eth_poll, never kprintf.
-     * Fault class: IRQ stack smash / #PF I=1 if eth residual lands here.
-     * Soft!=product · dual_dod_b_irq_safe · no_net_eth_poll · net_eth_irq=0.
-     */
-    apic_soft_inc64(&g_u64SoftTlbIrq);
-
     if (va == 0) {
-        /* Full reload of current CR3 */
         u64 u64Cr3;
 
         __asm__ volatile ("mov %%cr3, %0" : "=r"(u64Cr3));
@@ -1365,8 +1358,54 @@ apic_ipi_tlb_irq(void)
         __asm__ volatile ("invlpg (%0)" : : "r"(va) : "memory");
         apic_soft_inc64(&g_u64SoftTlbInvlpg);
     }
-    __asm__ volatile ("" ::: "memory");
-    g_u32TlbAck++;
+}
+
+/*
+ * Claim and service any pending shootdown targeting this CPU. Safe to call
+ * both from apic_ipi_tlb_irq() and inline while spinning with IF==0 (e.g. #PF
+ * COW break), preventing dual-core shootdown deadlock.
+ */
+static void
+tlb_service_self_if_pending(void)
+{
+    u32 u32Self = cpu_id();
+    u32 u32Bit;
+    u32 u32Prev;
+    u64 u64TargetCr3;
+    gj_vaddr_t va;
+
+    if (u32Self >= GJ_CPU_STATIC_MAX) {
+        return;
+    }
+    u32Bit = 1u << u32Self;
+    if ((__atomic_load_n(&g_u32TlbPendMask, __ATOMIC_ACQUIRE) & u32Bit) == 0u) {
+        return;
+    }
+    u32Prev = __atomic_fetch_and(&g_u32TlbPendMask, ~u32Bit, __ATOMIC_ACQ_REL);
+    if ((u32Prev & u32Bit) == 0u) {
+        return;
+    }
+    u64TargetCr3 = __atomic_load_n(&g_u64TlbCr3, __ATOMIC_ACQUIRE);
+    va = __atomic_load_n(&g_vaTlbShoot, __ATOMIC_ACQUIRE);
+    if (u64TargetCr3 == 0ull ||
+        ((cpu_read_cr3() & ~0xfffull) == u64TargetCr3)) {
+        tlb_local_flush(va);
+    }
+    __atomic_fetch_add(&g_u32TlbAck, 1u, __ATOMIC_RELEASE);
+    __atomic_fetch_or(&g_u32TlbDoneMask, u32Bit, __ATOMIC_RELEASE);
+}
+
+void
+apic_ipi_tlb_irq(void)
+{
+    /*
+     * TLB shootdown IPI lean (H1 Dual DoD B residual · Soft!=product):
+     * invlpg/CR3 + ack + EOI only - never net_eth_poll, never kprintf.
+     * Fault class: IRQ stack smash / #PF I=1 if eth residual lands here.
+     * Soft!=product · dual_dod_b_irq_safe · no_net_eth_poll · net_eth_irq=0.
+     */
+    apic_soft_inc64(&g_u64SoftTlbIrq);
+    tlb_service_self_if_pending();
     apic_eoi();
     /* net_eth_poll: never - run-loop only (H1 Dual DoD B residual). */
     /* Soft!=product · dual_dod_b_irq_safe · h1_irq_eth_forbidden. */
@@ -1389,82 +1428,158 @@ apic_send_resched(u32 u32CpuSlot)
     apic_send_ipi(u32ApicId, (u8)LAPIC_IPI_RESCHED_VEC);
 }
 
-void
-tlb_shootdown(gj_vaddr_t va)
+static u32
+tlb_target_mask(u32 u32Online, u32 u32Self, u64 u64TargetCr3, u32 *pExpect)
 {
-    u32 u32Online;
-    u32 u32Self;
     u32 u32Slot;
-    u32 u32Spins;
+    u32 u32Mask = 0u;
+    u32 u32Expect = 0u;
 
-    apic_soft_inc64(&g_u64SoftTlbShoot);
-
-    if (!g_fReady) {
-        apic_soft_inc64(&g_u64SoftTlbLocalOnly);
-        apic_soft_inc64(&g_u64SoftTlbNotReady);
-        if (va != 0) {
-            __asm__ volatile ("invlpg (%0)" : : "r"(va) : "memory");
-            apic_soft_inc64(&g_u64SoftTlbInvlpg);
-        }
-        return;
-    }
-
-    u32Online = smp_cpu_count_online();
-    u32Self = cpu_id();
-    if (u32Online <= 1) {
-        apic_soft_inc64(&g_u64SoftTlbLocalOnly);
-        apic_soft_inc64(&g_u64SoftTlbOnline1);
-        if (va != 0) {
-            __asm__ volatile ("invlpg (%0)" : : "r"(va) : "memory");
-            apic_soft_inc64(&g_u64SoftTlbInvlpg);
-        } else {
-            u64 u64Cr3;
-
-            __asm__ volatile ("mov %%cr3, %0" : "=r"(u64Cr3));
-            __asm__ volatile ("mov %0, %%cr3" : : "r"(u64Cr3) : "memory");
-            apic_soft_inc64(&g_u64SoftTlbCr3);
-        }
-        return;
-    }
-
-    g_vaTlbShoot = va;
-    g_u32TlbAck = 0;
-    g_u32TlbExpect = 0;
-    __asm__ volatile ("" ::: "memory");
-
+    /* Order PTE write before sampling peers' published CR3. */
+    __asm__ volatile ("mfence" ::: "memory");
     for (u32Slot = 0; u32Slot < u32Online && u32Slot < GJ_CPU_STATIC_MAX;
          u32Slot++) {
         if (u32Slot == u32Self) {
             continue;
         }
-        g_u32TlbExpect++;
+        if (u32Slot > 0u &&
+            (!smp_ap_sched_ready(u32Slot) || smp_topo_parked(u32Slot) != 0)) {
+            continue;
+        }
+        if (u64TargetCr3 != 0ull && cpu_active_cr3(u32Slot) != u64TargetCr3) {
+            continue;
+        }
+        u32Mask |= (1u << u32Slot);
+        u32Expect++;
+    }
+    if (pExpect != NULL) {
+        *pExpect = u32Expect;
+    }
+    return u32Mask;
+}
+
+void
+tlb_shootdown_as(u64 u64TargetCr3, gj_vaddr_t va)
+{
+    u32 u32Online;
+    u32 u32Self;
+    u32 u32Slot;
+    u32 u32Spins;
+    u32 u32Mask;
+    u32 u32Expect = 0u;
+
+    u64TargetCr3 &= ~0xfffull;
+    apic_soft_inc64(&g_u64SoftTlbShoot);
+
+    if (!g_fReady) {
+        apic_soft_inc64(&g_u64SoftTlbLocalOnly);
+        apic_soft_inc64(&g_u64SoftTlbNotReady);
+        tlb_local_flush(va);
+        return;
+    }
+
+    u32Online = smp_cpu_count_online();
+    u32Self = cpu_id();
+    if (u32Online <= 1u) {
+        apic_soft_inc64(&g_u64SoftTlbLocalOnly);
+        apic_soft_inc64(&g_u64SoftTlbOnline1);
+        tlb_local_flush(va);
+        return;
+    }
+
+    /* Fast path: no ready remote CPU is running u64TargetCr3. */
+    u32Mask = tlb_target_mask(u32Online, u32Self, u64TargetCr3, &u32Expect);
+    if (u32Mask == 0u) {
+        apic_soft_inc64(&g_u64SoftTlbLocalOnly);
+        tlb_local_flush(va);
+        return;
+    }
+
+    /*
+     * Serialize remote shootdowns without cli so incoming TLB IPIs can fire
+     * if IF==1, and service any pending shootdown inline if IF==0 (#PF path).
+     */
+    cpu_preempt_inc();
+    for (;;) {
+        u32 u32Zero = 0u;
+
+        if (__atomic_compare_exchange_n(&s_u32TlbLock, &u32Zero, 1u, 0,
+                                        __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+            break;
+        }
+        tlb_service_self_if_pending();
+        __asm__ volatile ("pause");
+    }
+
+    /* Re-sample target mask under s_u32TlbLock (a peer may have switched AS). */
+    u32Self = cpu_id();
+    u32Mask = tlb_target_mask(u32Online, u32Self, u64TargetCr3, &u32Expect);
+    if (u32Mask == 0u) {
+        __atomic_store_n(&s_u32TlbLock, 0u, __ATOMIC_RELEASE);
+        cpu_preempt_dec();
+        apic_soft_inc64(&g_u64SoftTlbLocalOnly);
+        tlb_local_flush(va);
+        return;
+    }
+
+    __atomic_store_n(&g_u64TlbCr3, u64TargetCr3, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_vaTlbShoot, va, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_u32TlbAck, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_u32TlbDoneMask, 0u, __ATOMIC_RELAXED);
+    g_u32TlbExpect = u32Expect;
+    __atomic_store_n(&g_u32TlbPendMask, u32Mask, __ATOMIC_RELEASE);
+
+    for (u32Slot = 0; u32Slot < u32Online && u32Slot < GJ_CPU_STATIC_MAX;
+         u32Slot++) {
+        if ((u32Mask & (1u << u32Slot)) == 0u) {
+            continue;
+        }
         apic_soft_inc64(&g_u64SoftTlbIpi);
         apic_send_ipi(smp_apic_id_for_cpu(u32Slot), (u8)LAPIC_IPI_TLB_VEC);
     }
 
-    /* Local invalidate */
-    if (va != 0) {
-        __asm__ volatile ("invlpg (%0)" : : "r"(va) : "memory");
-        apic_soft_inc64(&g_u64SoftTlbInvlpg);
-    } else {
-        u64 u64Cr3;
-
-        __asm__ volatile ("mov %%cr3, %0" : "=r"(u64Cr3));
-        __asm__ volatile ("mov %0, %%cr3" : : "r"(u64Cr3) : "memory");
-        apic_soft_inc64(&g_u64SoftTlbCr3);
-    }
+    /* Local invalidate while peer IPIs are in flight. */
+    tlb_local_flush(va);
 
     for (u32Spins = 0;
-         u32Spins < 10000000u && g_u32TlbAck < g_u32TlbExpect;
+         u32Spins < 10000000u &&
+         (__atomic_load_n(&g_u32TlbDoneMask, __ATOMIC_ACQUIRE) & u32Mask) !=
+             u32Mask;
          u32Spins++) {
         __asm__ volatile ("pause");
     }
-    g_u32SoftLastTlbExpect = g_u32TlbExpect;
-    g_u32SoftLastTlbAck = g_u32TlbAck;
-    if (g_u32TlbAck < g_u32TlbExpect) {
+    /* Clear any unacked bits on timeout so a late IPI cannot touch next req. */
+    __atomic_store_n(&g_u32TlbPendMask, 0u, __ATOMIC_RELEASE);
+    g_u32SoftLastTlbExpect = u32Expect;
+    g_u32SoftLastTlbAck = __atomic_load_n(&g_u32TlbAck, __ATOMIC_ACQUIRE);
+    if ((__atomic_load_n(&g_u32TlbDoneMask, __ATOMIC_ACQUIRE) & u32Mask) !=
+        u32Mask) {
         apic_soft_inc64(&g_u64SoftTlbTimeout);
     }
-    g_vaTlbShoot = 0;
+    __atomic_store_n(&g_vaTlbShoot, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_u64TlbCr3, 0ull, __ATOMIC_RELAXED);
+    __atomic_store_n(&s_u32TlbLock, 0u, __ATOMIC_RELEASE);
+    cpu_preempt_dec();
+}
+
+void
+tlb_shootdown(gj_vaddr_t va)
+{
+    tlb_shootdown_as(0ull, va);
+}
+
+void
+apic_tlb_shootdown_stats(u64 *pIpis, u64 *pIrqs, u64 *pTimeouts)
+{
+    if (pIpis != NULL) {
+        *pIpis = g_u64SoftTlbIpi;
+    }
+    if (pIrqs != NULL) {
+        *pIrqs = g_u64SoftTlbIrq;
+    }
+    if (pTimeouts != NULL) {
+        *pTimeouts = g_u64SoftTlbTimeout;
+    }
 }
 
 int

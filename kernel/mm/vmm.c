@@ -79,6 +79,7 @@
  *   Soft residual != product DDI MAP_BAR CNode mint (Soft!=product).
  *   C2 residual != Dual DoD A/B close != bar3 (Soft!=product).
  */
+#include <gj/apic.h>
 #include <gj/config.h>
 #include <gj/cpu.h>
 #include <gj/error.h>
@@ -86,6 +87,7 @@
 #include <gj/memobj.h>
 #include <gj/pmm.h>
 #include <gj/process.h>
+#include <gj/spinlock.h>
 #include <gj/string.h>
 #include <gj/user_access.h>
 #include <gj/vmm.h>
@@ -105,18 +107,13 @@
 #define GJ_VMM_ANON_END  0x0000000080000000ull
 
 /*
- * One slot per shared frame. sshd-session .text is about 860 pages and
- * two live images can be shared at once. 256 filled before the text
- * was shared, and the rest was private-copied until nomem.
+ * COW data-frame refcounts: a three-level radix over the frame number, with
+ * table pages taken from the PMM as frames are first shared. 0 = untracked.
+ * Leaves hold 1024 counts (4 MiB of RAM), the root covers 8 TiB.
  */
-#define GJ_COW_REF_MAX 4096u
-
-struct gj_cow_ref {
-    gj_paddr_t pa;
-    u32        cRef;
-    u8         u8Used;
-    u8         aPad[3];
-};
+#define GJ_COW_LEAF_BITS 10u
+#define GJ_COW_MID_BITS  9u
+#define GJ_COW_ROOT_ENTS 4096u
 
 static u64 *g_pKernelPml4;
 static u64  g_u64KernelCr3;
@@ -124,7 +121,46 @@ static u64  g_u64AnonNext = GJ_VMM_ANON_BASE;
 static u64 *g_pAnonCursor = &g_u64AnonNext;
 static int  g_fHhdmReady;
 static u64  g_u64HhdmMapped;
-static struct gj_cow_ref g_aCowRef[GJ_COW_REF_MAX];
+static gj_paddr_t g_apaCowRoot[GJ_COW_ROOT_ENTS];
+static u64        g_cCowRefSum;
+/*
+ * Serializes page-table walks, COW refs, and the anon cursor.
+ * Lock order: VMM then PMM. PMM never takes this lock.
+ * greppable: vmm: smp lock
+ */
+static struct gj_spinlock g_VmmLock = GJ_SPINLOCK_INIT;
+
+static gj_status_t vmm_hhdm_init_locked(u64 paMax);
+static gj_status_t vmm_map_device_locked(gj_paddr_t pa, u64 cb);
+static gj_status_t vmm_map_device_uc_locked(gj_paddr_t pa, u64 cb,
+                                            gj_vaddr_t *pVaOut);
+static void vmm_set_anon_cursor_locked(u64 *pCursor);
+static u64 *vmm_get_anon_cursor_locked(void);
+static u64 vmm_as_create_locked(void);
+static gj_status_t vmm_as_destroy_locked(u64 u64Cr3);
+static gj_status_t vmm_fix_user_exec_locked(gj_vaddr_t va);
+static gj_status_t vmm_map_page_locked(gj_vaddr_t va, gj_paddr_t pa,
+                                       u32 u32Prot, int *pfWasPresent);
+static gj_status_t vmm_map_user_device_locked(struct gj_process *pProc,
+                                              u64 u64UserVa, gj_paddr_t pa,
+                                              u64 cb, u32 u32Prot,
+                                              int *pfAnyPresent);
+static gj_status_t vmm_unmap_user_device_locked(struct gj_process *pProc,
+                                                u64 u64UserVa, u64 cb);
+static gj_status_t vmm_unmap_page_locked(gj_vaddr_t va,
+                                         gj_paddr_t *pPaFreeOut);
+static gj_status_t vmm_protect_page_locked(gj_vaddr_t va, u32 u32Prot);
+static gj_status_t vmm_ensure_identity_rw_locked(gj_vaddr_t va, size_t cb,
+                                                 u32 *pFixedOut);
+static gj_paddr_t vmm_virt_to_phys_locked(gj_vaddr_t va);
+static u64 vmm_read_pte_locked(gj_vaddr_t va);
+static gj_vaddr_t vmm_mmap_anon_locked(u64 u64Hint, size_t cbLen, u32 u32Prot,
+                                       int fFixed);
+static gj_status_t vmm_cow_break_page_locked(gj_vaddr_t va,
+                                             gj_paddr_t *pPaFreeOut);
+static gj_status_t vmm_as_clone_user_pages_locked(u64 u64SrcCr3, u64 u64DstCr3,
+                                                  u32 u32Max, u32 *pCopied,
+                                                  int *pfParentDemoted);
 static u32               g_cCowLive;
 static u32               g_cCowFrees;
 /* Lifetime / soft-path observability (G-AS + soft CAP). */
@@ -754,12 +790,12 @@ soft_user_dma_residual_log(void)
 
     /* --- 9. null_miss residual: NULL proc / zero length fail closed ------- */
     u32C2Checks++;
-    stC2 = vmm_map_user_device(NULL, GJ_USER_VA_BASE, (gj_paddr_t)0x1000ull,
+    stC2 = vmm_map_user_device_locked(NULL, GJ_USER_VA_BASE, (gj_paddr_t)0x1000ull,
                               (u64)GJ_PAGE_SIZE,
-                              GJ_VMM_PROT_READ | GJ_VMM_PROT_WRITE);
+                              GJ_VMM_PROT_READ | GJ_VMM_PROT_WRITE, NULL);
     if (stC2 == GJ_ERR_INVAL) {
-        stC2 = vmm_map_user_device(NULL, GJ_USER_VA_BASE, (gj_paddr_t)0,
-                                  0ull, 0u);
+        stC2 = vmm_map_user_device_locked(NULL, GJ_USER_VA_BASE, (gj_paddr_t)0,
+                                  0ull, 0u, NULL);
         if (stC2 == GJ_ERR_INVAL) {
             u32C2NullMiss = 1u;
             u32C2Ok++;
@@ -952,23 +988,46 @@ read_cr3(void)
     return u64Cr3;
 }
 
-/*
- * COW data-frame refcount. Sole owner frames are not tracked (implicit ref 1).
- * Fork clone installs a private W copy in the child (no new share). Drop
- * frees at 0 when a remaining COW leaf is broken or the AS is destroyed.
- */
-static int
-cow_ref_find(gj_paddr_t pa)
-{
-    u32 i;
+static gj_paddr_t alloc_table(void);
+static u64 *phys_to_virt(gj_paddr_t pa);
 
-    pa &= PTE_ADDR_MASK;
-    for (i = 0; i < GJ_COW_REF_MAX; i++) {
-        if (g_aCowRef[i].u8Used && g_aCowRef[i].pa == pa) {
-            return (int)i;
+/* Count for one frame; NULL if absent (and fAlloc is 0 or PMM is empty). */
+static u32 *
+cow_ref_slot(gj_paddr_t pa, int fAlloc)
+{
+    u64 u64Pfn = (u64)pa >> 12;
+    u64 iRoot = u64Pfn >> (GJ_COW_LEAF_BITS + GJ_COW_MID_BITS);
+    u64 iMid = (u64Pfn >> GJ_COW_LEAF_BITS) & ((1u << GJ_COW_MID_BITS) - 1u);
+    u64 iLeaf = u64Pfn & ((1u << GJ_COW_LEAF_BITS) - 1u);
+    gj_paddr_t *paMid;
+    u64 *pMid;
+    u32 *pLeaf;
+
+    if (iRoot >= GJ_COW_ROOT_ENTS) {
+        return NULL;
+    }
+    paMid = &g_apaCowRoot[iRoot];
+    if (*paMid == 0) {
+        if (fAlloc == 0) {
+            return NULL;
+        }
+        *paMid = alloc_table();
+        if (*paMid == 0) {
+            return NULL;
         }
     }
-    return -1;
+    pMid = phys_to_virt(*paMid);
+    if (pMid[iMid] == 0ull) {
+        if (fAlloc == 0) {
+            return NULL;
+        }
+        pMid[iMid] = (u64)alloc_table();
+        if (pMid[iMid] == 0ull) {
+            return NULL;
+        }
+    }
+    pLeaf = (u32 *)(void *)phys_to_virt((gj_paddr_t)pMid[iMid]);
+    return &pLeaf[iLeaf];
 }
 
 /*
@@ -980,26 +1039,25 @@ cow_ref_find(gj_paddr_t pa)
 static u32
 cow_ref_drop(gj_paddr_t pa, int fWasCow)
 {
-    int iSlot;
+    u32 *pRef;
 
     pa &= PTE_ADDR_MASK;
     if (pa == 0) {
         return 1; /* no free */
     }
-    iSlot = cow_ref_find(pa);
-    if (iSlot < 0) {
+    pRef = cow_ref_slot(pa, 0);
+    if (pRef == NULL || *pRef == 0u) {
         if (fWasCow) {
             return 1u;
         }
         return 0;
     }
-    if (g_aCowRef[iSlot].cRef > 1u) {
-        g_aCowRef[iSlot].cRef--;
-        return g_aCowRef[iSlot].cRef;
+    g_cCowRefSum--;
+    if (*pRef > 1u) {
+        (*pRef)--;
+        return *pRef;
     }
-    g_aCowRef[iSlot].u8Used = 0;
-    g_aCowRef[iSlot].cRef = 0;
-    g_aCowRef[iSlot].pa = 0;
+    *pRef = 0u;
     if (g_cCowLive > 0) {
         g_cCowLive--;
     }
@@ -1007,35 +1065,29 @@ cow_ref_drop(gj_paddr_t pa, int fWasCow)
     return 0;
 }
 
-/* Parent already maps pa. Child shares it. 0 = table full. */
+/* Parent already maps pa. Child shares it. 0 = no memory for the count. */
 static int
 cow_ref_share(gj_paddr_t pa)
 {
-    i32 iSlot;
-    u32 i;
+    u32 *pRef;
 
     pa &= PTE_ADDR_MASK;
     if (pa == 0) {
         return 0;
     }
-    iSlot = cow_ref_find(pa);
-    if (iSlot >= 0) {
-        if (g_aCowRef[iSlot].cRef < 0xffffffffu) {
-            g_aCowRef[iSlot].cRef++;
-        }
-        return 1;
+    pRef = cow_ref_slot(pa, 1);
+    if (pRef == NULL) {
+        return 0;
     }
-    for (i = 0; i < GJ_COW_REF_MAX; i++) {
-        if (g_aCowRef[i].u8Used != 0u) {
-            continue;
-        }
-        g_aCowRef[i].u8Used = 1;
-        g_aCowRef[i].pa = pa;
-        g_aCowRef[i].cRef = 2u;
+    if (*pRef == 0u) {
+        *pRef = 2u;
+        g_cCowRefSum += 2u;
         g_cCowLive++;
-        return 1;
+    } else if (*pRef < 0xffffffffu) {
+        (*pRef)++;
+        g_cCowRefSum++;
     }
-    return 0;
+    return 1;
 }
 
 /* Release one leaf data frame under destroy/unmap/break. */
@@ -1305,7 +1357,6 @@ higher_half_soft_inventory(void)
 static void
 soft_inventory_log(void)
 {
-    u32 i;
     u32 cCowSlots = 0;
     u32 cCowRefs = 0;
     u32 cAreas = 0;
@@ -1323,12 +1374,8 @@ soft_inventory_log(void)
     vmm_soft_inc(&g_cSoftInvLogs);
     vmm_soft_note_peaks();
 
-    for (i = 0; i < GJ_COW_REF_MAX; i++) {
-        if (g_aCowRef[i].u8Used) {
-            cCowSlots++;
-            cCowRefs += g_aCowRef[i].cRef;
-        }
-    }
+    cCowSlots = g_cCowLive;
+    cCowRefs = (u32)g_cCowRefSum;
 
     fHhdm = g_fHhdmReady ? 1 : 0;
     fTemplate = (g_pKernelPml4 != NULL && g_u64KernelCr3 != 0) ? 1 : 0;
@@ -1370,11 +1417,10 @@ soft_inventory_log(void)
     /* Grep: vmm: soft cow */
     kprintf_inv("vmm: soft cow break=%u share_ok=%u share_full=%u tbl_cow=%u "
             "live=%u peak=%u frees=%u free_old=%u break_nomem=%u "
-            "slots_used=%u slots_max=%u refsum=%u wave=%u\n",
+            "slots_used=%u slots_max=per_frame refsum=%u wave=%u\n",
             g_cCowBreak, g_cCowShareOk, g_cCowShareFull, g_cCowTable,
             g_cCowLive, g_cCowLivePeak, g_cCowFrees, g_cSoftCowFreeOld,
-            g_cSoftCowBreakNomem, cCowSlots, (unsigned)GJ_COW_REF_MAX,
-            cCowRefs, (unsigned)GJ_VMM_SOFT_WAVE);
+            g_cSoftCowBreakNomem, cCowSlots, cCowRefs, (unsigned)GJ_VMM_SOFT_WAVE);
     cAreas++;
 
     /* Grep: vmm: soft hhdm */
@@ -1469,11 +1515,11 @@ soft_inventory_log(void)
     cAreas++;
 
     /* Grep: vmm: soft layout */
-    kprintf_inv("vmm: soft layout page=%u cow_ref_max=%u pml4_user=%u "
+    kprintf_inv("vmm: soft layout page=%u cow_ref=per_frame pml4_user=%u "
             "pml4_slots=%u soft_kernel_hh=0x%lx hhdm_base=0x%lx "
             "device_base=0x%lx user_floor=0x%lx anon=[0x%lx,0x%lx) "
             "wave=%u\n",
-            (unsigned)GJ_PAGE_SIZE, (unsigned)GJ_COW_REF_MAX,
+            (unsigned)GJ_PAGE_SIZE,
             (unsigned)GJ_VMM_PML4_USER_SLOTS, (unsigned)GJ_VMM_PML4_SLOTS,
             (unsigned long)GJ_VMM_SOFT_KERNEL_HH_BASE,
             (unsigned long)GJ_HHDM_BASE,
@@ -1488,9 +1534,9 @@ soft_inventory_log(void)
      * Grep: vmm: soft pte
      */
     kprintf_inv("vmm: soft pte p=0 w=1 u=2 ps=7 cow_sw=9 nx=63 "
-            "addr_mask=0x%lx cow_ref_max=%u wave=%u "
+            "addr_mask=0x%lx cow_ref=per_frame wave=%u "
             "(soft bit catalog; not product PTE policy)\n",
-            (unsigned long)PTE_ADDR_MASK, (unsigned)GJ_COW_REF_MAX,
+            (unsigned long)PTE_ADDR_MASK,
             (unsigned)GJ_VMM_SOFT_WAVE);
     cAreas++;
 
@@ -1696,16 +1742,10 @@ soft_inventory_maybe_once(void)
     soft_inventory_log();
 }
 
-void
-vmm_tlb_flush_page(gj_vaddr_t va)
+/* Local TLB flush only (safe while holding g_VmmLock with IF=0). */
+static void
+vmm_tlb_flush_local(gj_vaddr_t va)
 {
-    /*
-     * Local invlpg (or CR3 reload if va==0). Do not IPI-wait here.
-     * tlb_shootdown spins up to 10M pause/CPU for AP ack; each vmm_map_page
-     * in an ~8 MiB ET_EXEC (OpenSSH @ 0x4000000, ~2048 leaves) would not
-     * return before `elf: loaded`. kmain maps under a private CR3 APs are
-     * not running. Product remote shootdown remains OPEN (G-AS-4).
-     */
     if (va != 0) {
         __asm__ volatile("invlpg (%0)" : : "r"(va) : "memory");
         return;
@@ -1716,6 +1756,30 @@ vmm_tlb_flush_page(gj_vaddr_t va)
         __asm__ volatile("mov %%cr3, %0" : "=r"(u64Cr3));
         __asm__ volatile("mov %0, %%cr3" : : "r"(u64Cr3) : "memory");
     }
+}
+
+/*
+ * Remote SMP TLB shootdown (G-AS-4). Must be called AFTER releasing g_VmmLock.
+ * Private user VAs filter by u64Cr3 so unrelated private-AS loads send zero
+ * IPIs; kernel / shared VAs (or va==0 with kernel CR3) broadcast to all ready
+ * remote CPUs.
+ */
+static void
+vmm_shootdown_remote(u64 u64Cr3, gj_vaddr_t va)
+{
+    u64 u64Target = u64Cr3 & PTE_ADDR_MASK;
+
+    if (u64Target == 0ull || u64Target == (g_u64KernelCr3 & PTE_ADDR_MASK) ||
+        (va != 0 && va >= (gj_vaddr_t)GJ_USER_VA_END)) {
+        u64Target = 0ull;
+    }
+    tlb_shootdown_as(u64Target, va);
+}
+
+void
+vmm_tlb_flush_page(gj_vaddr_t va)
+{
+    vmm_shootdown_remote(read_cr3() & PTE_ADDR_MASK, va);
 }
 
 static u64 *
@@ -1796,6 +1860,7 @@ active_pml4(void)
 void
 vmm_init(void)
 {
+    gj_spin_init(&g_VmmLock);
     g_u64KernelCr3 = read_cr3() & PTE_ADDR_MASK;
     g_pKernelPml4 = phys_to_virt(g_u64KernelCr3);
     g_u64AnonNext = GJ_VMM_ANON_BASE;
@@ -1819,8 +1884,8 @@ vmm_init(void)
  * PDPT leaves; NX on data large pages. After success, pmm_release_high may
  * hierarchical-free high RAM into order freelists (768G soak path).
  */
-gj_status_t
-vmm_hhdm_init(u64 paMax)
+static gj_status_t
+vmm_hhdm_init_locked(u64 paMax)
 {
     u64 u64Pa;
     u64 u64Limit;
@@ -1910,8 +1975,8 @@ vmm_kernel_cr3(void)
     return g_u64KernelCr3;
 }
 
-gj_status_t
-vmm_map_device(gj_paddr_t pa, u64 cb)
+static gj_status_t
+vmm_map_device_locked(gj_paddr_t pa, u64 cb)
 {
     u64 u64Pa;
     u64 u64End;
@@ -1993,8 +2058,8 @@ vmm_map_device(gj_paddr_t pa, u64 cb)
     return GJ_OK;
 }
 
-gj_status_t
-vmm_map_device_uc(gj_paddr_t pa, u64 cb, gj_vaddr_t *pVaOut)
+static gj_status_t
+vmm_map_device_uc_locked(gj_paddr_t pa, u64 cb, gj_vaddr_t *pVaOut)
 {
     u64 u64Pa;
     u64 u64End;
@@ -2086,14 +2151,14 @@ vmm_map_device_uc(gj_paddr_t pa, u64 cb, gj_vaddr_t *pVaOut)
     return GJ_OK;
 }
 
-void
-vmm_set_anon_cursor(u64 *pCursor)
+static void
+vmm_set_anon_cursor_locked(u64 *pCursor)
 {
     g_pAnonCursor = (pCursor != NULL) ? pCursor : &g_u64AnonNext;
 }
 
-u64 *
-vmm_get_anon_cursor(void)
+static u64 *
+vmm_get_anon_cursor_locked(void)
 {
     return g_pAnonCursor;
 }
@@ -2106,8 +2171,8 @@ vmm_get_anon_cursor(void)
  *   private to this AS. True empty user half without identity share remains
  *   OPEN (soft: user_half_empty_goal=0; identity_bridge residual).
  */
-u64
-vmm_as_create(void)
+static u64
+vmm_as_create_locked(void)
 {
     gj_paddr_t paPml4;
     u64 *pDst;
@@ -2212,8 +2277,8 @@ cow_table_entry(u64 *pEntry, u64 u64KerEntry)
  *   Private user leaves in product VA band -> pmm_free
  * Skips identity (PA==VA) and kernel-shared PT subtrees.
  */
-gj_status_t
-vmm_as_destroy(u64 u64Cr3)
+static gj_status_t
+vmm_as_destroy_locked(u64 u64Cr3)
 {
     u64 *pPml4;
     u64 *pKer;
@@ -2324,6 +2389,11 @@ vmm_as_destroy(u64 u64Cr3)
                     va = ((u64)u32I4 << 39) | ((u64)u32I3 << 30) |
                          ((u64)u32I2 << 21) | ((u64)u32I1 << 12);
                     pa = u64Pte & PTE_ADDR_MASK;
+                    /* Device MMIO is not RAM - unmap only. */
+                    if ((u64Pte & PTE_PCD) != 0) {
+                        pPt[u32I1] = 0;
+                        continue;
+                    }
                     /* Identity leftovers (boot map) - never free */
                     if (pa == (gj_paddr_t)va) {
                         continue;
@@ -2520,7 +2590,7 @@ split_large_pde(u64 *pPde, gj_vaddr_t va)
         pPt[i] = (paLarge + (u64)i * GJ_PAGE_SIZE) | PTE_P | u64Flags;
     }
     *pPde = paPt | PTE_P | PTE_W | PTE_U;
-    vmm_tlb_flush_page(va & ~((1ull << 21) - 1));
+    vmm_tlb_flush_local(va & ~((1ull << 21) - 1));
     return GJ_OK;
 }
 
@@ -2643,8 +2713,8 @@ va_in_kernel_identity(gj_vaddr_t va)
     return va >= va0 && va < va1;
 }
 
-gj_status_t
-vmm_fix_user_exec(gj_vaddr_t va)
+static gj_status_t
+vmm_fix_user_exec_locked(gj_vaddr_t va)
 {
     u64 *pPte;
     u64 u64Pte;
@@ -2668,12 +2738,16 @@ vmm_fix_user_exec(gj_vaddr_t va)
     return GJ_OK;
 }
 
-gj_status_t
-vmm_map_page(gj_vaddr_t va, gj_paddr_t pa, u32 u32Prot)
+static gj_status_t
+vmm_map_page_locked(gj_vaddr_t va, gj_paddr_t pa, u32 u32Prot,
+                    int *pfWasPresent)
 {
     u64 *pPte;
     u64 u64F;
 
+    if (pfWasPresent != NULL) {
+        *pfWasPresent = 0;
+    }
     if ((va & (GJ_PAGE_SIZE - 1)) != 0 || (pa & (GJ_PAGE_SIZE - 1)) != 0) {
         vmm_soft_inc(&g_cSoftMapInval);
         return GJ_ERR_INVAL;
@@ -2696,11 +2770,14 @@ vmm_map_page(gj_vaddr_t va, gj_paddr_t pa, u32 u32Prot)
         vmm_soft_inc(&g_cSoftMapNomem);
         return GJ_ERR_NOMEM;
     }
+    if (pfWasPresent != NULL && (*pPte & PTE_P) != 0) {
+        *pfWasPresent = 1;
+    }
     u64F = prot_to_flags(u32Prot);
     *pPte = (pa & PTE_ADDR_MASK) | u64F;
     /* Clear software COW bit on explicit map */
     *pPte &= ~PTE_COW;
-    vmm_tlb_flush_page(va);
+    vmm_tlb_flush_local(va);
     vmm_soft_inc(&g_cSoftMapOk);
     /* Lean residual: count PROT_USER installs (RAM/DMA export/anon/PE). */
     if ((u32Prot & GJ_VMM_PROT_USER) != 0) {
@@ -2739,7 +2816,8 @@ pa_overlaps_kernel_image(gj_paddr_t pa, u64 cb)
  * Caller ensures alignment and AS activation.
  */
 static gj_status_t
-vmm_map_page_user_device_uc(gj_vaddr_t va, gj_paddr_t pa, u32 u32Prot)
+vmm_map_page_user_device_uc(gj_vaddr_t va, gj_paddr_t pa, u32 u32Prot,
+                            int *pfWasPresent)
 {
     u64 *pPte;
     u64 u64F;
@@ -2760,12 +2838,15 @@ vmm_map_page_user_device_uc(gj_vaddr_t va, gj_paddr_t pa, u32 u32Prot)
     if (pPte == NULL) {
         return GJ_ERR_NOMEM;
     }
+    if (pfWasPresent != NULL && (*pPte & PTE_P) != 0) {
+        *pfWasPresent = 1;
+    }
     u64F = prot_to_flags(u32Prot);
     /* Force NX + PCD|PWT (same UC pattern as vmm_map_device_uc leaves). */
     u64F |= PTE_NX | PTE_PCD | PTE_PWT;
     *pPte = (pa & PTE_ADDR_MASK) | u64F;
     *pPte &= ~PTE_COW;
-    vmm_tlb_flush_page(va);
+    vmm_tlb_flush_local(va);
     return GJ_OK;
 }
 
@@ -2775,9 +2856,9 @@ vmm_map_page_user_device_uc(gj_vaddr_t va, gj_paddr_t pa, u32 u32Prot)
  * Soft grant note only - not product MMIO_FRAME CNode mint (mint OPEN).
  * Residual once via soft_user_dma_residual_log (map_bar / device_uc / lean).
  */
-gj_status_t
-vmm_map_user_device(struct gj_process *pProc, u64 u64UserVa, gj_paddr_t pa,
-                    u64 cb, u32 u32Prot)
+static gj_status_t
+vmm_map_user_device_locked(struct gj_process *pProc, u64 u64UserVa, gj_paddr_t pa,
+                           u64 cb, u32 u32Prot, int *pfAnyPresent)
 {
     u64 u64Va;
     u64 u64Pa;
@@ -2788,6 +2869,9 @@ vmm_map_user_device(struct gj_process *pProc, u64 u64UserVa, gj_paddr_t pa,
     gj_status_t st;
     u32 u32MapProt;
 
+    if (pfAnyPresent != NULL) {
+        *pfAnyPresent = 0;
+    }
     vmm_soft_inc(&g_cSoftUserMmioCall);
 
     if (pProc == NULL || cb == 0) {
@@ -2852,12 +2936,21 @@ vmm_map_user_device(struct gj_process *pProc, u64 u64UserVa, gj_paddr_t pa,
         vmm_soft_inc(&g_cSoftUserMmioWrite);
     }
 
-    st = process_as_ensure(pProc);
-    if (st != GJ_OK) {
-        vmm_soft_inc(&g_cSoftUserMmioReject);
-        vmm_soft_inc(&g_cSoftUserMmioAsFail);
-        soft_user_dma_residual_log();
-        return st;
+    /* Already under g_VmmLock: do not re-enter public vmm_as_create. */
+    if (pProc->u64Cr3 == 0) {
+        u64 u64Cr3New = vmm_as_create_locked();
+
+        if (u64Cr3New == 0) {
+            vmm_soft_inc(&g_cSoftUserMmioReject);
+            vmm_soft_inc(&g_cSoftUserMmioAsFail);
+            soft_user_dma_residual_log();
+            return GJ_ERR_NOMEM;
+        }
+        pProc->u64Cr3 = u64Cr3New;
+        if (pProc->u64AnonNext == 0) {
+            pProc->u64AnonNext = 0x0000000040000000ull;
+        }
+        kprintf("process: as_create cr3=0x%lx\n", (unsigned long)u64Cr3New);
     }
     /* MAP_BAR user VA must land in the UDX private CR3, not the kernel template. */
     if ((pProc->u64Cr3 & PTE_ADDR_MASK) == 0 ||
@@ -2870,7 +2963,8 @@ vmm_map_user_device(struct gj_process *pProc, u64 u64UserVa, gj_paddr_t pa,
     }
 
     u64SavedCr3 = cpu_read_cr3();
-    process_as_activate(pProc);
+    cpu_load_cr3(pProc->u64Cr3);
+    vmm_set_anon_cursor_locked(&pProc->u64AnonNext);
     if ((cpu_read_cr3() & PTE_ADDR_MASK) !=
         (pProc->u64Cr3 & PTE_ADDR_MASK)) {
         vmm_soft_inc(&g_cSoftUserMmioReject);
@@ -2881,9 +2975,15 @@ vmm_map_user_device(struct gj_process *pProc, u64 u64UserVa, gj_paddr_t pa,
     }
 
     for (iPage = 0; iPage < u64Pages; iPage++) {
+        int fWasPres = 0;
+
         st = vmm_map_page_user_device_uc(
             (gj_vaddr_t)(u64Va + iPage * (u64)GJ_PAGE_SIZE),
-            (gj_paddr_t)(u64Pa + iPage * (u64)GJ_PAGE_SIZE), u32MapProt);
+            (gj_paddr_t)(u64Pa + iPage * (u64)GJ_PAGE_SIZE), u32MapProt,
+            &fWasPres);
+        if (fWasPres != 0 && pfAnyPresent != NULL) {
+            *pfAnyPresent = 1;
+        }
         if (st != GJ_OK) {
             /* Partial MAP_BAR install: roll back installed leaves (fail closed). */
             if (iPage > 0) {
@@ -2891,12 +2991,13 @@ vmm_map_user_device(struct gj_process *pProc, u64 u64UserVa, gj_paddr_t pa,
             }
             while (iPage > 0) {
                 iPage--;
-                (void)vmm_unmap_page(
-                    (gj_vaddr_t)(u64Va + iPage * (u64)GJ_PAGE_SIZE));
+                (void)vmm_unmap_page_locked(
+                    (gj_vaddr_t)(u64Va + iPage * (u64)GJ_PAGE_SIZE), NULL);
             }
             /* Restore prior CR3 (keep process AS if it was already active). */
             if ((u64SavedCr3 & ~0xfffull) == (pProc->u64Cr3 & ~0xfffull)) {
-                process_as_activate(pProc);
+                cpu_load_cr3(pProc->u64Cr3);
+                vmm_set_anon_cursor_locked(&pProc->u64AnonNext);
             } else {
                 cpu_load_cr3(u64SavedCr3);
             }
@@ -2913,7 +3014,8 @@ vmm_map_user_device(struct gj_process *pProc, u64 u64UserVa, gj_paddr_t pa,
     }
 
     if ((u64SavedCr3 & ~0xfffull) == (pProc->u64Cr3 & ~0xfffull)) {
-        process_as_activate(pProc);
+        cpu_load_cr3(pProc->u64Cr3);
+        vmm_set_anon_cursor_locked(&pProc->u64AnonNext);
     } else {
         cpu_load_cr3(u64SavedCr3);
     }
@@ -2947,8 +3049,8 @@ vmm_map_user_device(struct gj_process *pProc, u64 u64UserVa, gj_paddr_t pa,
     return GJ_OK;
 }
 
-gj_status_t
-vmm_unmap_user_device(struct gj_process *pProc, u64 u64UserVa, u64 cb)
+static gj_status_t
+vmm_unmap_user_device_locked(struct gj_process *pProc, u64 u64UserVa, u64 cb)
 {
     u64 u64Va;
     u64 u64EndVa;
@@ -2985,7 +3087,8 @@ vmm_unmap_user_device(struct gj_process *pProc, u64 u64UserVa, u64 cb)
     }
 
     u64SavedCr3 = cpu_read_cr3();
-    process_as_activate(pProc);
+    cpu_load_cr3(pProc->u64Cr3);
+    vmm_set_anon_cursor_locked(&pProc->u64AnonNext);
     if ((cpu_read_cr3() & PTE_ADDR_MASK) !=
         (pProc->u64Cr3 & PTE_ADDR_MASK)) {
         cpu_load_cr3(u64SavedCr3);
@@ -2993,25 +3096,29 @@ vmm_unmap_user_device(struct gj_process *pProc, u64 u64UserVa, u64 cb)
     }
 
     for (iPage = 0; iPage < u64Pages; iPage++) {
-        (void)vmm_unmap_page(
-            (gj_vaddr_t)(u64Va + iPage * (u64)GJ_PAGE_SIZE));
+        (void)vmm_unmap_page_locked(
+            (gj_vaddr_t)(u64Va + iPage * (u64)GJ_PAGE_SIZE), NULL);
     }
 
     if ((u64SavedCr3 & ~0xfffull) == (pProc->u64Cr3 & ~0xfffull)) {
-        process_as_activate(pProc);
+        cpu_load_cr3(pProc->u64Cr3);
+        vmm_set_anon_cursor_locked(&pProc->u64AnonNext);
     } else {
         cpu_load_cr3(u64SavedCr3);
     }
     return GJ_OK;
 }
 
-gj_status_t
-vmm_unmap_page(gj_vaddr_t va)
+static gj_status_t
+vmm_unmap_page_locked(gj_vaddr_t va, gj_paddr_t *pPaFreeOut)
 {
     u64 *pPte;
     u64 u64Pte;
     gj_paddr_t pa;
 
+    if (pPaFreeOut != NULL) {
+        *pPaFreeOut = 0;
+    }
     pPte = walk_pte(va, 0);
     if (pPte == NULL || (*pPte & PTE_P) == 0) {
         vmm_soft_inc(&g_cSoftUnmapMiss);
@@ -3020,18 +3127,24 @@ vmm_unmap_page(gj_vaddr_t va)
     u64Pte = *pPte;
     pa = u64Pte & PTE_ADDR_MASK;
     *pPte = 0;
-    vmm_tlb_flush_page(va);
-    /* COW shared frames only - private free stays with munmap callers */
+    vmm_tlb_flush_local(va);
+    /* COW shared frames only - defer pmm_free past remote TLB shootdown. */
     if ((u64Pte & PTE_U) != 0 && (u64Pte & PTE_COW) != 0 && pa != 0 &&
         pa != (gj_paddr_t)va) {
-        release_leaf_frame(pa, 1);
+        if (cow_ref_drop(pa, 1) == 0) {
+            if (pPaFreeOut != NULL) {
+                *pPaFreeOut = pa;
+            } else {
+                pmm_free(pa);
+            }
+        }
     }
     vmm_soft_inc(&g_cSoftUnmapOk);
     return GJ_OK;
 }
 
-gj_status_t
-vmm_protect_page(gj_vaddr_t va, u32 u32Prot)
+static gj_status_t
+vmm_protect_page_locked(gj_vaddr_t va, u32 u32Prot)
 {
     u64 *pPte;
     gj_paddr_t pa;
@@ -3047,7 +3160,7 @@ vmm_protect_page(gj_vaddr_t va, u32 u32Prot)
         pa = *pPte & PTE_ADDR_MASK;
         if (pa == (gj_paddr_t)va || pa == 0) {
             *pPte = ((u64)va & PTE_ADDR_MASK) | PTE_P | PTE_W;
-            vmm_tlb_flush_page(va);
+            vmm_tlb_flush_local(va);
             vmm_soft_inc(&g_cSoftProtOk);
             return GJ_OK;
         }
@@ -3056,7 +3169,7 @@ vmm_protect_page(gj_vaddr_t va, u32 u32Prot)
     }
     pa = *pPte & PTE_ADDR_MASK;
     *pPte = pa | prot_to_flags(u32Prot);
-    vmm_tlb_flush_page(va);
+    vmm_tlb_flush_local(va);
     vmm_soft_inc(&g_cSoftProtOk);
     return GJ_OK;
 }
@@ -3098,7 +3211,7 @@ ensure_identity_rw_active(gj_vaddr_t va, size_t cb, u32 *pFixed)
             (u64Pte & PTE_U) != 0 || (u64Pte & PTE_COW) != 0 ||
             pa != (gj_paddr_t)vaPage) {
             *pPte = ((u64)vaPage & PTE_ADDR_MASK) | PTE_P | PTE_W;
-            vmm_tlb_flush_page(vaPage);
+            vmm_tlb_flush_local(vaPage);
             cFix++;
         }
     }
@@ -3108,14 +3221,18 @@ ensure_identity_rw_active(gj_vaddr_t va, size_t cb, u32 *pFixed)
     return GJ_OK;
 }
 
-gj_status_t
-vmm_ensure_identity_rw(gj_vaddr_t va, size_t cb)
+static gj_status_t
+vmm_ensure_identity_rw_locked(gj_vaddr_t va, size_t cb, u32 *pFixedOut)
 {
     u64 u64Saved;
     gj_status_t st;
     u32 cFixKer = 0;
     u32 cFixAct = 0;
     int fDual = 0;
+
+    if (pFixedOut != NULL) {
+        *pFixedOut = 0;
+    }
 
     if (g_u64KernelCr3 == 0 || cb == 0) {
         vmm_soft_inc(&g_cSoftEnsureReject);
@@ -3151,6 +3268,9 @@ vmm_ensure_identity_rw(gj_vaddr_t va, size_t cb)
         __asm__ volatile("mov %0, %%cr3" : : "r"(u64Saved) : "memory");
     }
     g_cEnsureIdFix += cFixKer + cFixAct;
+    if (pFixedOut != NULL) {
+        *pFixedOut = cFixKer + cFixAct;
+    }
     /* Soft greppable always (fixed may be 0). */
     kprintf_inv("vmm: ensure_identity_rw va=0x%lx cb=%lu fixed=%u ker=%u act=%u "
             "dual=%d total_fix=%u calls=%u soft PASS\n",
@@ -3160,8 +3280,8 @@ vmm_ensure_identity_rw(gj_vaddr_t va, size_t cb)
     return st;
 }
 
-gj_paddr_t
-vmm_virt_to_phys(gj_vaddr_t va)
+static gj_paddr_t
+vmm_virt_to_phys_locked(gj_vaddr_t va)
 {
     u64 *pPde;
     u64 *pPte;
@@ -3187,8 +3307,8 @@ vmm_virt_to_phys(gj_vaddr_t va)
     return (u64Pte & PTE_ADDR_MASK) | (va & (GJ_PAGE_SIZE - 1));
 }
 
-u64
-vmm_read_pte(gj_vaddr_t va)
+static u64
+vmm_read_pte_locked(gj_vaddr_t va)
 {
     u64 *pPte;
 
@@ -3199,8 +3319,8 @@ vmm_read_pte(gj_vaddr_t va)
     return *pPte;
 }
 
-gj_vaddr_t
-vmm_mmap_anon(u64 u64Hint, size_t cbLen, u32 u32Prot, int fFixed)
+static gj_vaddr_t
+vmm_mmap_anon_locked(u64 u64Hint, size_t cbLen, u32 u32Prot, int fFixed)
 {
     size_t cbAligned;
     size_t cPages;
@@ -3250,8 +3370,8 @@ vmm_mmap_anon(u64 u64Hint, size_t cbLen, u32 u32Prot, int fFixed)
             goto fail_unmap;
         }
         memset(pK, 0, GJ_PAGE_SIZE);
-        st = vmm_map_page(vaBase + iPage * GJ_PAGE_SIZE, pa,
-                          u32Prot | GJ_VMM_PROT_USER);
+        st = vmm_map_page_locked(vaBase + iPage * GJ_PAGE_SIZE, pa,
+                          u32Prot | GJ_VMM_PROT_USER, NULL);
         if (st != GJ_OK) {
             pmm_free(pa);
             goto fail_unmap;
@@ -3262,8 +3382,8 @@ vmm_mmap_anon(u64 u64Hint, size_t cbLen, u32 u32Prot, int fFixed)
 fail_unmap:
     while (iPage > 0) {
         iPage--;
-        pa = vmm_virt_to_phys(vaBase + iPage * GJ_PAGE_SIZE);
-        (void)vmm_unmap_page(vaBase + iPage * GJ_PAGE_SIZE);
+        pa = vmm_virt_to_phys_locked(vaBase + iPage * GJ_PAGE_SIZE);
+        (void)vmm_unmap_page_locked(vaBase + iPage * GJ_PAGE_SIZE, NULL);
         if (pa) {
             pmm_free(pa & ~(gj_paddr_t)(GJ_PAGE_SIZE - 1));
         }
@@ -3271,38 +3391,13 @@ fail_unmap:
     return 0;
 }
 
-gj_status_t
-vmm_munmap(gj_vaddr_t va, size_t cbLen)
-{
-    size_t cbAligned;
-    size_t cPages;
-    size_t iPage;
-    gj_paddr_t pa;
-    u64 u64Pte;
-
-    if ((va & (GJ_PAGE_SIZE - 1)) != 0 || cbLen == 0) {
-        return GJ_ERR_INVAL;
-    }
-    cbAligned = (cbLen + GJ_PAGE_SIZE - 1) & ~(size_t)(GJ_PAGE_SIZE - 1);
-    cPages = cbAligned / GJ_PAGE_SIZE;
-    for (iPage = 0; iPage < cPages; iPage++) {
-        u64Pte = vmm_read_pte(va + iPage * GJ_PAGE_SIZE);
-        pa = vmm_virt_to_phys(va + iPage * GJ_PAGE_SIZE);
-        (void)vmm_unmap_page(va + iPage * GJ_PAGE_SIZE);
-        /* Private non-COW: free here. COW already released in unmap_page. */
-        if (pa && (u64Pte & (1ull << 9)) == 0) {
-            pmm_free(pa & ~(gj_paddr_t)(GJ_PAGE_SIZE - 1));
-        }
-    }
-    return GJ_OK;
-}
-
 /*
  * Break a COW leaf under the active CR3: private copy + writable PTE.
  * Returns GJ_OK if break applied; GJ_ERR_NOENT if not a COW present page.
+ * Defers freeing paSrc past remote TLB shootdown via pPaFreeOut.
  */
-gj_status_t
-vmm_cow_break_page(gj_vaddr_t va)
+static gj_status_t
+vmm_cow_break_page_locked(gj_vaddr_t va, gj_paddr_t *pPaFreeOut)
 {
     u64 *pPte;
     u64 u64Pte;
@@ -3312,6 +3407,10 @@ vmm_cow_break_page(gj_vaddr_t va)
     u64 *pDst;
     u64 u64Flags;
     u64 u64Saved;
+
+    if (pPaFreeOut != NULL) {
+        *pPaFreeOut = 0;
+    }
 
     if ((va & (GJ_PAGE_SIZE - 1)) != 0) {
         return GJ_ERR_INVAL;
@@ -3352,15 +3451,19 @@ vmm_cow_break_page(gj_vaddr_t va)
     /* Keep NX; drop COW; grant U|W for the private frame (user store). */
     u64Flags = (u64Pte & ~(PTE_ADDR_MASK | PTE_COW)) | PTE_W | PTE_P | PTE_U;
     *pPte = (paDst & PTE_ADDR_MASK) | u64Flags;
-    vmm_tlb_flush_page(va);
+    vmm_tlb_flush_local(va);
     g_cCowBreak++;
-    /* Drop shared ref on old frame; free if last */
+    /* Drop shared ref on old frame; defer pmm_free past remote TLB shootdown. */
     {
         u32 u32Rem = cow_ref_drop(paSrc, 1);
         int fFreeOld = 0;
 
         if (u32Rem == 0) {
-            pmm_free(paSrc);
+            if (pPaFreeOut != NULL) {
+                *pPaFreeOut = paSrc;
+            } else {
+                pmm_free(paSrc);
+            }
             fFreeOld = 1;
             vmm_soft_inc(&g_cSoftCowFreeOld);
             kprintf_inv("vmm: COW break va=0x%lx pa=0x%lx old=0x%lx free_old "
@@ -3390,8 +3493,9 @@ vmm_cow_break_page(gj_vaddr_t va)
  * Read-only / non-W: private copy so exec/RO mappings stay undemoted.
  * Skips fully-shared kernel subtrees and kernel-image VA.
  */
-gj_status_t
-vmm_as_clone_user_pages(u64 u64SrcCr3, u64 u64DstCr3, u32 u32Max, u32 *pCopied)
+static gj_status_t
+vmm_as_clone_user_pages_locked(u64 u64SrcCr3, u64 u64DstCr3, u32 u32Max,
+                               u32 *pCopied, int *pfParentDemoted)
 {
     u64 *pSrcPml4;
     u64 *pKer;
@@ -3401,6 +3505,10 @@ vmm_as_clone_user_pages(u64 u64SrcCr3, u64 u64DstCr3, u32 u32Max, u32 *pCopied)
     u32 u32I2;
     u32 u32I1;
     u32 cCopy = 0;
+
+    if (pfParentDemoted != NULL) {
+        *pfParentDemoted = 0;
+    }
     u32 cCow = 0;
     u32 cRoCopy = 0;
     u32 u32Limit = u32Max ? u32Max : 256u;
@@ -3508,6 +3616,10 @@ vmm_as_clone_user_pages(u64 u64SrcCr3, u64 u64DstCr3, u32 u32Max, u32 *pCopied)
                     if (pKerPt != NULL && u64Pte == pKerPt[u32I1]) {
                         continue;
                     }
+                    /* Device MMIO: a BAR mapping is not inherited. */
+                    if ((u64Pte & PTE_PCD) != 0) {
+                        continue;
+                    }
                     va = ((u64)u32I4 << 39) | ((u64)u32I3 << 30) |
                          ((u64)u32I2 << 21) | ((u64)u32I1 << 12);
                     /*
@@ -3546,7 +3658,8 @@ vmm_as_clone_user_pages(u64 u64SrcCr3, u64 u64DstCr3, u32 u32Max, u32 *pCopied)
                                          :
                                          : "r"(u64DstCr3)
                                          : "memory");
-                        if (vmm_map_page(va, paSrc, u32Prot) != GJ_OK) {
+                        if (vmm_map_page_locked(va, paSrc, u32Prot, NULL) !=
+                            GJ_OK) {
                             (void)cow_ref_drop(paSrc, 1);
                             __asm__ volatile("mov %0, %%cr3"
                                              :
@@ -3579,7 +3692,10 @@ vmm_as_clone_user_pages(u64 u64SrcCr3, u64 u64DstCr3, u32 u32Max, u32 *pCopied)
                                          :
                                          : "r"(u64SrcCr3)
                                          : "memory");
-                        vmm_tlb_flush_page(va);
+                        vmm_tlb_flush_local(va);
+                        if (pfParentDemoted != NULL) {
+                            *pfParentDemoted = 1;
+                        }
                         continue;
                     }
 
@@ -3637,7 +3753,8 @@ vmm_as_clone_user_pages(u64 u64SrcCr3, u64 u64DstCr3, u32 u32Max, u32 *pCopied)
                                      :
                                      : "r"(u64DstCr3)
                                      : "memory");
-                    if (vmm_map_page(va, paDst, u32Prot) != GJ_OK) {
+                    if (vmm_map_page_locked(va, paDst, u32Prot, NULL) !=
+                        GJ_OK) {
                         __asm__ volatile("mov %0, %%cr3"
                                          :
                                          : "r"(g_u64KernelCr3)
@@ -3681,4 +3798,437 @@ vmm_as_clone_user_pages(u64 u64SrcCr3, u64 u64DstCr3, u32 u32Max, u32 *pCopied)
             cRoCopy, g_cCowLive, g_cCowShareOk, g_cCowShareFull, g_cCowTable);
     soft_inventory_maybe_once();
     return GJ_OK;
+}
+
+gj_status_t
+vmm_hhdm_init(u64 paMax)
+{
+    u64 u64Flags;
+    gj_status_t st;
+
+    u64Flags = gj_spin_lock_irqsave(&g_VmmLock);
+    st = vmm_hhdm_init_locked(paMax);
+    gj_spin_unlock_irqrestore(&g_VmmLock, u64Flags);
+    return st;
+}
+
+gj_status_t
+vmm_map_device(gj_paddr_t pa, u64 cb)
+{
+    u64 u64Flags;
+    gj_status_t st;
+
+    u64Flags = gj_spin_lock_irqsave(&g_VmmLock);
+    st = vmm_map_device_locked(pa, cb);
+    gj_spin_unlock_irqrestore(&g_VmmLock, u64Flags);
+    return st;
+}
+
+gj_status_t
+vmm_map_device_uc(gj_paddr_t pa, u64 cb, gj_vaddr_t *pVaOut)
+{
+    u64 u64Flags;
+    gj_status_t st;
+
+    u64Flags = gj_spin_lock_irqsave(&g_VmmLock);
+    st = vmm_map_device_uc_locked(pa, cb, pVaOut);
+    gj_spin_unlock_irqrestore(&g_VmmLock, u64Flags);
+    return st;
+}
+
+void
+vmm_set_anon_cursor(u64 *pCursor)
+{
+    u64 u64Flags;
+
+    u64Flags = gj_spin_lock_irqsave(&g_VmmLock);
+    vmm_set_anon_cursor_locked(pCursor);
+    gj_spin_unlock_irqrestore(&g_VmmLock, u64Flags);
+}
+
+u64 *
+vmm_get_anon_cursor(void)
+{
+    u64 u64Flags;
+    u64 *pCursor;
+
+    u64Flags = gj_spin_lock_irqsave(&g_VmmLock);
+    pCursor = vmm_get_anon_cursor_locked();
+    gj_spin_unlock_irqrestore(&g_VmmLock, u64Flags);
+    return pCursor;
+}
+
+u64
+vmm_as_create(void)
+{
+    u64 u64Flags;
+    u64 u64Cr3;
+
+    u64Flags = gj_spin_lock_irqsave(&g_VmmLock);
+    u64Cr3 = vmm_as_create_locked();
+    gj_spin_unlock_irqrestore(&g_VmmLock, u64Flags);
+    return u64Cr3;
+}
+
+gj_status_t
+vmm_as_destroy(u64 u64Cr3)
+{
+    u64 u64Flags;
+    gj_status_t st;
+
+    u64Flags = gj_spin_lock_irqsave(&g_VmmLock);
+    st = vmm_as_destroy_locked(u64Cr3);
+    gj_spin_unlock_irqrestore(&g_VmmLock, u64Flags);
+    return st;
+}
+
+gj_status_t
+vmm_fix_user_exec(gj_vaddr_t va)
+{
+    u64 u64Flags;
+    u64 u64Cr3;
+    gj_status_t st;
+
+    u64Flags = gj_spin_lock_irqsave(&g_VmmLock);
+    u64Cr3 = read_cr3() & PTE_ADDR_MASK;
+    st = vmm_fix_user_exec_locked(va);
+    gj_spin_unlock_irqrestore(&g_VmmLock, u64Flags);
+    if (st == GJ_OK) {
+        vmm_shootdown_remote(u64Cr3, va & ~(gj_vaddr_t)(GJ_PAGE_SIZE - 1));
+    }
+    return st;
+}
+
+gj_status_t
+vmm_map_page(gj_vaddr_t va, gj_paddr_t pa, u32 u32Prot)
+{
+    u64 u64Flags;
+    u64 u64Cr3;
+    int fWasPresent = 0;
+    gj_status_t st;
+
+    u64Flags = gj_spin_lock_irqsave(&g_VmmLock);
+    u64Cr3 = read_cr3() & PTE_ADDR_MASK;
+    st = vmm_map_page_locked(va, pa, u32Prot, &fWasPresent);
+    gj_spin_unlock_irqrestore(&g_VmmLock, u64Flags);
+    if (st == GJ_OK && fWasPresent != 0) {
+        vmm_shootdown_remote(u64Cr3, va);
+    }
+    return st;
+}
+
+gj_status_t
+vmm_map_user_device(struct gj_process *pProc, u64 u64UserVa, gj_paddr_t pa,
+                    u64 cb, u32 u32Prot)
+{
+    u64 u64Flags;
+    u64 u64TargetCr3 = 0;
+    int fAnyPresent = 0;
+    gj_status_t st;
+
+    u64Flags = gj_spin_lock_irqsave(&g_VmmLock);
+    st = vmm_map_user_device_locked(pProc, u64UserVa, pa, cb, u32Prot,
+                                    &fAnyPresent);
+    if (st == GJ_OK && pProc != NULL) {
+        u64TargetCr3 = pProc->u64Cr3 & PTE_ADDR_MASK;
+    }
+    gj_spin_unlock_irqrestore(&g_VmmLock, u64Flags);
+    if (st == GJ_OK && fAnyPresent != 0 && u64TargetCr3 != 0ull) {
+        vmm_shootdown_remote(u64TargetCr3, 0);
+    }
+    return st;
+}
+
+gj_status_t
+vmm_unmap_user_device(struct gj_process *pProc, u64 u64UserVa, u64 cb)
+{
+    u64 u64Flags;
+    u64 u64TargetCr3 = 0;
+    gj_status_t st;
+
+    u64Flags = gj_spin_lock_irqsave(&g_VmmLock);
+    if (pProc != NULL) {
+        u64TargetCr3 = pProc->u64Cr3 & PTE_ADDR_MASK;
+    }
+    st = vmm_unmap_user_device_locked(pProc, u64UserVa, cb);
+    gj_spin_unlock_irqrestore(&g_VmmLock, u64Flags);
+    if (st == GJ_OK && u64TargetCr3 != 0ull) {
+        gj_vaddr_t vaFlush = (cb <= (u64)GJ_PAGE_SIZE) ? (gj_vaddr_t)u64UserVa
+                                                       : (gj_vaddr_t)0;
+
+        vmm_shootdown_remote(u64TargetCr3, vaFlush);
+    }
+    return st;
+}
+
+gj_status_t
+vmm_unmap_page(gj_vaddr_t va)
+{
+    u64 u64Flags;
+    u64 u64Cr3;
+    gj_paddr_t paFree = 0;
+    gj_status_t st;
+
+    u64Flags = gj_spin_lock_irqsave(&g_VmmLock);
+    u64Cr3 = read_cr3() & PTE_ADDR_MASK;
+    st = vmm_unmap_page_locked(va, &paFree);
+    gj_spin_unlock_irqrestore(&g_VmmLock, u64Flags);
+    if (st == GJ_OK) {
+        vmm_shootdown_remote(u64Cr3, va);
+        if (paFree != 0) {
+            pmm_free(paFree);
+        }
+    }
+    return st;
+}
+
+gj_status_t
+vmm_protect_page(gj_vaddr_t va, u32 u32Prot)
+{
+    u64 u64Flags;
+    u64 u64Cr3;
+    gj_status_t st;
+
+    u64Flags = gj_spin_lock_irqsave(&g_VmmLock);
+    u64Cr3 = read_cr3() & PTE_ADDR_MASK;
+    st = vmm_protect_page_locked(va, u32Prot);
+    gj_spin_unlock_irqrestore(&g_VmmLock, u64Flags);
+    if (st == GJ_OK) {
+        vmm_shootdown_remote(u64Cr3, va);
+    }
+    return st;
+}
+
+gj_status_t
+vmm_ensure_identity_rw(gj_vaddr_t va, size_t cb)
+{
+    u64 u64Flags;
+    u32 cFixed = 0;
+    gj_status_t st;
+
+    u64Flags = gj_spin_lock_irqsave(&g_VmmLock);
+    st = vmm_ensure_identity_rw_locked(va, cb, &cFixed);
+    gj_spin_unlock_irqrestore(&g_VmmLock, u64Flags);
+    if (st == GJ_OK && cFixed != 0u) {
+        vmm_shootdown_remote(0ull, 0);
+    }
+    return st;
+}
+
+/* Set a bit for every frame of [paBase, paEnd) this AS may write. */
+static void
+vmm_mark_user_frames_locked(u64 u64Base, u64 u64End, u64 *pBits)
+{
+    u64 *pPml4 = active_pml4();
+    u64 va = GJ_USER_VA_BASE;
+    const u64 u64Need = PTE_P | PTE_W | PTE_U;
+
+    if (pPml4 == NULL) {
+        return;
+    }
+    while (va < GJ_USER_VA_END) {
+        u64 u64E = pPml4[(va >> 39) & 0x1ff];
+        u64 *pTab;
+
+        if ((u64E & u64Need) != u64Need) {
+            va = (va | ((1ull << 39) - 1)) + 1;
+            continue;
+        }
+        pTab = phys_to_virt(u64E & PTE_ADDR_MASK);
+        u64E = pTab[(va >> 30) & 0x1ff];
+        if ((u64E & u64Need) != u64Need || (u64E & PTE_PS) != 0) {
+            va = (va | ((1ull << 30) - 1)) + 1;
+            continue;
+        }
+        pTab = phys_to_virt(u64E & PTE_ADDR_MASK);
+        u64E = pTab[(va >> 21) & 0x1ff];
+        if ((u64E & u64Need) != u64Need || (u64E & PTE_PS) != 0) {
+            va = (va | ((1ull << 21) - 1)) + 1;
+            continue;
+        }
+        pTab = phys_to_virt(u64E & PTE_ADDR_MASK);
+        u64E = pTab[(va >> 12) & 0x1ff];
+        /* PCD marks device MMIO; a device must not DMA into a BAR. */
+        if ((u64E & u64Need) == u64Need && (u64E & PTE_PCD) == 0) {
+            u64 u64Pa = u64E & PTE_ADDR_MASK;
+
+            if (u64Pa >= u64Base && u64Pa < u64End) {
+                u64 iPage = (u64Pa - u64Base) / GJ_PAGE_SIZE;
+
+                pBits[iPage / 64u] |= 1ull << (iPage % 64u);
+            }
+        }
+        va += GJ_PAGE_SIZE;
+    }
+}
+
+int
+vmm_with_user_frames(u64 u64Pa, u64 u64Cb, int (*pfn)(void *pCtx), void *pCtx)
+{
+    u64 aBits[VMM_USER_FRAMES_MAX / 64u];
+    u64 u64Base;
+    u64 u64End;
+    u64 cPages;
+    u64 i;
+    u64 u64Flags;
+    int nSt = 0;
+
+    if (u64Cb == 0 || u64Pa + u64Cb < u64Pa || pfn == NULL) {
+        return -1;
+    }
+    u64Base = u64Pa & ~(u64)(GJ_PAGE_SIZE - 1);
+    u64End = (u64Pa + u64Cb + GJ_PAGE_SIZE - 1) & ~(u64)(GJ_PAGE_SIZE - 1);
+    cPages = (u64End - u64Base) / GJ_PAGE_SIZE;
+    if (cPages == 0 || cPages > VMM_USER_FRAMES_MAX) {
+        return -1;
+    }
+    for (i = 0; i < VMM_USER_FRAMES_MAX / 64u; i++) {
+        aBits[i] = 0;
+    }
+    u64Flags = gj_spin_lock_irqsave(&g_VmmLock);
+    vmm_mark_user_frames_locked(u64Base, u64End, aBits);
+    for (i = 0; i < cPages; i++) {
+        if ((aBits[i / 64u] & (1ull << (i % 64u))) == 0) {
+            nSt = -1;
+            break;
+        }
+    }
+    if (nSt == 0) {
+        nSt = pfn(pCtx);
+    }
+    gj_spin_unlock_irqrestore(&g_VmmLock, u64Flags);
+    return nSt;
+}
+
+gj_paddr_t
+vmm_virt_to_phys(gj_vaddr_t va)
+{
+    u64 u64Flags;
+    gj_paddr_t pa;
+
+    u64Flags = gj_spin_lock_irqsave(&g_VmmLock);
+    pa = vmm_virt_to_phys_locked(va);
+    gj_spin_unlock_irqrestore(&g_VmmLock, u64Flags);
+    return pa;
+}
+
+u64
+vmm_read_pte(gj_vaddr_t va)
+{
+    u64 u64Flags;
+    u64 u64Pte;
+
+    u64Flags = gj_spin_lock_irqsave(&g_VmmLock);
+    u64Pte = vmm_read_pte_locked(va);
+    gj_spin_unlock_irqrestore(&g_VmmLock, u64Flags);
+    return u64Pte;
+}
+
+gj_vaddr_t
+vmm_mmap_anon(u64 u64Hint, size_t cbLen, u32 u32Prot, int fFixed)
+{
+    u64 u64Flags;
+    gj_vaddr_t va;
+
+    u64Flags = gj_spin_lock_irqsave(&g_VmmLock);
+    va = vmm_mmap_anon_locked(u64Hint, cbLen, u32Prot, fFixed);
+    gj_spin_unlock_irqrestore(&g_VmmLock, u64Flags);
+    return va;
+}
+
+gj_status_t
+vmm_munmap(gj_vaddr_t va, size_t cbLen)
+{
+    size_t cbAligned;
+    size_t cPages;
+    size_t iPage;
+
+    if ((va & (GJ_PAGE_SIZE - 1)) != 0 || cbLen == 0) {
+        return GJ_ERR_INVAL;
+    }
+    cbAligned = (cbLen + GJ_PAGE_SIZE - 1) & ~(size_t)(GJ_PAGE_SIZE - 1);
+    cPages = cbAligned / GJ_PAGE_SIZE;
+
+    /* Batch up to 32 pages per lock/shootdown/pmm_free cycle so physical
+     * frames are never freed before peer CPUs invalidate stale TLB entries. */
+    iPage = 0;
+    while (iPage < cPages) {
+        gj_paddr_t aFreePa[32];
+        u32 cFree = 0;
+        u32 cUnmapped = 0;
+        gj_vaddr_t vaFirst = 0;
+        u64 u64Cr3;
+        u64 u64Flags;
+        u32 i;
+
+        u64Flags = gj_spin_lock_irqsave(&g_VmmLock);
+        u64Cr3 = read_cr3() & PTE_ADDR_MASK;
+        for (i = 0; i < 32u && iPage < cPages; i++, iPage++) {
+            gj_vaddr_t vaPage = va + iPage * GJ_PAGE_SIZE;
+            u64 u64Pte = vmm_read_pte_locked(vaPage);
+            gj_paddr_t pa = vmm_virt_to_phys_locked(vaPage);
+            gj_paddr_t paCowFree = 0;
+            gj_status_t st;
+
+            st = vmm_unmap_page_locked(vaPage, &paCowFree);
+            if (st == GJ_OK) {
+                if (cUnmapped == 0u) {
+                    vaFirst = vaPage;
+                }
+                cUnmapped++;
+                if (paCowFree != 0) {
+                    aFreePa[cFree++] = paCowFree;
+                } else if (pa != 0 && (u64Pte & (PTE_COW | PTE_PCD)) == 0) {
+                    aFreePa[cFree++] = pa & ~(gj_paddr_t)(GJ_PAGE_SIZE - 1);
+                }
+            }
+        }
+        gj_spin_unlock_irqrestore(&g_VmmLock, u64Flags);
+
+        if (cUnmapped > 0u) {
+            vmm_shootdown_remote(u64Cr3, (cUnmapped == 1u) ? vaFirst : 0);
+        }
+        for (i = 0; i < cFree; i++) {
+            pmm_free(aFreePa[i]);
+        }
+    }
+    return GJ_OK;
+}
+
+gj_status_t
+vmm_cow_break_page(gj_vaddr_t va)
+{
+    u64 u64Flags;
+    u64 u64Cr3;
+    gj_paddr_t paFree = 0;
+    gj_status_t st;
+
+    u64Flags = gj_spin_lock_irqsave(&g_VmmLock);
+    u64Cr3 = read_cr3() & PTE_ADDR_MASK;
+    st = vmm_cow_break_page_locked(va, &paFree);
+    gj_spin_unlock_irqrestore(&g_VmmLock, u64Flags);
+    if (st == GJ_OK) {
+        vmm_shootdown_remote(u64Cr3, va);
+        if (paFree != 0) {
+            pmm_free(paFree);
+        }
+    }
+    return st;
+}
+
+gj_status_t
+vmm_as_clone_user_pages(u64 u64SrcCr3, u64 u64DstCr3, u32 u32Max, u32 *pCopied)
+{
+    u64 u64Flags;
+    int fParentDemoted = 0;
+    gj_status_t st;
+
+    u64Flags = gj_spin_lock_irqsave(&g_VmmLock);
+    st = vmm_as_clone_user_pages_locked(u64SrcCr3, u64DstCr3, u32Max, pCopied,
+                                        &fParentDemoted);
+    gj_spin_unlock_irqrestore(&g_VmmLock, u64Flags);
+    if (fParentDemoted != 0) {
+        vmm_shootdown_remote(u64SrcCr3 & PTE_ADDR_MASK, 0);
+    }
+    return st;
 }

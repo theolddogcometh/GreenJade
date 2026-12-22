@@ -60,6 +60,7 @@
  * greppable: q_resync= last_poll= poll_hit= dual_dod=OPEN
  */
 #include <gj/klog.h>
+#include <gj/pci_cfg.h>
 #include <gj/pmm.h>
 #include <gj/string.h>
 #include <gj/virtio.h>
@@ -714,13 +715,23 @@ inl(u16 u16Port)
 }
 
 static u32
-pci_read32(u8 u8Bus, u8 u8Slot, u8 u8Func, u8 u8Off)
+pci_read32_locked(u8 u8Bus, u8 u8Slot, u8 u8Func, u8 u8Off)
 {
     u32 u32Addr = (1u << 31) | ((u32)u8Bus << 16) | ((u32)u8Slot << 11) |
                   ((u32)u8Func << 8) | (u8Off & 0xFCu);
 
     outl(PCI_CFG_ADDR, u32Addr);
     return inl(PCI_CFG_DATA);
+}
+
+static u32
+pci_read32(u8 u8Bus, u8 u8Slot, u8 u8Func, u8 u8Off)
+{
+    u64 u64CfgFlags = gj_pci_cfg_lock();
+    u32 nRet = pci_read32_locked(u8Bus, u8Slot, u8Func, u8Off);
+
+    gj_pci_cfg_unlock(u64CfgFlags);
+    return nRet;
 }
 
 static u16
@@ -738,7 +749,7 @@ pci_read8(u8 u8Bus, u8 u8Slot, u8 u8Func, u8 u8Off)
 }
 
 static void
-pci_write32(u8 u8Bus, u8 u8Slot, u8 u8Func, u8 u8Off, u32 u32Val)
+pci_write32_locked(u8 u8Bus, u8 u8Slot, u8 u8Func, u8 u8Off, u32 u32Val)
 {
     u32 u32Addr = (1u << 31) | ((u32)u8Bus << 16) | ((u32)u8Slot << 11) |
                   ((u32)u8Func << 8) | (u8Off & 0xFCu);
@@ -748,7 +759,15 @@ pci_write32(u8 u8Bus, u8 u8Slot, u8 u8Func, u8 u8Off, u32 u32Val)
 }
 
 static void
-pci_write16(u8 u8Bus, u8 u8Slot, u8 u8Func, u8 u8Off, u16 u16Val)
+pci_write32(u8 u8Bus, u8 u8Slot, u8 u8Func, u8 u8Off, u32 u32Val)
+{
+    u64 u64CfgFlags = gj_pci_cfg_lock();
+    pci_write32_locked(u8Bus, u8Slot, u8Func, u8Off, u32Val);
+    gj_pci_cfg_unlock(u64CfgFlags);
+}
+
+static void
+pci_write16_locked(u8 u8Bus, u8 u8Slot, u8 u8Func, u8 u8Off, u16 u16Val)
 {
     u32 u32Word = pci_read32(u8Bus, u8Slot, u8Func, u8Off & 0xFCu);
     u32 u32Shift = (u8Off & 2u) * 8u;
@@ -756,6 +775,14 @@ pci_write16(u8 u8Bus, u8 u8Slot, u8 u8Func, u8 u8Off, u16 u16Val)
     u32Word &= ~(0xffffu << u32Shift);
     u32Word |= ((u32)u16Val << u32Shift);
     pci_write32(u8Bus, u8Slot, u8Func, u8Off & 0xFCu, u32Word);
+}
+
+static void
+pci_write16(u8 u8Bus, u8 u8Slot, u8 u8Func, u8 u8Off, u16 u16Val)
+{
+    u64 u64CfgFlags = gj_pci_cfg_lock();
+    pci_write16_locked(u8Bus, u8Slot, u8Func, u8Off, u16Val);
+    gj_pci_cfg_unlock(u64CfgFlags);
 }
 
 static u32

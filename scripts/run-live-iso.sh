@@ -16,7 +16,7 @@
 #
 # Env:
 #   QEMU_BIN            override emulator path
-#   GJ_SMP              vCPUs (default 1)
+#   GJ_SMP              vCPUs (default 2 — matches two-physical-core floor)
 #   GJ_MEM              RAM size (default 2G)
 #   GJ_SSH_HOST_PORT    host port for sshd forward (default 2222)
 #   GJ_INTEL_IOMMU=1    attach -device intel-iommu when the model exists
@@ -90,7 +90,7 @@ if [ -d "$HOME/.local/qemu-kvm/usr/share/qemu-kvm" ]; then
 fi
 
 GJ_MEM="${GJ_MEM:-2G}"
-GJ_SMP="${GJ_SMP:-1}"
+GJ_SMP="${GJ_SMP:-2}"
 SSH_PORT="${GJ_SSH_HOST_PORT:-2222}"
 
 # Soft virtio-net + user netdev with sshd hostfwd (product freestanding path).

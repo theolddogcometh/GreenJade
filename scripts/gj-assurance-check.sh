@@ -9,7 +9,7 @@
 #
 # L1 surfaces (deepened):
 #   H1/H3 permanent hazards
-#   Freestanding SKIP defaults (GJ_RTL8168_PROBE=0 · GJ_XHCI_MSC_PROBE=0)
+#   Freestanding SKIP defaults (GJ_RTL8168_PROBE=0 · GJ_XHCI_MSC_PROBE=0 or 1)
 #     + #ifndef guards · class-driver source gates (rtl8168/xhci_msc/net_l2)
 #     + main.c freestanding SKIP hold lamps
 #   freestanding_no_exec / RUN_INIT=0 soft module policy (G-AC-1)
@@ -175,10 +175,12 @@ else
 fi
 
 # --- Freestanding SKIP defaults (product policy) ---------------------------
-# Freestanding class drivers are NOT product. Default SKIP both NIC and USB.
+# Freestanding NIC stays SKIP. USB MSC may be 1 for the named GJ-PERSIST/logs write.
 # Product drivers = userspace UDX+ABI; T0 product net = virtio until UDX owns wire.
 log "assurance: lite freestanding SKIP defaults"
 cfg=kernel/include/gj/config.h
+rtl_def=""
+xhci_def=""
 if [ -f "$cfg" ]; then
 	rtl_def=$(define_num "$cfg" GJ_RTL8168_PROBE || true)
 	xhci_def=$(define_num "$cfg" GJ_XHCI_MSC_PROBE || true)
@@ -189,21 +191,23 @@ if [ -f "$cfg" ]; then
 	fi
 	if [ "$xhci_def" = "0" ]; then
 		note_pass "GJ_XHCI_MSC_PROBE default=$xhci_def (freestanding USB SKIP)"
+	elif [ "$xhci_def" = "1" ]; then
+		note_pass "GJ_XHCI_MSC_PROBE default=$xhci_def (named GJ-PERSIST/logs; Dual DoD A OPEN)"
 	else
-		note_fail "GJ_XHCI_MSC_PROBE default=${xhci_def:-missing} — want 0 (SKIP; not product)"
+		note_fail "GJ_XHCI_MSC_PROBE default=${xhci_def:-missing} — want 0 (SKIP) or 1 (named persist-log write)"
 	fi
 	# Honesty comments must remain greppable next to the knobs
 	if grep -q 'Soft!=product' "$cfg" \
 		&& grep -qE 'freestanding rtl SKIP|GJ_RTL8168_PROBE' "$cfg" \
-		&& grep -qE 'freestanding USB SKIP|GJ_XHCI_MSC_PROBE' "$cfg"; then
-		note_pass "config.h Soft!=product + freestanding SKIP greppable"
+		&& grep -qE 'GJ_XHCI_MSC_PROBE' "$cfg"; then
+		note_pass "config.h Soft!=product + freestanding NIC/USB knobs greppable"
 	else
 		note_warn "config.h freestanding SKIP honesty comments thin"
 	fi
-	# Deepen: #ifndef guards so defaults stay 0 unless deliberately overridden
+	# Deepen: #ifndef guards so defaults stay override-safe
 	if grep -qE '#ifndef[[:space:]]+GJ_RTL8168_PROBE' "$cfg" \
 		&& grep -qE '#ifndef[[:space:]]+GJ_XHCI_MSC_PROBE' "$cfg"; then
-		note_pass "config.h #ifndef guards on freestanding SKIP knobs (override-safe default 0)"
+		note_pass "config.h #ifndef guards on freestanding NIC/USB knobs"
 	else
 		note_fail "config.h missing #ifndef guards for GJ_RTL8168_PROBE / GJ_XHCI_MSC_PROBE"
 	fi
@@ -272,7 +276,19 @@ if [ -f kernel/drv/xhci_msc.c ]; then
 		note_fail "xhci_msc.c missing freestanding MSC SKIP gate"
 	fi
 elif [ -f abandoned/kernel/drv/xhci_msc.c ]; then
-	note_pass "xhci_msc.c abandoned (not linked; freestanding SKIP)"
+	if grep -qE '^[[:space:]]*[^#]*abandoned/kernel/drv/xhci_msc\.c' Makefile; then
+		if [ "$xhci_def" = "1" ]; then
+			note_pass "xhci_msc.c abandoned and linked for named GJ-PERSIST/logs (Dual DoD A OPEN)"
+		else
+			note_fail "xhci_msc.c linked in Makefile while GJ_XHCI_MSC_PROBE=${xhci_def:-missing}"
+		fi
+	else
+		if [ "$xhci_def" = "1" ]; then
+			note_fail "GJ_XHCI_MSC_PROBE=1 while abandoned/kernel/drv/xhci_msc.c is not linked in Makefile"
+		else
+			note_pass "xhci_msc.c abandoned (not linked; freestanding SKIP)"
+		fi
+	fi
 else
 	note_fail "kernel/drv/xhci_msc.c missing (and not in abandoned/)"
 fi
@@ -513,7 +529,7 @@ log "gj-assurance-check: summary pass=$pass warn=$warn fail=$fail"
 log "  layer:        L1 process evidence only (docs/ASSURANCE_LITE.md)"
 log "  soft≠product: this PASS ≠ product AC ≠ bar3 ≠ G-AC-1 waiver"
 log "  Dual DoD:     A until USB path; B until interactive SSH login — not L1 alone"
-log "  freestanding: SKIP defaults (rtl/USB) · source gates · freestanding_no_exec RUN_INIT=0"
+log "  freestanding: rtl SKIP (GJ_RTL8168_PROBE=${rtl_def:-missing}); USB GJ_XHCI_MSC_PROBE=${xhci_def:-missing} · source gates · freestanding_no_exec RUN_INIT=0"
 log "  product path: userspace UDX+ABI · headers/src/hosts · virtio T0 until UDX owns wire (G-AC-1)"
 log "  flash bar:    GJ_IMAGE_VERSION stamp identity only — test what you fly (not DoD close)"
 log "  greppable:    gj-assurance-check | assurance: lite | Soft!=product | freestanding_no_exec | freestanding SKIP | UDX | G-AC-1 | GJ_RTL8168_PROBE | GJ_XHCI_MSC_PROBE | test what you fly"

@@ -119,7 +119,8 @@ struct gj_cpu {
     u64                 u64UserR13;     /* +72 */
     u64                 u64UserR14;     /* +80 */
     u64                 u64UserR15;     /* +88 */
-    /* Not an asm offset. 0 means this CPU is not inside a SYSCALL. */
+    /* GS+96. 0 means this CPU is not inside a SYSCALL. Cleared in
+     * syscall_entry.S after cli and before sysretq. */
     u32                 u32SyscallOwner;
     u32                 u32CpuId;
     u32                 u32Online;      /* 1 once GS published for this slot */
@@ -139,6 +140,8 @@ _Static_assert(offsetof(struct gj_cpu, u64UserR12) == 64, "gs+64 UserR12");
 _Static_assert(offsetof(struct gj_cpu, u64UserR13) == 72, "gs+72 UserR13");
 _Static_assert(offsetof(struct gj_cpu, u64UserR14) == 80, "gs+80 UserR14");
 _Static_assert(offsetof(struct gj_cpu, u64UserR15) == 88, "gs+88 UserR15");
+_Static_assert(offsetof(struct gj_cpu, u32SyscallOwner) == 96,
+               "gs+96 SyscallOwner");
 
 /**
  * Publish BSP slot 0: zero/fill g_aCpus[0], set u64KernelRsp to stack top,
@@ -240,9 +243,13 @@ struct gj_thread *cpu_current_thread(void);
 
 /**
  * Write CR3 and update the percpu CR3 shadow (u64Cr3).
- * Used on address-space switch; invlpg/shootdown is caller's concern.
+ * Publishes u64Cr3 seq-cst before mov cr3 so SMP TLB shootdown never misses
+ * a concurrent switch into the target address space.
  */
 void cpu_load_cr3(u64 u64Cr3);
+
+/** Return published active CR3 (page-aligned) for CPU slot, or 0 if offline. */
+u64  cpu_active_cr3(u32 u32CpuId);
 
 /** Program IA32_FS_BASE (clone SETTLS / arch_prctl ARCH_SET_FS). */
 void cpu_set_fs_base(u64 u64Base);

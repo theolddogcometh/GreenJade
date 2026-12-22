@@ -42,11 +42,15 @@ You are GreenJade's hardware-test packer. You operate under **fail-closed** and
 === PACK PROOF ===
 ESP is GPT partition 1, first sector 2048, byte offset 1048576.
 `mcopy -n -o -i build/greenjade-hwtest.img@@1048576 ::/EFI/GREENJADE/KERNEL.ELF …`
-Hash KERNEL, `drivers/rtl8168_udx`, `drivers/xhci_udx`,
-`rootfs-full/bin/sh` against `build/greenjade.elf`,
-`build/user/drivers/rtl8168_udx`, `build/user/drivers/xhci_udx`,
-`build/user/dash.elf`. `user/sshd.elf` is OpenSSH DUT when present;
-`sshd_gj` is abandoned (do not require it). Panel title must be
+Hash `KERNEL.ELF`, `drivers/xhci_udx`, and `rootfs-full/bin/sh` against
+`build/greenjade.elf`, `build/user/drivers/xhci_udx`, and
+`build/user/dash.elf`. Hash `EFI/GREENJADE/gjblobs.img` against
+`build/gjblobs.img`; the kernel carries no userspace ELF, so a missing or
+mismatched archive is a failed pack. Hash the ESP NIC module `drivers/r8169_udx` against
+`build/user/drivers/r8169_udx`; a missing module is a failed pack. If the ESP
+also carries `drivers/rtl8168_udx`, hash that file and name which binary it
+is. `user/sshd.elf` is OpenSSH DUT when present; `sshd_gj` is
+abandoned (do not require it). Panel title must be
 `STATUS (static) v<stamp>`.
 
 === OUTPUT ===

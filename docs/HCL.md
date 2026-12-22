@@ -5,7 +5,7 @@
 | **Status** | Living list — start here for real-hw install work |
 | **Policy** | Clean-room dual MIT OR Apache-2.0 only (no GPL drivers) |
 | **Tiers** | See [SOLARIS_STYLE_REMAINING.md](SOLARIS_STYLE_REMAINING.md) 13 |
-| **Fly bar** | `GJ_IMAGE_VERSION` in `kernel/include/gj/config.h`, recorded in [FLYLOG.md](FLYLOG.md). Do not treat a baked N as current. Dual DoD **A/B OPEN**; GOP isolate; never `USBCMD.RS=1`; freestanding **SKIP** (`GJ_RTL8168_PROBE=0` · `GJ_XHCI_MSC_PROBE=0`); **G-AC-1**; **0.2.0** reserved. **v0.1.184** / **v0.1.183** / **v0.1.180** are historical, not the live bar. |
+| **Fly bar** | `GJ_IMAGE_VERSION` in `kernel/include/gj/config.h`, recorded in [FLYLOG.md](FLYLOG.md). Do not treat a baked N as current. Dual DoD **A/B OPEN**; GOP isolate; `USBCMD.RS=1` only for named GJ-PERSIST/logs; NIC class **SKIP** (`GJ_RTL8168_PROBE=0`); USB MSC opt-in (`GJ_XHCI_MSC_PROBE=1`) for that persist-log write; **G-AC-1**; **0.2.0** reserved. **v0.1.184** / **v0.1.183** / **v0.1.180** are historical, not the live bar. |
 
 ## Tiers
 
@@ -52,7 +52,7 @@
 | **Userspace + DMA/IRQ caps (DDI) + UDX** | Real-HW class drivers: clean-room or **out-of-tree dual-license** hosts | **Yes** (when DDI grants ship) |
 | **Soft DDI / `devmgr_soft` + soft host path** | Types + init/scan/window-note; ddi_door / udx bind soft lamps | **No** — see [DDI_SOFT.md](DDI_SOFT.md) · [LAPTOP_LINUX_DRIVER_HOST.md](LAPTOP_LINUX_DRIVER_HOST.md) |
 | **In-kernel `xhci_msc` / `rtl8168`** | Bring-up scaffold on G752; panel stages | **No** — lab only; soft ≠ T1 close |
-| **G752VT UDX class hosts** | `rtl8168_udx` (`10ec:8168`) / `xhci_udx` (`8086:a12f`) | Dual DoD **A/B OPEN** until host USB path / interactive SSH login. Current stamp is `GJ_IMAGE_VERSION` / [FLYLOG.md](FLYLOG.md). Never `USBCMD.RS=1`. Freestanding **SKIP** (`GJ_RTL8168_PROBE=0` · `GJ_XHCI_MSC_PROBE=0`). **G-AC-1** |
+| **G752VT UDX class hosts** | ESP-loaded `r8169_udx` (`10ec:8168`, spawn tag `rtl8168_udx`) / `xhci_udx` (`8086:a12f`) | Dual DoD **A/B OPEN** until host USB path / interactive SSH login. Current stamp is `GJ_IMAGE_VERSION` / [FLYLOG.md](FLYLOG.md). `USBCMD.RS=1` only for named GJ-PERSIST/logs. NIC class **SKIP** (`GJ_RTL8168_PROBE=0`). USB MSC opt-in (`GJ_XHCI_MSC_PROBE=1`) for that persist-log write. **G-AC-1** |
 | **`linux-hwtest` inventory** | Full Linux stack for DUT map | **No** — operator truth only |
 | **Linux `.ko` / GPL drivers in tree** | Forbidden ([DESIGN_SPEC_COMPLETE.md](DESIGN_SPEC_COMPLETE.md) **G-AC-1**) | **Never** |
 
@@ -110,7 +110,7 @@ Two **different** USB images — do not mix labels or claims:
 | 3. Layout | **p1** ESP FAT **`GREENJADE`** (UEFI) · **p2** **ext4** **`GJ-PERSIST`** (logs + ssh + **steam/**) |
 | 4. Boot DUT | UEFI → `BOOTX64.EFI` → serial/panel `GJ-EFI` / `M0 OK` |
 | 5. Collect logs | Lab host: `sudo mount -L GJ-PERSIST /mnt/gj-persist` → `logs/`; ESP: `EFI/GREENJADE/BOOT.LOG`, `KLOG.TXT` |
-| 6. Remote SSH | T0 QEMU **OpenSSH** on virtio-net (**TCP :22**). Laptop Dual DoD B is **rtl8168_udx** until host **interactive SSH login**. Current stamp is `GJ_IMAGE_VERSION` / [FLYLOG.md](FLYLOG.md). **v0.1.183** / **v0.1.180** / **0.1.178** are historical. QEMU hostfwd `2222→22` ≠ Dual DoD B close. |
+| 6. Remote SSH | T0 QEMU **OpenSSH** on virtio-net (**TCP :22**). Laptop Dual DoD B uses userspace **r8169_udx** (spawn tag `rtl8168_udx`, loaded from the ESP; retired in-tree `rtl8168_udx` ChipCmd hop) until host **interactive SSH login**. G752 load is not yet flown. Current stamp is `GJ_IMAGE_VERSION` / [FLYLOG.md](FLYLOG.md). **v0.1.183** / **v0.1.180** / **0.1.178** are historical. QEMU hostfwd `2222→22` ≠ Dual DoD B close. |
 | 7. Steam (options **2 + 3**) | **No dpkg.** Media only on `GJ-PERSIST/steam/STATUS`. See [STEAM_HWTEST.md](STEAM_HWTEST.md). **bar3 OPEN.** |
 
 ### B) Linux inventory USB (DUT map / xHCI evidence)

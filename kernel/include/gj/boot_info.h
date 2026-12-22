@@ -102,6 +102,18 @@
 #define GJ_BOOT_F_MB2_INFO   (1u << 4) /* u32Mb2InfoPhys is Multiboot2 info */
 /* Soft D4: UEFI SimpleFS loaded ESP .ko (e.g. r8169) into LoaderData pages. */
 #define GJ_BOOT_F_SOFT_MEDIA (1u << 5) /* u64SoftMediaPhys/Bytes valid */
+/* Runtime ELF boot modules (UEFI ESP drivers/ or Multiboot2 module2). */
+#define GJ_BOOT_F_MODULES    (1u << 6) /* u32ModuleCount + aModules[] valid */
+
+#define GJ_BOOT_MOD_MAX      8u
+#define GJ_BOOT_MOD_NAME_MAX 48u
+
+/** Runtime boot module descriptor (e.g. userspace ELF loaded from ESP/MB2). */
+struct gj_boot_module {
+    u64  u64Phys;
+    u64  u64Bytes;
+    char szName[GJ_BOOT_MOD_NAME_MAX];
+};
 
 /*
  * EFI memory types soft-reclaimed as usable RAM after ExitBootServices
@@ -176,7 +188,29 @@ struct gj_boot_info {
      */
     u64  u64SoftMediaPhys;  /* phys base of soft .ko blob (0 if none) */
     u64  u64SoftMediaBytes; /* byte length of that blob */
+    /*
+     * Runtime boot-module table (non-breaking tail extension; version stays 1).
+     * Populated by UEFI stub (e.g. \EFI\GREENJADE\drivers\r8169_udx) or
+     * Multiboot2 module2 tags. Reserved from PMM before pmm_init().
+     */
+    u32  u32ModuleCount;
+    u32  u32ModulePad;
+    struct gj_boot_module aModules[GJ_BOOT_MOD_MAX];
 };
+
+/**
+ * Append a runtime boot module entry to *pInfo (returns 0 on success, -1 if
+ * invalid or table full). Sets GJ_BOOT_F_MODULES.
+ */
+int boot_info_add_module(struct gj_boot_info *pInfo, const char *szName,
+                         u64 u64Phys, u64 u64Bytes);
+
+/**
+ * Find a runtime boot module by exact name (or trailing basename match).
+ * Returns NULL if absent.
+ */
+const struct gj_boot_module *boot_info_find_module(
+    const struct gj_boot_info *pInfo, const char *szName);
 
 /** Zero buffer and stamp magic/version. No-op if pInfo is NULL. */
 void boot_info_clear(struct gj_boot_info *pInfo);

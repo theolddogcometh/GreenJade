@@ -71,6 +71,7 @@
 .set CPU_USER_R13,   72
 .set CPU_USER_R14,   80
 .set CPU_USER_R15,   88
+.set CPU_SYSCALL_OWNER, 96
 
 /* struct gj_syscall_regs size and field offsets (8 × u64). */
 .set SYSCALL_REGS_SIZE, 64
@@ -149,6 +150,8 @@ gj_syscall_entry:
      * cli until sysretq. User IF comes back from R11.
      */
     cli
+    /* Close the owner window before user RSP / swapgs / sysretq. */
+    movl $0, %gs:CPU_SYSCALL_OWNER
     mov %gs:CPU_USER_RSP, %rsp
     swapgs
     sysretq

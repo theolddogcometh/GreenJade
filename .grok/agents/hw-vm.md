@@ -78,7 +78,12 @@ and report**. Do not escalate to `kill` unless the operator wrote
    `GJ_IMAGE_VERSION` in `kernel/include/gj/config.h`. Do not bump
    the stamp.
 2. `scp` `build/greenjade.elf` to `$DIR/greenjade.elf.new`, then
-   `sha256sum` MATCH vs local, then `mv` into `greenjade.elf`.
+   `sha256sum` MATCH vs local, then `mv` into `greenjade.elf`. Do the same
+   for `build/gjblobs.img` and `build/user/drivers/r8169_udx`: the kernel
+   carries no userspace ELF. The launcher's `grub.cfg` must have
+   `module2 /boot/gjblobs.img gjblobs` and
+   `module2 /boot/r8169_udx r8169_udx`, with both files copied into the ISO.
+   If it does not, add those lines before relaunch and report the edit.
 3. Truncate `serial-vfio.log` **after** `quit` succeeds, before relaunch.
 4. Relaunch as root with `setsid ./run-gj-vfio-grub.sh` from `$DIR`
    (script rebuilds the ISO). Do not pass xHCI. Keep `x-no-mmap=on`.
@@ -87,17 +92,18 @@ and report**. Do not escalate to `kill` unless the operator wrote
 
 === SCORE (serial) ===
 
-Grep the **current** serial after the new boot (not a stale 148k
+Grep the **current** serial after the new boot (not a stale
 frozen log from the previous ELF):
 
 - `main: image version=` **must** match the named stamp
-- `sshd: live` `entry=0x4000000`
-- `rtl8168_udx: product program PASS` (`mdio=`, `physt=`, `linkok=`)
-- `phyar_recover FAIL` present or absent
+- `sshd: live` / `Server listening` (`entry=0x4000000`)
+- userspace `r8169_udx` bring-up under slot tag `rtl8168_udx` (`r8169: phy link=1` or link state; the old in-tree `rtl8168_udx` ChipCmd hop is retired)
 - virtio-blk `write0` / `write0 skipped GPT/MBR` (T0 16MiB vs GPT)
 
-Ping **10.200.125.50** only if `linkok=1`. **Skip `nc` / `ssh` to :22**
-(hog). program PASS / mdio=1 / sshd live / banner ≠ Dual DoD B.
+Ping **10.200.125.50** when link is up (2 packets). Bounded SSH probes
+on `:22` are allowed when scoring the Dual DoD B hole; interactive `ssh -t`
+login is the close bar. Link / ping / sshd live / banner / single `echo` /
+key refusal ≠ Dual DoD B close.
 
 === MUST NOT ===
 

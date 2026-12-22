@@ -63,11 +63,20 @@
 
 /*
  * Freestanding xHCI MSC BOT probe (lab G752 a12f).
- * Default 0: SKIP freestanding USB class driver (not product). Soft USB /
- * Linux-shaped userspace UDX path is product direction (G-AC-1).
- * Set to 1 only for targeted freestanding MSC residual experiments.
- * greppable: GJ_XHCI_MSC_PROBE Soft!=product freestanding USB SKIP
+ * Product USB path is userspace xhci_udx (G-AC-1). Dual DoD A stays OPEN.
+ * 1: operator 2026-12-03 named GJ-PERSIST/logs write. Links
+ * abandoned/kernel/drv/xhci_msc.c. A log file is not Dual DoD A close.
+ * greppable: GJ_XHCI_MSC_PROBE Soft!=product GJ-PERSIST/logs
  */
+#ifndef GJ_DMA_ISOLATE
+/*
+ * G-DMA: a device claimed by a userspace driver gets its own VT-d table that
+ * holds only memory the driver owns. 0 keeps every device on the shared
+ * [0, 1 GiB) identity table.
+ */
+#define GJ_DMA_ISOLATE     1
+#endif
+
 #ifndef GJ_XHCI_MSC_PROBE
 /* Operator 2026-12-03: write GJ-PERSIST/logs. Dual DoD A stays OPEN. */
 #define GJ_XHCI_MSC_PROBE  1
@@ -75,8 +84,7 @@
 
 /*
  * Freestanding in-kernel rtl8168 probe (G752 10ec:8168).
- * Default 0: SKIP freestanding NIC class driver - same product policy as
- * freestanding USB (GJ_XHCI_MSC_PROBE=0). Operator 2026-08: stop freestanding
+ * Default 0: SKIP freestanding NIC class driver. Operator 2026-08: stop freestanding
  * rtl rabbit hole; product net = virtio T0 + Linux-shaped userspace UDX/DDI
  * over hot+cold ABI (not in-kernel r8169.ko; G-AC-1). Soft r8169 load/ksym
  * eng residual remains separate (GJ_SOFT_R8169_LOAD).
@@ -88,8 +96,9 @@
 #endif
 
 /*
- * Catalog + kmain live-elf mint of in-tree rtl8168_udx (userspace, not .ko).
- * 1: operator 2026-09-16 VFIO NIC test. Dual DoD B OPEN.
+ * Catalog + kmain live-elf mint of the NIC slot tagged rtl8168_udx.
+ * The embed incbins build/user/drivers/r8169_udx (userspace, not .ko).
+ * In-tree rtl8168_udx ChipCmd hop is retired. Dual DoD B OPEN.
  * greppable: GJ_RTL8168_UDX_LAUNCH
  */
 #ifndef GJ_RTL8168_UDX_LAUNCH
@@ -170,7 +179,11 @@
 
 /** 1 = verbose / debug-only product paths allowed; 0 = sealed product. */
 #ifndef GJ_DEBUG
+#if defined(GJ_RELEASE) && (GJ_RELEASE != 0)
+#define GJ_DEBUG         0
+#else
 #define GJ_DEBUG         1
+#endif
 #endif
 
 /*
@@ -185,7 +198,11 @@
 #define GJ_KLOG_TRACE  4
 
 #ifndef GJ_KLOG_LEVEL
+#if defined(GJ_RELEASE) && (GJ_RELEASE != 0)
+#define GJ_KLOG_LEVEL  1
+#else
 #define GJ_KLOG_LEVEL  3
+#endif
 #endif
 
 /*

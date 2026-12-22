@@ -123,11 +123,13 @@ prove_prompt += "ESP offset 1048576 (GPT p1 sector 2048). MTOOLS_SKIP_CHECK=1.\n
 prove_prompt += "mdir and mcopy from build/greenjade-hwtest.img@@1048576:\n";
 prove_prompt += "  ::/EFI/GREENJADE/KERNEL.ELF\n";
 prove_prompt += "  ::/EFI/GREENJADE/IMAGE_VERSION\n";
-prove_prompt += "  ::/EFI/GREENJADE/drivers/rtl8168_udx\n";
 prove_prompt += "  ::/EFI/GREENJADE/drivers/xhci_udx\n";
 prove_prompt += "  ::/EFI/GREENJADE/rootfs-full/bin/sh\n";
 prove_prompt += "sha256sum those against build/greenjade.elf, ";
-prove_prompt += "build/user/drivers/rtl8168_udx, build/user/drivers/xhci_udx, build/user/dash.elf.\n";
+prove_prompt += "build/user/drivers/xhci_udx, build/user/dash.elf.\n";
+prove_prompt += "::/EFI/GREENJADE/gjblobs.img must match build/gjblobs.img (the kernel carries no userspace ELF); missing is a failed pack. ";
+prove_prompt += "The NIC driver is an ESP module: ::/EFI/GREENJADE/drivers/r8169_udx must match build/user/drivers/r8169_udx; missing is a failed pack. ";
+prove_prompt += "If the ESP carries ::/EFI/GREENJADE/drivers/r8169_udx or ::/EFI/GREENJADE/drivers/rtl8168_udx, extract, sha256sum, and name which binary it is.\n";
 prove_prompt += "strings KERNEL for STATUS (static) v" + stamp + " and M0 OK dash SKIP isolate.\n";
 prove_prompt += "./scripts/gj-image-version.sh --report on the extracted KERNEL.\n";
 prove_prompt += "ok=true only if hashes match AND panel title is STATUS (static) v" + stamp + ".\n";
@@ -175,7 +177,7 @@ hon_docs += "claim 0.2.0, or treat L1 assurance as L3. Empty list only after rea
 hon_docs += "Do not edit. Do not suggest densify.\n";
 let hon_claim = "";
 hon_claim += "You are GreenJade honesty-auditor (fail-closed, no-densify). Read-only tools only.\n";
-hon_claim += "Grep README.md docs/FLYLOG.md docs/HWTEST_TOMORROW.md docs/TODO.md docs/ASSURANCE_LITE.md AGENTS.md ";
+hon_claim += "Grep README.md docs/FLYLOG.md docs/OVERNIGHT.md docs/TODO.md docs/ASSURANCE_LITE.md AGENTS.md ";
 hon_claim += "for Dual DoD, 0.2.0, interactive login, banner proven, scratchpad.\n";
 hon_claim += "Stamp: " + stamp + "\n";
 hon_claim += "Report at most 8 {file, issue} over-claims (close from lamps, banner=login, SUCCESS=login, L1=L3). ";

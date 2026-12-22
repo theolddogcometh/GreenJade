@@ -883,3 +883,69 @@ panic(const char *szMsg)
     console_write("\n");
     gj_arch_halt_forever();
 }
+
+/*
+ * Kernel stack protector support (-fstack-protector-strong
+ * -mstack-protector-guard=global). Low byte stays 0x00 to block C-string
+ * overflows; upper 56 bits are mixed with TSC (+ RDRAND when present) in
+ * early boot before any protected frame executes.
+ */
+uintptr_t __stack_chk_guard = (uintptr_t)0x595e9fbd94fda700ull;
+
+__attribute__((no_stack_protector))
+int
+gj_stack_canary_init(void)
+{
+    u64 u64Mix = 0x595e9fbd94fda700ull;
+    int nSrc = 1;
+#if defined(__x86_64__)
+    u32 u32Lo = 0u;
+    u32 u32Hi = 0u;
+    u32 u32Eax = 0u;
+    u32 u32Ebx = 0u;
+    u32 u32Ecx = 0u;
+    u32 u32Edx = 0u;
+
+    __asm__ volatile ("rdtsc" : "=a"(u32Lo), "=d"(u32Hi));
+    u64Mix ^= ((u64)u32Hi << 32) | (u64)u32Lo;
+    u64Mix ^= u64Mix << 13;
+    u64Mix ^= u64Mix >> 7;
+    u64Mix ^= u64Mix << 17;
+
+    __asm__ volatile ("cpuid"
+                      : "=a"(u32Eax), "=b"(u32Ebx), "=c"(u32Ecx), "=d"(u32Edx)
+                      : "a"(1u), "c"(0u));
+    if ((u32Ecx & (1u << 30)) != 0u) {
+        u64 u64Rnd = 0ull;
+        u8 u8Ok = 0u;
+        int iTry;
+
+        for (iTry = 0; iTry < 8; iTry++) {
+            __asm__ volatile ("rdrand %0; setc %1"
+                              : "=r"(u64Rnd), "=qm"(u8Ok));
+            if (u8Ok != 0u) {
+                u64Mix ^= u64Rnd;
+                nSrc = 2;
+                break;
+            }
+        }
+    }
+#endif
+    /* Keep NUL terminator in LSB and guarantee non-zero upper bytes. */
+    u64Mix &= ~0xffull;
+    if (u64Mix == 0ull) {
+        u64Mix = 0x595e9fbd94fda700ull;
+    }
+    __stack_chk_guard = (uintptr_t)u64Mix;
+    return nSrc;
+}
+
+__attribute__((noreturn, no_stack_protector))
+void
+__stack_chk_fail(void)
+{
+    panic("kernel stack canary corruption (__stack_chk_fail)");
+    gj_arch_halt_forever();
+    for (;;) {
+    }
+}

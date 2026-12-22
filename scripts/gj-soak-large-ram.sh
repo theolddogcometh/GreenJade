@@ -172,7 +172,7 @@ fi
 GJ_MEM="$GJ_SOAK_MEM"
 export GJ_MEM
 # Optional SMP passthrough if already set in environment
-# (run-qemu defaults GJ_SMP=1).
+# (run-qemu defaults GJ_SMP=2 to match the two-physical-core floor).
 
 # Long timeout: large -m allocation + early PMM soak; kill remaining QEMU.
 # || true: timeout exit 124 / qemu nonzero must not abort this soft script.

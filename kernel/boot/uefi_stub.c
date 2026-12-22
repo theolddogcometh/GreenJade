@@ -97,6 +97,7 @@ typedef u64 efi_uintn_t;
 #define EFI_NOT_FOUND        0x800000000000000Eull
 
 #define EFI_ALLOCATE_ANY_PAGES 0
+#define EFI_ALLOCATE_MAX_ADDRESS 1
 #define EFI_ALLOCATE_ADDRESS   2
 #define EFI_LOADER_DATA        2
 
@@ -1969,6 +1970,143 @@ load_soft_media_r8169(struct efi_boot_services *pBS, efi_handle_t hImage,
 }
 
 /*
+ * Load one ESP file below 4 GiB (inside the kernel's early identity map) and
+ * publish it in g_BootInfo.aModules[]. A missing file is not an error.
+ */
+static void
+load_esp_module(struct efi_boot_services *pBS, struct efi_file_protocol *pRoot,
+                u16 *pwPath, const char *szName, u64 u64MaxBytes)
+{
+    static struct efi_guid gFileInfo = {
+        0x09576e92u, 0x6d3fu, 0x11d2u,
+        { 0x8eu, 0x39u, 0x00u, 0xa0u, 0xc9u, 0x69u, 0x72u, 0x3bu }
+    };
+    struct efi_file_protocol *pFile = NULL;
+    u8 aInfo[256];
+    efi_uintn_t cbInfo;
+    u64 u64FileSize = 0;
+    efi_uintn_t cPages;
+    efi_physical_addr_t pa = 0xffffffffull;
+    efi_uintn_t cbRead;
+    efi_status_t st;
+    struct gj_boot_module *pMod;
+    u32 i;
+
+    if (g_BootInfo.u32ModuleCount >= GJ_BOOT_MOD_MAX) {
+        return;
+    }
+    st = pRoot->pfnOpen(pRoot, &pFile, pwPath, EFI_FILE_MODE_READ, 0);
+    if (st != EFI_SUCCESS || pFile == NULL || pFile->pfnRead == NULL) {
+        com1_puts("GJ-EFI: bootmod SKIP name=");
+        com1_puts(szName);
+        com1_puts("\n");
+        return;
+    }
+    cbInfo = sizeof(aInfo);
+    if (pFile->pfnGetInfo != NULL) {
+        st = pFile->pfnGetInfo(pFile, &gFileInfo, &cbInfo, aInfo);
+        if (st == EFI_SUCCESS && cbInfo >= 24u) {
+            u64FileSize = *(const u64 *)(const void *)(aInfo + 8);
+        }
+    }
+    cPages = (efi_uintn_t)((u64FileSize + 4095ull) / 4096ull);
+    st = EFI_LOAD_ERROR;
+    if (u64FileSize >= 64ull && u64FileSize <= u64MaxBytes) {
+        st = bs_allocate_pages(pBS, EFI_ALLOCATE_MAX_ADDRESS, EFI_LOADER_DATA,
+                               cPages, &pa);
+    }
+    cbRead = (efi_uintn_t)u64FileSize;
+    if (st == EFI_SUCCESS && pa != 0) {
+        if (pFile->pfnSetPosition != NULL) {
+            (void)pFile->pfnSetPosition(pFile, 0);
+        }
+        st = pFile->pfnRead(pFile, &cbRead, (void *)(gj_vaddr_t)pa);
+    }
+    if (pFile->pfnClose != NULL) {
+        (void)pFile->pfnClose(pFile);
+    }
+    if (st != EFI_SUCCESS || pa == 0 || cbRead != (efi_uintn_t)u64FileSize) {
+        com1_puts("GJ-EFI: bootmod FAIL name=");
+        com1_puts(szName);
+        com1_puts(" bytes=");
+        com1_put_u64_dec(u64FileSize);
+        com1_puts("\n");
+        return;
+    }
+    pMod = &g_BootInfo.aModules[g_BootInfo.u32ModuleCount];
+    memset_local(pMod, 0, sizeof(*pMod));
+    pMod->u64Phys = (u64)pa;
+    pMod->u64Bytes = u64FileSize;
+    for (i = 0u; i + 1u < GJ_BOOT_MOD_NAME_MAX && szName[i] != '\0'; i++) {
+        pMod->szName[i] = szName[i];
+    }
+    g_BootInfo.u32ModuleCount++;
+    g_BootInfo.u32Flags |= GJ_BOOT_F_MODULES;
+    com1_puts("GJ-EFI: bootmod PASS name=");
+    com1_puts(szName);
+    com1_puts(" phys=");
+    com1_put_u64_hex((u64)pa);
+    com1_puts(" bytes=");
+    com1_put_u64_dec(u64FileSize);
+    com1_puts("\n");
+}
+
+/*
+ * Userspace images from the ESP: the gjblobs archive and the NIC driver.
+ * greenjade.elf carries neither (GPL-free, and built from a fresh clone).
+ */
+static void
+load_udx_runtime_modules(struct efi_boot_services *pBS, efi_handle_t hImage)
+{
+    static struct efi_guid gLoadedImg = {
+        0x5b1b31a1u, 0x9562u, 0x11d2u,
+        { 0x8eu, 0x3fu, 0x00u, 0xa0u, 0xc9u, 0x69u, 0x72u, 0x3bu }
+    };
+    static struct efi_guid gSimpleFs = {
+        0x964e5b22u, 0x6459u, 0x11d2u,
+        { 0x8eu, 0x39u, 0x00u, 0xa0u, 0xc9u, 0x69u, 0x72u, 0x3bu }
+    };
+    static u16 awPathBlobs[] = {
+        '\\', 'E', 'F', 'I', '\\', 'G', 'R', 'E', 'E', 'N', 'J', 'A', 'D', 'E',
+        '\\', 'g', 'j', 'b', 'l', 'o', 'b', 's', '.', 'i', 'm', 'g', 0
+    };
+    static u16 awPathR8169[] = {
+        '\\', 'E', 'F', 'I', '\\', 'G', 'R', 'E', 'E', 'N', 'J', 'A', 'D', 'E',
+        '\\', 'd', 'r', 'i', 'v', 'e', 'r', 's', '\\',
+        'r', '8', '1', '6', '9', '_', 'u', 'd', 'x', 0
+    };
+    struct efi_loaded_image *pLi = NULL;
+    struct efi_simple_fs *pFs = NULL;
+    struct efi_file_protocol *pRoot = NULL;
+    efi_status_t st;
+
+    if (pBS == NULL || hImage == NULL) {
+        return;
+    }
+    st = bs_open_protocol(pBS, hImage, &gLoadedImg, (void **)&pLi, hImage,
+                          NULL, EFI_OPEN_PROTOCOL_BY_HANDLE_PROTOCOL);
+    if (st != EFI_SUCCESS || pLi == NULL || pLi->hDevice == NULL) {
+        return;
+    }
+    st = bs_open_protocol(pBS, pLi->hDevice, &gSimpleFs, (void **)&pFs, hImage,
+                          NULL, EFI_OPEN_PROTOCOL_BY_HANDLE_PROTOCOL);
+    if (st != EFI_SUCCESS || pFs == NULL || pFs->pfnOpenVolume == NULL) {
+        return;
+    }
+    st = pFs->pfnOpenVolume(pFs, &pRoot);
+    if (st != EFI_SUCCESS || pRoot == NULL || pRoot->pfnOpen == NULL) {
+        return;
+    }
+    load_esp_module(pBS, pRoot, awPathBlobs, "gjblobs",
+                    128ull * 1024ull * 1024ull);
+    load_esp_module(pBS, pRoot, awPathR8169, "r8169_udx",
+                    16ull * 1024ull * 1024ull);
+    if (pRoot->pfnClose != NULL) {
+        (void)pRoot->pfnClose(pRoot);
+    }
+}
+
+/*
  * Load \EFI\GREENJADE\KERNEL.ELF from the image device volume.
  * On success: *pEntry = kmain_uefi (from GJUEFI1), *pKernelPa/Bytes = span.
  */
@@ -2333,9 +2471,11 @@ efi_main(efi_handle_t hImage, struct efi_system_table *pST)
 
     /*
      * Do not LoadFile r8169.ko (G-AC-1 leftover). load_soft_media_r8169
-     * remains in this file unused. Dual DoD B OPEN.
+     * remains in this file unused. Instead load userspace ELF runtime
+     * modules (e.g. \EFI\GREENJADE\drivers\r8169_udx) pre-EBS. Dual DoD B OPEN.
      */
     (void)load_soft_media_r8169;
+    load_udx_runtime_modules(pBS, hImage);
     flush_boot_log(pBS, hImage);
 
     /* Optional GOP fill for early desktop FB (kernel may ignore). Soft markers. */

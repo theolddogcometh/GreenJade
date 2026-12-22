@@ -22,9 +22,9 @@
 | **GPL split** | User-installable **GPL userspace ELF** on **their machine** is **in policy**. GPL **source** stays out of knano TCB. |
 | **Adapter** | knano-written `linux/*.h` wrapping `udx_*`. Not a load-time header generator. Not `insmod`. |
 | **T0 net** | **virtio-net** on QEMU. |
-| **Laptop 8168** | `rtl8168_udx` **retired as product NIC hop** — do not launch; do not deepen ChipCmd. 8168 class slot vacant until a userspace NIC ELF exists. Dual DoD **B OPEN**. |
-| **Laptop USB** | `xhci_udx` (not retired). Dual DoD **A OPEN**. Never `USBCMD.RS=1` unless the operator named that experiment. |
-| **Freestanding class** | **SKIP** (`GJ_RTL8168_PROBE=0` · `GJ_XHCI_MSC_PROBE=0`). Tree in `./abandoned` is not linked. Not Dual DoD close. |
+| **Laptop 8168** | In-tree `rtl8168_udx` ChipCmd hop is **retired**. The kernel NIC slot stays tagged `rtl8168_udx` and runs userspace `r8169_udx` loaded from the ESP, so `greenjade.elf` carries no GPL binary and builds from a fresh clone. `GJ_R8169_EMBED=1` is the bring-up override. Dual DoD **B OPEN**. |
+| **Laptop USB** | `xhci_udx` (not retired). Dual DoD **A OPEN**. Operator named **GJ-PERSIST/logs** (2026-12-03): `USBCMD.RS=1` is allowed for that write. A log file is not close. |
+| **Freestanding class** | NIC **SKIP** (`GJ_RTL8168_PROBE=0`). USB MSC **opt-in** (`GJ_XHCI_MSC_PROBE=1`) links abandoned `xhci_msc.c` for the persist-log write only. Not Dual DoD close. |
 | **Doors** | `GJ_SYS_DDI` **= 483** (not Linux 103/`klogctl`). `mmap` NR **9** is heap/file, not BAR (BAR = DDI **MAP_BAR**). |
 
 ```text
@@ -35,7 +35,7 @@
     the user's machine)                In-tree 8168 ChipCmd rewrite
   Adapter linux/*.h → udx_*            insmod / finit_module as product
   virtio-net T0                        Dual DoD close from lamps
-  xhci_udx Dual DoD A residual         USBCMD.RS=1 unless operator-named
+  xhci_udx Dual DoD A residual         USBCMD.RS=1 except named GJ-PERSIST/logs
 ```
 
 ## Engineering order (do not invert)
@@ -43,7 +43,7 @@
 1. Linux ABI Option C (hot + cold) so real Linux apps (OpenSSH-portable, dash) can session.  
 2. DDI·UDX userspace hosts. **Do not** staff a new in-tree 8168 class driver.  
 3. **Dual DoD B:** host **interactive** `ssh -t 10.200.125.50` via Linux-ABI OpenSSH. Banner / PK_OK / SUCCESS / `true` ≠ close. Abandoned `sshd_gj` is not linked.  
-4. **Dual DoD A:** host USB path on `xhci_udx`. RS-off until named.  
+4. **Dual DoD A:** host USB path on `xhci_udx`. RS may be set only for the named GJ-PERSIST/logs write.  
 5. Live dash, GPU, Steam, bar3 — **later**. Do not climb rungs 6–8 while Dual DoD **B** is OPEN.
 
 ## Disposition
@@ -51,10 +51,12 @@
 | Code | Role | Product? |
 |------|------|----------|
 | `user/udx/` | Dual-license shim (`libudx.a`) | Shim only — not a class driver |
-| `user/drivers/rtl8168_udx` | Retired hop; do not launch | **No** — Dual DoD B stays OPEN |
+| `user/drivers/rtl8168_udx` | Retired ChipCmd hop | **No** — Dual DoD B stays OPEN |
+| `user/drivers/r8169_host` → `build/user/drivers/r8169_udx` | Laptop NIC ELF (spawn tag `rtl8168_udx`; loaded from the ESP) | Userspace host; Dual DoD B OPEN |
 | `user/drivers/xhci_udx` | Dual DoD A residual | **OPEN** until host USB path |
 | `user/drivers/ddi_host_gj` | Inventory | Must **not** become 8168 BAR writer |
-| `abandoned/kernel/drv/rtl8168.c` · `xhci_msc.c` | Freestanding SKIP | **No** |
+| `abandoned/kernel/drv/rtl8168.c` | Freestanding SKIP | **No** |
+| `abandoned/kernel/drv/xhci_msc.c` | Linked only for named GJ-PERSIST/logs | **No** — not Dual DoD A |
 | Collect/stage `linux-drivers/*.ko` | Leftover inventory | **No** — not spawn path; **G-AC-1** |
 
 Fly stamp is `GJ_IMAGE_VERSION`. Do not invent next N. **0.2.0** reserved.

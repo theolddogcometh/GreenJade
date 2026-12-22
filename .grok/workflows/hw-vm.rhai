@@ -6,8 +6,8 @@ let meta = #{
         #{ title: "Inventory", detail: "stamp, SSH, qemu, monitor socket, WiFi" },
         #{ title: "Build", detail: "optional: ELF matches stamp (no flash, no stamp bump)" },
         #{ title: "Cycle", detail: "optional: monitor quit, scp ELF, relaunch" },
-        #{ title: "Score", detail: "serial keys vs stamp; no nc :22" },
-        #{ title: "Honesty", detail: "program PASS / mdio / sshd live != Dual DoD close" },
+        #{ title: "Score", detail: "serial keys + ping/SSH probe vs stamp" },
+        #{ title: "Honesty", detail: "r8169 link / sshd live / ping / echo != Dual DoD close" },
         #{ title: "Report", detail: "facts; Dual DoD A/B OPEN" },
     ],
 };
@@ -42,14 +42,13 @@ let cycle_schema = #{
     },
 };
 let score_schema = #{
-    "type": "object", "required": ["stamp_match", "program_pass", "mdio", "linkok", "sshd_live", "phyar_fail", "notes"],
+    "type": "object", "required": ["stamp_match", "nic_live", "linkok", "sshd_live", "ping_ok", "notes"],
     "properties": #{
         "stamp_match": #{ "type": "boolean" },
-        "program_pass": #{ "type": "boolean" },
-        "mdio": #{ "type": "boolean" },
+        "nic_live": #{ "type": "boolean" },
         "linkok": #{ "type": "boolean" },
         "sshd_live": #{ "type": "boolean" },
-        "phyar_fail": #{ "type": "boolean" },
+        "ping_ok": #{ "type": "boolean" },
         "notes": #{ "type": "string" },
     },
 };
@@ -156,7 +155,7 @@ if do_deploy {
     bp += "If the ELF is missing or stamp mismatches, run: make drivers-udx && make. Stop on first hard fail.\n";
     bp += "ok=true only if the ELF report matches stamp ";
     bp += stamp;
-    bp += ". notes = sha256 of build/greenjade.elf + rtl if rebuilt.\n";
+    bp += ". notes = sha256 of build/greenjade.elf + build/user/drivers/r8169_udx if present.\n";
     let built = agent(bp, #{
         label: "build-elf",
         agent_type: "hwtest-packer",
@@ -178,7 +177,7 @@ if do_deploy {
     if build_ok == false {
         log("skip cycle: ELF not ready");
     } else {
-        await_user("user", "Resume to stop the live VFIO VM via QEMU monitor quit (not kill), copy build/greenjade.elf, and relaunch. WiFi 10.200.125.214 must stay up. Do not flash. Do not nc :22.");
+        await_user("user", "Resume to stop the live VFIO VM via QEMU monitor quit (not kill), copy build/greenjade.elf, and relaunch. WiFi 10.200.125.214 must stay up. Do not flash.");
         let cp = "";
         cp += "You are GreenJade hw-vm. Read AGENTS.md and .grok/agents/hw-vm.md. Use tools.\n";
         cp += "HARD LAW: stop QEMU with the unix monitor HMP command quit. Never kill the qemu pid. Never pkill. Never system_powerdown (hung guest ignores ACPI). Never system_reset (does not rebuild the ISO).\n";
@@ -196,7 +195,7 @@ if do_deploy {
         cp += "/monitor-vfio.sock (python3 AF_UNIX or socat). Wait until ps has no gj-vfio-grub qemu.\n";
         cp += "2. scp local build/greenjade.elf to ";
         cp += lab_dir;
-        cp += "/greenjade.elf.new, sha256 MATCH, mv to greenjade.elf.\n";
+        cp += "/greenjade.elf.new, sha256 MATCH, mv to greenjade.elf. Copy build/gjblobs.img and build/user/drivers/r8169_udx the same way; the kernel carries no userspace ELF, so run-gj-vfio-grub.sh must put both in the ISO and grub.cfg must have module2 /boot/gjblobs.img gjblobs and module2 /boot/r8169_udx r8169_udx (add if absent and report it).\n";
         cp += "3. Truncate serial-vfio.log. Relaunch root setsid ";
         cp += lab_dir;
         cp += "/run-gj-vfio-grub.sh (rebuilds gj-mb2.iso). sudo -n; do not embed passwords in the tree.\n";
@@ -225,7 +224,7 @@ if do_deploy {
 phase("Score");
 let sp = "";
 sp += "You are GreenJade hw-vm. Read AGENTS.md and .grok/agents/hw-vm.md. Use tools.\n";
-sp += "Do not flash. Do not kill qemu. Do not nc or ssh to port 22 (hog). Do not USBCMD.RS=1.\n";
+sp += "Do not flash. Do not kill qemu. Do not USBCMD.RS=1.\n";
 sp += "SSH: ";
 sp += host;
 sp += "\nSerial: ";
@@ -235,12 +234,11 @@ sp += stamp;
 sp += "\nGrep the serial (use grep/read via ssh). Set booleans from THIS boot's log:\n";
 sp += "- stamp_match: line main: image version= equals ";
 sp += stamp;
-sp += "\n- program_pass: rtl8168_udx product program PASS\n";
-sp += "- mdio: program PASS has mdio=1 (not SKIP / PHYID fail)\n";
-sp += "- linkok: linkok=1 on that PASS line\n";
-sp += "- sshd_live: sshd: live and entry=0x4000000\n";
-sp += "- phyar_fail: true if phyar_recover FAIL is present\n";
-sp += "Ping 10.200.125.50 only if linkok is true (2 packets). Skip nc :22.\n";
+sp += "\n- nic_live: userspace r8169_udx host started under slot tag rtl8168_udx (not retired in-tree ChipCmd hop)\n";
+sp += "- linkok: r8169 phy link=1 (or link up) present on this boot\n";
+sp += "- sshd_live: sshd: live / Server listening (entry=0x4000000)\n";
+sp += "- ping_ok: host ping -c 2 10.200.125.50 succeeded when linkok is true\n";
+sp += "If ping_ok is true, report any bounded SSH probe facts in notes (interactive ssh -t is the Dual DoD B close bar; banner, key refusal, or single echo are not close).\n";
 sp += "notes = grepped lines (truncate). Empty notes only after the greps. Dual DoD B OPEN.\n";
 let scored = agent(sp, #{
     label: "score-serial",
@@ -250,22 +248,20 @@ let scored = agent(sp, #{
 });
 let so = output_map(scored);
 let stamp_match = false;
-let program_pass = false;
-let mdio = false;
+let nic_live = false;
 let linkok = false;
 let sshd_live = false;
-let phyar_fail = false;
+let ping_ok = false;
 let score_notes = "";
 if so != () {
     if so.stamp_match == true { stamp_match = true; }
-    if so.program_pass == true { program_pass = true; }
-    if so.mdio == true { mdio = true; }
+    if so.nic_live == true { nic_live = true; }
     if so.linkok == true { linkok = true; }
     if so.sshd_live == true { sshd_live = true; }
-    if so.phyar_fail == true { phyar_fail = true; }
+    if so.ping_ok == true { ping_ok = true; }
     if so.notes != () { score_notes = trimmed(so.notes); }
 }
-log("score stamp_match=" + yn(stamp_match) + " mdio=" + yn(mdio) + " linkok=" + yn(linkok));
+log("score stamp_match=" + yn(stamp_match) + " nic_live=" + yn(nic_live) + " linkok=" + yn(linkok) + " ping_ok=" + yn(ping_ok));
 
 phase("Honesty");
 let hp = "";
@@ -275,17 +271,15 @@ hp += stamp;
 hp += "\nThis run is a laptop VFIO VM, not a DUT flash unless notes say extracted ESP.\n";
 hp += "Score booleans from the sibling (untrusted until you treat them as claims, not close): stamp_match=";
 hp += yn(stamp_match);
-hp += " program_pass=";
-hp += yn(program_pass);
-hp += " mdio=";
-hp += yn(mdio);
+hp += " nic_live=";
+hp += yn(nic_live);
 hp += " linkok=";
 hp += yn(linkok);
 hp += " sshd_live=";
 hp += yn(sshd_live);
-hp += " phyar_fail=";
-hp += yn(phyar_fail);
-hp += "\nEmit at most 8 {file, issue} over-claims if docs or this run would close Dual DoD A/B, call program PASS login, call mdio=1 L3, or invent 0.2.0.\n";
+hp += " ping_ok=";
+hp += yn(ping_ok);
+hp += "\nEmit at most 8 {file, issue} over-claims if docs or this run would close Dual DoD A/B, call link/ping/banner/echo login, or invent 0.2.0.\n";
 hp += "Empty list only after reading AGENTS.md Dual DoD rows. Do not edit. Do not densify.\n";
 let hon = agent(hp, #{
     label: "honesty",
@@ -331,19 +325,17 @@ if do_deploy {
 }
 report += "\n- stamp_match: ";
 report += yn(stamp_match);
-report += "\n- program_pass: ";
-report += yn(program_pass);
-report += "\n- mdio: ";
-report += yn(mdio);
+report += "\n- nic_live: ";
+report += yn(nic_live);
 report += "\n- linkok: ";
 report += yn(linkok);
 report += "\n- sshd_live: ";
 report += yn(sshd_live);
-report += "\n- phyar_fail: ";
-report += yn(phyar_fail);
+report += "\n- ping_ok: ";
+report += yn(ping_ok);
 report += "\n- honesty findings: ";
 report += findings.len().to_string();
-report += "\n- Dual DoD A/B: OPEN (program PASS / mdio / sshd live / ping != login)\n";
+report += "\n- Dual DoD A/B: OPEN (r8169 link / sshd live / ping / banner / echo != interactive login)\n";
 report += "- stop law: QEMU monitor quit; never kill pid; never pkill -f; never system_powerdown as the stop\n";
 report += "- flash: human only\n";
 if score_notes != "" {
@@ -371,10 +363,10 @@ complete(#{
     stamp: stamp,
     deploy: do_deploy,
     stamp_match: stamp_match,
-    program_pass: program_pass,
-    mdio: mdio,
+    nic_live: nic_live,
     linkok: linkok,
     sshd_live: sshd_live,
+    ping_ok: ping_ok,
     stopped_how: stopped_how,
     dual_dod_b: "OPEN",
     summary: report,

@@ -107,6 +107,20 @@ void cpu_enable_smep(void);
 void cpu_enable_smap(void);
 
 /**
+ * Copy the BSP CR4.SMEP / CR4.SMAP result onto the calling AP. Call after
+ * cpu_enable_smep / cpu_enable_smap ran on the BSP and before the AP runs
+ * user threads. Returns 0 when CR4 matches the BSP, -1 otherwise; the
+ * caller parks the AP so no core runs user threads under a weaker CR4.
+ */
+int cpu_enable_smep_smap_ap(u32 u32CpuIndex);
+
+/**
+ * Non-zero once CR4.SMAP is live; isr_stubs.S issues CLAC on entry only
+ * when set (CLAC is #UD without CPUID SMAP).
+ */
+extern volatile u8 gj_smap_clac;
+
+/**
  * Soft query: non-zero if CR4.SMEP is set (and enable succeeded).
  * Mirror may track last enable; product can re-read CR4 in impl.
  */

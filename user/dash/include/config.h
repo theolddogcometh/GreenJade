@@ -50,6 +50,8 @@
 #define HAVE_WCHAR_H 1
 #define HAVE_KILLPG 1
 #define HAVE_STRSIGNAL 1
+/* libcgj declares strtod; without this dash defines a clashing static stub. */
+#define HAVE_STRTOD 1
 #define HAVE_STRTOIMAX 1
 #define HAVE_STRTOUMAX 1
 #define HAVE_SYSCONF 1

@@ -23,7 +23,7 @@
 #   QEMU_BIN            override emulator path
 #   OVMF_CODE           override OVMF code FD
 #   OVMF_VARS_SRC       override OVMF vars template FD
-#   GJ_SMP              vCPUs (default 1)
+#   GJ_SMP              vCPUs (default 2 — matches two-physical-core floor)
 #   GJ_MEM              RAM size (default 512M — firmware path is light)
 #   GJ_INTEL_IOMMU=1    attach -device intel-iommu when the model exists
 #   GJ_OVMF_ESP_MB      ESP image size MiB (default 64)
@@ -226,7 +226,14 @@ else
     done
 fi
 
-GJ_SMP="${GJ_SMP:-1}"
+# Userspace images and driver modules the EFI stub loads from the ESP.
+soft_mcopy "$esp@@$START" "$root/build/gjblobs.img" \
+    ::/EFI/GREENJADE/gjblobs.img
+mmd -i "$esp@@$START" ::/EFI/GREENJADE/drivers 2>/dev/null || true
+soft_mcopy "$esp@@$START" "$root/build/user/drivers/r8169_udx" \
+    ::/EFI/GREENJADE/drivers/r8169_udx
+
+GJ_SMP="${GJ_SMP:-2}"
 GJ_MEM="${GJ_MEM:-512M}"
 IOMMU_ARGS=""
 if [ "${GJ_INTEL_IOMMU:-0}" = "1" ]; then

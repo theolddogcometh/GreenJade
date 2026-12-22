@@ -92,14 +92,14 @@ struct tcp_ring {
 
 The first cut can keep a single lock and a modest table so the SSH debug path does not move under us. The struct is what makes the later table large. A per-TCB lock, or a hashed set of locks, lands when one global lock shows up in a many-connection poll. That is part of the product shape, and it is not the first patch.
 
-`net_lo` and UDP stay on their current tables until the TCP split is in and the QEMU51 keys still pass. They get the same rule: small control block, buffer only while data is queued.
+`net_lo` and UDP stay on their current tables until the TCP split is in and the SSH baseline keys still pass. They get the same rule: small control block, buffer only while data is queued.
 
 ## Order of work
 
-Each step is one writer file, `kernel/net/net_tcp.c`, and keeps the QEMU51 keys (`Server listening`, `271 ret=1`, accept, USER fork). Those keys are the hardware-debug baseline. Losing them is a revert. No stamp bump. No second agent on this file.
+Each step is one writer file, `kernel/net/net_tcp.c`, and keeps the current Dual DoD B SSH baseline (`docs/FLYLOG.md` current stamp, plus `Server listening`, accept, and USER fork when those keys are present). Losing them is a revert. No stamp bump. No second agent on this file.
 
 1. **Copy path.** Replace the per-byte loops in `push_rx` and `net_tcp_recv` with span `memcpy`. Drop `g_lockT` before the copy into the caller. Same 5648-byte struct. This makes the bytes we already move cheaper, for SSH and for any later server.
-2. **Split the struct.** Listen, closed, and idle established slots lose `aRx` and `aRtx`. Rings come from a pool, 32 KB cap, at least 3000 bytes while a KEX is queued, released when the queue is empty. Advertised window follows the attached ring. Re-score QEMU51. On virtio, a transfer larger than 4 KB must not stall on a zero window.
+2. **Split the struct.** Listen, closed, and idle established slots lose `aRx` and `aRtx`. Rings come from a pool, 32 KB cap, at least 3000 bytes while a KEX is queued, released when the queue is empty. Advertised window follows the attached ring. Re-score against the current SSH baseline. On virtio, a transfer larger than 4 KB must not stall on a zero window.
 3. **Grow the TCB table on its own.** After the split, raise the TCB count in its own change. The ring pool stays sized for concurrent active flows. A unit check creates many idle sockets and shows the resident cost tracking `N * sizeof(tcp_tcb)`, not `N * 5648`. SSH still fits; the extra slots are for the HTTP servers this kernel is for.
 4. **Lock, after the login path is stable.** Replace the single `g_lockT` with a per-TCB or hashed lock once poll walks a large idle table. Checksums stay software unless the operator names an offload retry. SACK and a wider retransmit queue are the throughput follow-on for many active flows, not for the idle-size goal.
 
@@ -118,6 +118,6 @@ Placement of the code (this kernel file, or later a userspace stack behind the s
 
 - `nm -S` on `net_tcp.o`: the TCB table is about `N * 192` bytes. The ring pool is separate and stays uncharged for a listen or idle socket.
 - A loop that opens many idle connections grows memory by about one TCB each, and releasing them returns the rings.
-- QEMU51 keys still present. SSH is still the debug path that has to keep working while the table grows.
+- Current SSH baseline keys (`Server listening`, accept, USER fork when present) still pass. SSH is still the debug path that has to keep working while the table grows.
 - A virtio transfer of at least 64 KB completes without the peer window stuck at 0 after 4096 bytes.
 - Host login is still the close condition for Dual DoD B. A smaller socket is not that close.

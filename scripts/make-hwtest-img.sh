@@ -495,6 +495,7 @@ mmd -i "$out@@$ESP_OFF" ::/EFI/GREENJADE/lib
 
 mcopy -o -i "$out@@$ESP_OFF" "$esp_dir/EFI/BOOT/BOOTX64.EFI" ::/EFI/BOOT/BOOTX64.EFI
 mcopy -o -i "$out@@$ESP_OFF" "$esp_dir/EFI/GREENJADE/KERNEL.ELF" ::/EFI/GREENJADE/KERNEL.ELF
+mcopy -o -i "$out@@$ESP_OFF" "$esp_dir/EFI/GREENJADE/gjblobs.img" ::/EFI/GREENJADE/gjblobs.img
 mcopy -o -i "$out@@$ESP_OFF" "$esp_dir/EFI/GREENJADE/INSTALL.txt" ::/EFI/GREENJADE/INSTALL.txt
 mcopy -o -i "$out@@$ESP_OFF" "$esp_dir/EFI/GREENJADE/HWTEST.txt" ::/EFI/GREENJADE/HWTEST.txt
 mcopy -o -i "$out@@$ESP_OFF" "$esp_dir/EFI/GREENJADE/VERSION" ::/EFI/GREENJADE/VERSION 2>/dev/null || true

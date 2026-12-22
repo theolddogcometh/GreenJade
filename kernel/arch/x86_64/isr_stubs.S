@@ -61,6 +61,18 @@
  */
 .section .text
 
+/*
+ * Ring 3 may enter with RFLAGS.AC=1; IDT delivery does not clear it.
+ * iretq restores the saved AC. CLAC is #UD without SMAP, so gate on the flag.
+ */
+.extern gj_smap_clac
+.macro SMAP_CLAC
+    cmpb $0, gj_smap_clac(%rip)
+    je .Lsmap_clac_skip\@
+    clac
+.Lsmap_clac_skip\@:
+.endm
+
 .macro ISR_NOERR n
 .global isr_stub_\n
 .type isr_stub_\n, @function
@@ -97,6 +109,7 @@ isr_stub_\n:
     push %r10
     push %r11
     cld
+    SMAP_CLAC
     call \handler
     pop %r11
     pop %r10
@@ -232,6 +245,7 @@ isr_stub_128:
     push %r10
     push %r11
     cld
+    SMAP_CLAC
     call \handler
     /* CS of the interrupted frame sits above the 9 saved GPRs.
      * 0x2b is GJ_GDT_USER_CS (sysret). GS was swapped there.
@@ -369,6 +383,7 @@ isr_common:
     push %r15
     mov %rsp, %rdi
     cld                       /* SysV: DF clear before C */
+    SMAP_CLAC
     call trap_dispatch
     /* If returns: restore and iretq (rare — user kill may return to idle) */
     pop %r15

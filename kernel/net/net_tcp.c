@@ -561,6 +561,7 @@ static struct gj_spinlock g_lockT = GJ_SPINLOCK_INIT;
 static u32 g_u32LockHeld;
 static u8 s_u8Fin22Kick;
 static u8 s_u8Acc2Wake;
+static u8 s_u8AckBoostPend;
 static u8 s_u8Syn22N;
 static u32 g_u32Accepts;
 
@@ -3549,8 +3550,11 @@ net_tcp_estab22_rx_pending(void)
 	u32 j;
 	int fHit;
 
+	/*
+	 * Read-only scheduler hint (like net_tcp_acceptq_estab22). Do not
+	 * take tcp_lock here: pick_next holds the scheduler lock.
+	 */
 	fHit = 0;
-	tcp_lock();
 	for (j = 0; j < TCP_MAX; j++) {
 		if (g_aT[j].u8Used != 0u && g_aT[j].u8IsLoop == 0u &&
 		    g_aT[j].u8State == ST_ESTABLISHED &&
@@ -3561,7 +3565,6 @@ net_tcp_estab22_rx_pending(void)
 			break;
 		}
 	}
-	tcp_unlock();
 	return fHit;
 }
 
@@ -5981,8 +5984,6 @@ net_tcp_input(const u8 *pFrame, u32 cb)
 			    g_aT[cs].u8IsLoop == 0u &&
 			    g_aT[cs].u8State == ST_ESTABLISHED &&
 			    g_aT[cs].u32SndUna >= g_aT[cs].u32SndNxt) {
-				static u8 s_u8AckBoost;
-
 				vfs_ram_poll_kick_after_nic();
 				/*
 				 * The hostkey write is yielded. This
@@ -5991,18 +5992,9 @@ net_tcp_input(const u8 *pFrame, u32 cb)
 				 * until the client FIN. The signature
 				 * is before PostAuth. Dual DoD B OPEN.
 				 */
-				if (g_aT[cs].u8PostAuth != 0u &&
-				    s_u8AckBoost < 4u) {
-					u32 nBoost;
-
-					nBoost = thread_boost_yield_to_data();
-					if (nBoost != 0u) {
-						s_u8AckBoost++;
-						if (s_u8AckBoost == 1u) {
-							kprintf("net_tcp: ack boost n=%u\n",
-							    nBoost);
-						}
-					}
+				if (g_aT[cs].u8PostAuth != 0u) {
+					/* Defer scheduler wake until after tcp_unlock (G-LOCK-1). */
+					s_u8AckBoostPend = 1u;
 				}
 			}
 			if (g_aT[cs].u8State == ST_ESTABLISHED &&
@@ -6221,6 +6213,22 @@ net_tcp_input(const u8 *pFrame, u32 cb)
 		}
 	}
 	tcp_unlock();
+	if (s_u8AckBoostPend != 0u) {
+		static u8 s_u8AckBoostDone;
+		u32 nBoost;
+
+		s_u8AckBoostPend = 0u;
+		if (s_u8AckBoostDone < 4u) {
+			nBoost = thread_boost_yield_to_data();
+			if (nBoost != 0u) {
+				s_u8AckBoostDone++;
+				if (s_u8AckBoostDone == 1u) {
+					kprintf("net_tcp: ack boost n=%u\n",
+					    nBoost);
+				}
+			}
+		}
+	}
 	if (s_u8Acc2Wake != 0u) {
 		s_u8Acc2Wake = 0u;
 		thread_boost_sshd_listen();

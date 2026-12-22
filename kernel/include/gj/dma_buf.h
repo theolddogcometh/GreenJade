@@ -212,6 +212,8 @@ void dma_buf_free_pages(gj_paddr_t pa, u32 cPages);
  * Soft!=product. Not a DMA-window cap mint.
  */
 gj_vaddr_t dma_buf_user_map(u32 cPages);
+/* Drop the records of a dead process (its AS teardown frees the frames). */
+void dma_buf_user_forget(const void *pOwner);
 
 /** Unmap and free a range from dma_buf_user_map. 0 on success, -1 on miss. */
 int dma_buf_user_unmap(gj_vaddr_t va, u32 cPages);

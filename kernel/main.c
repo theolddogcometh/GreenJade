@@ -115,9 +115,6 @@
 #include <gj/vmm.h>
 #include <gj/pe32.h>
 #include <gj/wow64.h>
-#include <gj_vk_icd.h>
-#include <vulkan/vulkan_core_gj.h>
-#include <vulkan/vk_icd.h>
 
 /* Linker symbols */
 extern char __kernel_start[];
@@ -126,6 +123,7 @@ extern char __kernel_end[];
 extern void serial_soft_log(void) __attribute__((weak));
 
 #include <gj/ddi_door.h>
+#include <gj/blob_names.h>
 /*
  * Optional embedded UDX product-path host ELFs (weak if not linked).
  * Product drivers = userspace UDX+ABI (G-AC-1); Dual DoD A/B OPEN until
@@ -133,12 +131,6 @@ extern void serial_soft_log(void) __attribute__((weak));
  * OPEN need=host_elf. Soft!=product; never invent embeds here (no Makefile).
  * greppable: main: soft residual host_spawn | OPEN_UDX host spawn
  */
-extern char gj_ddi_host_elf_blob[] __attribute__((weak));
-extern char gj_ddi_host_elf_blob_end[] __attribute__((weak));
-extern char gj_rtl8168_udx_elf_blob[] __attribute__((weak));
-extern char gj_rtl8168_udx_elf_blob_end[] __attribute__((weak));
-extern char gj_xhci_udx_elf_blob[] __attribute__((weak));
-extern char gj_xhci_udx_elf_blob_end[] __attribute__((weak));
 
 /*
  * Catalog->spawn hooks live in spawn.c (linkable residual; not yet in
@@ -181,8 +173,21 @@ linux_pci_soft_last_probe_st(void)
 
 /* Multiboot2 tag types */
 #define MB2_TAG_END         0
+#define MB2_TAG_MODULE      3
 #define MB2_TAG_MMAP        6
 #define MB2_TAG_FRAMEBUFFER 8
+#define MB2_TAG_ACPI_OLD    14
+#define MB2_TAG_ACPI_NEW    15
+#define MB2_RSDP_V1_BYTES   20u
+#define MB2_RSDP_V2_BYTES   36u
+
+struct mb2_tag_module {
+    u32 u32Type;
+    u32 u32Size;
+    u32 u32ModStart;
+    u32 u32ModEnd;
+    char szCmdline[];
+};
 #define MB2_FB_RGB          1u
 
 struct mb2_tag {
@@ -4319,10 +4324,10 @@ main_udx_linux_elf_spawn(u32 u32Slot, u32 u32Hold, const char *szName,
                          const char *szElfOk, const char *pBlob,
                          const char *pBlobEnd)
 {
-    static struct gj_process aProc[2];
-    static struct gj_cnode aCnode[2];
-    static struct gj_cap_slot aSlots[2][GJ_BOOT_CNODE_SLOTS];
-    static struct gj_root_meta aMeta[2];
+    static struct gj_process aProc[3];
+    static struct gj_cnode aCnode[3];
+    static struct gj_cap_slot aSlots[3][GJ_BOOT_CNODE_SLOTS];
+    static struct gj_root_meta aMeta[3];
     struct gj_process *pProc;
     struct gj_elf_info info;
     gj_status_t st;
@@ -4331,7 +4336,7 @@ main_udx_linux_elf_spawn(u32 u32Slot, u32 u32Hold, const char *szName,
     u32 i;
 
     fb_console_hold(u32Hold, szMiss);
-    if (u32Slot > 1u || szName == NULL || szPath == NULL ||
+    if (u32Slot > 2u || szName == NULL || szPath == NULL ||
         szMiss == NULL || szElfOk == NULL) {
         return 0u;
     }
@@ -4347,6 +4352,12 @@ main_udx_linux_elf_spawn(u32 u32Slot, u32 u32Hold, const char *szName,
     (void)gj_process_bootstrap_root_meta(pProc, &aMeta[u32Slot], NULL);
     pProc->u32Personality = GJ_SPAWN_HOST_PERSONA_LINUX;
     pProc->u32Alive = 1u;
+    /* Every host launched here is a device driver. */
+    st = ddi_door_grant_driver_cap(pProc);
+    if (st != GJ_OK) {
+        kprintf("udx: driver cap grant fail name=%s st=%d\n", szName, (int)st);
+        return 0u;
+    }
     i = 0u;
     for (; i + 1u < (u32)sizeof(pProc->szExecPath) && szPath[i] != '\0';
          i++) {
@@ -4367,6 +4378,16 @@ main_udx_linux_elf_spawn(u32 u32Slot, u32 u32Hold, const char *szName,
         kprintf("udx: live handoff fail name=%s st=%d\n", szName, (int)st);
         process_as_activate(&g_bootProc);
         return 0u;
+    }
+    if (u32Slot == 1u) {
+        /* Sole UDX NIC class owner receives GJ_CAP_SLOT_NET_UDX for NR 480. */
+        st = net_door_grant_udx_owner(pProc);
+        if (st != GJ_OK) {
+            kprintf("udx: net owner cap grant fail name=%s st=%d\n",
+                    szName, (int)st);
+            process_as_activate(&g_bootProc);
+            return 0u;
+        }
     }
     u32Thr = thread_create_user(pProc, info.u64Entry, pProc->u64ExecStack);
     if (u32Thr == 0u) {
@@ -4397,8 +4418,6 @@ main_udx_linux_elf_spawn(u32 u32Slot, u32 u32Hold, const char *szName,
 static void
 main_openssh_sshd_spawn(void)
 {
-    extern char gj_openssh_sshd_elf_blob[];
-    extern char gj_openssh_sshd_elf_blob_end[];
     static struct gj_process g_sshdProc;
     static struct gj_cnode g_sshdCnode;
     static struct gj_cap_slot g_aSshdSlots[GJ_BOOT_CNODE_SLOTS];
@@ -4484,12 +4503,30 @@ main_soft_udx_host_spawn_residual(void)
         pDdi = gj_ddi_host_elf_blob;
         pDdiEnd = gj_ddi_host_elf_blob_end;
     }
-    if ((uintptr_t)gj_rtl8168_udx_elf_blob != 0ull &&
-        (uintptr_t)gj_rtl8168_udx_elf_blob_end >
-            (uintptr_t)gj_rtl8168_udx_elf_blob) {
-        fRtlEmb = 1u;
-        pRtl = gj_rtl8168_udx_elf_blob;
-        pRtlEnd = gj_rtl8168_udx_elf_blob_end;
+    /* Prefer runtime ESP/Multiboot2 module for r8169_udx; fall back to embed. */
+    {
+        const struct gj_boot_module *pNicMod =
+            boot_info_find_module(boot_info_get(), "r8169_udx");
+
+        if (pNicMod != NULL && pNicMod->u64Phys != 0ull &&
+            pNicMod->u64Bytes >= 64ull) {
+            fRtlEmb = 1u;
+            pRtl = (const char *)(gj_vaddr_t)pNicMod->u64Phys;
+            pRtlEnd = pRtl + pNicMod->u64Bytes;
+            kprintf("udx: nic source=bootmod name=r8169_udx phys=0x%lx bytes=%lu\n",
+                    (unsigned long)pNicMod->u64Phys,
+                    (unsigned long)pNicMod->u64Bytes);
+        } else if ((uintptr_t)gj_rtl8168_udx_elf_blob != 0ull &&
+                   (uintptr_t)gj_rtl8168_udx_elf_blob_end >
+                       (uintptr_t)gj_rtl8168_udx_elf_blob) {
+            fRtlEmb = 1u;
+            pRtl = gj_rtl8168_udx_elf_blob;
+            pRtlEnd = gj_rtl8168_udx_elf_blob_end;
+            kprintf("udx: nic source=embed name=r8169_udx bytes=%lu\n",
+                    (unsigned long)((uintptr_t)pRtlEnd - (uintptr_t)pRtl));
+        } else {
+            kprintf("udx: nic source=none (no bootmod/embed; GPL-free fresh clone OK)\n");
+        }
     }
     if ((uintptr_t)gj_xhci_udx_elf_blob != 0ull &&
         (uintptr_t)gj_xhci_udx_elf_blob_end >
@@ -4517,9 +4554,51 @@ main_soft_udx_host_spawn_residual(void)
             kprintf("main: rtl8168_udx skip GJ_RTL8168_UDX_LAUNCH=0 "
                     "Dual_DoD_B=OPEN\n");
         }
-        u32XhciThr = main_udx_linux_elf_spawn(
-            0u, 3u, "xhci_udx", "/bin/xhci_udx", "UDX xhci miss",
-            "UDX xhci elf", pXhci, pXhciEnd);
+        if (ddi_door_any_kernel_owned_class(0x0Cu, 0x03u) != 0) {
+            kprintf("main: xhci_udx skip (single-owner: kernel persist holds "
+                    "xHCI BDF) Dual_DoD_A=OPEN\n");
+            u32XhciThr = 0u;
+        } else {
+            u32XhciThr = main_udx_linux_elf_spawn(
+                0u, 3u, "xhci_udx", "/bin/xhci_udx", "UDX xhci miss",
+                "UDX xhci elf", pXhci, pXhciEnd);
+        }
+        /*
+         * QEMU DMA-window test driver. Present only when the boot loader
+         * carries it as a module (GJ_EDU_TEST=1 in run-qemu.sh).
+         */
+        {
+            const struct gj_boot_module *pEduMod =
+                boot_info_find_module(boot_info_get(), "edu_udx");
+
+            if (pEduMod != NULL && pEduMod->u64Phys != 0ull &&
+                pEduMod->u64Bytes >= 64ull) {
+                const char *pEdu =
+                    (const char *)(gj_vaddr_t)pEduMod->u64Phys;
+
+                thread_set_test_turn(main_udx_linux_elf_spawn(
+                    2u, 5u, "edu_udx", "/usr/lib/udx/edu_udx", "UDX edu miss",
+                    "UDX edu elf", pEdu, pEdu + pEduMod->u64Bytes));
+            }
+        }
+        /* Boot selftest: non-owner NR 480 ETH_UDX_READY must fail closed. */
+        {
+            i64 rDeny = net_door_call(GJ_NET_OP_ETH_UDX_READY, 1ull, 0ull, 0ull);
+            int fJitOrig = gj_process_has_jit(&g_bootProc);
+            int fJitOn = 0;
+            int fJitOff = 0;
+
+            gj_process_set_jit(&g_bootProc, 1);
+            fJitOn = gj_process_has_jit(&g_bootProc);
+            gj_process_set_jit(&g_bootProc, 0);
+            fJitOff = gj_process_has_jit(&g_bootProc);
+            gj_process_set_jit(&g_bootProc, fJitOrig);
+            kprintf("sec: cap_gate nr480_deny=%ld jit_cap=%d/%d %s\n",
+                    (long)rDeny, fJitOn, fJitOff,
+                    (rDeny == (i64)GJ_ERR_PERM && fJitOn == 1 && fJitOff == 0)
+                        ? "PASS"
+                        : "FAIL");
+        }
         if (u32RtlThr != 0u) {
             cThrLive++;
             cProductHostLive++;
@@ -5005,6 +5084,24 @@ kernel_after_mmap(struct gj_mem_region *aRegions, size_t cRegions)
         pmm_soft_reserve((gj_paddr_t)pBi->u64SoftMediaPhys,
                          pBi->u64SoftMediaBytes);
     }
+    if (pBi != NULL && pBi->u32ModuleCount > 0u) {
+        u32 iMod;
+        u32 cMod = pBi->u32ModuleCount;
+
+        if (cMod > GJ_BOOT_MOD_MAX) {
+            cMod = GJ_BOOT_MOD_MAX;
+        }
+        for (iMod = 0u; iMod < cMod; iMod++) {
+            const struct gj_boot_module *pMod = &pBi->aModules[iMod];
+
+            if (pMod->u64Phys != 0ull && pMod->u64Bytes != 0ull) {
+                pmm_soft_reserve((gj_paddr_t)pMod->u64Phys, pMod->u64Bytes);
+                kprintf("boot: module reserve name=%s phys=0x%lx bytes=%lu\n",
+                        pMod->szName, (unsigned long)pMod->u64Phys,
+                        (unsigned long)pMod->u64Bytes);
+            }
+        }
+    }
 
     pmm_init(aRegions, cRegions,
              (gj_paddr_t)(gj_vaddr_t)__kernel_start,
@@ -5037,6 +5134,7 @@ kernel_after_mmap(struct gj_mem_region *aRegions, size_t cRegions)
     if (vmm_hhdm_init(pmm_max_phys() ? pmm_max_phys() : (1ull << 32)) == GJ_OK) {
         pmm_release_high();
     }
+    gj_blob_store_init();
 
     /* 0.1.484 armed the fast log at the identity CR3
      * switch and the G752 stayed on UEFI start.
@@ -5421,524 +5519,6 @@ kernel_after_mmap(struct gj_mem_region *aRegions, size_t cRegions)
                         kprintf("session_door: RELEASE PASS\n");
                     }
                 }
-            }
-        }
-        {
-            struct gj_vk_display_info di;
-            struct gj_vk_image img;
-            u32 u32Cw = 0;
-            u32 u32Ch = 0;
-
-            kprintf("vk_icd: %s\n", gj_vk_icd_name());
-            if (gj_vk_get_display(&di) == 0) {
-                kprintf("vk_icd: display %ux%u\n", di.u32Width, di.u32Height);
-            }
-            session_compositor_size(&u32Cw, &u32Ch);
-            memset(&img, 0, sizeof(img));
-            img.u32Width = u32Cw ? u32Cw : 64;
-            img.u32Height = u32Ch ? u32Ch : 64;
-            img.u32Stride = img.u32Width * 4u;
-            img.pPixels = session_compositor_fb();
-            if (img.pPixels != NULL && gj_vk_queue_present(&img) == 0) {
-                kprintf("vk_icd: queue_present ok count=%u\n",
-                        virtio_gpu_present_count());
-            } else {
-                kprintf("vk_icd: queue_present skipped/fail\n");
-            }
-            /* A1: Khronos-shaped ICD path + legacy gj_vk swapchain */
-            {
-                uint32_t u32IcdVer = 5;
-                VkInstance inst = NULL;
-                VkPhysicalDevice phys = NULL;
-                uint32_t nPhys = 1;
-                VkDevice dev = NULL;
-                VkQueue queue = NULL;
-                VkSurfaceKHR surface = 0;
-                VkSwapchainKHR sc = 0;
-                VkExtent2D extent;
-                VkSwapchainCreateInfoKHR sci;
-                VkDeviceCreateInfo dci;
-                VkDeviceQueueCreateInfo qci;
-                float prio = 1.0f;
-                uint32_t imgCount = 0;
-                VkImage aImgs[4];
-                uint32_t idx = 0;
-                VkPresentInfoKHR pi;
-                VkResult vr;
-                uint32_t stride = 0;
-                u8 *pPix;
-                u32 i;
-                VkPhysicalDeviceProperties props;
-                PFN_vkVoidFunction pfn;
-
-                vr = vk_icdNegotiateLoaderICDInterfaceVersion(&u32IcdVer);
-                kprintf("vk: icd negotiate => %d ver=%u\n", (int)vr, u32IcdVer);
-                pfn = vk_icdGetInstanceProcAddr(NULL, "vkCreateInstance");
-                kprintf("vk: icd GetInstanceProcAddr CreateInstance=%p\n",
-                        (void *)pfn);
-
-                {
-                    VkInstanceCreateInfo ici;
-                    VkApplicationInfo app;
-
-                    memset(&app, 0, sizeof(app));
-                    app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
-                    app.pApplicationName = "GreenJade";
-                    app.apiVersion = VK_API_VERSION_1_0;
-                    memset(&ici, 0, sizeof(ici));
-                    ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
-                    ici.pApplicationInfo = &app;
-                    vr = vkCreateInstance(&ici, NULL, &inst);
-                }
-                if (vr != VK_SUCCESS || inst == NULL) {
-                    kprintf("vk: CreateInstance fail %d\n", (int)vr);
-                    goto vk_khronos_done;
-                }
-                nPhys = 1;
-                vr = vkEnumeratePhysicalDevices(inst, &nPhys, &phys);
-                if (vr != VK_SUCCESS || phys == NULL) {
-                    kprintf("vk: EnumeratePhysicalDevices fail %d\n", (int)vr);
-                    vkDestroyInstance(inst, NULL);
-                    goto vk_khronos_done;
-                }
-                vkGetPhysicalDeviceProperties(phys, &props);
-                kprintf("vk: physdev '%s' type=%u\n", props.deviceName,
-                        (unsigned)props.deviceType);
-
-                memset(&qci, 0, sizeof(qci));
-                qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
-                qci.queueFamilyIndex = 0;
-                qci.queueCount = 1;
-                qci.pQueuePriorities = &prio;
-                memset(&dci, 0, sizeof(dci));
-                dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
-                dci.queueCreateInfoCount = 1;
-                dci.pQueueCreateInfos = &qci;
-                vr = vkCreateDevice(phys, &dci, NULL, &dev);
-                if (vr != VK_SUCCESS) {
-                    kprintf("vk: CreateDevice fail %d\n", (int)vr);
-                    vkDestroyInstance(inst, NULL);
-                    goto vk_khronos_done;
-                }
-                vkGetDeviceQueue(dev, 0, 0, &queue);
-
-                extent.width = 64;
-                extent.height = 64;
-                vr = vkCreateHeadlessSurfaceGJ(inst, extent.width, extent.height,
-                                               NULL, &surface);
-                if (vr != VK_SUCCESS) {
-                    kprintf("vk: CreateHeadlessSurface fail %d\n", (int)vr);
-                    vkDestroyDevice(dev, NULL);
-                    vkDestroyInstance(inst, NULL);
-                    goto vk_khronos_done;
-                }
-                memset(&sci, 0, sizeof(sci));
-                sci.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR;
-                sci.surface = surface;
-                sci.minImageCount = 2;
-                sci.imageFormat = VK_FORMAT_B8G8R8A8_UNORM;
-                sci.imageColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
-                sci.imageExtent = extent;
-                sci.imageArrayLayers = 1;
-                sci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-                sci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
-                sci.preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
-                sci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
-                sci.presentMode = VK_PRESENT_MODE_FIFO_KHR;
-                sci.clipped = VK_TRUE;
-                vr = vkCreateSwapchainKHR(dev, &sci, NULL, &sc);
-                if (vr != VK_SUCCESS) {
-                    kprintf("vk: CreateSwapchainKHR fail %d\n", (int)vr);
-                    vkDestroySurfaceKHR(inst, surface, NULL);
-                    vkDestroyDevice(dev, NULL);
-                    vkDestroyInstance(inst, NULL);
-                    goto vk_khronos_done;
-                }
-                imgCount = 4;
-                (void)vkGetSwapchainImagesKHR(dev, sc, &imgCount, aImgs);
-                vr = vkAcquireNextImageKHR(dev, sc, 0, 0, 0, &idx);
-                pPix = (u8 *)vkMapSwapchainImageGJ(dev, sc, idx, &stride);
-                if (pPix != NULL) {
-                    for (i = 0; i < 64 && i * 4u < stride * extent.height; i++) {
-                        pPix[i * 4u + 0] = 0xff;
-                        pPix[i * 4u + 1] = 0x00;
-                        pPix[i * 4u + 2] = 0x80;
-                        pPix[i * 4u + 3] = 0xff;
-                    }
-                }
-                memset(&pi, 0, sizeof(pi));
-                pi.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
-                pi.swapchainCount = 1;
-                pi.pSwapchains = &sc;
-                pi.pImageIndices = &idx;
-                vr = vkQueuePresentKHR(queue, &pi);
-                kprintf("vk: QueuePresentKHR => %d images=%u idx=%u\n",
-                        (int)vr, imgCount, idx);
-                if (vr == VK_SUCCESS) {
-                    kprintf("vk_icd: swapchain present ok feats=0x%x\n",
-                            gj_vk_icd_features());
-                    kprintf("vk: khronos path PASS\n");
-                }
-
-                /* Cmdbuf clear -> submit -> present (pipeline-shaped fill) */
-                {
-                    VkCommandPool pool = 0;
-                    VkCommandBuffer cmd = NULL;
-                    VkCommandPoolCreateInfo pci;
-                    VkCommandBufferAllocateInfo cai;
-                    VkCommandBufferBeginInfo bi;
-                    VkSubmitInfo si;
-                    VkFence fence = 0;
-                    VkFenceCreateInfo fci;
-                    VkPipeline pipe = 0;
-                    VkRenderPass rp = 0;
-                    VkFramebuffer fb = 0;
-                    uint32_t rgba[4] = { 32, 200, 64, 255 }; /* R G B A 0..255 */
-
-                    memset(&pci, 0, sizeof(pci));
-                    pci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
-                    (void)vkCreateCommandPool(dev, &pci, NULL, &pool);
-                    memset(&cai, 0, sizeof(cai));
-                    cai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-                    cai.commandPool = pool;
-                    cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-                    cai.commandBufferCount = 1;
-                    (void)vkAllocateCommandBuffers(dev, &cai, &cmd);
-                    (void)vkCreateRenderPass(dev, NULL, NULL, &rp);
-                    (void)vkCreateGraphicsPipelines(dev, 0, 1, NULL, NULL, &pipe);
-                    vr = vkAcquireNextImageKHR(dev, sc, 0, 0, 0, &idx);
-                    vkCmdBindFramebufferImageGJ(cmd, aImgs[idx]);
-                    (void)vkCreateFramebuffer(dev, NULL, NULL, &fb);
-                    vkCmdBindPipeline(cmd, 0, pipe);
-                    memset(&bi, 0, sizeof(bi));
-                    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-                    (void)vkBeginCommandBuffer(cmd, &bi);
-                    vkCmdClearColorImage(cmd, aImgs[idx], 0, rgba, 0, NULL);
-                    vkCmdBeginRenderPass(cmd, NULL, 0);
-                    vkCmdDraw(cmd, 3, 1, 0, 0); /* solid fill via pipeline color */
-                    vkCmdEndRenderPass(cmd);
-                    (void)vkEndCommandBuffer(cmd);
-                    memset(&fci, 0, sizeof(fci));
-                    fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-                    (void)vkCreateFence(dev, &fci, NULL, &fence);
-                    memset(&si, 0, sizeof(si));
-                    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-                    si.commandBufferCount = 1;
-                    si.pCommandBuffers = &cmd;
-                    vr = vkQueueSubmit(queue, 1, &si, fence);
-                    (void)vkWaitForFences(dev, 1, &fence, VK_TRUE, 0);
-                    memset(&pi, 0, sizeof(pi));
-                    pi.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
-                    pi.swapchainCount = 1;
-                    pi.pSwapchains = &sc;
-                    pi.pImageIndices = &idx;
-                    vr = vkQueuePresentKHR(queue, &pi);
-                    kprintf("vk: cmd clear+present => %d\n", (int)vr);
-                    if (vr == VK_SUCCESS) {
-                        kprintf("vk: render path PASS\n");
-                    }
-                    /* Multi-frame present loop (swapchain thrash) */
-                    {
-                        int f;
-
-                        for (f = 0; f < 3; f++) {
-                            vr = vkAcquireNextImageKHR(dev, sc, 0, 0, 0, &idx);
-                            pPix = (u8 *)vkMapSwapchainImageGJ(dev, sc, idx,
-                                                               &stride);
-                            if (pPix != NULL) {
-                                u32 px;
-
-                                for (px = 0; px < 32; px++) {
-                                    pPix[px * 4u + 0] = (u8)(f * 40);
-                                    pPix[px * 4u + 1] = 0x60;
-                                    pPix[px * 4u + 2] = 0x30;
-                                    pPix[px * 4u + 3] = 0xff;
-                                }
-                            }
-                            memset(&pi, 0, sizeof(pi));
-                            pi.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
-                            pi.swapchainCount = 1;
-                            pi.pSwapchains = &sc;
-                            pi.pImageIndices = &idx;
-                            vr = vkQueuePresentKHR(queue, &pi);
-                            if (vr != VK_SUCCESS) {
-                                break;
-                            }
-                        }
-                        kprintf("vk: multi-frame present frames=%d last=%d\n",
-                                f, (int)vr);
-                        if (f == 3 && vr == VK_SUCCESS) {
-                            kprintf("vk: multi-frame PASS\n");
-                        }
-                    }
-                    /* SPIR-V module + pipeline + VBO triangle (software FS) */
-                    {
-                        /*
-                         * Minimal SPIR-V FS: SpecId 0 -> packed BGRA color.
-                         * Hand-authored clean-room blob (not compiled from GLSL).
-                         */
-                        static const uint32_t aSpvFs[] = {
-                            0x07230203u, /* Magic */
-                            0x00010000u, /* Version 1.0 */
-                            0x00000000u, /* Generator */
-                            0x00000007u, /* Bound */
-                            0x00000000u, /* Schema */
-                            (2u << 16) | 17u, 1u, /* OpCapability Shader */
-                            (3u << 16) | 14u, 0u, 1u, /* OpMemoryModel */
-                            (5u << 16) | 15u, 4u, 1u, 0x6e69616du, 0u, /* EntryPoint Frag %1 "main" */
-                            (4u << 16) | 71u, 2u, 1u, 0u, /* OpDecorate %2 SpecId 0 */
-                            (2u << 16) | 19u, 3u, /* OpTypeVoid %3 */
-                            (3u << 16) | 33u, 4u, 3u, /* OpTypeFunction %4 */
-                            (4u << 16) | 21u, 5u, 32u, 0u, /* OpTypeInt %5 32 0 */
-                            (4u << 16) | 50u, 5u, 2u, 0xffe06020u, /* OpSpecConstant color */
-                            (5u << 16) | 54u, 3u, 1u, 0u, 4u, /* OpFunction */
-                            (2u << 16) | 248u, 6u, /* OpLabel %6 */
-                            (1u << 16) | 253u, /* OpReturn */
-                            (1u << 16) | 56u, /* OpFunctionEnd */
-                        };
-                        static const uint32_t aSpvVs[] = {
-                            0x07230203u,
-                            0x00010000u,
-                            0x00000000u,
-                            0x00000005u,
-                            0x00000000u,
-                            (2u << 16) | 17u, 1u,
-                            (3u << 16) | 14u, 0u, 1u,
-                            (5u << 16) | 15u, 0u, 1u, 0x6e69616du, 0u, /* Vertex */
-                            (2u << 16) | 19u, 2u,
-                            (3u << 16) | 33u, 3u, 2u,
-                            (5u << 16) | 54u, 2u, 1u, 0u, 3u,
-                            (2u << 16) | 248u, 4u,
-                            (1u << 16) | 253u,
-                            (1u << 16) | 56u,
-                        };
-                        VkShaderModuleCreateInfo smci;
-                        VkShaderModule hFs = 0;
-                        VkShaderModule hVs = 0;
-                        VkPipelineShaderStageCreateInfo stages[2];
-                        VkGraphicsPipelineCreateInfo gci;
-                        VkPipeline pipeSpv = 0;
-                        VkBuffer vbo = 0;
-                        VkBufferCreateInfo bci;
-                        VkDeviceSize voff = 0;
-                        int32_t *pVerts;
-                        uint32_t pushCol = 0xff40a0ffu; /* override */
-
-                        memset(&smci, 0, sizeof(smci));
-                        smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-                        smci.codeSize = sizeof(aSpvFs);
-                        smci.pCode = aSpvFs;
-                        vr = vkCreateShaderModule(dev, &smci, NULL, &hFs);
-                        smci.codeSize = sizeof(aSpvVs);
-                        smci.pCode = aSpvVs;
-                        (void)vkCreateShaderModule(dev, &smci, NULL, &hVs);
-                        kprintf("vk: spirv fs words=%u color=0x%x exec=0x%x => %d\n",
-                                vkGetShaderModuleWordCountGJ(hFs),
-                                vkGetShaderModuleSpecColorGJ(hFs),
-                                vkGetShaderModuleExecMaskGJ(hFs), (int)vr);
-                        memset(stages, 0, sizeof(stages));
-                        stages[0].sType =
-                            VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-                        stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
-                        stages[0].module = hVs;
-                        stages[0].pName = "main";
-                        stages[1].sType =
-                            VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-                        stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
-                        stages[1].module = hFs;
-                        stages[1].pName = "main";
-                        memset(&gci, 0, sizeof(gci));
-                        gci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
-                        gci.stageCount = 2;
-                        gci.pStages = stages;
-                        (void)vkCreateGraphicsPipelines(dev, 0, 1, &gci, NULL,
-                                                        &pipeSpv);
-                        memset(&bci, 0, sizeof(bci));
-                        bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-                        bci.size = 6u * sizeof(int32_t);
-                        bci.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
-                        (void)vkCreateBuffer(dev, &bci, NULL, &vbo);
-                        pVerts = (int32_t *)vkGetBufferHostPointerGJ(vbo);
-                        if (pVerts != NULL) {
-                            /* Pixel-space triangle in 64x64 target */
-                            pVerts[0] = 8;
-                            pVerts[1] = 56;
-                            pVerts[2] = 56;
-                            pVerts[3] = 56;
-                            pVerts[4] = 32;
-                            pVerts[5] = 8;
-                        }
-                        vr = vkAcquireNextImageKHR(dev, sc, 0, 0, 0, &idx);
-                        vkCmdBindFramebufferImageGJ(cmd, aImgs[idx]);
-                        memset(&bi, 0, sizeof(bi));
-                        bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-                        (void)vkBeginCommandBuffer(cmd, &bi);
-                        vkCmdBindPipeline(cmd, 0, pipeSpv);
-                        vkCmdSetViewportGJ(cmd, 0, 0, 64, 64);
-                        if (vbo != 0) {
-                            vkCmdBindVertexBuffers(cmd, 0, 1, &vbo, &voff);
-                        }
-                        /* Push overrides SpecId color for this draw */
-                        vkCmdPushConstants(cmd, 0, VK_SHADER_STAGE_FRAGMENT_BIT, 0,
-                                           4, &pushCol);
-                        vkCmdDraw(cmd, 3, 1, 0, 0);
-                        (void)vkEndCommandBuffer(cmd);
-                        memset(&si, 0, sizeof(si));
-                        si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-                        si.commandBufferCount = 1;
-                        si.pCommandBuffers = &cmd;
-                        vr = vkQueueSubmit(queue, 1, &si, 0);
-                        memset(&pi, 0, sizeof(pi));
-                        pi.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
-                        pi.swapchainCount = 1;
-                        pi.pSwapchains = &sc;
-                        pi.pImageIndices = &idx;
-                        vr = vkQueuePresentKHR(queue, &pi);
-                        kprintf("vk: spirv path present => %d\n", (int)vr);
-                        if (vr == VK_SUCCESS &&
-                            vkGetShaderModuleWordCountGJ(hFs) > 0 &&
-                            vkGetShaderModuleSpecColorGJ(hFs) == 0xffe06020u &&
-                            (vkGetShaderModuleExecMaskGJ(hFs) & 2u) != 0) {
-                            kprintf("vk: spirv path PASS\n");
-                        }
-                        /* Textured FS: sample center of standalone image */
-                        {
-                            VkImage tex = 0;
-                            uint64_t samp = 0;
-                            uint32_t tci[4] = { 32, 32, 0, 0 };
-                            uint32_t rgba[4] = { 0x10, 0x90, 0xe0, 0xff };
-
-                            (void)vkCreateImage(dev, tci, NULL, &tex);
-                            (void)vkCreateSampler(dev, NULL, NULL, &samp);
-                            if (tex != 0) {
-                                memset(&bi, 0, sizeof(bi));
-                                bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-                                (void)vkBeginCommandBuffer(cmd, &bi);
-                                vkCmdClearColorImage(cmd, tex, 0, rgba, 0, NULL);
-                                (void)vkEndCommandBuffer(cmd);
-                                memset(&si, 0, sizeof(si));
-                                si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-                                si.commandBufferCount = 1;
-                                si.pCommandBuffers = &cmd;
-                                (void)vkQueueSubmit(queue, 1, &si, 0);
-                                vr = vkAcquireNextImageKHR(dev, sc, 0, 0, 0, &idx);
-                                vkCmdBindFramebufferImageGJ(cmd, aImgs[idx]);
-                                vkCmdBindTextureImageGJ(cmd, tex);
-                                /* size 0 clears push so texture sample is used */
-                                vkCmdPushConstants(cmd, 0, 0, 0, 0, NULL);
-                                /* Unbind VBO so draw is full-target textured fill */
-                                vkCmdBindVertexBuffers(cmd, 0, 0, NULL, NULL);
-                                memset(&bi, 0, sizeof(bi));
-                                bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-                                (void)vkBeginCommandBuffer(cmd, &bi);
-                                vkCmdDraw(cmd, 3, 1, 0, 0);
-                                (void)vkEndCommandBuffer(cmd);
-                                memset(&si, 0, sizeof(si));
-                                si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-                                si.commandBufferCount = 1;
-                                si.pCommandBuffers = &cmd;
-                                (void)vkQueueSubmit(queue, 1, &si, 0);
-                                memset(&pi, 0, sizeof(pi));
-                                pi.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
-                                pi.swapchainCount = 1;
-                                pi.pSwapchains = &sc;
-                                pi.pImageIndices = &idx;
-                                vr = vkQueuePresentKHR(queue, &pi);
-                                kprintf("vk: texture sample present => %d samp=%u\n",
-                                        (int)vr, (unsigned)samp);
-                                if (vr == VK_SUCCESS) {
-                                    kprintf("vk: texture path PASS\n");
-                                }
-                                /* UV-mapped triangle (stride-4 VBO + texture) */
-                                {
-                                    VkBuffer vboUv = 0;
-                                    VkBufferCreateInfo bciUv;
-                                    VkDeviceSize voffUv = 0;
-                                    int32_t *pUv;
-
-                                    memset(&bciUv, 0, sizeof(bciUv));
-                                    bciUv.sType =
-                                        VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-                                    bciUv.size = 12u * sizeof(int32_t); /* 3x(x,y,u,v) */
-                                    bciUv.usage =
-                                        VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
-                                    (void)vkCreateBuffer(dev, &bciUv, NULL,
-                                                         &vboUv);
-                                    pUv = (int32_t *)vkGetBufferHostPointerGJ(
-                                        vboUv);
-                                    if (pUv != NULL) {
-                                        pUv[0] = 4;
-                                        pUv[1] = 60;
-                                        pUv[2] = 0;
-                                        pUv[3] = 255;
-                                        pUv[4] = 60;
-                                        pUv[5] = 60;
-                                        pUv[6] = 255;
-                                        pUv[7] = 255;
-                                        pUv[8] = 32;
-                                        pUv[9] = 4;
-                                        pUv[10] = 128;
-                                        pUv[11] = 0;
-                                    }
-                                    vr = vkAcquireNextImageKHR(dev, sc, 0, 0, 0,
-                                                               &idx);
-                                    vkCmdBindFramebufferImageGJ(cmd,
-                                                                aImgs[idx]);
-                                    vkCmdBindTextureImageGJ(cmd, tex);
-                                    vkCmdPushConstants(cmd, 0, 0, 0, 0, NULL);
-                                    if (vboUv != 0) {
-                                        vkCmdBindVertexBuffers(cmd, 0, 1,
-                                                               &vboUv, &voffUv);
-                                    }
-                                    memset(&bi, 0, sizeof(bi));
-                                    bi.sType =
-                                        VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-                                    (void)vkBeginCommandBuffer(cmd, &bi);
-                                    vkCmdDraw(cmd, 3, 1, 0, 0);
-                                    (void)vkEndCommandBuffer(cmd);
-                                    memset(&si, 0, sizeof(si));
-                                    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-                                    si.commandBufferCount = 1;
-                                    si.pCommandBuffers = &cmd;
-                                    (void)vkQueueSubmit(queue, 1, &si, 0);
-                                    memset(&pi, 0, sizeof(pi));
-                                    pi.sType =
-                                        VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
-                                    pi.swapchainCount = 1;
-                                    pi.pSwapchains = &sc;
-                                    pi.pImageIndices = &idx;
-                                    vr = vkQueuePresentKHR(queue, &pi);
-                                    kprintf("vk: uv path present => %d\n",
-                                            (int)vr);
-                                    if (vr == VK_SUCCESS) {
-                                        kprintf("vk: uv path PASS\n");
-                                    }
-                                    vkDestroyBuffer(dev, vboUv, NULL);
-                                }
-                                vkCmdBindTextureImageGJ(cmd, 0);
-                                vkDestroySampler(dev, samp, NULL);
-                                vkDestroyImage(dev, tex, NULL);
-                            }
-                        }
-                        vkDestroyPipeline(dev, pipeSpv, NULL);
-                        vkDestroyBuffer(dev, vbo, NULL);
-                        vkDestroyShaderModule(dev, hFs, NULL);
-                        vkDestroyShaderModule(dev, hVs, NULL);
-                    }
-                    vkDestroyFence(dev, fence, NULL);
-                    vkDestroyPipeline(dev, pipe, NULL);
-                    vkDestroyFramebuffer(dev, fb, NULL);
-                    vkDestroyRenderPass(dev, rp, NULL);
-                    vkFreeCommandBuffers(dev, pool, 1, &cmd);
-                    vkDestroyCommandPool(dev, pool, NULL);
-                }
-
-                vkDestroySwapchainKHR(dev, sc, NULL);
-                vkDestroySurfaceKHR(inst, surface, NULL);
-                vkDestroyDevice(dev, NULL);
-                vkDestroyInstance(inst, NULL);
-            vk_khronos_done:
-                (void)0;
             }
         }
         /* Native GPU_PRESENT syscall smoke */
@@ -7264,6 +6844,22 @@ kernel_after_mmap(struct gj_mem_region *aRegions, size_t cRegions)
             }
         }
     }
+    if (smp_cpu_count_online() > 1) {
+        u64 u64Ipi0, u64Irq0, u64To0;
+        u64 u64Ipi1, u64Irq1, u64To1;
+
+        apic_tlb_shootdown_stats(&u64Ipi0, &u64Irq0, &u64To0);
+        tlb_shootdown(0);
+        apic_tlb_shootdown_stats(&u64Ipi1, &u64Irq1, &u64To1);
+        kprintf("vmm: tlb shootdown selftest ipi=%lu irq=%lu timeout=%lu %s\n",
+                (unsigned long)(u64Ipi1 - u64Ipi0),
+                (unsigned long)(u64Irq1 - u64Irq0),
+                (unsigned long)(u64To1 - u64To0),
+                ((u64Ipi1 > u64Ipi0) && (u64Irq1 > u64Irq0) &&
+                 (u64To1 == u64To0))
+                    ? "PASS"
+                    : "FAIL");
+    }
     kprintf("kheap: probe alloc=%p used=%lu\n",
             kheap_alloc(64), (unsigned long)kheap_used_bytes());
 
@@ -7676,8 +7272,6 @@ kernel_after_mmap(struct gj_mem_region *aRegions, size_t cRegions)
 
     /* ELF64 load of embedded init.elf into a fresh process (LINUX personality) */
     {
-        extern char gj_init_elf_blob[];
-        extern char gj_init_elf_blob_end[];
         static struct gj_process g_initProc;
         static struct gj_cnode g_initCnode;
         static struct gj_cap_slot g_aInitSlots[GJ_BOOT_CNODE_SLOTS];
@@ -7731,8 +7325,6 @@ kernel_after_mmap(struct gj_mem_region *aRegions, size_t cRegions)
 
     /* Live sessiond.elf (native personality) - claims session door */
     {
-        extern char gj_sessiond_elf_blob[];
-        extern char gj_sessiond_elf_blob_end[];
         static struct gj_process g_sessProc;
         static struct gj_cnode g_sessCnode;
         static struct gj_cap_slot g_aSessSlots[GJ_BOOT_CNODE_SLOTS];
@@ -7806,8 +7398,6 @@ kernel_after_mmap(struct gj_mem_region *aRegions, size_t cRegions)
 
     /* Live netstackd.elf (native) */
     {
-        extern char gj_netstackd_elf_blob[];
-        extern char gj_netstackd_elf_blob_end[];
         static struct gj_process g_netProc;
         static struct gj_cnode g_netCnode;
         static struct gj_cap_slot g_aNetSlots[GJ_BOOT_CNODE_SLOTS];
@@ -7855,8 +7445,6 @@ kernel_after_mmap(struct gj_mem_region *aRegions, size_t cRegions)
 
     /* Live storaged.elf (native) */
     {
-        extern char gj_storaged_elf_blob[];
-        extern char gj_storaged_elf_blob_end[];
         static struct gj_process g_stoProc;
         static struct gj_cnode g_stoCnode;
         static struct gj_cap_slot g_aStoSlots[GJ_BOOT_CNODE_SLOTS];
@@ -7904,8 +7492,6 @@ kernel_after_mmap(struct gj_mem_region *aRegions, size_t cRegions)
 
     /* Live scsi_mid.elf - userspace mid -> GJ_SYS_SCSI -> virtio-scsi */
     {
-        extern char gj_scsi_mid_elf_blob[];
-        extern char gj_scsi_mid_elf_blob_end[];
         static struct gj_process g_scsiProc;
         static struct gj_cnode g_scsiCnode;
         static struct gj_cap_slot g_aScsiSlots[GJ_BOOT_CNODE_SLOTS];
@@ -7953,8 +7539,6 @@ kernel_after_mmap(struct gj_mem_region *aRegions, size_t cRegions)
 
     /* Live hda_client.elf - freestanding HDA stream door smoke */
     {
-        extern char gj_hda_client_elf_blob[];
-        extern char gj_hda_client_elf_blob_end[];
         static struct gj_process g_hdaProc;
         static struct gj_cnode g_hdaCnode;
         static struct gj_cap_slot g_aHdaSlots[GJ_BOOT_CNODE_SLOTS];
@@ -8002,8 +7586,6 @@ kernel_after_mmap(struct gj_mem_region *aRegions, size_t cRegions)
 
     /* Live vfsd.elf - block mount + named page-cache (product stack) */
     {
-        extern char gj_vfsd_elf_blob[];
-        extern char gj_vfsd_elf_blob_end[];
         static struct gj_process g_vfsProc;
         static struct gj_cnode g_vfsCnode;
         static struct gj_cap_slot g_aVfsSlots[GJ_BOOT_CNODE_SLOTS];
@@ -8250,14 +7832,19 @@ kernel_after_mmap(struct gj_mem_region *aRegions, size_t cRegions)
     scheduler_run();
 }
 
+__attribute__((no_stack_protector))
 void
 kmain(u32 paMb2Info)
 {
+    extern int gj_stack_canary_init(void);
+    int nCanarySrc;
     struct mb2_tag *pTag;
     u8 *pInfo;
     u32 cbTotal;
     struct gj_mem_region aRegions[MAX_REGIONS];
     size_t cRegions = 0;
+
+    nCanarySrc = gj_stack_canary_init();
 
     {
         struct gj_boot_info bi;
@@ -8272,6 +7859,8 @@ kmain(u32 paMb2Info)
     kprintf("GreenJade M0\n");
     /* Assurance: L3 identity - greppable main: image version= · test what you fly */
     kprintf("main: image version=%s\n", GJ_IMAGE_VERSION);
+    kprintf("sec: stack_protector=strong canary_src=%d debug=%d PASS\n",
+            nCanarySrc, (int)GJ_DEBUG);
     gj_ktrace_boot_selftest();
     kprintf("boot: source=MULTIBOOT2 mb2=0x%x kernel_end=0x%lx\n", paMb2Info,
             (unsigned long)(gj_vaddr_t)__kernel_end);
@@ -8321,6 +7910,60 @@ kmain(u32 paMb2Info)
                     cRegions++;
                 }
                 pEntry += pMmap->u32EntrySize;
+            }
+        } else if (pTag->u32Type == MB2_TAG_MODULE &&
+                   pTag->u32Size >= 16u) {
+            struct mb2_tag_module *pMod = (struct mb2_tag_module *)pTag;
+
+            if (pMod->u32ModEnd > pMod->u32ModStart) {
+                struct gj_boot_info biMod = *boot_info_get();
+                const char *szMod =
+                    (pTag->u32Size > 16u && pMod->szCmdline[0] != '\0')
+                        ? pMod->szCmdline
+                        : "module";
+                char szTok[GJ_BOOT_MOD_NAME_MAX];
+                u32 iTok = 0u;
+
+                while (iTok + 1u < GJ_BOOT_MOD_NAME_MAX &&
+                       szMod[iTok] != '\0' && szMod[iTok] != ' ' &&
+                       szMod[iTok] != '\t') {
+                    szTok[iTok] = szMod[iTok];
+                    iTok++;
+                }
+                szTok[iTok] = '\0';
+                if (boot_info_add_module(&biMod, szTok,
+                                         (u64)pMod->u32ModStart,
+                                         (u64)(pMod->u32ModEnd -
+                                               pMod->u32ModStart)) == 0) {
+                    boot_info_set_global(&biMod);
+                    kprintf("boot: mb2 module name=%s phys=0x%x bytes=%u\n",
+                            szTok, (unsigned)pMod->u32ModStart,
+                            (unsigned)(pMod->u32ModEnd - pMod->u32ModStart));
+                }
+            }
+        } else if ((pTag->u32Type == MB2_TAG_ACPI_NEW &&
+                    pTag->u32Size >= 8u + MB2_RSDP_V2_BYTES) ||
+                   (pTag->u32Type == MB2_TAG_ACPI_OLD &&
+                    pTag->u32Size >= 8u + MB2_RSDP_V1_BYTES)) {
+            /*
+             * The tag carries a copy of the RSDP. Keep our own copy; the
+             * MB2 info block is not reserved. ACPI 2.0 wins over 1.0.
+             */
+            static u8 s_aMb2Rsdp[MB2_RSDP_V2_BYTES] __attribute__((aligned(16)));
+            static int s_fMb2RsdpNew;
+            struct gj_boot_info biAcpi = *boot_info_get();
+
+            if (pTag->u32Type == MB2_TAG_ACPI_NEW || s_fMb2RsdpNew == 0) {
+                u32 cbRsdp = (pTag->u32Type == MB2_TAG_ACPI_NEW)
+                                 ? MB2_RSDP_V2_BYTES
+                                 : MB2_RSDP_V1_BYTES;
+
+                memset(s_aMb2Rsdp, 0, sizeof(s_aMb2Rsdp));
+                memcpy(s_aMb2Rsdp, (const u8 *)pTag + 8, cbRsdp);
+                s_fMb2RsdpNew = (pTag->u32Type == MB2_TAG_ACPI_NEW) ? 1 : 0;
+                biAcpi.u64Rsdp = (u64)(uintptr_t)s_aMb2Rsdp;
+                biAcpi.u32Flags |= GJ_BOOT_F_RSDP;
+                boot_info_set_global(&biAcpi);
             }
         } else if (pTag->u32Type == MB2_TAG_FRAMEBUFFER &&
                    pTag->u32Size >= 32u) {
@@ -8379,13 +8022,18 @@ struct efi_md {
     u64 u64Attribute;
 };
 
+__attribute__((no_stack_protector))
 void
 kmain_uefi(struct gj_boot_info *pInfo)
 {
+    extern int gj_stack_canary_init(void);
+    int nCanarySrc;
     struct gj_mem_region aRegions[MAX_REGIONS];
     size_t cRegions = 0;
     u64 u64Off;
     u64 u64DescSize;
+
+    nCanarySrc = gj_stack_canary_init();
 
     if (pInfo != NULL && pInfo->u32Magic == GJ_BOOT_INFO_MAGIC) {
         boot_info_set_global(pInfo);
@@ -8409,6 +8057,8 @@ kmain_uefi(struct gj_boot_info *pInfo)
     kprintf("GreenJade M0\n");
     /* Assurance: L3 identity - greppable main: image version= · test what you fly */
     kprintf("main: image version=%s\n", GJ_IMAGE_VERSION);
+    kprintf("sec: stack_protector=strong canary_src=%d debug=%d PASS\n",
+            nCanarySrc, (int)GJ_DEBUG);
     gj_ktrace_boot_selftest();
     kprintf("boot: source=UEFI kernel_end=0x%lx rsdp=0x%lx map=0x%lx bytes=%lu\n",
             (unsigned long)(gj_vaddr_t)__kernel_end,

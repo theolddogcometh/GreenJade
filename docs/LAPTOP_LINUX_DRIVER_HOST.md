@@ -20,16 +20,16 @@
 | **GPL** | User-installable **GPL userspace ELF** on **their machine** = in policy. GPL **source** stays out of knano TCB. GPL **`.ko` in the GJ kernel** = **G-AC-1** forbidden. |
 | **Adapter** | knano-written `linux/*.h` wrapping `udx_*`. Not a load-time header generator. Not `insmod`. |
 | **`GJ_SYS_DDI`** | **483** (not Linux 103/`klogctl`). **`mmap` 9** = heap/file. BAR = DDI **MAP_BAR**. |
-| **NIC hop** | `rtl8168_udx` **retired**. Do **not** launch. Do **not** deepen ChipCmd. Dual DoD **B OPEN**. T0 = **virtio-net**. `ddi_host` must not write 8168 BAR. |
-| **USB hop** | `xhci_udx` **not** retired. Dual DoD **A OPEN**. Never `USBCMD.RS=1` unless the operator named that experiment. |
-| **Freestanding** | **SKIP** (`GJ_RTL8168_PROBE=0` · `GJ_XHCI_MSC_PROBE=0`). Not Dual DoD close. |
+| **NIC hop** | In-tree `user/drivers/rtl8168_udx` ChipCmd hop is **retired**. Laptop wire uses userspace `r8169_udx` (spawn tag `rtl8168_udx`), loaded from the ESP (`EFI/GREENJADE/drivers/r8169_udx`). `GJ_R8169_EMBED=1` is the bring-up override. OVMF load is proven; the G752 load is not yet flown. Dual DoD **B OPEN**. T0 = **virtio-net**. `ddi_host` must not write 8168 BAR. |
+| **USB hop** | `xhci_udx` **not** retired. Dual DoD **A OPEN**. Operator named **GJ-PERSIST/logs** (2026-12-03): `USBCMD.RS=1` is allowed only for that write; a log file is not Dual DoD A close. |
+| **Freestanding** | NIC **SKIP** (`GJ_RTL8168_PROBE=0`). USB MSC **opt-in** (`GJ_XHCI_MSC_PROBE=1`) links `abandoned/kernel/drv/xhci_msc.c` for the named `GJ-PERSIST/logs` write only. Not Dual DoD close. |
 
 ## G752VT silicon
 
 | Device | PCI ID | Product stance |
 |--------|--------|----------------|
-| Wired NIC | **`10ec:8168`** | Class slot **vacant**. Nobody programs BAR until a userspace NIC ELF exists. |
-| USB xHCI | **`8086:a12f`** (`00:14.0`) | `xhci_udx` residual. RS-off. USB 3.0 ports only. |
+| Wired NIC | **`10ec:8168`** | Userspace `r8169_udx` ELF (spawn tag `rtl8168_udx`; loaded from the ESP). Retired in-tree `rtl8168_udx` ChipCmd hop does not run. |
+| USB xHCI | **`8086:a12f`** (`00:14.0`) | `xhci_udx` residual. `USBCMD.RS=1` allowed only for named `GJ-PERSIST/logs` write. USB 3.0 ports only. |
 | IOMMU | VT-d translated under Linux | Product DMA is windows, not identity-forever. |
 | Serial | No DB9 | Panel + stick logs. |
 

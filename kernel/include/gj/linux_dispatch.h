@@ -332,6 +332,10 @@ i64 gj_linux_hot_rt_sigaction(struct gj_linux_regs *pRegs);
 i64 gj_linux_hot_rt_sigprocmask(struct gj_linux_regs *pRegs);
 i64 gj_linux_hot_rt_sigreturn(struct gj_linux_regs *pRegs);
 
+struct gj_syscall_regs;
+/** Deliver pending unblocked Linux user signal via rt_sigframe before sysretq. */
+void gj_linux_signal_deliver_on_sysret(struct gj_syscall_regs *pRegs);
+
 /* Sched policy / affinity */
 i64 gj_linux_hot_sched_getscheduler(struct gj_linux_regs *pRegs);
 i64 gj_linux_hot_sched_setscheduler(struct gj_linux_regs *pRegs);

@@ -42,8 +42,8 @@ Clone → build → run. Artifacts land under `build/` (local only).
 ```sh
 git clone git@github.com:theolddogcometh/GreenJade.git
 cd GreenJade
-make            # → build/greenjade.elf
-make run        # QEMU, serial on stdio
+make            # → build/greenjade.elf and build/gjblobs.img
+make run        # QEMU (defaults GJ_SMP=2 for the two-core floor), serial on stdio
 # or: make smoke
 ```
 
@@ -52,9 +52,9 @@ make run        # QEMU, serial on stdio
 ## Quick start (M0 — Multiboot2 + QEMU)
 
 ```sh
-make            # → build/greenjade.elf
+make            # → build/greenjade.elf and build/gjblobs.img
 make userland   # init, shell, ld-gj, libcgj, servers
-make run        # QEMU q35 + virtio, serial on stdio
+GJ_SMP=2 make run   # QEMU q35 + virtio, serial on stdio; floor needs two cores
 GJ_SMP=4 make run
 make smoke      # Multiboot + OVMF + packaging + license gate
 make clean
@@ -97,11 +97,11 @@ Product direction is **ABI-first** (Linux-shaped **userspace** drivers over hot+
 | Layer | Role | Claim |
 |-------|------|--------|
 | **Linux-shaped userspace** | Option C ABI, libcgj, servers | Product path for apps |
-| **DDI / UDX hosts** | `rtl8168_udx` · `xhci_udx` · `ddi_host_gj` | Dual DoD **B** (NIC) / **A** (USB) product direction |
+| **DDI / UDX hosts** | `r8169_udx` from the ESP (spawn tag `rtl8168_udx`) · `xhci_udx` · `ddi_host_gj` | Dual DoD **B** (NIC) / **A** (USB) product direction |
 | **Soft module path** | Host-collected `.ko` via ksym (eng) | **Soft ≠ product**; **G-AC-1** no `.ko` product AC |
-| **Freestanding class** | `rtl8168` / `xhci_msc` | **SKIP** default (`GJ_RTL8168_PROBE=0` · `GJ_XHCI_MSC_PROBE=0`) |
-| **T0 product net (QEMU)** | **virtio-net** | QEMU/CI. Laptop wire is **UDX** (`rtl8168_udx`) |
-| **Fly bar** | `GJ_IMAGE_VERSION` | Semver fly stamp — **0.1.481** hardware-test image, not yet host-probed. **0.1.480** glass was `LNK=0`. Dual DoD **A** RS-off · **B** OPEN. **0.2.0** reserved |
+| **Freestanding class** | `rtl8168` SKIP (`GJ_RTL8168_PROBE=0`). `xhci_msc` opt-in (`GJ_XHCI_MSC_PROBE=1`) for GJ-PERSIST/logs only | Not Dual DoD close |
+| **T0 product net (QEMU)** | **virtio-net** | QEMU/CI. Laptop wire is **`r8169_udx`**, loaded from the ESP. Userspace ELFs load from `gjblobs.img`. Current stack is kernel `net_tcp` |
+| **Fly bar** | `GJ_IMAGE_VERSION` | Current stamp is recorded in [docs/FLYLOG.md](docs/FLYLOG.md). Dual DoD **A/B OPEN**. **0.2.0** reserved |
 
 **First DUT:** ASUS ROG **G752VT** — NIC `10ec:8168`, xHCI `8086:a12f`, lab static **10.200.125.50**.
 
@@ -109,10 +109,10 @@ Product direction is **ABI-first** (Linux-shaped **userspace** drivers over hot+
 
 | # | Goal | Path | Status |
 |---|------|------|--------|
-| **A** | Linux-shaped USB | `xhci_udx` + DDI | **OPEN** — RS-off park (177 host `PASS rs=0`); never `USBCMD.RS=1`; USB path OPEN |
-| **B** | Linux-shaped NIC + stack + sshd | `rtl8168_udx` → kernel `net_tcp` → **OpenSSH 10.5** (Linux ABI) | **OPEN** until host **interactive login**. **0.1.479** VFIO (ELF `757d4865…`, not a flash): login shell took one typed line (`#` prompt, `GJHELLO`, ssh exit 0, client transfer 0.4 s). sftp put+get matched for 7 bytes and 4096 bytes. scp put and a second-connection get matched the 7-byte file (OpenSSH 9.6 SFTP mode). The first boot of each transfer missed `Authenticated`; the relaunch is the score. USB write not run. **0.2.0** reserved. Soft lamps ≠ close |
+| **A** | Linux-shaped USB | `xhci_udx` + DDI | **OPEN** until host USB path. `USBCMD.RS=1` is allowed only for the named GJ-PERSIST/logs write. A log file is not close |
+| **B** | Linux-shaped NIC + stack + sshd | ESP-loaded `r8169_udx` → kernel `net_tcp` → **OpenSSH 10.5** (Linux ABI) | **OPEN** until host **interactive login** (PTY). Current hardware record is [docs/FLYLOG.md](docs/FLYLOG.md) stamp **0.1.802**: ping up, hwtest key refused, no banner, ping down. **0.2.0** reserved. Soft lamps ≠ close |
 
-**Lab status (honest):** Current stamp is `GJ_IMAGE_VERSION`, recorded in [docs/FLYLOG.md](docs/FLYLOG.md). Do not treat a baked N as the fly bar. **0.1.481** and **0.1.480** are archived pack notes. VFIO **0.1.479** had a scripted login shell and sftp/scp get/put. That is not login close and not **0.2.0**. Dual DoD A **OPEN** until a host USB path. Dual DoD B **OPEN** until interactive SSH login. Soft ≠ product; **G-AC-1**. Backlog: [docs/TODO.md](docs/TODO.md) · [docs/ASSURANCE_LITE.md](docs/ASSURANCE_LITE.md).
+**Lab status (honest):** Current stamp is `GJ_IMAGE_VERSION`, recorded in [docs/FLYLOG.md](docs/FLYLOG.md). Do not treat a baked N as the fly bar. Dual DoD A **OPEN** until a host USB path. Dual DoD B **OPEN** until interactive SSH login. Soft ≠ product; **G-AC-1**. Backlog: [docs/TODO.md](docs/TODO.md) · [docs/ASSURANCE_LITE.md](docs/ASSURANCE_LITE.md).
 
 ```sh
 make collect-linux-drivers   # host .ko → build/linux-drivers/ (+ NEEDED-DRIVERS)
@@ -135,7 +135,7 @@ On boot, GOP **left pane** is split: top **STATUS (static)** holds, bottom **STA
 | 7 | `IP 10.200.125.50 :22` |
 | 8 | `DoD A=OPEN B=OPEN` |
 
-Abandoned in-kernel rtl/xhci_msc/linux_*_soft live in `./abandoned` (not linked).
+Abandoned in-kernel rtl and linux_*_soft live in `./abandoned` and stay unlinked. `abandoned/kernel/drv/xhci_msc.c` is linked for the named GJ-PERSIST/logs write only.
 
 ---
 
@@ -162,7 +162,8 @@ Abandoned in-kernel rtl/xhci_msc/linux_*_soft live in `./abandoned` (not linked)
 | [Solaris remaining](docs/SOLARIS_STYLE_REMAINING.md) | Untyped, CDT, map cookie |
 | [x86_64 Intel platform](docs/X86_64_INTEL_PLATFORM.md) | UEFI, VT-d, x2APIC, TSC |
 | [HCL](docs/HCL.md) | Hardware tiers T0–T3 + install checklist |
-| [HW test tomorrow](docs/HWTEST_TOMORROW.md) | Operator checklist for DUT media |
+| [Fly log](docs/FLYLOG.md) | Live per-stamp hardware-test record (`0.1.482` onward) |
+| [HW test tomorrow (archive)](docs/HWTEST_TOMORROW.md) | Archived pre-`0.1.482` checklist (superseded by `docs/FLYLOG.md`) |
 | [UDX Linux porter](docs/UDX_LINUX_PORTER.md) | Userspace driver API |
 | [Implementation](docs/IMPLEMENTATION.md) / [TODO](docs/TODO.md) | Coding phases |
 | [Deck Top 50 matrix](matrix/deck-top50-TEMPLATE.md) | Adoption tracking |

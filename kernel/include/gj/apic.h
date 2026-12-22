@@ -180,10 +180,22 @@ void apic_ipi_tlb_irq(void);
 
 /**
  * Broadcast TLB shootdown for one page (or full CR3 reload if va==0).
- * Other online CPUs invlpg / reload; local CPU is assumed already invalidated.
- * Product requirement: P-SMP-5 reliable shootdown for cross-CPU unmap.
+ * Other online CPUs invlpg / reload; local CPU is invalidated too.
+ * Product requirement: P-SMP-5 / G-AS-4 reliable shootdown for cross-CPU unmap.
  */
 void tlb_shootdown(gj_vaddr_t va);
+
+/**
+ * Address-space-filtered TLB shootdown (G-AS-4).
+ * When u64TargetCr3 != 0, only ready remote CPUs currently executing
+ * u64TargetCr3 receive an IPI; when u64TargetCr3 == 0 (kernel/shared VA),
+ * all ready unparked remote CPUs receive an IPI. Must NOT be called while
+ * holding g_VmmLock (may spin with IRQs enabled or service peer IPIs inline).
+ */
+void tlb_shootdown_as(u64 u64TargetCr3, gj_vaddr_t va);
+
+/** Read TLB shootdown counters (ipis sent, irqs serviced, timeouts). */
+void apic_tlb_shootdown_stats(u64 *pIpis, u64 *pIrqs, u64 *pTimeouts);
 
 /**
  * Send reschedule IPI to a CPU slot (wake HLT / nudge schedule).

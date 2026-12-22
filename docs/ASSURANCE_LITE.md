@@ -30,8 +30,8 @@ Soft≠product: `assurance-check` **PASS** ≠ Dual DoD **A/B** close (still nee
 |---------|----------------|-------------------|
 | **H1** | `net_eth_poll();` call in timer/apic/x2apic/irq_msix | Permanent hazard; not DoD close |
 | **H3** | Missing `thread_exit_process` process+thread wiring | Permanent hazard; not DoD close |
-| **Freestanding SKIP defaults** | `GJ_RTL8168_PROBE` or `GJ_XHCI_MSC_PROBE` default ≠ **0** in `config.h` | Freestanding class drivers **not product** |
-| **Freestanding SKIP deepen** | Missing `#ifndef` guards; live `kernel/drv/rtl8168.c` / `xhci_msc.c` without SKIP, **or** those files missing from both `kernel/` and `abandoned/` | SKIP = process law, not Dual DoD close. Abandoned + not linked is PASS. |
+| **Freestanding SKIP defaults** | `GJ_RTL8168_PROBE` default ≠ **0**. `GJ_XHCI_MSC_PROBE` default neither **0** nor **1** | NIC class SKIP. USB MSC **1** is the named GJ-PERSIST/logs exception, not Dual DoD A |
+| **Freestanding SKIP deepen** | Missing `#ifndef` guards; live `kernel/drv/rtl8168.c` without SKIP; `xhci_msc.c` missing from both `kernel/` and `abandoned/` | Abandoned rtl + not linked is PASS. Linked abandoned `xhci_msc.c` is PASS only with `GJ_XHCI_MSC_PROBE=1` and Dual DoD A OPEN |
 | **freestanding_no_exec** | `GJ_SOFT_MODULE_RUN_INIT` default ≠ **0**. Live `kernel/mm/linux_module.c` without G-AC-1 honesty (abandoned copy is leftover, not linked) | Soft SKIP `.ko` init in kernel; eng residual |
 | **UDX product path** | Missing `user/udx` / class hosts / product-direction honesty (G-AC-1 · Soft≠product · freestanding SKIP · virtio T0) | Product drivers = **userspace UDX+ABI** |
 | **UDX deepen** | Missing surface headers (ddi/pci/host/…) · runtime src · `xhci_udx` README parity · thin host `.c` Soft!=product / freestanding SKIP honesty | Headers/src/hosts ≠ product AC; Soft residual |
@@ -70,9 +70,9 @@ See [ABI_FIRST_PIVOT.md](ABI_FIRST_PIVOT.md).
 | **G-AC-1** | No Linux `.ko` binary runs **in the kernel as product**. |
 | **Product drivers** | Linux-shaped **userspace** over hot+cold ABI / DDI·UDX / caps. |
 | **Soft residual** | `RUN_INIT=0` / `freestanding_no_exec` = eng only. Soft≠product. |
-| **Freestanding class** | Default **SKIP**: `GJ_RTL8168_PROBE=0` · `GJ_XHCI_MSC_PROBE=0`. Not product. |
-| **T0 product net** | **virtio-net** on QEMU. Laptop wire is **rtl8168_udx**. |
-| **Product drivers (hosts)** | Userspace **UDX/DDI** (`rtl8168_udx` / `xhci_udx` …) over hot+cold ABI. |
+| **Freestanding class** | NIC **SKIP**: `GJ_RTL8168_PROBE=0`. USB MSC **opt-in**: `GJ_XHCI_MSC_PROBE=1` for GJ-PERSIST/logs only. Not Dual DoD close. |
+| **T0 product net** | **virtio-net** on QEMU. Laptop wire is embedded **r8169_udx** (spawn tag `rtl8168_udx`). Current stack is kernel `net_tcp`. |
+| **Product drivers (hosts)** | Userspace **UDX/DDI** (`r8169_udx` / `xhci_udx` …) over hot+cold ABI. |
 | **Lab dual DoD B** | UDX NIC + stack + sshd. L3 arping/ping/banner are **proven-class**. Close is host **interactive SSH login**. |
 | **Bar3** | [STEAM_BAR3_STATUS.md](STEAM_BAR3_STATUS.md) **only**. |
 | **L1 vs Dual DoD** | `make assurance-check` is **L1 process** only — **never** Dual DoD A/B close. |

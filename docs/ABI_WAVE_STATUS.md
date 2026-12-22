@@ -2,7 +2,7 @@
 
 | Field | Value |
 |-------|--------|
-| **As of** | Current stamp is `GJ_IMAGE_VERSION`, recorded in [FLYLOG.md](FLYLOG.md). Dual DoD ([TODO.md](TODO.md) Current track): **A** **OPEN** (RS-off park) · **B** **OPEN** until host **interactive SSH login**. **v0.1.184** is historical, not the live bar. Banner / ARP / ping / PK_OK / SUCCESS ≠ close. Freestanding class **SKIP** default. Soft ≠ product · **G-AC-1** · **0.2.0** reserved |
+| **As of** | Current stamp is `GJ_IMAGE_VERSION`, recorded in [FLYLOG.md](FLYLOG.md). Dual DoD ([TODO.md](TODO.md) Current track): **A** **OPEN** until host USB path · **B** **OPEN** until host **interactive SSH login**. **v0.1.184** is historical, not the live bar. Banner / ARP / ping / PK_OK / SUCCESS ≠ close. NIC class **SKIP**. USB MSC opt-in for GJ-PERSIST/logs only. Soft ≠ product · **G-AC-1** · **0.2.0** reserved |
 | **Law** | Dual **MIT OR Apache-2.0** only; **no GPL** in tree; **G-AC-1** — **not** Linux `.ko`; **Linux-SHAPED UDX** only |
 | **Normative pivot** | [ABI_FIRST_PIVOT.md](ABI_FIRST_PIVOT.md) |
 | **Coding backlog** | [TODO.md](TODO.md) § *Current track* |
@@ -14,7 +14,7 @@
 | **Module path** | [LINUX_MODULE_PATH.md](LINUX_MODULE_PATH.md) — soft loader / staged `.ko`; **not** product AC |
 | **pci_dev plan** | [PCI_DEV_SOFT_LAYOUT.md](PCI_DEV_SOFT_LAYOUT.md) — hostish **0xb40** Strategy A (real probe soft PASS) |
 
-**Honesty rule:** greppable soft PASS / scaffold / soft bridge ≠ product DoD. Dual laptop DoD **A** (USB UDX) stays **OPEN**. Dual DoD **B** (NIC UDX) has **L3 ARP + ping proven** (2026-08-14) and stays **OPEN** until host **interactive SSH login**. Soft lamps do not close either. Bar3: [STEAM_BAR3_STATUS.md](STEAM_BAR3_STATUS.md). T0 product net on QEMU = **virtio**; laptop wire = **UDX**. Freestanding `xhci_msc` / `rtl8168` = **SKIP default**. Soft listen **:22** ≠ host banner. Banner / PK_OK / SUCCESS ≠ login. **G-AC-1.** **Soft ≠ product.** No test-panel photo IDs in public docs. Current stamp is `GJ_IMAGE_VERSION` / [FLYLOG.md](FLYLOG.md). **v0.1.184** is historical.
+**Honesty rule:** greppable soft PASS / scaffold / soft bridge ≠ product DoD. Dual laptop DoD **A** (USB UDX) stays **OPEN**. Dual DoD **B** (NIC UDX) has **L3 ARP + ping proven** (2026-08-14) and stays **OPEN** until host **interactive SSH login**. Soft lamps do not close either. Bar3: [STEAM_BAR3_STATUS.md](STEAM_BAR3_STATUS.md). T0 product net on QEMU = **virtio**; laptop wire = embedded **`r8169_udx`**. Freestanding `rtl8168` = **SKIP**. `xhci_msc` is opt-in for GJ-PERSIST/logs only. Soft listen **:22** ≠ host banner. Banner / PK_OK / SUCCESS ≠ login. **G-AC-1.** **Soft ≠ product.** No test-panel photo IDs in public docs. Current stamp is `GJ_IMAGE_VERSION` / [FLYLOG.md](FLYLOG.md). **v0.1.184** is historical.
 
 **G-AC-1 restated (2026-08-06):** **No Linux `.ko` binary runs in the kernel** as product. Product drivers = **userspace** Linux-shaped hosts over **hot + cold** ABI / DDI·UDX. Soft kernel path with **`freestanding_no_exec`** = eng residual (no in-kernel `.ko` init), **not** “never use Linux drivers.” In-kernel “r8169 owns the wire” is **not** product AC. Freestanding rtl/USB are **demoted** (default **SKIP**) — Dual DoD **B** is **not** freestanding net climb; close only via host **interactive SSH login** on UDX NIC wire. Bind/wire/banner ≠ login. See [TODO.md](TODO.md) · [ABI_FIRST_PIVOT.md](ABI_FIRST_PIVOT.md).
 
@@ -22,7 +22,7 @@
 
 ## Wave note — 2026-08-14 · flash bar **v0.1.136** (ABI/UDX Dual DoD; L3 ARP/ping)
 
-**Dual DoD (normative: [TODO.md](TODO.md) § Current track):** **A** Linux-shaped **USB** via **UDX/DDI** (`xhci_udx` …) **OPEN** (RS-off; never `USBCMD.RS=1`). **B** Linux-shaped **NIC** via **UDX/DDI** (`rtl8168_udx` …) **OPEN** until host **interactive SSH login**. Laptop **ARP + ping proven** on lab **10.200.125.50**. **Not** freestanding MSC / freestanding rtl / in-kernel `.ko` wire. Soft ≠ product · **G-AC-1** · dual **MIT OR Apache-2.0**.
+**Dual DoD (normative: [TODO.md](TODO.md) § Current track):** **A** Linux-shaped **USB** via **UDX/DDI** (`xhci_udx` …) **OPEN** until host USB path. `USBCMD.RS=1` is allowed only for the named GJ-PERSIST/logs write. **B** Linux-shaped **NIC** via embedded **`r8169_udx`** **OPEN** until host **interactive SSH login**. Laptop **ARP + ping proven** on lab **10.200.125.50**. **Not** in-kernel `.ko` wire. Soft ≠ product · **G-AC-1** · dual **MIT OR Apache-2.0**.
 
 **Progress note (Soft≠product):** Fly **v0.1.136** — VT-d context **TT=multi_level** + identity SLPT + firmware TES disarm unblocked NIC DMA (glass 0.1.122 class was Own-all + FOVW + cookie `deadbeef`). Operator reports **arping and ping return**. Dual DoD **B** not closed (sshd). Dual DoD **A** not closed (no BOT).
 
@@ -45,7 +45,7 @@
 | **Soft ≠ product** | Soft lamps ≠ product close |
 | **G-AC-1** | No Linux `.ko` in-kernel as product |
 | **Freestanding rtl** | **SKIP** (`GJ_RTL8168_PROBE=0`) — not Dual DoD **B** |
-| **Freestanding USB** | **SKIP** (`GJ_XHCI_MSC_PROBE=0`) — not Dual DoD **A** |
+| **Freestanding USB** | **OPT-IN** (`GJ_XHCI_MSC_PROBE=1`) for GJ-PERSIST/logs — not Dual DoD **A** |
 | **Soft `.ko` init** | **SKIP exec** all staged `.ko` (`freestanding_no_exec`) |
 | **Dual DoD A** | **UDX product OPEN** (`xhci_udx` + DDI) |
 | **Dual DoD B** | **UDX product OPEN** until host **interactive SSH login** — laptop **ARP + ping proven** |
@@ -139,13 +139,13 @@ Also: boot/runtime **bar3 honesty spam** stripped from kprintf → [STEAM_BAR3_S
 | `process_linux_fork` / soft wait | Yes | **Soft** fork-wait | Not full COW/session product |
 | `personality_gj` userspace scaffold | Yes | **Soft scaffold** | Not cold-door default |
 | `devmgr_soft` + `gj/devmgr.h` | Yes | **Soft inventory + real PCI scan** | Soft table; **no** live CNode cap mint |
-| **`GJ_SYS_DDI` (103) / `ddi_door`** | Yes | **Wave D live soft door** | SCAN/GET/OPEN/MAP_BAR soft; product grants **OPEN** |
+| **`GJ_SYS_DDI` (483) / `ddi_door`** | Yes | **Wave D live soft door** | SCAN/GET/OPEN/MAP_BAR soft; product grants **OPEN** |
 | `vmm_map_user_device` | Yes | **Soft user MMIO map** | Used by MAP_BAR; not full MMIO_FRAME cap story |
 | UDX host bind (SCAN/GET/OPEN/MAP_BAR) | Yes | **Wave D soft bind** | Matches kernel ops; product mint **OPEN** |
-| `rtl8168_udx` userspace host | Yes | **Product NIC host** (UDX) | L3 ARP/ping documented; Dual DoD **B OPEN** until interactive SSH; TX/RX lamps ≠ close |
-| `xhci_udx` userspace host | Yes | **Product USB host** (UDX) | RS-off park; Dual DoD **A OPEN** until host USB path; scratchpad ≠ close |
+| `r8169_udx` userspace host (slot tag `rtl8168_udx`) | Yes (out-of-tree `GJ_R8169_SRC`; loaded from the ESP) | **Product NIC host** (UDX); in-tree `rtl8168_udx` ChipCmd hop retired | L3 ARP/ping documented; Dual DoD **B OPEN** until interactive SSH; TX/RX lamps / `echo` ≠ close |
+| `xhci_udx` userspace host | Yes | **Product USB host** (UDX) | `USBCMD.RS=1` allowed only for named `GJ-PERSIST/logs` write; Dual DoD **A OPEN** until host USB path; scratchpad / log file ≠ close |
 | virtio-net / virtio-blk T0 | Yes | Product T0 path | CI/smoke gate |
-| In-kernel `xhci_msc` | **No** | `./abandoned`, **not linked**; default **SKIP** | **Never** Dual DoD **A** |
+| In-kernel `xhci_msc` | `abandoned/kernel/drv/xhci_msc.c` | Linked only under `GJ_XHCI_MSC_PROBE=1` for named `GJ-PERSIST/logs` write | **Never** Dual DoD **A** |
 | In-kernel `rtl8168` | **No** | `./abandoned`, **not linked**; default **SKIP** | **Never** Dual DoD **B** / T0 product net |
 | Linux `.ko` / GPL drivers | **Forbidden** as product AC | **G-AC-1** | **Never** bar3-by-`.ko` — UDX shape for product |
 | Soft module path (r8169) | Yes | **Soft eng residual** | REAL+SOFT1 lamps; **not** product AC; **D7** eng OPEN only |

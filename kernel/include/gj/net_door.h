@@ -285,6 +285,15 @@ void net_door_udx_tx_set_ack(u16 u16Sport, u16 u16Dport, u32 u32Ack);
 /** Non-zero when ETH_UDX_READY armed (product UDX L2 soft). Soft!=product. */
 int net_door_udx_ready(void);
 
+struct gj_process;
+
+/**
+ * Bind the sole UDX NIC class-owner process and mint its GJ_CAP_SLOT_NET_UDX
+ * endpoint capability so only that process may invoke ETH_UDX_READY,
+ * ETH_SET_MAC, ETH_INJECT, and ETH_TX_PULL on NR 480.
+ */
+gj_status_t net_door_grant_udx_owner(struct gj_process *pProc);
+
 /**
  * One-shot init of ownership/soft counters. Safe to re-call (idempotent soft).
  * Call from kmain after virtio-net probe path (device may still be absent).

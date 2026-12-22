@@ -143,6 +143,7 @@
 #include <gj/process.h>
 /* process_waitid_soft / process_wait4 used by waitid */
 #include <gj/string.h>
+#include <gj/syscall.h>
 #include <gj/thread.h>
 #include <gj/timer.h>
 #include <gj/user_access.h>
@@ -2829,21 +2830,99 @@ gj_linux_hot_shutdown(struct gj_linux_regs *pRegs)
     return net_lo_shutdown(i64Fd, nHow);
 }
 
-/* Signal/timer stubs for glibc/wine bring-up (no delivery yet). */
+/* Linux x86_64 rt_sigframe / ucontext / siginfo layouts (public ABI). */
+struct gj_linux_sigcontext {
+    u64 u64R8;
+    u64 u64R9;
+    u64 u64R10;
+    u64 u64R11;
+    u64 u64R12;
+    u64 u64R13;
+    u64 u64R14;
+    u64 u64R15;
+    u64 u64Rdi;
+    u64 u64Rsi;
+    u64 u64Rbp;
+    u64 u64Rbx;
+    u64 u64Rdx;
+    u64 u64Rax;
+    u64 u64Rcx;
+    u64 u64Rsp;
+    u64 u64Rip;
+    u64 u64Eflags;
+    u16 u16Cs;
+    u16 u16Gs;
+    u16 u16Fs;
+    u16 u16Ss;
+    u64 u64Err;
+    u64 u64Trapno;
+    u64 u64Oldmask;
+    u64 u64Cr2;
+    u64 u64Fpstate;
+    u64 aReserved[8];
+};
+
+struct gj_linux_ucontext {
+    u64 u64Flags;
+    u64 u64Link;
+    u64 u64SsSp;
+    i32 i32SsFlags;
+    u32 u32SsPad;
+    u64 u64SsSize;
+    struct gj_linux_sigcontext mctx;
+    u64 u64Sigmask;
+};
+
+struct gj_linux_siginfo {
+    i32 i32Signo;
+    i32 i32Errno;
+    i32 i32Code;
+    u32 u32Pad;
+    u8  aFields[112];
+};
+
+struct gj_rt_sigframe {
+    u64 u64Pretcode;             /* +0: sa_restorer popped by handler ret */
+    struct gj_linux_ucontext uc; /* +8: RSP at rt_sigreturn entry */
+    struct gj_linux_siginfo info;
+};
+
 static u8 g_aSigMask[8];
 static u32 g_u32HotSigchldActLog;
+static u32 g_u32HotSigDeliverLog;
+static u32 g_u32HotSigReturnLog;
+
+static u64
+hot_load_u64_le(const u8 *p)
+{
+    u64 v = 0ull;
+    u32 i;
+
+    for (i = 0u; i < 8u; i++) {
+        v |= ((u64)p[i]) << (i * 8u);
+    }
+    return v;
+}
+
+static void
+hot_store_u64_le(u8 *p, u64 v)
+{
+    u32 i;
+
+    for (i = 0u; i < 8u; i++) {
+        p[i] = (u8)((v >> (i * 8u)) & 0xffu);
+    }
+}
 
 i64
 gj_linux_hot_rt_sigaction(struct gj_linux_regs *pRegs)
 {
-    /* Store sa_handler on the calling USER PCB (wait-pid child, not pid 1). */
+    /* Store full 32-byte Linux x86_64 sigaction on the calling USER PCB. */
     u8 aOld[32];
     u8 aAct[32];
-    u32 i;
     u32 u32Sig;
     struct gj_process *pProc;
     struct gj_thread *pCur;
-    u64 u64Old = 0;
 
     hot_soft_enter(HOT_SOFT_GRP_SIG, pRegs);
     if (pRegs == NULL) {
@@ -2861,52 +2940,41 @@ gj_linux_hot_rt_sigaction(struct gj_linux_regs *pRegs)
     if (pProc == NULL) {
         pProc = hot_calling_proc();
     }
+    memset(aOld, 0, sizeof(aOld));
     if (pProc != NULL) {
-        u64Old = pProc->aSigHandler[u32Sig];
-    }
-    for (i = 0; i < sizeof(aOld); i++) {
-        aOld[i] = 0;
-    }
-    {
-        u32 iB;
-        u64 u64H = u64Old;
-
-        for (iB = 0; iB < 8; iB++) {
-            aOld[iB] = (u8)(u64H & 0xffu);
-            u64H >>= 8;
-        }
+        hot_store_u64_le(aOld + 0, pProc->aSigHandler[u32Sig]);
+        hot_store_u64_le(aOld + 8, pProc->aSigFlags[u32Sig]);
+        hot_store_u64_le(aOld + 16, pProc->aSigRestorer[u32Sig]);
+        hot_store_u64_le(aOld + 24, pProc->aSigMask[u32Sig]);
     }
     if (pRegs->u64Arg2 != 0) {
         if (user_range_ok(pRegs->u64Arg2, 32)) {
             (void)copy_to_user(pRegs->u64Arg2, aOld, 32);
         } else {
-            memset((void *)(gj_vaddr_t)pRegs->u64Arg2, 0, 32);
-            memcpy((void *)(gj_vaddr_t)pRegs->u64Arg2, aOld, 8);
+            memcpy((void *)(gj_vaddr_t)pRegs->u64Arg2, aOld, 32);
         }
     }
     if (pRegs->u64Arg1 != 0 && pProc != NULL) {
-        for (i = 0; i < sizeof(aAct); i++) {
-            aAct[i] = 0;
-        }
-        if (user_range_ok(pRegs->u64Arg1, 8)) {
+        memset(aAct, 0, sizeof(aAct));
+        if (user_range_ok(pRegs->u64Arg1, 32)) {
+            (void)copy_from_user(aAct, pRegs->u64Arg1, 32);
+        } else if (user_range_ok(pRegs->u64Arg1, 8)) {
             (void)copy_from_user(aAct, pRegs->u64Arg1, 8);
         } else {
-            memcpy(aAct, (const void *)(gj_vaddr_t)pRegs->u64Arg1, 8);
+            memcpy(aAct, (const void *)(gj_vaddr_t)pRegs->u64Arg1, 32);
         }
-        {
-            u64 u64H = 0;
-            u32 iB;
-
-            for (iB = 0; iB < 8; iB++) {
-                u64H |= ((u64)aAct[iB]) << (iB * 8);
-            }
-            pProc->aSigHandler[u32Sig] = u64H;
-            if (u32Sig == GJ_SIGCHLD && g_u32HotSigchldActLog < 8u) {
-                g_u32HotSigchldActLog++;
-                kprintf_inv("linux: rt_sigaction SIGCHLD pid=%u h=0x%lx "
-                        "Dual DoD B OPEN\n",
-                        process_wait_pid_of(pProc), (unsigned long)u64H);
-            }
+        pProc->aSigHandler[u32Sig] = hot_load_u64_le(aAct + 0);
+        pProc->aSigFlags[u32Sig] = hot_load_u64_le(aAct + 8);
+        pProc->aSigRestorer[u32Sig] = hot_load_u64_le(aAct + 16);
+        pProc->aSigMask[u32Sig] = hot_load_u64_le(aAct + 24);
+        if (u32Sig == GJ_SIGCHLD && g_u32HotSigchldActLog < 8u) {
+            g_u32HotSigchldActLog++;
+            kprintf_inv("linux: rt_sigaction SIGCHLD pid=%u h=0x%lx "
+                        "flags=0x%lx restorer=0x%lx Dual DoD B OPEN\n",
+                        process_wait_pid_of(pProc),
+                        (unsigned long)pProc->aSigHandler[u32Sig],
+                        (unsigned long)pProc->aSigFlags[u32Sig],
+                        (unsigned long)pProc->aSigRestorer[u32Sig]);
         }
     }
     return 0;
@@ -2997,13 +3065,194 @@ gj_linux_hot_rt_sigprocmask(struct gj_linux_regs *pRegs)
     return 0;
 }
 
+void
+gj_linux_signal_deliver_on_sysret(struct gj_syscall_regs *pRegs)
+{
+    struct gj_cpu *pCpu;
+    struct gj_thread *pCur;
+    struct gj_process *pProc;
+    u32 u32Sig;
+    u64 u64H;
+    u64 u64Restorer;
+    u64 u64Flags;
+    u64 u64FrameSp;
+    struct gj_rt_sigframe frame;
+
+    if (pRegs == NULL || pRegs->u64Nr == (u64)LINUX_NR_rt_sigreturn) {
+        return;
+    }
+    pCur = thread_current();
+    if (hot_thr_is_user(pCur) == 0 || pCur->pProc == NULL) {
+        return;
+    }
+    pProc = pCur->pProc;
+    if (pProc->u32Personality != (u32)GJ_PERSONALITY_LINUX ||
+        pProc->u32Alive == 0u || pProc->u64SigPending == 0ull) {
+        return;
+    }
+    pCpu = cpu_current();
+    if (pCpu == NULL || pCpu->u64UserRip < GJ_USER_VA_BASE ||
+        pCpu->u64UserRip >= GJ_USER_VA_END ||
+        pCpu->u64UserRsp < GJ_USER_VA_BASE + 128ull + sizeof(frame)) {
+        return;
+    }
+    for (u32Sig = 1u; u32Sig < GJ_PROC_NSIG; u32Sig++) {
+        u64 u64Bit = 1ull << u32Sig;
+        u64 u64MaskBit = 1ull << (u32Sig - 1u);
+        int fForced;
+
+        if ((pProc->u64SigPending & u64Bit) == 0ull) {
+            continue;
+        }
+        fForced = ((pProc->u64SigForceDeliver & u64Bit) != 0ull) ? 1 : 0;
+        if (!fForced && (pProc->u64SigBlocked & u64MaskBit) != 0ull) {
+            continue;
+        }
+        u64H = pProc->aSigHandler[u32Sig];
+        u64Flags = pProc->aSigFlags[u32Sig];
+        u64Restorer = pProc->aSigRestorer[u32Sig];
+        if (u64H < GJ_USER_VA_BASE || u64H >= GJ_USER_VA_END) {
+            continue;
+        }
+        /* Real Linux x86_64 rt_sigframe requires SA_RESTORER user VA. */
+        if ((u64Flags & GJ_LINUX_SA_RESTORER) == 0ull ||
+            u64Restorer < GJ_USER_VA_BASE || u64Restorer >= GJ_USER_VA_END) {
+            continue;
+        }
+        /* Clear red zone (128 B) and align so (RSP % 16 == 8) at handler entry. */
+        u64FrameSp = ((pCpu->u64UserRsp - 128ull - sizeof(frame)) & ~15ull) -
+                     8ull;
+        if (!user_range_ok(u64FrameSp, sizeof(frame))) {
+            return;
+        }
+        memset(&frame, 0, sizeof(frame));
+        frame.u64Pretcode = u64Restorer;
+        frame.uc.mctx.u64Rdi = pRegs->u64Arg0;
+        frame.uc.mctx.u64Rsi = pRegs->u64Arg1;
+        frame.uc.mctx.u64Rdx = pRegs->u64Arg2;
+        frame.uc.mctx.u64R10 = pRegs->u64Arg3;
+        frame.uc.mctx.u64R8 = pRegs->u64Arg4;
+        frame.uc.mctx.u64R9 = pRegs->u64Arg5;
+        frame.uc.mctx.u64Rax = (u64)pRegs->i64Ret;
+        frame.uc.mctx.u64Rcx = pCpu->u64UserRip;
+        frame.uc.mctx.u64R11 = pCpu->u64UserRflags;
+        frame.uc.mctx.u64Rip = pCpu->u64UserRip;
+        frame.uc.mctx.u64Rsp = pCpu->u64UserRsp;
+        frame.uc.mctx.u64Eflags = pCpu->u64UserRflags;
+        frame.uc.mctx.u64Oldmask = pProc->u64SigBlocked;
+        frame.uc.u64Sigmask = pProc->u64SigBlocked;
+        frame.info.i32Signo = (i32)u32Sig;
+
+        if (copy_to_user(u64FrameSp, &frame, sizeof(frame)) != GJ_OK) {
+            gj_vaddr_t vaPg = (gj_vaddr_t)(u64FrameSp & ~(u64)(GJ_PAGE_SIZE - 1ull));
+            gj_vaddr_t vaEnd = (gj_vaddr_t)((u64FrameSp + sizeof(frame) - 1ull) &
+                                            ~(u64)(GJ_PAGE_SIZE - 1ull));
+
+            (void)vmm_cow_break_page(vaPg);
+            if (vaEnd != vaPg) {
+                (void)vmm_cow_break_page(vaEnd);
+            }
+            if (copy_to_user(u64FrameSp, &frame, sizeof(frame)) != GJ_OK) {
+                return;
+            }
+        }
+
+        /* Consume pending bit and apply sa_mask (+ self unless SA_NODEFER). */
+        pProc->u64SigPending &= ~u64Bit;
+        pProc->u64SigForceDeliver &= ~u64Bit;
+        pProc->u64SigBlocked |= pProc->aSigMask[u32Sig];
+        if ((u64Flags & GJ_LINUX_SA_NODEFER) == 0ull) {
+            pProc->u64SigBlocked |= u64MaskBit;
+        }
+        /* SIGKILL(9) / SIGSTOP(19) are never blockable. */
+        pProc->u64SigBlocked &= ~((1ull << 8) | (1ull << 18));
+        if ((u64Flags & GJ_LINUX_SA_RESETHAND) != 0ull) {
+            pProc->aSigHandler[u32Sig] = 0ull;
+        }
+
+        /* Aim sysretq at handler(sig, &info, &uc) with SysV DF=0. */
+        pRegs->u64Arg0 = (u64)u32Sig;
+        pRegs->u64Arg1 = u64FrameSp + (u64)__builtin_offsetof(struct gj_rt_sigframe, info);
+        pRegs->u64Arg2 = u64FrameSp + (u64)__builtin_offsetof(struct gj_rt_sigframe, uc);
+        pRegs->i64Ret = 0;
+        pCpu->u64UserRip = u64H;
+        pCpu->u64UserRsp = u64FrameSp;
+        pCpu->u64UserRflags &= ~(1ull << 10);
+        pCur->u64SysUserRip = u64H;
+        pCur->u64SysUserRsp = u64FrameSp;
+        pCur->u32SysUserValid = 1u;
+        pCur->u64UserRip = u64H;
+        pCur->u64UserRsp = u64FrameSp;
+        pProc->u64UserSysRip = u64H;
+        pProc->u64UserSysRsp = u64FrameSp;
+        if (g_u32HotSigDeliverLog < 8u) {
+            g_u32HotSigDeliverLog++;
+            kprintf("linux: rt_sigframe deliver pid=%u sig=%u h=0x%lx "
+                    "restorer=0x%lx sp=0x%lx\n",
+                    process_wait_pid_of(pProc), (unsigned)u32Sig,
+                    (unsigned long)u64H, (unsigned long)u64Restorer,
+                    (unsigned long)u64FrameSp);
+        }
+        return;
+    }
+}
+
 i64
 gj_linux_hot_rt_sigreturn(struct gj_linux_regs *pRegs)
 {
-    /* No signal frames yet - not reached from real handlers */
+    struct gj_cpu *pCpu;
+    struct gj_thread *pCur;
+    struct gj_process *pProc;
+    struct gj_linux_ucontext uc;
+    u64 u64UcAddr;
+
     hot_soft_enter(HOT_SOFT_GRP_SIG, pRegs);
-    (void)pRegs;
-    return 0;
+    if (pRegs == NULL) {
+        return -LINUX_EINVAL;
+    }
+    pCpu = cpu_current();
+    pCur = thread_current();
+    if (pCpu == NULL || hot_thr_is_user(pCur) == 0 || pCur->pProc == NULL) {
+        return 0;
+    }
+    pProc = pCur->pProc;
+    /* Handler `ret` popped u64Pretcode (+0), so user RSP now points to &uc. */
+    u64UcAddr = pCpu->u64UserRsp;
+    if (!user_range_ok(u64UcAddr, sizeof(uc)) ||
+        copy_from_user(&uc, u64UcAddr, sizeof(uc)) != GJ_OK) {
+        return -LINUX_EFAULT;
+    }
+    if (uc.mctx.u64Rip < GJ_USER_VA_BASE || uc.mctx.u64Rip >= GJ_USER_VA_END ||
+        !user_range_ok(uc.mctx.u64Rsp, 8u)) {
+        return -LINUX_EFAULT;
+    }
+
+    pProc->u64SigBlocked = uc.u64Sigmask & ~((1ull << 8) | (1ull << 18));
+    pCpu->u64UserRip = uc.mctx.u64Rip;
+    pCpu->u64UserRsp = uc.mctx.u64Rsp;
+    /* Sanitize user RFLAGS: keep user arithmetic/DF flags, enforce IF=1, block IOPL/VM/AC. */
+    pCpu->u64UserRflags = (uc.mctx.u64Eflags & 0x0000000000000dd5ull) | 0x202ull;
+    pCur->u64SysUserRip = pCpu->u64UserRip;
+    pCur->u64SysUserRsp = pCpu->u64UserRsp;
+    pCur->u32SysUserValid = 1u;
+    pCur->u64UserRip = pCpu->u64UserRip;
+    pCur->u64UserRsp = pCpu->u64UserRsp;
+    pProc->u64UserSysRip = pCpu->u64UserRip;
+    pProc->u64UserSysRsp = pCpu->u64UserRsp;
+
+    pRegs->u64Arg0 = uc.mctx.u64Rdi;
+    pRegs->u64Arg1 = uc.mctx.u64Rsi;
+    pRegs->u64Arg2 = uc.mctx.u64Rdx;
+    pRegs->u64Arg3 = uc.mctx.u64R10;
+    pRegs->u64Arg4 = uc.mctx.u64R8;
+    pRegs->u64Arg5 = uc.mctx.u64R9;
+    if (g_u32HotSigReturnLog < 8u) {
+        g_u32HotSigReturnLog++;
+        kprintf("linux: rt_sigreturn pid=%u rip=0x%lx rsp=0x%lx rax=%ld\n",
+                process_wait_pid_of(pProc), (unsigned long)pCpu->u64UserRip,
+                (unsigned long)pCpu->u64UserRsp, (long)(i64)uc.mctx.u64Rax);
+    }
+    return (i64)uc.mctx.u64Rax;
 }
 
 i64

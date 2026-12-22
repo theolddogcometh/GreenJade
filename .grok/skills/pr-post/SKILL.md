@@ -25,7 +25,7 @@ Do not reprint M0 OK or laptop L3 unless asked.
 
 ## After the gate
 
-1. Read `GJ_IMAGE_VERSION`. Do not treat `docs/HWTEST_TOMORROW.md` fly-this-cut as the current bar. Which file replaces that read is unresolved.
+1. Read `GJ_IMAGE_VERSION` and the latest `## 0.1.N` entry in `docs/FLYLOG.md`; that is the current bar. Do not treat archived `docs/HWTEST_TOMORROW.md` fly-this-cut as the current bar.
 2. Evidence list + **will not claim** list.
 3. **Media** (required):
    - Read `media/README.md` and list `media/`.

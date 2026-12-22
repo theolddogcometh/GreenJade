@@ -19,7 +19,7 @@
 #
 # Env:
 #   QEMU_BIN            override emulator path
-#   GJ_SMP              vCPUs (default 1)
+#   GJ_SMP              vCPUs (default 2 — matches two-physical-core floor)
 #   GJ_MEM              RAM size (default 2G; 1G when GJ_VFIO_8168=1
 #                       unless already set — FORCE32 identity)
 #   GJ_INTEL_IOMMU=1    attach -device intel-iommu,intremap=on
@@ -34,6 +34,9 @@
 #   GJ_HOSTFWD          user-netdev hostfwd spec (default
 #                       tcp:127.0.0.1:2222-:22). Set 0 / off to disable.
 #                       T0 virtio-net only; Dual DoD B remains OPEN.
+#   GJ_EDU_TEST=1       DMA window test: attach -device edu and load
+#                       build/user/drivers/edu_udx as a boot module
+#                       (make edu-udx; use with GJ_INTEL_IOMMU=1)
 #   GJ_PCAP             if set to a file path, attach QEMU filter-dump on
 #                       virtio-net (T0 packet capture). Dual DoD B OPEN.
 #
@@ -125,13 +128,36 @@ soft_dd_zero "$nvme_disk" 32
 
 mkdir -p "$iso_dir/boot/grub"
 cp "$elf" "$iso_dir/boot/greenjade.elf"
-cat >"$iso_dir/boot/grub/grub.cfg" <<'EOF'
+# Userspace images (GJ_EMBED_USERSPACE=0 kernels carry none of their own).
+BLOB_MODULE=":"
+blobs="${GJ_BLOBS:-$root/build/gjblobs.img}"
+if [ -f "$blobs" ]; then
+    cp "$blobs" "$iso_dir/boot/gjblobs.img"
+    BLOB_MODULE="module2 /boot/gjblobs.img gjblobs"
+else
+    echo "run-qemu: missing $blobs; no userspace unless the kernel embeds it" >&2
+fi
+EDU_ARGS=""
+EDU_MODULE=":"
+if [ "${GJ_EDU_TEST:-0}" = "1" ]; then
+    edu_bin="$root/build/user/drivers/edu_udx"
+    if [ ! -f "$edu_bin" ]; then
+        echo "missing $edu_bin — run make edu-udx first" >&2
+        exit 1
+    fi
+    cp "$edu_bin" "$iso_dir/boot/edu_udx"
+    EDU_MODULE="module2 /boot/edu_udx edu_udx"
+    EDU_ARGS="-device edu,dma_mask=0xffffffff"
+fi
+cat >"$iso_dir/boot/grub/grub.cfg" <<EOF
 set timeout=0
 set default=0
 menuentry "GreenJade" {
     insmod all_video
     set gfxpayload=1024x768x32
     multiboot2 /boot/greenjade.elf
+    ${BLOB_MODULE}
+    ${EDU_MODULE}
     boot
 }
 EOF
@@ -143,10 +169,10 @@ fi
 MKRESCUE="$(command -v grub2-mkrescue 2>/dev/null || command -v grub-mkrescue)"
 "$MKRESCUE" -o "$iso_file" "$iso_dir" >/dev/null 2>&1
 
-# Optional: GJ_SMP=N (default 1), GJ_MEM=size (default 2G; 1G if VFIO and unset)
+# Optional: GJ_SMP=N (default 2 — two-physical-core floor), GJ_MEM=size (default 2G; 1G if VFIO and unset)
 # Optional: GJ_INTEL_IOMMU=1 adds -device intel-iommu,intremap=on (VT-d live)
 #           skipped when GJ_VFIO_8168=1 (guest iommu off; proven VFIO recipe)
-GJ_SMP="${GJ_SMP:-1}"
+GJ_SMP="${GJ_SMP:-2}"
 
 # Opt-in host RTL8168 via vfio-pci. Default OFF. Operator binds vfio-pci;
 # this script does not unbind r8169. Dual DoD B OPEN; VFIO program PASS /
@@ -164,11 +190,14 @@ fi
 
 GJ_MEM="${GJ_MEM:-2G}"
 IOMMU_ARGS=""
+MACHINE="q35"
 if [ "${GJ_INTEL_IOMMU:-0}" = "1" ]; then
     if [ "${GJ_VFIO_8168:-0}" = "1" ]; then
         echo "run-qemu: intel-iommu skipped (VFIO 8168; guest iommu off)" >&2
     else
         IOMMU_ARGS="-device intel-iommu,intremap=on"
+        # QEMU refuses intremap with an in-kernel irqchip.
+        MACHINE="q35,kernel-irqchip=split"
         echo "run-qemu: intel-iommu enabled" >&2
     fi
 fi
@@ -204,7 +233,7 @@ fi
 # for enumeration. Present path (A1) will bind later.
 # shellcheck disable=SC2086
 exec "$QEMU_BIN" $QEMU_L_ARGS \
-    -machine q35 \
+    -machine "$MACHINE" \
     -cpu max \
     -m "$GJ_MEM" \
     -smp "$GJ_SMP" \
@@ -225,6 +254,7 @@ exec "$QEMU_BIN" $QEMU_L_ARGS \
     -device hda-duplex \
     $VFIO_ARGS \
     $IOMMU_ARGS \
+    $EDU_ARGS \
     -serial stdio \
     -display none \
     -no-reboot \

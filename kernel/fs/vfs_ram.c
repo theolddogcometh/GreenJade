@@ -288,7 +288,8 @@ vfs_ram_pty_in_use(void)
     }
     return 0;
 }
-static i32             g_i32CttyPty = -1; /* TIOCSCTTY; /dev/tty slave */
+/* Fallback slot only when caller has u32Sid==0 (kernel smoke); sessions use g_aPty[].i32Sid. */
+static i32             g_i32LegacyCttyPty = -1;
 static struct vfs_symlink g_aSym[VFS_MAX_SYMLINKS];
 static u64             g_aEventCnt[VFS_MAX_EVENTFD];
 static u8              g_aEventUsed[VFS_MAX_EVENTFD];
@@ -2004,7 +2005,7 @@ vfs_ram_init(void)
         pipe_poll_slots_init(&g_aPipes[i]);
     }
     memset(g_aPty, 0, sizeof(g_aPty));
-    g_i32CttyPty = -1;
+    g_i32LegacyCttyPty = -1;
     memset(g_aSym, 0, sizeof(g_aSym));
     memset(g_aEventCnt, 0, sizeof(g_aEventCnt));
     memset(g_aEventUsed, 0, sizeof(g_aEventUsed));
@@ -3357,8 +3358,8 @@ pty_close_end(u32 u32Pipe, u8 u8End)
         (void)thread_wake_pipe_data(&g_u32PollWait, VFS_POLL_TAG, 8u);
     }
     if (g_aPipes[u32Pipe].u8Open[0] == 0 && g_aPipes[u32Pipe].u8Open[1] == 0) {
-        if (g_i32CttyPty == iPty) {
-            g_i32CttyPty = -1;
+        if (g_i32LegacyCttyPty == iPty) {
+            g_i32LegacyCttyPty = -1;
         }
         pty_unpublish((u32)iPty);
         pipe_scm_drop(u32Pipe);
@@ -3524,30 +3525,43 @@ pty_open_slave(u32 u32N)
 }
 
 /*
- * /dev/tty: TIOCSCTTY slot + sid match only. None -> -ENXIO.
- * Dual DoD B OPEN.
+ * /dev/tty: per-session (u32Sid) controlling TTY lookup across g_aPty[].
+ * Two concurrent sessions each resolve their own PTY independently; none -> -ENXIO.
  */
+static i32
+pty_ctty_slot_for_sid(i32 i32Sid)
+{
+    u32 i;
+
+    if (i32Sid <= 0) {
+        return -1;
+    }
+    for (i = 0; i < VFS_MAX_PTY; i++) {
+        if (g_aPty[i].u8Used != 0u && g_aPty[i].i32Sid == i32Sid) {
+            return (i32)i;
+        }
+    }
+    return -1;
+}
+
 static i32
 pty_ctty_slot(void)
 {
-    i32 iPty;
     struct gj_thread *pThr;
     struct gj_process *pProc;
 
-    iPty = g_i32CttyPty;
-    if (iPty < 0 || (u32)iPty >= VFS_MAX_PTY || g_aPty[iPty].u8Used == 0) {
-        return -1;
-    }
-    if (g_aPty[iPty].i32Sid <= 0) {
-        return -1;
-    }
     pThr = thread_current();
     pProc = (pThr != NULL) ? pThr->pProc : NULL;
-    if (pProc != NULL && pProc->u32Sid != 0 &&
-        g_aPty[iPty].i32Sid != (i32)pProc->u32Sid) {
-        return -1;
+    if (pProc != NULL && pProc->u32Sid != 0u) {
+        return pty_ctty_slot_for_sid((i32)pProc->u32Sid);
     }
-    return iPty;
+    /* Kernel smoke fallback when caller has no session id (u32Sid == 0). */
+    if (g_i32LegacyCttyPty >= 0 && (u32)g_i32LegacyCttyPty < VFS_MAX_PTY &&
+        g_aPty[g_i32LegacyCttyPty].u8Used != 0u &&
+        g_aPty[g_i32LegacyCttyPty].i32Sid > 0) {
+        return g_i32LegacyCttyPty;
+    }
+    return -1;
 }
 
 static i64
@@ -8818,30 +8832,59 @@ vfs_ram_ioctl(i64 i64Fd, u32 u32Cmd, void *pArg)
     }
     if (u32Cmd == (u32)LINUX_TIOCSCTTY) {
         i32 i32Steal = 0;
+        i32 i32CallerSid;
+        i32 i32Existing;
         struct gj_thread *pThr;
         struct gj_process *pProc;
 
         (void)pty_arg_i32(pArg, &i32Steal);
-        if (g_i32CttyPty >= 0 && g_i32CttyPty != iPty && i32Steal != 1) {
-            return -LINUX_EPERM;
-        }
         pThr = thread_current();
         pProc = (pThr != NULL) ? pThr->pProc : NULL;
-        if (pProc != NULL && pProc->u32Sid != 0) {
-            g_aPty[iPty].i32Sid = (i32)pProc->u32Sid;
-        } else if (g_aPty[iPty].i32Sid <= 0) {
-            g_aPty[iPty].i32Sid =
+        if (pProc != NULL && pProc->u32Sid != 0u) {
+            i32CallerSid = (i32)pProc->u32Sid;
+        } else if (g_aPty[iPty].i32Sid > 0) {
+            i32CallerSid = g_aPty[iPty].i32Sid;
+        } else {
+            i32CallerSid =
                 (g_aPty[iPty].i32Pgrp > 0) ? g_aPty[iPty].i32Pgrp : 1;
         }
-        if (g_aPty[iPty].i32Pgrp <= 0) {
-            g_aPty[iPty].i32Pgrp = g_aPty[iPty].i32Sid;
+        /* Reject if another session owns this PTY unless steal==1. */
+        if (g_aPty[iPty].i32Sid > 0 && g_aPty[iPty].i32Sid != i32CallerSid &&
+            i32Steal != 1) {
+            return -LINUX_EPERM;
         }
-        g_i32CttyPty = iPty;
+        /* Reject if caller's session already owns a different PTY unless steal==1. */
+        i32Existing = pty_ctty_slot_for_sid(i32CallerSid);
+        if (i32Existing >= 0 && i32Existing != iPty) {
+            if (i32Steal != 1) {
+                return -LINUX_EPERM;
+            }
+            g_aPty[i32Existing].i32Sid = 0;
+            if (g_i32LegacyCttyPty == i32Existing) {
+                g_i32LegacyCttyPty = -1;
+            }
+        }
+        g_aPty[iPty].i32Sid = i32CallerSid;
+        if (g_aPty[iPty].i32Pgrp <= 0) {
+            g_aPty[iPty].i32Pgrp = i32CallerSid;
+        }
+        if (pProc == NULL || pProc->u32Sid == 0u) {
+            g_i32LegacyCttyPty = iPty;
+        }
         return 0;
     }
     if (u32Cmd == (u32)LINUX_TIOCNOTTY) {
+        struct gj_thread *pThr = thread_current();
+        struct gj_process *pProc = (pThr != NULL) ? pThr->pProc : NULL;
+
+        if (pProc != NULL && pProc->u32Sid != 0u &&
+            g_aPty[iPty].i32Sid != (i32)pProc->u32Sid) {
+            return -LINUX_ENOTTY;
+        }
         g_aPty[iPty].i32Sid = 0;
-        g_i32CttyPty = -1;
+        if (g_i32LegacyCttyPty == iPty) {
+            g_i32LegacyCttyPty = -1;
+        }
         return 0;
     }
     if (u32Cmd == (u32)LINUX_TCFLSH) {
@@ -9231,8 +9274,8 @@ pipe_alloc_pair(i32 *pFds)
     }
     for (i = 0; i < VFS_MAX_PTY; i++) {
         if (g_aPty[i].u8Used != 0u && g_aPty[i].u32Pipe == iPair) {
-            if (g_i32CttyPty == (i32)i) {
-                g_i32CttyPty = -1;
+            if (g_i32LegacyCttyPty == (i32)i) {
+                g_i32LegacyCttyPty = -1;
             }
             memset(&g_aPty[i], 0, sizeof(g_aPty[i]));
         }

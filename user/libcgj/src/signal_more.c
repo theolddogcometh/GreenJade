@@ -168,6 +168,22 @@ sigprocmask(int nHow, const sigset_t *pSet, sigset_t *pOldset)
     return sys_ret(r);
 }
 
+#if defined(__x86_64__)
+#ifndef SA_RESTORER
+#define SA_RESTORER 0x04000000ul
+#endif
+__attribute__((naked))
+static void
+cgj_rt_sigreturn_trampoline(void)
+{
+    __asm__ volatile (
+        "mov $15, %%eax\n\t"
+        "syscall\n\t"
+        ::: "memory"
+    );
+}
+#endif
+
 int
 sigaction(int nSig, const struct sigaction *pAct, struct sigaction *pOldact)
 {
@@ -189,8 +205,14 @@ sigaction(int nSig, const struct sigaction *pAct, struct sigaction *pOldact)
     if (pAct != NULL) {
         ksa.ksa_handler = (void *)(uintptr_t)pAct->sa_handler;
         ksa.ksa_flags = (unsigned long)pAct->sa_flags;
-        /* Pass restorer if caller set one; soft path has no default restorer. */
         ksa.ksa_restorer = (void *)(uintptr_t)pAct->sa_restorer;
+#if defined(__x86_64__)
+        if (ksa.ksa_restorer == NULL &&
+            (uintptr_t)ksa.ksa_handler > 1ul) {
+            ksa.ksa_flags |= SA_RESTORER;
+            ksa.ksa_restorer = (void *)(uintptr_t)cgj_rt_sigreturn_trampoline;
+        }
+#endif
         for (i = 0; i < SIGSET_NWORDS; i++) {
             ksa.ksa_mask[i] = pAct->sa_mask.__val[i];
         }

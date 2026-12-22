@@ -318,7 +318,13 @@ ensure_drv ddi_host \
 	user/udx/build/udx_skeleton \
 	"$drv_dir/udx_skeleton"
 
-# G752 class hosts. rtl8168_udx only if GJ_RTL8168_UDX_LAUNCH=1.
+# G752 class hosts. The NIC module is loaded from the ESP at boot, so always
+# replace a staged copy: a stale r8169_udx must never ship.
+if [ -f build/user/drivers/r8169_udx ]; then
+	rm -f "$drv_dir/r8169_udx"
+	ensure_drv r8169_udx build/user/drivers/r8169_udx
+fi
+# Legacy slot name rtl8168_udx only if GJ_RTL8168_UDX_LAUNCH=1.
 if [ "$rtl_launch" = "1" ]; then
 	ensure_drv rtl8168_udx \
 		build/user/drivers/rtl8168_udx \

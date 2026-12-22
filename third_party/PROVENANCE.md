@@ -34,6 +34,7 @@ This is not legal advice. Dual DoD A/B stay **OPEN**.
 | Abandoned Ed25519 | `third_party/public-domain/ed25519/` | Public Domain | **no** (not next to GJ dual sources) |
 | `scripts/openssl-gj-perl/` | original GJ `FindBin` / `IPC::Cmd` / `Time::Piece` stand-ins | **MIT OR Apache-2.0** | host Configure only; **not** Perl’s dual GPL/Artistic modules; not in libcrypto |
 | Host-collected `.ko` | `scripts/collect-linux-drivers.sh` → ESP leftover | often **GPL binaries** | **not** kernel-linked (**G-AC-1**). No GPL **source** in this tree |
+| Laptop NIC ELF `r8169_udx` | `user/drivers/r8169_host/` glue + Linux r8169 sources from `GJ_R8169_SRC` (default `/tmp`, not vendored here) | Linux r8169 is **GPL-2.0**; GJ glue is **MIT OR Apache-2.0** | operator decision (2026-12-21): the UEFI stub loads it from the ESP at runtime, so `greenjade.elf` carries no GPL binary and builds from a fresh clone. `GJ_R8169_EMBED=1` (bring-up override) incbins it into `greenjade.elf`; do not distribute such an image. Not a `.ko`. Dual DoD B OPEN |
 
 Packed rootfs must carry vendor texts under `/usr/share/licenses/`
 (`scripts/stage-rootfs.sh`): `greenjade/LICENSE`, `dash/COPYING`,

@@ -3,13 +3,14 @@
 | Field | Value |
 |-------|--------|
 | **Document** | Design specification complete **v1.0** |
-| **Status** | **Accepted** — closes remaining design gaps under project law; 17 Wave 111 honesty only |
+| **Status** | **Accepted** — closes remaining design gaps under project law; 17 Wave 111 honesty; 18 bring-up honesty |
 | **Does not** | Implement every feature in code; freezes **what** to build |
 | **Law** | Security → Performance → Portability → Readability · pure C in-tree · **no GPL/copyleft source** · clean-room OK · dual MIT OR Apache-2.0 |
 | **Adoption** | **Deck Top 50** ([GREENJADE_KERNEL_SPEC.md](GREENJADE_KERNEL_SPEC.md) 0.5.2) |
 | **ABI** | Clean-room Linux-compatible via Option C ([LINUX_ABI_HYBRID.md](LINUX_ABI_HYBRID.md)) |
 | **Precedence** | Law → Security core → Cap addressing → **Proton** → Apple → Solaris → this freeze (fills holes only) |
 | **Honesty (Wave 111)** | Soft freezes (Accepted design) ≠ product multi-server / bar3; continuum **toward 25300** soft only; product lamps **0**; **no product claim** (17) |
+| **Bring-up honesty (2026-12-21)** | Current Dual DoD image uses kernel TCP, T0 virtio, in-kernel personality bring-up, and a userspace NIC ELF loaded from the ESP. That is not freeze completion (18) |
 
 This document is the **authoritative freeze** for topics previously listed as open, underspecified, or scaffold-only. Clean-room: reimplement behavior from public docs/manuals; never paste Linux/Wine/GPL trees into GreenJade.
 
@@ -428,5 +429,25 @@ Soft freezes and soft promise/cap gates are **not** a claim that every server an
 
 ---
 
+---
+
+## 18. Bring-up honesty — current Dual DoD image ≠ freeze completion (2026-12-21)
+
+Sections 12–14 stay the **product destination**. They are not a claim that the current image already matches that destination.
+
+| Freeze destination | Current Dual DoD bring-up | Product claim? |
+|--------------------|---------------------------|----------------|
+| Userspace personality doors replace the kernel thread | LINUX personality and many cold NRs still run in-kernel (`linux_hot` / `linux_cold_net` / `protonrt_cold_link`); `user/personality/personality_gj.c` is not wired | **No** |
+| Netstack userspace first; no kernel streaming stacks | Dual DoD B uses kernel `net_tcp` (16-slot static table) | **No** |
+| No in-kernel class drivers; single DDI device owner | T0 QEMU uses in-kernel virtio. Persist logs link abandoned `xhci_msc.c`; single-owner kernel BDF arbitration (`ddi_door.c` + `main.c` skipping `xhci_udx` when kernel owns `0C:03`) landed 2026-12-21 (not yet flown on G752) | **No** |
+| Userspace NIC ELF on the user's machine; no GPL source in the TCB | Fresh clones build GPL-free (`GJ_R8169_EMBED=0`). Generalized `gj_boot_info` boot-module loading (`uefi_stub.c` `\EFI\GREENJADE\drivers\r8169_udx` + Multiboot2 `module2` + PMM reserve + runtime-first spawn in `main.c`) landed 2026-12-21 (build + QEMU T0 fallback verified; UEFI ESP load not yet flown on G752) | **No** — Dual DoD B OPEN |
+| ICD not in kernel `C_SRCS`; lean microkernel TCB | `user/vulkan_icd` is out of kernel `C_SRCS`; userspace ELFs load from the `gjblobs` boot module by default (`build/greenjade.elf` ~7 MB, QEMU T0; not flown on the G752). `kernel/` still holds the Linux personality, `net_tcp`, VFS, and class drivers | **No** — rung 6 stays later |
+| Hardware isolation on every core (`G-AS-2`, `G-AS-4`, SMEP/SMAP) | AP SMEP/SMAP + SFMASK AC + entry `clac`, PMM/VMM/scheduler SMP locks (`tcp -> sched -> VMM -> PMM`), `u32SyscallOwner` clear-before-`sysretq`, CR3-filtered remote SMP TLB shootdown (`G-AS-4`), and `-fstack-protector-strong` (`GJ_RELEASE=1` gating) landed 2026-12-21 on QEMU T0 only (`ipi=1 irq=1 timeout=0 PASS`, `canary_src=2 PASS`). Not flown on the G752 | **No** — Priority 1 open (not flown) |
+| Per-device IOMMU DMA windows + CNode-gated DDI/doors (`G-DMA`, `G-JIT-1`) | NR 480 `ETH_*` CNode owner cap, `GJ_RIGHT_JIT` resolution, `GJ_CAP_FRAME` mint/revoke on `DDI_OP_MAP_BAR`, a driver capability on private NR 480–487, and per-device VT-d domains for userspace-claimed devices landed 2026-12-21 (QEMU T0 and `intel-iommu` only). Kernel-driven and unclaimed devices stay on the `[0, 1 GiB)` identity table; not validated on the G752 | **No** — Priority 1 open |
+| Higher-half kernel + full 47-bit user VA + dynamic tables (≥1 TiB / Desktop / Proton) | Kernel still links at fixed `1 MiB` (low identity bridge in user AS); `GJ_USER_VA_END` is hard-capped at **2 GiB** (`0x80000000`). COW counts are PMM-backed; thread, fork-stub, and memobj tables are static 128-slot; process regions are still 32 | **No** — rungs 5–8 blocked until lifted |
+
+**Hard rule:** do not treat §16 “design complete” as “the current ELF implements the freeze.” Dual DoD A/B stay **OPEN**. Soft ≠ product.
+
 *Design Spec Complete v1.0 — Accepted. Clean-room. Deck Top 50. Security first.*  
-*17 Wave 111 honesty (2026-07-24): soft freezes ≠ product multi-server / bar3; continuum **toward 25300 soft only**; product lamps **0**; **soft ≠ product complete**; **no product claim**.*
+*17 Wave 111 honesty (2026-07-24): soft freezes ≠ product multi-server / bar3; continuum **toward 25300 soft only**; product lamps **0**; **soft ≠ product complete**; **no product claim**.*  
+*18 Bring-up honesty (2026-12-21): current Dual DoD image ≠ freeze completion.*

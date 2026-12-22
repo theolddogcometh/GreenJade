@@ -450,3 +450,40 @@ int  iommu_vtd_ddi_dma_note_residual(void);
  * Do not edit rtl8168 / user/udx for this residual - lives here.
  */
 int  iommu_vtd_xhci_identity(u8 bus, u8 slot, u8 func);
+
+/* ---- Hooks used by per-device domains (kernel/mm/iommu_isolate.c) ---- */
+
+gj_paddr_t iommu_vtd_table_alloc(void);
+void      *iommu_vtd_table_va(gj_paddr_t pa);
+void       iommu_vtd_table_flush(gj_paddr_t pa);
+int        iommu_vtd_hw_live(void);
+void       iommu_vtd_flush_all(void);
+int        iommu_vtd_ctx_isolate(u8 bus, u8 devfn, u16 did, gj_paddr_t paPdpt);
+
+/* ---- Per-device DMA domains (G-DMA) ---- */
+
+#define GJ_IOMMU_ISO_MAX 8u
+
+/*
+ * Give bus:slot.func its own empty second-level table and record pOwner.
+ * Same owner again is a no-op; a different owner drops the old mappings.
+ * Returns 0 on success (or when GJ_DMA_ISOLATE=0), -1 on failure.
+ */
+int iommu_iso_claim(u8 bus, u8 slot, u8 func, const void *pOwner);
+/* Drop every mapping. The device stays isolated (empty table). */
+void iommu_iso_release(u8 bus, u8 slot, u8 func);
+/* Owner recorded by the last claim, or NULL (not isolated or released). */
+const void *iommu_iso_owner(u8 bus, u8 slot, u8 func);
+/* Map [pa, pa+cb) (IOVA == PA). The caller has already proven ownership. */
+int  iommu_iso_map(u8 bus, u8 slot, u8 func, u64 pa, u64 cb);
+/* Remove [pa, pa+cb) from every domain (before the owner frees it). */
+void iommu_iso_revoke_all(u64 pa, u64 cb);
+/* Non-zero when pa is mapped in the device's domain. */
+int  iommu_iso_translates(u8 bus, u8 slot, u8 func, u64 pa);
+/* Number of isolated devices. */
+u32  iommu_iso_count(void);
+/*
+ * pmm_free hook: non-zero when pa is still mapped for a device. The frame
+ * is then freed by the unmap that drops the last mapping.
+ */
+int  iommu_iso_defer_free(gj_paddr_t pa);

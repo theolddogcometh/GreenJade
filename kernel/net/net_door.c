@@ -100,6 +100,7 @@
  *   greppable: denser_h1 | thr-only door eth poll | poll_h1_wire22
  *   greppable: denser_sock_sub | denser_h1_sub | thr-only_door_eth_poll
  */
+#include <gj/cap.h>
 #include <gj/error.h>
 #include <gj/iommu.h>
 #include <gj/klog.h>
@@ -108,6 +109,7 @@
 #include <gj/net_l2.h>
 #include <gj/net_lo.h>
 #include <gj/net_tcp.h>
+#include <gj/process.h>
 #include <gj/string.h>
 #include <gj/thread.h>
 #include <gj/user_access.h>
@@ -470,6 +472,12 @@ _Static_assert(NET_DOOR_UDX_TX_SMALL22 >= 72u &&
 #define NET_DOOR_UDX_TX_PULLED 8u
 static u8  g_fUdxReady;    /* product UDX host armed L2 soft */
 static u8  g_fUdxReadyLamp;
+/* Capability + class-owner binding for NR 480 ETH_UDX_READY/SET_MAC/INJECT/TX_PULL. */
+static struct gj_obj_hdr g_netUdxCapObj;
+static struct gj_process *g_pUdxOwnerProc;
+static u32 g_u32UdxOwnerGen;
+static u32 g_u32UdxCapDeny;
+static int net_door_caller_has_udx_cap(void);
 static u8  g_fUdxInjLamp;
 static u8  g_fUdxTxLamp;
 static u8  g_fUdxGarpEnqLamp;
@@ -1676,6 +1684,10 @@ net_door_init(void)
     g_fSoftLean = 0;
     g_fUdxReady = 0;
     g_fUdxReadyLamp = 0;
+    gj_obj_hdr_init(&g_netUdxCapObj);
+    g_pUdxOwnerProc = NULL;
+    g_u32UdxOwnerGen = 0;
+    g_u32UdxCapDeny = 0;
     g_fUdxInjLamp = 0;
     g_fUdxTxLamp = 0;
     g_fUdxGarpEnqLamp = 0;
@@ -2945,10 +2957,12 @@ net_door_call(u32 u32Op, u64 u64Arg1, u64 u64Arg2, u64 u64Arg3)
     case GJ_NET_OP_ETH_UDX_READY: {
         /*
          * Product UDX L2 soft ready (rtl8168_udx park thr). Soft!=product.
-         * Arm then pin lab IP + soft demux MAC on net_l2 (backend=none /
-         * freestanding rtl SKIP) so ARP/ICMP demux + ETH_TX_PULL work.
+         * Gated by GJ_CAP_SLOT_NET_UDX + class-owner process binding.
          * greppable: ETH_UDX_READY | path=rtl8168_udx | net_l2: soft udx ready
          */
+        if (!net_door_caller_has_udx_cap()) {
+            return net_door_soft_done(GJ_ERR_PERM);
+        }
         if (u64Arg1 > 1ull) {
             return net_door_soft_done(GJ_ERR_INVAL);
         }
@@ -2974,11 +2988,15 @@ net_door_call(u32 u32Op, u64 u64Arg1, u64 u64Arg2, u64 u64Arg3)
     case GJ_NET_OP_ETH_SET_MAC: {
         /*
          * Product IDR station MAC → net_l2 soft demux (glass keep=1).
+         * Gated by GJ_CAP_SLOT_NET_UDX + class-owner process binding.
          * Soft!=product Dual DoD B. greppable: ETH_SET_MAC
          */
         u8 aMac[6];
         i64 i64Cpy;
 
+        if (!net_door_caller_has_udx_cap()) {
+            return net_door_soft_done(GJ_ERR_PERM);
+        }
         if (u64Arg1 == 0ull) {
             return net_door_soft_done(GJ_ERR_INVAL);
         }
@@ -2993,8 +3011,7 @@ net_door_call(u32 u32Op, u64 u64Arg1, u64 u64Arg2, u64 u64Arg3)
     case GJ_NET_OP_ETH_INJECT: {
         /*
          * UDX thr-poll RX residual → demux (ARP/ICMP/TCP:22).
-         * TCP SYN is not virtio-only: net_eth_input_frame ->
-         * net_tcp_input / ensure :22; SYN-ACK net_l2_tx -> ETH_TX_PULL.
+         * Gated by GJ_CAP_SLOT_NET_UDX + class-owner process binding.
          * Fail-closed until ETH_UDX_READY (no auto-arm). Soft!=product.
          * greppable: ETH_INJECT | net_eth: soft udx inject
          */
@@ -3004,6 +3021,9 @@ net_door_call(u32 u32Op, u64 u64Arg1, u64 u64Arg2, u64 u64Arg3)
         int nOk;
         i64 i64Cpy;
 
+        if (!net_door_caller_has_udx_cap()) {
+            return net_door_soft_done(GJ_ERR_PERM);
+        }
         if (u64Arg1 == 0ull || u64Arg2 < 14ull ||
             u64Arg2 > (u64)NET_DOOR_ETH_INJECT_MAX) {
             return net_door_soft_done(GJ_ERR_INVAL);
@@ -3045,7 +3065,7 @@ net_door_call(u32 u32Op, u64 u64Arg1, u64 u64Arg2, u64 u64Arg3)
     case GJ_NET_OP_ETH_TX_PULL: {
         /*
          * Oldest frame only. ARP, ICMP, and TCP stay in order.
-         * Do not drop a neighbor to reach a later :22 segment.
+         * Gated by GJ_CAP_SLOT_NET_UDX + class-owner process binding.
          * greppable: ETH_TX_PULL. Dual DoD B OPEN.
          */
         u32 cb;
@@ -3053,6 +3073,10 @@ net_door_call(u32 u32Op, u64 u64Arg1, u64 u64Arg2, u64 u64Arg3)
         u32 iSlot;
         i64 i64Cpy;
         int fGarpOnce;
+
+        if (!net_door_caller_has_udx_cap()) {
+            return net_door_soft_done(GJ_ERR_PERM);
+        }
 
         if (u64Arg1 == 0ull || !net_door_u32_ok(u64Arg2) || u64Arg2 < 14ull) {
             return net_door_soft_done(GJ_ERR_INVAL);
@@ -3172,6 +3196,60 @@ net_door_call(u32 u32Op, u64 u64Arg1, u64 u64Arg2, u64 u64Arg3)
     default:
         return net_door_soft_done(GJ_ERR_NOSUPPORT);
     }
+}
+
+gj_status_t
+net_door_grant_udx_owner(struct gj_process *pProc)
+{
+    struct gj_cap_ref ref;
+    gj_status_t st;
+
+    if (pProc == NULL || pProc->pCnode == NULL || pProc->u32Alive == 0u) {
+        return GJ_ERR_INVAL;
+    }
+    /* Revoke any prior owner slot cleanly before binding the NIC class owner. */
+    if (g_pUdxOwnerProc != NULL && g_pUdxOwnerProc->pCnode != NULL &&
+        g_pUdxOwnerProc->pCnode->pSlots != NULL &&
+        g_pUdxOwnerProc->pCnode->cSlots > GJ_CAP_SLOT_NET_UDX) {
+        gj_cap_slot_invalidate(
+            &g_pUdxOwnerProc->pCnode->pSlots[GJ_CAP_SLOT_NET_UDX]);
+    }
+    st = gj_cap_slot_install(pProc->pCnode, GJ_CAP_SLOT_NET_UDX,
+                             (u16)GJ_CAP_ENDPOINT,
+                             (u16)(GJ_RIGHT_READ | GJ_RIGHT_WRITE),
+                             &g_netUdxCapObj, &ref);
+    if (st != GJ_OK) {
+        return st;
+    }
+    g_pUdxOwnerProc = pProc;
+    g_u32UdxOwnerGen = ref.u32SlotGen;
+    kprintf_inv("net_door: udx owner cap minted slot=%lu gen=%u\n",
+                (unsigned long)ref.u64Slot, (unsigned)ref.u32SlotGen);
+    return GJ_OK;
+}
+
+static int
+net_door_caller_has_udx_cap(void)
+{
+    struct gj_thread *pThr = thread_current();
+    struct gj_process *pProc = (pThr != NULL) ? pThr->pProc : NULL;
+    struct gj_cap_resolved res;
+
+    if (pProc == NULL || pProc != g_pUdxOwnerProc || pProc->u32Alive == 0u ||
+        pProc->pCnode == NULL || g_u32UdxOwnerGen == 0u) {
+        g_u32UdxCapDeny++;
+        return 0;
+    }
+    if (gj_cap_resolve(pProc->pCnode, GJ_CAP_SLOT_NET_UDX, g_u32UdxOwnerGen,
+                       &res) != GJ_OK ||
+        res.u16Type != (u16)GJ_CAP_ENDPOINT ||
+        res.pObj != &g_netUdxCapObj ||
+        (res.u16Rights & (u16)(GJ_RIGHT_READ | GJ_RIGHT_WRITE)) !=
+            (u16)(GJ_RIGHT_READ | GJ_RIGHT_WRITE)) {
+        g_u32UdxCapDeny++;
+        return 0;
+    }
+    return 1;
 }
 
 int

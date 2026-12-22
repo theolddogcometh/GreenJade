@@ -107,8 +107,10 @@
  * Large-RAM path: main.c calls pmm_soak_tib(768ull<<30) - GJ_MEM=768G.
  */
 #include <gj/config.h>
+#include <gj/iommu.h>
 #include <gj/klog.h>
 #include <gj/pmm.h>
+#include <gj/spinlock.h>
 #include <gj/vmm.h>
 
 #define PMM_HIGH_PENDING_MAX 64
@@ -276,6 +278,12 @@ static u32        g_cHigh;
 static int        g_fHighReleased;
 /* Times soft inventory printed (product / smoke observability). */
 static u32        g_cSoftInvLogs;
+/*
+ * One lock for every freelist head and counter. Public entry points take it
+ * with IRQs masked; the static helpers below run only while it is held.
+ * greppable: pmm: smp lock
+ */
+static struct gj_spinlock g_PmmLock = GJ_SPINLOCK_INIT;
 
 static gj_paddr_t pop_order_split(u32 u32Order);
 static u64        high_order_nodes(void);
@@ -1759,6 +1767,7 @@ pmm_init(const struct gj_mem_region *pRegions, size_t cRegions,
 {
     size_t iRegion;
 
+    gj_spin_init(&g_PmmLock);
     g_paFreeId = 0;
     g_paFreeLow = 0;
     g_paFreeHigh = 0;
@@ -1854,8 +1863,11 @@ void
 pmm_release_high(void)
 {
     u32 i;
+    u64 u64Flags;
 
+    u64Flags = gj_spin_lock_irqsave(&g_PmmLock);
     if (g_fHighReleased || !hhdm_ready()) {
+        gj_spin_unlock_irqrestore(&g_PmmLock, u64Flags);
         return;
     }
     /* Hierarchical free_range into high order freelists (PA >= 4 GiB). */
@@ -1863,6 +1875,7 @@ pmm_release_high(void)
         free_range(g_aHigh[i].paBase, g_aHigh[i].cbLen, 0);
     }
     g_fHighReleased = 1;
+    gj_spin_unlock_irqrestore(&g_PmmLock, u64Flags);
     /* Greppable: pmm: high released free= */
     kprintf("pmm: high released free=%lu free_low=%lu free_high=%lu "
             "high_order_nodes=%lu hierarchical free\n",
@@ -1897,8 +1910,8 @@ pa_on_live_stack(gj_paddr_t pa)
     return 0;
 }
 
-gj_paddr_t
-pmm_alloc(void)
+static gj_paddr_t
+pmm_alloc_locked(void)
 {
     u32 n;
 
@@ -1915,7 +1928,19 @@ pmm_alloc(void)
 }
 
 gj_paddr_t
-pmm_alloc_high(void)
+pmm_alloc(void)
+{
+    u64 u64Flags;
+    gj_paddr_t pa;
+
+    u64Flags = gj_spin_lock_irqsave(&g_PmmLock);
+    pa = pmm_alloc_locked();
+    gj_spin_unlock_irqrestore(&g_PmmLock, u64Flags);
+    return pa;
+}
+
+static gj_paddr_t
+pmm_alloc_high_locked(void)
 {
     gj_paddr_t pa;
     u64 *p;
@@ -1951,14 +1976,32 @@ pmm_alloc_high(void)
     return pa;
 }
 
+gj_paddr_t
+pmm_alloc_high(void)
+{
+    u64 u64Flags;
+    gj_paddr_t pa;
+
+    u64Flags = gj_spin_lock_irqsave(&g_PmmLock);
+    pa = pmm_alloc_high_locked();
+    gj_spin_unlock_irqrestore(&g_PmmLock, u64Flags);
+    return pa;
+}
+
 u64
 pmm_total_frames(void)
 {
-    return g_cFramesTotal;
+    u64 u64Flags;
+    u64 cTotal;
+
+    u64Flags = gj_spin_lock_irqsave(&g_PmmLock);
+    cTotal = g_cFramesTotal;
+    gj_spin_unlock_irqrestore(&g_PmmLock, u64Flags);
+    return cTotal;
 }
 
-gj_paddr_t
-pmm_alloc_pages(u32 cPages)
+static gj_paddr_t
+pmm_alloc_pages_locked(u32 cPages)
 {
     gj_paddr_t aHold[256];
     u32 cHold = 0;
@@ -2092,6 +2135,18 @@ pmm_alloc_pages(u32 cPages)
     return paBase;
 }
 
+gj_paddr_t
+pmm_alloc_pages(u32 cPages)
+{
+    u64 u64Flags;
+    gj_paddr_t pa;
+
+    u64Flags = gj_spin_lock_irqsave(&g_PmmLock);
+    pa = pmm_alloc_pages_locked(cPages);
+    gj_spin_unlock_irqrestore(&g_PmmLock, u64Flags);
+    return pa;
+}
+
 /*
  * Low-zone only pop for DMA foundation (Soft!=product; force32 residual).
  * Prefers identity [0, 1 GiB), then [1 GiB, 4 GiB); never high.
@@ -2135,8 +2190,8 @@ pop_order_low_only(u32 u32Order)
  * Soft residual deepen for UDX DMA force32: API ok/fail tallies; PA < 4 GiB.
  * greppable: pmm_alloc_low | pmm: soft residual alloc_low
  */
-gj_paddr_t
-pmm_alloc_low(void)
+static gj_paddr_t
+pmm_alloc_low_locked(void)
 {
     gj_paddr_t pa;
 
@@ -2161,14 +2216,26 @@ pmm_alloc_low(void)
     return 0;
 }
 
+gj_paddr_t
+pmm_alloc_low(void)
+{
+    u64 u64Flags;
+    gj_paddr_t pa;
+
+    u64Flags = gj_spin_lock_irqsave(&g_PmmLock);
+    pa = pmm_alloc_low_locked();
+    gj_spin_unlock_irqrestore(&g_PmmLock, u64Flags);
+    return pa;
+}
+
 /**
  * DMA page-alloc foundation: contiguous low-zone pages only. Soft!=product.
  * Power-of-two via low hierarchical split; else low order-0 scan (capped).
  * Never returns PA >= 4 GiB. Soft residual: multi-page force32 / UDX rings.
  * greppable: pmm_alloc_pages_low | pmm: soft residual force32
  */
-gj_paddr_t
-pmm_alloc_pages_low(u32 cPages)
+static gj_paddr_t
+pmm_alloc_pages_low_locked(u32 cPages)
 {
     gj_paddr_t aHold[256];
     u32 cHold = 0;
@@ -2183,8 +2250,8 @@ pmm_alloc_pages_low(u32 cPages)
         return 0;
     }
     if (cPages == 1) {
-        /* Route single through pmm_alloc_low so API tallies stay unified. */
-        paBase = pmm_alloc_low();
+        /* Route single through the locked low path so API tallies stay unified. */
+        paBase = pmm_alloc_low_locked();
         if (paBase != 0) {
             if (g_cApiAllocPagesLowOk < 0xffffffffffffffffull) {
                 g_cApiAllocPagesLowOk++;
@@ -2297,14 +2364,34 @@ pmm_alloc_pages_low(u32 cPages)
     return paBase;
 }
 
-void
-pmm_free(gj_paddr_t paPage)
+gj_paddr_t
+pmm_alloc_pages_low(u32 cPages)
 {
-    push_free(paPage);
+    u64 u64Flags;
+    gj_paddr_t pa;
+
+    u64Flags = gj_spin_lock_irqsave(&g_PmmLock);
+    pa = pmm_alloc_pages_low_locked(cPages);
+    gj_spin_unlock_irqrestore(&g_PmmLock, u64Flags);
+    return pa;
 }
 
 void
-pmm_free_pages(gj_paddr_t paPage, u32 cPages)
+pmm_free(gj_paddr_t paPage)
+{
+    u64 u64Flags;
+
+    /* Still mapped for a device: the last unmap frees it (G-DMA). */
+    if (iommu_iso_defer_free(paPage) != 0) {
+        return;
+    }
+    u64Flags = gj_spin_lock_irqsave(&g_PmmLock);
+    push_free(paPage);
+    gj_spin_unlock_irqrestore(&g_PmmLock, u64Flags);
+}
+
+static void
+pmm_free_pages_locked(gj_paddr_t paPage, u32 cPages)
 {
     u32 o;
     u32 n;
@@ -2336,44 +2423,94 @@ pmm_free_pages(gj_paddr_t paPage, u32 cPages)
     }
 }
 
+void
+pmm_free_pages(gj_paddr_t paPage, u32 cPages)
+{
+    u64 u64Flags;
+    u32 i;
+
+    if (iommu_iso_count() != 0u && paPage != 0 &&
+        (paPage & (GJ_PAGE_SIZE - 1)) == 0) {
+        /* Frame by frame so device-mapped frames are held back. */
+        for (i = 0; i < cPages; i++) {
+            pmm_free(paPage + (gj_paddr_t)i * GJ_PAGE_SIZE);
+        }
+        return;
+    }
+    u64Flags = gj_spin_lock_irqsave(&g_PmmLock);
+    pmm_free_pages_locked(paPage, cPages);
+    gj_spin_unlock_irqrestore(&g_PmmLock, u64Flags);
+}
+
 u64
 pmm_order_count(u32 u32Order)
 {
+    u64 u64Flags;
+    u64 cOut;
+
     if (u32Order > PMM_MAX_ORDER) {
         return 0;
     }
+    u64Flags = gj_spin_lock_irqsave(&g_PmmLock);
     if (u32Order == 0) {
         /* Total free frames (not order-0 node count) - greppable diagnostics. */
-        return g_cFramesFree;
+        cOut = g_cFramesFree;
+    } else {
+        cOut = g_aOrderCount[u32Order];
     }
-    return g_aOrderCount[u32Order];
+    gj_spin_unlock_irqrestore(&g_PmmLock, u64Flags);
+    return cOut;
 }
 
 u64
 pmm_order_nodes(u32 u32Order)
 {
+    u64 u64Flags;
+    u64 cOut;
+
     if (u32Order > PMM_MAX_ORDER) {
         return 0;
     }
-    return g_aOrderCount[u32Order];
+    u64Flags = gj_spin_lock_irqsave(&g_PmmLock);
+    cOut = g_aOrderCount[u32Order];
+    gj_spin_unlock_irqrestore(&g_PmmLock, u64Flags);
+    return cOut;
 }
 
 u64
 pmm_free_frames_low(void)
 {
-    return g_cFramesFreeLow;
+    u64 u64Flags;
+    u64 cOut;
+
+    u64Flags = gj_spin_lock_irqsave(&g_PmmLock);
+    cOut = g_cFramesFreeLow;
+    gj_spin_unlock_irqrestore(&g_PmmLock, u64Flags);
+    return cOut;
 }
 
 u64
 pmm_free_frames_high(void)
 {
-    return g_cFramesFreeHigh;
+    u64 u64Flags;
+    u64 cOut;
+
+    u64Flags = gj_spin_lock_irqsave(&g_PmmLock);
+    cOut = g_cFramesFreeHigh;
+    gj_spin_unlock_irqrestore(&g_PmmLock, u64Flags);
+    return cOut;
 }
 
 u64
 pmm_high_order_nodes(void)
 {
-    return high_order_nodes();
+    u64 u64Flags;
+    u64 cOut;
+
+    u64Flags = gj_spin_lock_irqsave(&g_PmmLock);
+    cOut = high_order_nodes();
+    gj_spin_unlock_irqrestore(&g_PmmLock, u64Flags);
+    return cOut;
 }
 
 void
@@ -2388,13 +2525,25 @@ pmm_log_orders(void)
 size_t
 pmm_free_count(void)
 {
-    return (size_t)g_cFramesFree;
+    u64 u64Flags;
+    u64 cOut;
+
+    u64Flags = gj_spin_lock_irqsave(&g_PmmLock);
+    cOut = g_cFramesFree;
+    gj_spin_unlock_irqrestore(&g_PmmLock, u64Flags);
+    return (size_t)cOut;
 }
 
 u64
 pmm_max_phys(void)
 {
-    return g_paMaxSeen;
+    u64 u64Flags;
+    u64 paMax;
+
+    u64Flags = gj_spin_lock_irqsave(&g_PmmLock);
+    paMax = g_paMaxSeen;
+    gj_spin_unlock_irqrestore(&g_PmmLock, u64Flags);
+    return paMax;
 }
 
 int

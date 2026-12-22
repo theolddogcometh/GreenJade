@@ -115,6 +115,7 @@
 static struct gj_smep_stats g_stats;
 static int                  g_fSmepOn;
 static int                  g_fSmapOn;
+volatile u8                 gj_smap_clac;
 
 /* boot_info GOP/FB identity span (VA=PA). Harden always clears U here. */
 static u64 g_u64GopPa;
@@ -1371,6 +1372,7 @@ cpu_enable_smap(void)
         g_fSmapOn = 1;
         g_stats.u64SmapOn = 1;
         g_u64SoftEnableSmapOk++;
+        gj_smap_clac = 1;
         user_access_smap_enabled();
         kprintf("smep: SMAP enabled CR4=0x%lx; copy_* STAC/CLAC soft PASS\n",
                 (unsigned long)u64Cr4);
@@ -1386,6 +1388,51 @@ cpu_enable_smap(void)
         /* greppable: smep: soft */
         smep_soft_inventory("smap_fail");
     }
+}
+
+int
+cpu_enable_smep_smap_ap(u32 u32CpuIndex)
+{
+    u32 u32Ebx;
+    u64 u64Want;
+    u64 u64Cr4;
+
+    u64Want = 0;
+    if (g_fSmepOn != 0) {
+        u64Want |= CR4_SMEP;
+    }
+    if (g_fSmapOn != 0) {
+        u64Want |= CR4_SMAP;
+    }
+    if (u64Want == 0) {
+        return 0;
+    }
+    /* CR4 bits the CPU does not report #GP on write. */
+    u32Ebx = cpuid7_ebx();
+    if (((u64Want & CR4_SMEP) != 0 && (u32Ebx & CPUID7_EBX_SMEP) == 0) ||
+        ((u64Want & CR4_SMAP) != 0 && (u32Ebx & CPUID7_EBX_SMAP) == 0)) {
+        kprintf("smep: AP cpu=%u CPUID.7 ebx=0x%x lacks BSP SMEP/SMAP\n",
+                (unsigned)u32CpuIndex, (unsigned)u32Ebx);
+        return -1;
+    }
+    u64Cr4 = read_cr4();
+    write_cr4(u64Cr4 | u64Want);
+    if ((u64Want & CR4_SMAP) != 0) {
+        __asm__ volatile("clac" ::: "memory");
+    }
+    u64Cr4 = read_cr4();
+    if ((u64Cr4 & u64Want) != u64Want) {
+        kprintf("smep: AP cpu=%u CR4=0x%lx want=0x%lx not sticky\n",
+                (unsigned)u32CpuIndex, (unsigned long)u64Cr4,
+                (unsigned long)u64Want);
+        return -1;
+    }
+    kprintf("smep: AP cpu=%u SMEP=%u SMAP=%u CR4=0x%lx\n",
+            (unsigned)u32CpuIndex,
+            (u64Cr4 & CR4_SMEP) != 0 ? 1u : 0u,
+            (u64Cr4 & CR4_SMAP) != 0 ? 1u : 0u,
+            (unsigned long)u64Cr4);
+    return 0;
 }
 
 int

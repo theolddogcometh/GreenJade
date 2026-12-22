@@ -66,6 +66,16 @@
 #define GJ_CAP_SLOT_PAGER 1ull
 #endif
 
+/* Well-known CNode slot for UDX NIC L2 owner endpoint cap (NR 480 ETH_*). */
+#ifndef GJ_CAP_SLOT_NET_UDX
+#define GJ_CAP_SLOT_NET_UDX 2ull
+#endif
+
+/* Well-known CNode slot: userspace driver host (DDI and DMA ops). */
+#ifndef GJ_CAP_SLOT_DRIVER
+#define GJ_CAP_SLOT_DRIVER 3ull
+#endif
+
 /* wait4 option bits (Linux-shaped soft; WNOHANG is the product path). */
 #define GJ_WAIT_WNOHANG    1         /* return 0 if no zombie ready */
 #define GJ_WAIT_WUNTRACED  2         /* catalog; stop not modelled */
@@ -184,7 +194,13 @@ struct gj_process {
     u32                  u32CttyRdev;    /* controlling tty rdev; 0 = none */
 #define GJ_PROC_NSIG 32u
 #define GJ_SIGCHLD   17u /* Linux-shaped; aSigHandler index + pending bit */
-    u64                  aSigHandler[GJ_PROC_NSIG]; /* sa_handler; no sigframe */
+#define GJ_LINUX_SA_RESTORER  0x04000000ull
+#define GJ_LINUX_SA_NODEFER   0x40000000ull
+#define GJ_LINUX_SA_RESETHAND 0x80000000ull
+    u64                  aSigHandler[GJ_PROC_NSIG];  /* sa_handler */
+    u64                  aSigFlags[GJ_PROC_NSIG];    /* sa_flags */
+    u64                  aSigRestorer[GJ_PROC_NSIG]; /* sa_restorer */
+    u64                  aSigMask[GJ_PROC_NSIG];     /* sa_mask */
     /* Last execve image facts (auxv / dynlinker handoff - G-ELF) */
     u64                  u64ExecEntry;   /* main binary entry (post-bias) */
     u64                  u64InterpEntry; /* PT_INTERP entry or 0 */
@@ -231,6 +247,8 @@ struct gj_process {
      * (not 0/SIG_DFL, not 1/SIG_IGN). No sigframe / no deliver this cut.
      */
     u64                  u64SigPending;
+    /* Signals approved for immediate rt_sigframe delivery (e.g. ppoll unmask). */
+    u64                  u64SigForceDeliver;
     /* Linux rt_sigprocmask per-PCB (bit N-1). Not a global. Dual DoD B OPEN. */
     u64                  u64SigBlocked;
     /*

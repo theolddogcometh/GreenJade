@@ -225,6 +225,17 @@ void vmm_tlb_flush_page(gj_vaddr_t va);
  */
 gj_paddr_t vmm_virt_to_phys(gj_vaddr_t va);
 
+/* Largest range vmm_with_user_frames() checks (8 MiB). */
+#define VMM_USER_FRAMES_MAX 2048u
+
+/*
+ * Run pfn(pCtx) only if every frame of [pa, pa+cb) is mapped present, user,
+ * writable and cacheable in the current address space. The VMM lock is held
+ * across the check and the call, so the frames cannot be unmapped and
+ * recycled in between. Returns pfn's result, or -1 when not all owned.
+ */
+int vmm_with_user_frames(u64 pa, u64 cb, int (*pfn)(void *pCtx), void *pCtx);
+
 /**
  * Allocate anon frames (PMM) and map them under *active* CR3.
  * u64Hint / fFixed control placement; returns VA base or 0 on failure.

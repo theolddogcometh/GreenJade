@@ -3,20 +3,23 @@
 
 BUILD    := build
 KERNEL   := $(BUILD)/greenjade.elf
+BLOB_ARCHIVE := $(BUILD)/gjblobs.img
 
 CC       ?= gcc
 LD       ?= ld
 
+GJ_RELEASE ?= 0
+
 # Header deps: -MMD -MP write build/**/*.d so process.h layout changes rebuild.
-CFLAGS   := -std=c11 -ffreestanding -fno-builtin -fno-stack-protector \
+CFLAGS   := -std=c11 -ffreestanding -fno-builtin \
+	-fstack-protector-strong -mstack-protector-guard=global \
 	-MMD -MP \
             -fno-pic -mno-red-zone -mcmodel=kernel \
             -mno-sse -mno-sse2 -mno-mmx -mgeneral-regs-only \
             -Wall -Wextra -Werror \
-            -Ikernel/include -Iabandoned/kernel/include -Iuser/vulkan_icd/include \
-            -Iuser/vulkan_icd/include/vulkan \
-            -DGJ_VK_KERNEL_SMOKE=1 \
+            -Ikernel/include -Iabandoned/kernel/include \
             -DGJ_ARCH_X86_64=1 \
+            $(if $(filter 1,$(GJ_RELEASE)),-DGJ_RELEASE=1) \
             -g -O2
 
 # Assembler via CC (gas)
@@ -27,6 +30,7 @@ LDFLAGS  := -nostdlib -static -T kernel/arch/x86_64/linker.ld -z max-page-size=0
 C_SRCS := \
 	kernel/main.c \
 	kernel/boot/boot_info.c \
+	kernel/boot/blob_store.c \
 	kernel/boot/uefi_entry.c \
 	kernel/boot/identity_map.c \
 	kernel/arch/x86_64/serial.c \
@@ -60,8 +64,6 @@ C_SRCS := \
 	kernel/session/compositor.c \
 	kernel/session/input_hub.c \
 	kernel/session/session_door.c \
-	user/vulkan_icd/src/gj_vk_icd.c \
-	user/vulkan_icd/src/vulkan_icd.c \
 	kernel/drv/hda_stub.c \
 	kernel/net/net_lo.c \
 	kernel/net/net_eth.c \
@@ -77,12 +79,14 @@ C_SRCS := \
 	kernel/drv/fb_console.c \
 	kernel/drv/ps2_probe.c \
 	kernel/drv/platform_power.c \
+	kernel/drv/pci_cfg.c \
 	kernel/drv/pci_msix.c \
 	kernel/drv/irq_msix.c \
 	kernel/drv/devmgr_soft.c \
 	kernel/drv/ddi_door.c \
 	kernel/mm/iommu_probe.c \
 	kernel/mm/iommu_vtd.c \
+	kernel/mm/iommu_isolate.c \
 	kernel/mm/dma_buf.c \
 	kernel/ipc/notify.c \
 	kernel/syscall/wow64.c \
@@ -109,13 +113,16 @@ kernel/syscall/linux_cold_net.c \
 	kernel/syscall/io_uring_min.c \
 	user/libprotonrt/src/cold_linux.c
 
-S_SRCS := \
-	kernel/arch/x86_64/boot.S \
-	kernel/arch/x86_64/syscall_entry.S \
-	kernel/arch/x86_64/user_ring3.S \
-	kernel/arch/x86_64/switch.S \
-	kernel/arch/x86_64/isr_stubs.S \
-	kernel/arch/x86_64/ap_trampoline.S \
+# greenjade.elf does not embed the GPL-derived r8169_udx: the UEFI stub loads it
+# from the ESP as a boot module. GJ_R8169_EMBED=1 is the bring-up override.
+GJ_R8169_SRC ?= /tmp
+GJ_R8169_EMBED ?= 0
+
+# Userspace ELFs ship in the gjblobs boot module (kernel/boot/blob_store.c), not
+# in greenjade.elf. GJ_EMBED_USERSPACE=1 links them in for loaders that cannot
+# pass a module.
+GJ_EMBED_USERSPACE ?= 0
+USERSPACE_EMBED_S := \
 	kernel/proc/init_embed.S \
 	kernel/proc/openssh_sshd_embed.S \
 	kernel/proc/openssh_sshd_session_embed.S \
@@ -124,7 +131,6 @@ S_SRCS := \
 	kernel/proc/sessiond_embed.S \
 	kernel/proc/netstackd_embed.S \
 	kernel/proc/ddi_host_embed.S \
-	kernel/proc/rtl8168_udx_embed.S \
 	kernel/proc/xhci_udx_embed.S \
 	kernel/proc/storaged_embed.S \
 	kernel/proc/scsi_mid_embed.S \
@@ -132,9 +138,22 @@ S_SRCS := \
 	kernel/proc/vfsd_embed.S \
 	kernel/proc/shell_embed.S \
 	kernel/proc/ls_embed.S \
-	kernel/proc/less_embed.S \
+	kernel/proc/less_embed.S
+
+S_SRCS := \
+	kernel/arch/x86_64/boot.S \
+	kernel/arch/x86_64/syscall_entry.S \
+	kernel/arch/x86_64/user_ring3.S \
+	kernel/arch/x86_64/switch.S \
+	kernel/arch/x86_64/isr_stubs.S \
+	kernel/arch/x86_64/ap_trampoline.S \
+	$(if $(filter 1,$(GJ_R8169_EMBED)),kernel/proc/rtl8168_udx_embed.S) \
 	kernel/proc/less_help.S \
 	user/protonrt-server/server.S
+
+ifeq ($(GJ_EMBED_USERSPACE),1)
+S_SRCS += $(USERSPACE_EMBED_S)
+endif
 
 C_OBJS := $(patsubst %.c,$(BUILD)/%.o,$(C_SRCS))
 S_OBJS := $(patsubst %.S,$(BUILD)/%.o,$(S_SRCS))
@@ -160,7 +179,7 @@ UDX_CFLAGS := -std=c11 -Wall -Wextra -Werror -Iuser/udx/include -Iuser/udx/src -
 
 .PHONY: all clean run license udx udx-example udx-fs ddi-host-gj drivers-udx uefi-stub uefi greenjade.efi ovmf smoke stage-esp stage-rootfs install-img install-usb live-iso hwtest-img install-hwtest-usb linux-hwtest-img install-linux-hwtest hwtest-ssh-setup steam-fetch steam-stage steam-host-prep steam-host-prep-all steam-to-persist steam-to-rootfs userland vulkan-icd sessiond sessiond-gj netstackd netstackd-gj sshd-gj storaged storaged-gj shell-gj ld-gj libcgj libgj-so libgj-gnu vfsd-gj personality-gj dash ls openssh-gj openssl-gj openssl-libcgj openssh-host openssh-host-sshd openssh-dut flylog-check
 
-all: $(KERNEL)
+all: $(KERNEL) $(BLOB_ARCHIVE)
 
 ovmf: greenjade.efi
 	chmod +x scripts/run-ovmf.sh
@@ -237,7 +256,10 @@ collect-linux-drivers:
 	chmod +x scripts/collect-linux-drivers.sh
 	./scripts/collect-linux-drivers.sh $(BUILD)/linux-drivers
 
-hwtest-img: greenjade.efi $(KERNEL) userland collect-linux-drivers | flylog-check
+hwtest-img: greenjade.efi $(KERNEL) userland collect-linux-drivers \
+		$(if $(wildcard $(GJ_R8169_SRC)/r8169.c),r8169-udx) | flylog-check
+	@test -f $(GJ_R8169_SRC)/r8169.c || \
+		(echo "hwtest-img: FAIL no r8169.c; set GJ_R8169_SRC so the ESP NIC driver is built" >&2; exit 1)
 	chmod +x scripts/make-hwtest-img.sh
 	./scripts/make-hwtest-img.sh $(BUILD)/greenjade-hwtest.img
 
@@ -538,8 +560,8 @@ drivers-udx: $(DDI_HOST_BIN) $(RTL8168_UDX_BIN) $(XHCI_UDX_BIN)
 # Freestanding product rtl8168_udx (option 3 Dual DoD B): static + libudx-fs + libgj.
 # Embed + stage-esp use this binary (not host-libc inject lab).
 # Userspace r8169 host. GPL sources stay outside the tree (GJ_R8169_SRC).
-# The NIC slot embed incbins this ELF. Not a .ko. Dual DoD B OPEN.
-GJ_R8169_SRC ?= /tmp
+# The NIC slot embed incbins this ELF when GJ_R8169_EMBED=1. Not a .ko.
+# Dual DoD B OPEN.
 R8169_UDX_BIN := $(BUILD)/user/drivers/r8169_udx
 R8169_UDX_CFLAGS := -std=gnu11 -ffreestanding -fno-builtin -fno-stack-protector \
 	-fno-pic -mno-red-zone -msse2 -O2 -g -DGJ_ARCH_X86_64=1 \
@@ -588,7 +610,7 @@ $(R8169_UDX_BIN): user/drivers/r8169_host/crt0.S \
 		$(BUILD)/user/drivers/linux_mod.o \
 		$(UDX_FS_LIB) $(LIBGJ)
 	@test -f $@ || (echo "r8169-udx: FAIL missing $@" >&2; exit 1)
-	@echo "built $@  (userspace r8169 host; NIC slot embed; Dual DoD B OPEN)"
+	@echo "built $@  (userspace r8169 host; ESP boot module; Dual DoD B OPEN)"
 
 $(RTL8168_UDX_BIN): user/drivers/rtl8168_udx/rtl8168_udx.c \
 		user/drivers/rtl8168_udx/rtl8168_udx_regs.h \
@@ -641,6 +663,20 @@ $(XHCI_UDX_BIN): user/drivers/xhci_udx/xhci_udx.c \
 		$(UDX_FS_LIB) $(LIBGJ)
 	@test -f $@ || (echo "drivers-udx: FAIL missing $@" >&2; exit 1)
 	@echo "built $@  (freestanding xhci_udx; Dual DoD A product path)"
+
+# QEMU-only DMA window test driver (GJ_EDU_TEST=1 ./scripts/run-qemu.sh).
+EDU_UDX_BIN := $(BUILD)/user/drivers/edu_udx
+.PHONY: edu-udx
+edu-udx: $(EDU_UDX_BIN)
+$(EDU_UDX_BIN): user/drivers/edu_udx/edu_udx.c user/drivers/edu_udx/crt0.S \
+		user/init/user.ld
+	@mkdir -p $(dir $@)
+	$(CC) $(USER_CFLAGS) -c -o $(BUILD)/user/drivers/edu_udx.crt0.o \
+		user/drivers/edu_udx/crt0.S
+	$(CC) $(USER_CFLAGS) -c -o $(BUILD)/user/drivers/edu_udx.o \
+		user/drivers/edu_udx/edu_udx.c
+	$(LD) $(USER_LDFLAGS) -o $@ $(BUILD)/user/drivers/edu_udx.crt0.o \
+		$(BUILD)/user/drivers/edu_udx.o
 
 # Optional host-libc soft lab (inject 8086:a12f; product program SKIP).
 # Builds into drivers-host/ so freestanding embed binary is never overwritten.
@@ -28544,7 +28580,30 @@ kernel/proc/shell_embed.S: $(DASH_ELF)
 kernel/proc/ls_embed.S: $(LS_ELF)
 kernel/proc/less_embed.S: $(LESS_ELF)
 
-$(KERNEL): $(OBJS) kernel/arch/x86_64/linker.ld $(INIT_ELF)
+# Relink when the embed set changes; make cannot see a shrunk OBJS list.
+EMBED_CFG := $(BUILD)/embed-config.stamp
+EMBED_CFG_TEXT := userspace=$(GJ_EMBED_USERSPACE) r8169=$(GJ_R8169_EMBED)
+$(shell mkdir -p $(BUILD); echo '$(EMBED_CFG_TEXT)' | cmp -s - $(EMBED_CFG) || echo '$(EMBED_CFG_TEXT)' > $(EMBED_CFG))
+
+BLOB_LIST = \
+	init=$(INIT_ELF) shell=$(DASH_ELF) ls=$(LS_ELF) less=$(LESS_ELF) \
+	ld_gj=$(LD_GJ_ELF) sessiond=$(SESSIOND_GJ_ELF) \
+	netstackd=$(NETSTACKD_GJ_ELF) storaged=$(STORAGED_GJ_ELF) \
+	scsi_mid=$(SCSI_MID_GJ_ELF) hda_client=$(HDA_CLIENT_GJ_ELF) \
+	vfsd=$(VFSD_GJ_ELF) ddi_host=$(DDI_HOST_BIN) xhci_udx=$(XHCI_UDX_BIN) \
+	sshd=$(OPENSSH_DUT_SSHD) sshd_session=$(OPENSSH_DUT_SSHD_SESSION) \
+	sshd_auth=$(OPENSSH_DUT_SSHD_AUTH)
+
+$(BLOB_ARCHIVE): scripts/make-blob-archive.py $(INIT_ELF) $(DASH_ELF) \
+		$(LS_ELF) $(LESS_ELF) $(LD_GJ_ELF) $(SESSIOND_GJ_ELF) \
+		$(NETSTACKD_GJ_ELF) $(STORAGED_GJ_ELF) $(SCSI_MID_GJ_ELF) \
+		$(HDA_CLIENT_GJ_ELF) $(VFSD_GJ_ELF) $(DDI_HOST_BIN) $(XHCI_UDX_BIN) \
+		$(OPENSSH_DUT_SSHD) $(OPENSSH_DUT_SSHD_SESSION) \
+		$(OPENSSH_DUT_SSHD_AUTH)
+	@mkdir -p $(dir $@)
+	python3 scripts/make-blob-archive.py $@ $(BLOB_LIST)
+
+$(KERNEL): $(OBJS) kernel/arch/x86_64/linker.ld $(INIT_ELF) $(EMBED_CFG) | $(BLOB_ARCHIVE)
 	@mkdir -p $(dir $@)
 	$(LD) $(LDFLAGS) -o $@ $(OBJS)
 	@echo "built $@"

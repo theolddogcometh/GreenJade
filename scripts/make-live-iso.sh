@@ -57,6 +57,11 @@ mkdir -p "$(dirname "$out")"
 
 # Multiboot kernel
 cp -f build/greenjade.elf "$stage/boot/greenjade.elf"
+cp -f build/gjblobs.img "$stage/boot/gjblobs.img"
+if [ -f build/user/drivers/r8169_udx ]; then
+	cp -f build/user/drivers/r8169_udx "$stage/boot/r8169_udx"
+fi
+cp -f build/gjblobs.img "$stage/EFI/GREENJADE/gjblobs.img"
 cp -f build/greenjade.elf "$stage/EFI/GREENJADE/KERNEL.ELF"
 cp -f build/GreenJade.efi "$stage/EFI/BOOT/BOOTX64.EFI"
 # Full product ESP tree (user ELFs, libcgj, INSTALL/VERSION)
@@ -70,12 +75,20 @@ set default=0
 
 menuentry "GreenJade live (Multiboot2 hardware test)" {
 	multiboot2 /boot/greenjade.elf
+	module2 /boot/gjblobs.img gjblobs
+	if [ -f /boot/r8169_udx ]; then
+		module2 /boot/r8169_udx r8169_udx
+	fi
 	boot
 }
 
 menuentry "GreenJade live (serial console hint)" {
 	echo "sshd on by default (port 22); serial: QEMU -serial stdio (see /live/README-HWTEST.txt)."
 	multiboot2 /boot/greenjade.elf
+	module2 /boot/gjblobs.img gjblobs
+	if [ -f /boot/r8169_udx ]; then
+		module2 /boot/r8169_udx r8169_udx
+	fi
 	boot
 }
 EOF

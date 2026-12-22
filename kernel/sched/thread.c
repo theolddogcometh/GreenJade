@@ -90,6 +90,7 @@
 #include <gj/stack_res.h>
 #include <gj/session_input.h>
 #include <gj/smp.h>
+#include <gj/spinlock.h>
 #include <gj/string.h>
 #include <gj/stack_res.h>
 #include <gj/thread.h>
@@ -101,6 +102,21 @@
 extern void switch_context(u64 *pOldRsp, u64 u64NewRsp);
 
 static struct gj_thread g_aThreads[GJ_MAX_THREADS];
+/*
+ * Serializes g_aThreads[] state, slot create, wake/block, and pick/switch.
+ * Ticket order so a tight yield loop on one core cannot starve the peer.
+ * Lock order: tcp -> sched -> VMM -> PMM (G-LOCK-1). schedule_body holds
+ * the ticket with IF=0 across switch_context (released on resume in
+ * schedule_body or on fresh entry in thread_trampoline), drops it across
+ * cpu_idle_hlt and blocked self-spin, and always returns with IF=0.
+ * greppable: sched: smp lock
+ */
+static volatile u32 s_u32SchedTicket;
+static volatile u32 s_u32SchedServe;
+static u8  s_afSchedHeld[GJ_CPU_STATIC_MAX];
+static u8  s_afSchedIrq[GJ_CPU_STATIC_MAX];
+static u32 s_au32SchedDepth[GJ_CPU_STATIC_MAX];
+static u64 s_au64SchedFlags[GJ_CPU_STATIC_MAX];
 static struct gj_thread *g_pIdle;
 static struct gj_thread *g_apIdle[GJ_CPU_STATIC_MAX]; /* per-CPU idle (0 = BSP) */
 static u32 g_u32NextId = 1;
@@ -129,6 +145,8 @@ static u32 g_u32PickRxSnap;
 static volatile int g_afYieldReq[GJ_CPU_STATIC_MAX];
 /* 0 until kmain enters scheduler_run. */
 static volatile u32 g_u32BootMintDone;
+/* QEMU test thread that gets a guaranteed turn; 0 on every product boot. */
+static volatile u32 g_u32TestThrId;
 /* 1 after the ring3 smoke is retagged. Pe32 is already done.
  * User threads wait while kmain loads elves. Dual DoD A/B OPEN. */
 static volatile u32 g_u32UserHold;
@@ -220,7 +238,7 @@ static u64 g_u64SoftYieldN;        /* thread_yield entries */
 static u64 g_u64SoftYieldReq;      /* thread_yield_request */
 static u64 g_u64SoftYieldPendHit;  /* yield_pending returned true */
 static u64 g_u64SoftSchedEnter;    /* schedule() entries */
-static u32 g_u32SchedNest;         /* 1 in schedule_body; 0 across switch */
+static u32 s_au32SchedNest[GJ_CPU_STATIC_MAX]; /* 1 in schedule_body; 0 across switch */
 /*
  * 1 after pCurrent is the next thread and this
  * CPU is still on the old stack. schedule()
@@ -324,9 +342,145 @@ static u8  g_fSoftTagResLeanOnce;    /* tag residual lean once-lamp */
 static u32 g_u32SoftLogN;          /* inventory print emissions */
 
 static void thread_trampoline(void);
+static void sched_lock(void);
+static void sched_unlock(void);
+static void sched_drop_spin(void);
+static void sched_take_spin(void);
+static void sched_force_drop_if_held(void);
+static void schedule_body(int fCanHlt);
+static void schedule_body_locked(int fCanHlt);
 static void sched_soft_inventory_scan(void);
 static void sched_soft_inventory_print(void);
 static void sched_thr_net_eth_poll(void);
+
+static u32
+sched_nest_get(void)
+{
+    u32 u32Cpu = cpu_id();
+
+    if (u32Cpu >= GJ_CPU_STATIC_MAX) {
+        return 0u;
+    }
+    return s_au32SchedNest[u32Cpu];
+}
+
+static void
+sched_nest_set(u32 u32Val)
+{
+    u32 u32Cpu = cpu_id();
+
+    if (u32Cpu < GJ_CPU_STATIC_MAX) {
+        s_au32SchedNest[u32Cpu] = u32Val;
+    }
+}
+
+static void
+sched_ticket_lock(void)
+{
+    u32 u32Mine;
+
+    /* Callers always hold IF=0 (gj_irq_save or cli). Do not bump
+     * cpu_preempt_depth here so schedule_body_locked sees true IRQ nesting. */
+    u32Mine = __atomic_fetch_add(&s_u32SchedTicket, 1u, __ATOMIC_RELAXED);
+    while (__atomic_load_n(&s_u32SchedServe, __ATOMIC_ACQUIRE) != u32Mine) {
+        gj_cpu_relax();
+    }
+}
+
+static void
+sched_ticket_unlock(void)
+{
+    u32 u32Serve;
+
+    u32Serve = __atomic_load_n(&s_u32SchedServe, __ATOMIC_RELAXED);
+    __atomic_store_n(&s_u32SchedServe, u32Serve + 1u, __ATOMIC_RELEASE);
+}
+
+static void
+sched_lock(void)
+{
+    u32 u32Cpu = cpu_id();
+    u64 u64Flags;
+
+    if (u32Cpu < GJ_CPU_STATIC_MAX && s_au32SchedDepth[u32Cpu] != 0u) {
+        s_au32SchedDepth[u32Cpu]++;
+        return;
+    }
+    u64Flags = gj_irq_save();
+    sched_ticket_lock();
+    if (u32Cpu < GJ_CPU_STATIC_MAX) {
+        s_au64SchedFlags[u32Cpu] = u64Flags;
+        s_afSchedHeld[u32Cpu] = 1u;
+        s_afSchedIrq[u32Cpu] = 1u;
+        s_au32SchedDepth[u32Cpu] = 1u;
+    }
+}
+
+static void
+sched_unlock(void)
+{
+    u32 u32Cpu = cpu_id();
+    u64 u64Flags;
+
+    if (u32Cpu >= GJ_CPU_STATIC_MAX || s_au32SchedDepth[u32Cpu] == 0u) {
+        return;
+    }
+    if (s_au32SchedDepth[u32Cpu] > 1u) {
+        s_au32SchedDepth[u32Cpu]--;
+        return;
+    }
+    u64Flags = s_au64SchedFlags[u32Cpu];
+    if (s_afSchedHeld[u32Cpu] != 0u) {
+        s_afSchedHeld[u32Cpu] = 0u;
+        sched_ticket_unlock();
+    }
+    s_au32SchedDepth[u32Cpu] = 0u;
+    if (s_afSchedIrq[u32Cpu] != 0u) {
+        s_afSchedIrq[u32Cpu] = 0u;
+        gj_irq_restore(u64Flags);
+    }
+}
+
+/* Drop the ticket but keep IF clear (for switch_context or cpu_idle_hlt). */
+static void
+sched_drop_spin(void)
+{
+    u32 u32Cpu = cpu_id();
+
+    if (u32Cpu < GJ_CPU_STATIC_MAX && s_afSchedHeld[u32Cpu] != 0u) {
+        s_afSchedHeld[u32Cpu] = 0u;
+        sched_ticket_unlock();
+    }
+}
+
+/* Re-take the ticket with IF already clear. */
+static void
+sched_take_spin(void)
+{
+    u32 u32Cpu = cpu_id();
+
+    sched_ticket_lock();
+    if (u32Cpu < GJ_CPU_STATIC_MAX) {
+        s_afSchedHeld[u32Cpu] = 1u;
+    }
+}
+
+/* Emergency release for thread_exit entered from switch_context_bad / dead AS. */
+static void
+sched_force_drop_if_held(void)
+{
+    u32 u32Cpu = cpu_id();
+
+    if (u32Cpu >= GJ_CPU_STATIC_MAX) {
+        return;
+    }
+    if (s_afSchedHeld[u32Cpu] != 0u) {
+        s_afSchedHeld[u32Cpu] = 0u;
+        sched_ticket_unlock();
+    }
+    s_au32SchedDepth[u32Cpu] = 0u;
+    s_afSchedIrq[u32Cpu] = 0u;
+}
 
 static u32
 thr_index(struct gj_thread *pThr)
@@ -1662,7 +1816,13 @@ thread_trampoline(void)
     u32Cpu = cpu_id();
     if (u32Cpu < GJ_CPU_STATIC_MAX) {
         s_afSwitchArm[u32Cpu] = 0u;
+        s_au32SchedNest[u32Cpu] = 0u;
+        s_au32SchedDepth[u32Cpu] = 0u;
+        s_afSchedIrq[u32Cpu] = 0u;
     }
+    /* Switch path held the ticket across switch_context. Release it now;
+     * keep IF=0 through CR3/kstack install (iretq / first schedule enables IF). */
+    sched_drop_spin();
     pThr = thread_current();
 
     if (pThr != NULL &&
@@ -1768,6 +1928,13 @@ thread_init(void)
 {
     u32 iThr;
 
+    s_u32SchedTicket = 0;
+    s_u32SchedServe = 0;
+    memset(s_afSchedHeld, 0, sizeof(s_afSchedHeld));
+    memset(s_afSchedIrq, 0, sizeof(s_afSchedIrq));
+    memset(s_au32SchedDepth, 0, sizeof(s_au32SchedDepth));
+    memset(s_au64SchedFlags, 0, sizeof(s_au64SchedFlags));
+    memset(s_au32SchedNest, 0, sizeof(s_au32SchedNest));
     memset(g_aThreads, 0, sizeof(g_aThreads));
     memset(g_aThrCpu, 0, sizeof(g_aThrCpu)); /* all BSP-affine by default */
     memset(g_aThrQos, 0, sizeof(g_aThrQos));
@@ -1945,7 +2112,9 @@ thread_init_ap_idle(u32 u32Cpu)
     if (u32Cpu == 0 || u32Cpu >= GJ_CPU_STATIC_MAX) {
         return -1;
     }
+    sched_lock();
     if (g_apIdle[u32Cpu] != NULL) {
+        sched_unlock();
         return 0;
     }
     pThr = NULL;
@@ -1957,6 +2126,7 @@ thread_init_ap_idle(u32 u32Cpu)
         }
     }
     if (pThr == NULL) {
+        sched_unlock();
         return -1;
     }
     memset(pThr, 0, sizeof(*pThr));
@@ -1977,6 +2147,7 @@ thread_init_ap_idle(u32 u32Cpu)
     g_u64SoftCreateApIdle++;
     g_u64SoftCreateOk++;
     kprintf_inv("sched: AP idle cpu=%u thr=%u\n", u32Cpu, pThr->u32Id);
+    sched_unlock();
     return 0;
 }
 
@@ -2078,7 +2249,12 @@ thread_slot_create(struct gj_process *pProc, void (*pfn)(void *), void *pArg,
 u32
 thread_create(struct gj_process *pProc, void (*pfn)(void *), void *pArg)
 {
-    return thread_slot_create(pProc, pfn, pArg, 0);
+    u32 u32Id;
+
+    sched_lock();
+    u32Id = thread_slot_create(pProc, pfn, pArg, 0);
+    sched_unlock();
+    return u32Id;
 }
 
 /*
@@ -2185,6 +2361,12 @@ sched_user_ap(void)
 }
 
 void
+thread_set_test_turn(u32 u32ThrId)
+{
+    g_u32TestThrId = u32ThrId;
+}
+
+void
 thread_soft_tag_set(u32 u32ThrId, const char *szTag)
 {
     u32 iThr;
@@ -2194,6 +2376,7 @@ thread_soft_tag_set(u32 u32ThrId, const char *szTag)
     if (u32ThrId == 0 || szTag == NULL) {
         return;
     }
+    sched_lock();
     for (iThr = 0; iThr < GJ_MAX_THREADS; iThr++) {
         if (g_aThreads[iThr].u32Id == u32ThrId) {
             p = g_aThrSoftTag[iThr];
@@ -2213,9 +2396,11 @@ thread_soft_tag_set(u32 u32ThrId, const char *szTag)
             kprintf_inv("thread: soft tag thr=%u tag=%s "
                     "named=pe32_wow|sshd|init|ring3 soft_ne_product=1\n",
                     u32ThrId, p);
+            sched_unlock();
             return;
         }
     }
+    sched_unlock();
 }
 
 const char *
@@ -2336,12 +2521,15 @@ thread_create_user(struct gj_process *pProc, u64 u64Entry, u64 u64Stack)
     if (u64Entry == 0 || u64Stack == 0) {
         return 0;
     }
+    sched_lock();
     u32Id = thread_slot_create(pProc, NULL, NULL, 1);
     if (u32Id == 0) {
+        sched_unlock();
         return 0;
     }
     pThr = thr_find_by_id(u32Id);
     if (pThr == NULL) {
+        sched_unlock();
         return 0;
     }
     pThr->u32Flags |= GJ_THR_F_USER_ENTRY;
@@ -2401,6 +2589,7 @@ thread_create_user(struct gj_process *pProc, u64 u64Entry, u64 u64Stack)
     g_u64SoftCreateUser++;
     kprintf_inv("sched: create user thr %u entry=0x%lx\n", u32Id,
             (unsigned long)u64Entry);
+    sched_unlock();
     return u32Id;
 }
 
@@ -2413,12 +2602,15 @@ thread_create_user32(struct gj_process *pProc, u64 u64Entry, u64 u64Stack)
     if (u64Entry == 0 || u64Stack == 0) {
         return 0;
     }
+    sched_lock();
     u32Id = thread_slot_create(pProc, NULL, NULL, 1);
     if (u32Id == 0) {
+        sched_unlock();
         return 0;
     }
     pThr = thr_find_by_id(u32Id);
     if (pThr == NULL) {
+        sched_unlock();
         return 0;
     }
     pThr->u32Flags |= GJ_THR_F_USER32_ENTRY;
@@ -2444,9 +2636,11 @@ thread_create_user32(struct gj_process *pProc, u64 u64Entry, u64 u64Stack)
         }
     }
     thread_slot_publish(pThr);
+    thread_resched_cpu(sched_user_ap());
     g_u64SoftCreateUser32++;
     kprintf_inv("sched: create user32 thr %u entry=0x%lx\n", u32Id,
             (unsigned long)u64Entry);
+    sched_unlock();
     return u32Id;
 }
 
@@ -2461,6 +2655,7 @@ thread_exec_replace(struct gj_process *pProc, u64 u64Entry, u64 u64Stack)
     if (pProc == NULL || u64Entry == 0 || u64Stack == 0) {
         return 0;
     }
+    sched_lock();
     pNamed = pProc->pUserThr;
     if (pNamed != NULL &&
         (pNamed->u32State == GJ_THR_UNUSED ||
@@ -2514,6 +2709,7 @@ thread_exec_replace(struct gj_process *pProc, u64 u64Entry, u64 u64Stack)
         kprintf_inv("sched: exec_replace n=%u entry=0x%lx sp=0x%lx\n", cUpdated,
                 (unsigned long)u64Entry, (unsigned long)u64Stack);
     }
+    sched_unlock();
     return cUpdated;
 }
 
@@ -2535,6 +2731,7 @@ thread_exit_process(struct gj_process *pProc)
         g_u64SoftThrExitNull++;
         return 0;
     }
+    sched_lock();
     for (iThr = 0; iThr < GJ_MAX_THREADS; iThr++) {
         struct gj_thread *pThr = &g_aThreads[iThr];
         u32 u32Idx;
@@ -2682,6 +2879,7 @@ thread_exit_process(struct gj_process *pProc)
                     (unsigned)THREAD_SOFT_DEEPEN_WAVE);
         }
     }
+    sched_unlock();
     return cExited;
 }
 
@@ -2955,6 +3153,7 @@ thread_clear_pipe_after_self(void)
     if (pThr == NULL) {
         return;
     }
+    sched_lock();
     for (iThr = 0; iThr < GJ_MAX_THREADS; iThr++) {
         if (&g_aThreads[iThr] != pThr) {
             continue;
@@ -2962,8 +3161,10 @@ thread_clear_pipe_after_self(void)
         if (g_aThrPipeWoke[iThr] == 4u) {
             g_aThrPipeWoke[iThr] = 0;
         }
+        sched_unlock();
         return;
     }
+    sched_unlock();
 }
 
 void
@@ -2974,9 +3175,11 @@ thread_block(void *pBlockObj, u32 u32Tag)
     if (pThr == NULL) {
         return;
     }
+    sched_lock();
     if (g_pWakePendObj == pBlockObj && g_u32WakePendTag == u32Tag) {
         g_pWakePendObj = NULL;
         g_u32WakePendTag = 0;
+        sched_unlock();
         return;
     }
     pThr->pBlockObj = pBlockObj;
@@ -2984,6 +3187,7 @@ thread_block(void *pBlockObj, u32 u32Tag)
     pThr->u32State = GJ_THR_BLOCKED;
     g_u64SoftBlockN++;
     sched_soft_note_block();
+    sched_unlock();
 }
 
 int
@@ -3039,6 +3243,7 @@ thread_wake_inner(void *pBlockObj, u32 u32Tag, u32 u32Max, int fPipeNote)
     u32 u32Up = 0;
 
     g_u64SoftWakeCalls++;
+    sched_lock();
     for (iThr = 0; iThr < GJ_MAX_THREADS && u32N < u32Max; iThr++) {
         struct gj_thread *pThr = &g_aThreads[iThr];
 
@@ -3160,10 +3365,13 @@ thread_wake_inner(void *pBlockObj, u32 u32Tag, u32 u32Max, int fPipeNote)
             kprintf("sched: pipe run n=%u\n",
                     (u32Up != 0u) ? u32Up : u32N);
             g_fPipeSched = 1;
+            sched_unlock();
             schedule();
             g_fPipeSched = 0;
+            return u32N;
         }
     }
+    sched_unlock();
     return u32N;
 }
 
@@ -3203,6 +3411,7 @@ thread_wake_sshd_session_poll(void)
 {
     u32 iThr;
 
+    sched_lock();
     for (iThr = 0; iThr < GJ_MAX_THREADS; iThr++) {
         struct gj_thread *pThr = &g_aThreads[iThr];
 
@@ -3224,8 +3433,10 @@ thread_wake_sshd_session_poll(void)
         if (g_aThrCpu[iThr] != 0xFFu) {
             thread_resched_cpu((u32)g_aThrCpu[iThr]);
         }
+        sched_unlock();
         return;
     }
+    sched_unlock();
 }
 
 void
@@ -3233,6 +3444,7 @@ thread_wake_sshd_session_poll_all(void)
 {
     u32 iThr;
 
+    sched_lock();
     /*
      * A pty command exits while the session ppoll
      * is parked. One wake can hit the monitor.
@@ -3263,6 +3475,7 @@ thread_wake_sshd_session_poll_all(void)
             thread_resched_cpu((u32)g_aThrCpu[iThr]);
         }
     }
+    sched_unlock();
 }
 
 void
@@ -3271,6 +3484,7 @@ thread_wake_sshd_listen_poll(void)
     u32 iThr;
     static u8 s_u8Note;
 
+    sched_lock();
     for (iThr = 0; iThr < GJ_MAX_THREADS; iThr++) {
         struct gj_thread *pThr = &g_aThreads[iThr];
 
@@ -3287,6 +3501,7 @@ thread_wake_sshd_listen_poll(void)
                 kprintf("sched: listen held st=%u\n",
                         pThr->u32State);
             }
+            sched_unlock();
             return;
         }
     }
@@ -3314,8 +3529,10 @@ thread_wake_sshd_listen_poll(void)
             s_u8Note = 2u;
             kprintf("sched: listen wake thr=%u\n", pThr->u32Id);
         }
+        sched_unlock();
         return;
     }
+    sched_unlock();
 }
 
 void
@@ -3324,6 +3541,7 @@ thread_boost_sshd_listen(void)
     u32 iThr;
     static u8 s_u8Once;
 
+    sched_lock();
     for (iThr = 0; iThr < GJ_MAX_THREADS; iThr++) {
         struct gj_thread *pThr = &g_aThreads[iThr];
 
@@ -3357,8 +3575,10 @@ thread_boost_sshd_listen(void)
             kprintf("sched: listen boost thr=%u st=%u\n",
                     pThr->u32Id, u32Was);
         }
+        sched_unlock();
         return;
     }
+    sched_unlock();
 }
 
 u32
@@ -3368,6 +3588,7 @@ thread_boost_yield_to_data(void)
     u32 n;
 
     n = 0u;
+    sched_lock();
     for (iThr = 0; iThr < GJ_MAX_THREADS; iThr++) {
         if (g_aThreads[iThr].u32State != GJ_THR_RUNNABLE) {
             continue;
@@ -3378,6 +3599,7 @@ thread_boost_yield_to_data(void)
         g_aThrPipeWoke[iThr] = 3u;
         n++;
     }
+    sched_unlock();
     return n;
 }
 
@@ -3391,14 +3613,17 @@ thread_note_pipe_woke_self(void)
     if (pThr == NULL) {
         return;
     }
+    sched_lock();
     for (iThr = 0; iThr < GJ_MAX_THREADS; iThr++) {
         if (&g_aThreads[iThr] == pThr) {
             /* 2 = NIC must run before this thread is preferred. */
             g_aThrPipeWoke[iThr] = 2u;
             g_aThrPipeObj[iThr] = NULL;
+            sched_unlock();
             return;
         }
     }
+    sched_unlock();
 }
 
 void
@@ -3409,6 +3634,7 @@ thread_note_pipe_data_proc(struct gj_process *pProc)
     if (pProc == NULL) {
         return;
     }
+    sched_lock();
     for (iThr = 0; iThr < GJ_MAX_THREADS; iThr++) {
         if (g_aThreads[iThr].pProc != pProc) {
             continue;
@@ -3424,6 +3650,7 @@ thread_note_pipe_data_proc(struct gj_process *pProc)
         g_aThrPipeWoke[iThr] = 3u;
         g_aThrPipeObj[iThr] = NULL;
     }
+    sched_unlock();
 }
 
 void
@@ -3436,6 +3663,7 @@ thread_note_pipe_data_self(void)
     if (pThr == NULL) {
         return;
     }
+    sched_lock();
     for (iThr = 0; iThr < GJ_MAX_THREADS; iThr++) {
         if (&g_aThreads[iThr] == pThr) {
             /*
@@ -3446,9 +3674,11 @@ thread_note_pipe_data_self(void)
              */
             g_aThrPipeWoke[iThr] = 3u;
             g_aThrPipeObj[iThr] = NULL;
+            sched_unlock();
             return;
         }
     }
+    sched_unlock();
 }
 
 void
@@ -3461,6 +3691,7 @@ thread_note_pipe_after_other_self(void)
     if (pThr == NULL) {
         return;
     }
+    sched_lock();
     for (iThr = 0; iThr < GJ_MAX_THREADS; iThr++) {
         if (&g_aThreads[iThr] == pThr) {
             /*
@@ -3470,9 +3701,11 @@ thread_note_pipe_after_other_self(void)
              */
             g_aThrPipeWoke[iThr] = 4u;
             g_aThrPipeObj[iThr] = NULL;
+            sched_unlock();
             return;
         }
     }
+    sched_unlock();
 }
 
 void
@@ -3485,6 +3718,7 @@ thread_note_sleep_self(void)
     if (pThr == NULL) {
         return;
     }
+    sched_lock();
     for (iThr = 0; iThr < GJ_MAX_THREADS; iThr++) {
         if (&g_aThreads[iThr] == pThr) {
             /*
@@ -3494,9 +3728,11 @@ thread_note_sleep_self(void)
              */
             g_aThrPipeWoke[iThr] = 1u;
             g_aThrPipeObj[iThr] = NULL;
+            sched_unlock();
             return;
         }
     }
+    sched_unlock();
 }
 
 static int
@@ -4659,6 +4895,16 @@ pick_next(void)
             }
         }
     }
+    if (g_u32TestThrId != 0u && u32Cpu == 0u) {
+        for (iThr = 0; iThr < GJ_MAX_THREADS; iThr++) {
+            if (g_aThreads[iThr].u32Id == g_u32TestThrId &&
+                g_aThreads[iThr].u32State == GJ_THR_RUNNABLE &&
+                g_u32PickGen - g_aThrLastPick[iThr] >= 4u) {
+                pBest = &g_aThreads[iThr];
+                u32BestIdx = iThr;
+            }
+        }
+    }
     if (pBest != NULL) {
         g_aRobin[u32Cpu] = (u32BestIdx + 1) % GJ_MAX_THREADS;
         g_aThrLastPick[u32BestIdx] = g_u32PickGen;
@@ -4754,6 +5000,7 @@ thread_set_qos(u32 u32ThrId, u32 u32Qos)
 {
     u32 iThr;
 
+    sched_lock();
     for (iThr = 0; iThr < GJ_MAX_THREADS; iThr++) {
         if (g_aThreads[iThr].u32Id == u32ThrId &&
             g_aThreads[iThr].u32State != GJ_THR_UNUSED) {
@@ -4764,9 +5011,11 @@ thread_set_qos(u32 u32ThrId, u32 u32Qos)
                 g_soft.u64QosClamp++;
             }
             g_soft.u64QosSet++;
+            sched_unlock();
             return;
         }
     }
+    sched_unlock();
 }
 
 u32
@@ -4881,6 +5130,7 @@ thread_set_cpu(u32 u32ThrId, u32 u32Cpu)
 {
     u32 iThr;
 
+    sched_lock();
     for (iThr = 0; iThr < GJ_MAX_THREADS; iThr++) {
         if (g_aThreads[iThr].u32Id == u32ThrId &&
             g_aThreads[iThr].u32State != GJ_THR_UNUSED) {
@@ -4903,9 +5153,11 @@ thread_set_cpu(u32 u32ThrId, u32 u32Cpu)
             }
             g_aThrCpu[iThr] = (u8)u32Cpu;
             g_u64SoftSetCpuN++;
+            sched_unlock();
             return;
         }
     }
+    sched_unlock();
 }
 
 u32
@@ -4993,8 +5245,6 @@ thread_ready_bsp(void)
     }
 }
 
-static void schedule_body(void);
-
 /*
  * schedule_body returns with IF still clear (switch_context clis).
  * sti is after that return, so the epilogue pops have finished.
@@ -5021,12 +5271,37 @@ schedule(void)
     if (u32Cpu < GJ_CPU_STATIC_MAX && s_afSwitchArm[u32Cpu] != 0u) {
         return;
     }
-    schedule_body();
+    schedule_body(1);
     __asm__ volatile ("sti" ::: "memory");
 }
 
 static void
-schedule_body(void)
+schedule_body(int fCanHlt)
+{
+    u32 u32Cpu = cpu_id();
+
+    /*
+     * Always enter and return with IF=0 (schedule() stis after return;
+     * sched_preempt_if_due returns to TIMER_STUB iretq without sti).
+     * Never restore another thread's saved RFLAGS across switch_context.
+     */
+    __asm__ volatile ("cli" ::: "memory");
+    sched_take_spin();
+    if (u32Cpu < GJ_CPU_STATIC_MAX) {
+        s_au32SchedDepth[u32Cpu] = 1u;
+        s_afSchedIrq[u32Cpu] = 0u;
+    }
+    schedule_body_locked(fCanHlt);
+    sched_drop_spin();
+    u32Cpu = cpu_id();
+    if (u32Cpu < GJ_CPU_STATIC_MAX) {
+        s_au32SchedDepth[u32Cpu] = 0u;
+        s_afSchedIrq[u32Cpu] = 0u;
+    }
+}
+
+static void
+schedule_body_locked(int fCanHlt)
 {
     struct gj_thread *pCur;
     struct gj_thread *pNext;
@@ -5035,7 +5310,7 @@ schedule_body(void)
     u64 u64KerCr3;
 
     /* Timer sched_preempt_if_due must not re-enter while pNext is live. */
-    g_u32SchedNest = 1u;
+    sched_nest_set(1u);
     {
         u32 u32Cpu = cpu_id();
 
@@ -5046,7 +5321,7 @@ schedule_body(void)
          * Dual DoD B OPEN.
          */
         if (u32Cpu < GJ_CPU_STATIC_MAX && s_afSwitchArm[u32Cpu] != 0u) {
-            g_u32SchedNest = 0u;
+            sched_nest_set(0u);
             return;
         }
     }
@@ -5250,7 +5525,7 @@ schedule_body(void)
                         pCur->u32State = GJ_THR_RUNNING;
                     }
                     g_u64SoftSchedSelf++;
-                    g_u32SchedNest = 0u;
+                    sched_nest_set(0u);
                     return;
                 }
             }
@@ -5328,7 +5603,7 @@ schedule_body(void)
                             pCur->u32State = GJ_THR_RUNNING;
                         }
                         g_u64SoftSchedSelf++;
-                        g_u32SchedNest = 0u;
+                        sched_nest_set(0u);
                         return;
                     }
                 }
@@ -5461,7 +5736,7 @@ schedule_body(void)
                 pCur->u32State = GJ_THR_RUNNING;
             }
             g_u64SoftSchedSelf++;
-            g_u32SchedNest = 0u;
+            sched_nest_set(0u);
             return;
         }
     }
@@ -5473,20 +5748,23 @@ schedule_body(void)
             pCur->u32State = GJ_THR_RUNNING;
         }
         g_u64SoftSchedSelf++;
-        g_u32SchedNest = 0u;
+        sched_nest_set(0u);
         return;
     }
     if (pCur == pNext) {
         if (pCur != NULL && pCur->u32State == GJ_THR_BLOCKED) {
             /* Spin briefly for a wake (cooperative; no IRQ-driven unblock). */
             g_u64SoftSchedSpin++;
+            /* Peer core needs the scheduler ticket to wake us. */
+            sched_drop_spin();
             while (pick_next() == pCur && pCur->u32State == GJ_THR_BLOCKED) {
                 __asm__ volatile ("pause");
             }
+            sched_take_spin();
             pNext = pick_next();
             if (pNext == pCur) {
                 g_u64SoftSchedSelf++;
-                g_u32SchedNest = 0u;
+                sched_nest_set(0u);
                 return;
             }
         } else {
@@ -5506,7 +5784,7 @@ schedule_body(void)
                     pCur->u32State = GJ_THR_RUNNING;
                 }
                 g_u64SoftSchedSelf++;
-                g_u32SchedNest = 0u;
+                sched_nest_set(0u);
                 return;
             }
             /*
@@ -5769,7 +6047,7 @@ schedule_body(void)
                             pCur->u32State = GJ_THR_RUNNING;
                         }
                         g_u64SoftSchedSelf++;
-                        g_u32SchedNest = 0u;
+                        sched_nest_set(0u);
                         return;
                     }
                     if (g_aThreads[iRtl].u32State == GJ_THR_RUNNABLE) {
@@ -5848,25 +6126,36 @@ schedule_body(void)
                 if (pCur != NULL && pCur->u32State == GJ_THR_RUNNABLE) {
                     pCur->u32State = GJ_THR_RUNNING;
                 }
-                if (cpu_preempt_depth() != 0u) {
-                    /* Timer frame. Do not sleep here. */
+                if (fCanHlt == 0 || cpu_preempt_depth() != 0u) {
+                    /* Timer frame or outer lock held. Do not sleep here. */
                 } else if (timer_ready()) {
                     /*
-                     * hlt until the periodic local APIC.
-                     * Deadline stays off. 0.1.636 stole
-                     * this sleep for sshd and the wire
-                     * stopped. Dual DoD A/B OPEN.
+                     * Drop the scheduler ticket before sti; hlt so the peer
+                     * core can run while we wait for one periodic LAPIC tick.
+                     * Re-mask IRQs and re-acquire before pick_next.
+                     * Dual DoD A/B OPEN.
                      */
+                    u32 u32HltCpu = cpu_id();
+
+                    sched_drop_spin();
+                    if (u32HltCpu < GJ_CPU_STATIC_MAX) {
+                        s_au32SchedDepth[u32HltCpu] = 0u;
+                    }
                     cpu_preempt_inc();
                     cpu_idle_hlt();
                     cpu_preempt_dec();
+                    __asm__ volatile ("cli" ::: "memory");
+                    sched_take_spin();
+                    if (u32HltCpu < GJ_CPU_STATIC_MAX) {
+                        s_au32SchedDepth[u32HltCpu] = 1u;
+                    }
                 } else {
                     __asm__ volatile ("pause");
                 }
                 pWake = pick_next();
                 if (pWake == NULL || pWake == pCur) {
                     g_u64SoftSchedSelf++;
-                    g_u32SchedNest = 0u;
+                    sched_nest_set(0u);
                     return;
                 }
                 pNext = pWake;
@@ -5886,7 +6175,7 @@ schedule_body(void)
             pCur->u32State = GJ_THR_RUNNING;
         }
         g_u64SoftSchedSelf++;
-        g_u32SchedNest = 0u;
+        sched_nest_set(0u);
         return;
     }
     if (pCur != NULL) {
@@ -5925,7 +6214,7 @@ schedule_body(void)
         if (pCur != NULL && pCur->u32State == GJ_THR_RUNNABLE) {
             pCur->u32State = GJ_THR_RUNNING;
         }
-        g_u32SchedNest = 0u;
+        sched_nest_set(0u);
         return;
     }
     if (pCur != NULL && thr_index(pCur) >= GJ_MAX_THREADS) {
@@ -5936,7 +6225,7 @@ schedule_body(void)
         if (pCur != NULL && pCur->u32State == GJ_THR_RUNNABLE) {
             pCur->u32State = GJ_THR_RUNNING;
         }
-        g_u32SchedNest = 0u;
+        sched_nest_set(0u);
         return;
     }
     /*
@@ -5956,7 +6245,7 @@ schedule_body(void)
                 pCur->u32State = GJ_THR_RUNNING;
             }
             thread_resched_cpu(sched_user_ap());
-            g_u32SchedNest = 0u;
+            sched_nest_set(0u);
             return;
         }
     }
@@ -6002,7 +6291,12 @@ schedule_body(void)
      * the switch. The next thread must run with it 0 or the timer
      * cannot preempt onto the NIC. Dual DoD A/B OPEN.
      */
-    g_u32SchedNest = 0u;
+    sched_nest_set(0u);
+    /*
+     * Keep the scheduler ticket held across switch_context so no peer core
+     * can pick pCur before its RSP is saved. Resumed threads drop it on
+     * return to schedule_body(); fresh threads drop it in thread_trampoline().
+     */
     if (pCur == NULL) {
         u64OldRsp = 0;
         switch_context(&u64OldRsp, pNext->u64Rsp);
@@ -6067,7 +6361,7 @@ schedule_body(void)
             /* not reached */
         }
         /* Kernel thr on dead PCB (e.g. death path) - no user return. */
-        g_u32SchedNest = 0u;
+        sched_nest_set(0u);
         return;
     }
     {
@@ -6084,7 +6378,7 @@ schedule_body(void)
     /* Restore this thr's SYSCALL return target, then its SYSCALL kstack. */
     thread_restore_sys_user(pNow);
     thread_install_kstack(pNow);
-    g_u32SchedNest = 0u;
+    sched_nest_set(0u);
 }
 
 void
@@ -6095,7 +6389,7 @@ sched_preempt_if_due(void)
      * at cpu_load_cr3. Do not sti: timer iret restores RFLAGS.
      * Dual DoD A/B OPEN.
      */
-    if (g_u32SchedNest != 0u) {
+    if (sched_nest_get() != 0u) {
         return;
     }
     {
@@ -6163,7 +6457,7 @@ sched_preempt_if_due(void)
          */
     }
     /* Timer iretq restores the interrupted RFLAGS. Do not sti here. */
-    schedule_body();
+    schedule_body(0);
 }
 
 /*
@@ -6239,7 +6533,7 @@ thread_exit(void)
      * still be on the stack. Drop the nest so this schedule() can
      * switch. schedule() itself must not refuse. Dual DoD A/B OPEN.
      */
-    g_u32SchedNest = 0u;
+    sched_nest_set(0u);
     {
         u32 u32Cpu = cpu_id();
 
@@ -6248,19 +6542,25 @@ thread_exit(void)
             s_afSwitchArm[u32Cpu] = 0u;
         }
     }
+    /* switch_context_bad or dead-AS resume may enter while locked. */
+    sched_force_drop_if_held();
+    sched_lock();
     g_u64SoftExitN++;
     if (pThr != NULL && thr_index(pThr) >= GJ_MAX_THREADS) {
         pThr = NULL;
     }
     if (pThr != NULL) {
-        thread_clear_child_tid_wake(pThr);
         pThr->u32State = GJ_THR_EXITED;
         pThr->pfnEntry = NULL;
         /* Defensive: do not restore stale USER_* if slot is reused later. */
         pThr->u32SysUserValid = 0;
+        sched_soft_note_exit();
+    }
+    sched_unlock();
+    if (pThr != NULL) {
+        thread_clear_child_tid_wake(pThr);
         /* Drop cold-door roles so callers never CAS-hang on this thr. */
         door_on_thread_exit(pThr);
-        sched_soft_note_exit();
     }
     schedule();
     for (;;) {
@@ -6382,9 +6682,12 @@ scheduler_run(void)
         schedule();
         /* G-SCHED: idle with HLT when nothing runnable besides us */
         {
-            struct gj_thread *pNext = pick_next();
+            struct gj_thread *pNext;
             struct gj_thread *pIdle = cpu_idle(cpu_id());
 
+            sched_lock();
+            pNext = pick_next();
+            sched_unlock();
             if (pNext == pIdle || pNext == thread_current()) {
                 /* hlt does not wake on this KVM. Stay in guest mode. */
                 cpu_idle_hlt();
@@ -6430,8 +6733,11 @@ scheduler_run_ap(void)
         smp_ap_poll_work();
         schedule();
         {
-            struct gj_thread *pNext = pick_next();
+            struct gj_thread *pNext;
 
+            sched_lock();
+            pNext = pick_next();
+            sched_unlock();
             if (pNext == pIdle || pNext == thread_current()) {
                 /* Same as the BSP: hlt is not resumed here. */
                 cpu_idle_hlt();

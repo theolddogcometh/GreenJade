@@ -358,6 +358,9 @@ static int  vtd_soft_identity_map_ok(void);
 static int  vtd_soft_eng_busmaster_ok(int fBareCheck, int *pNicOk,
                                       int *pUsbOk, int *pBareDeny);
 
+/* Private context tables, for buses with at least one isolated device. */
+static gj_paddr_t g_aBusCtx[256];
+
 static void *
 vtd_virt(gj_paddr_t pa)
 {
@@ -2355,24 +2358,37 @@ vtd_build_slpt_identity_1g(void)
 static gj_vaddr_t
 vtd_drhd_va_at(u64 u64Base)
 {
-    gj_vaddr_t vaDrhd;
+    static u64 s_aMapped[8];
+    u32 i;
 
     if (u64Base == 0) {
         return 0;
     }
-    if (u64Base >= 0xf0000000ull) {
-        if (vmm_map_device((gj_paddr_t)u64Base, VTD_DRHD_MAP_CB) != GJ_OK) {
-            kprintf("iommu: DRHD map failed base=0x%lx\n",
-                    (unsigned long)u64Base);
-            return 0;
+    /*
+     * Invalidation runs under the VMM lock (window grant), so a base that
+     * is already mapped must not go back through vmm_map_device().
+     */
+    for (i = 0u; i < 8u; i++) {
+        if (s_aMapped[i] == u64Base) {
+            return (gj_vaddr_t)u64Base;
         }
     }
-    if (hhdm_ready() && u64Base < 0x100000000ull) {
-        vaDrhd = (gj_vaddr_t)(GJ_HHDM_BASE + u64Base);
-    } else {
-        vaDrhd = (gj_vaddr_t)u64Base;
+    /*
+     * MMIO is reached through the identity device map. The HHDM only covers
+     * RAM, so an HHDM alias faults whenever RAM ends below the DRHD.
+     */
+    if (vmm_map_device((gj_paddr_t)u64Base, VTD_DRHD_MAP_CB) != GJ_OK) {
+        kprintf("iommu: DRHD map failed base=0x%lx\n",
+                (unsigned long)u64Base);
+        return 0;
     }
-    return vaDrhd;
+    for (i = 0u; i < 8u; i++) {
+        if (s_aMapped[i] == 0u) {
+            s_aMapped[i] = u64Base;
+            break;
+        }
+    }
+    return (gj_vaddr_t)u64Base;
 }
 
 /** Map primary DRHD; 0 on fail. */
@@ -3042,7 +3058,7 @@ vtd_hw_global_invalidate(volatile u32 *pMmio)
                 ((u64Ecap & VTD_ECAP_QI) != 0ull) ? 1 : 0);
     }
 
-    /* IOTLB global invalidate at ECAP.IRO * 16. */
+    /* IOTLB_REG is at ECAP.IRO * 16 + 8; IRO * 16 itself is IVA_REG. */
     u32Iro = (u32)((u64Ecap >> VTD_ECAP_IRO_SHIFT) & VTD_ECAP_IRO_MASK);
     if (u32Iro == 0u) {
         /* greppable: iommu: vtd inv iotlb */
@@ -3052,7 +3068,7 @@ vtd_hw_global_invalidate(volatile u32 *pMmio)
         }
         return;
     }
-    u32IotlbOff = u32Iro * 16u;
+    u32IotlbOff = u32Iro * 16u + 8u;
     pIotlb = pMmio + (u32IotlbOff / 4u);
     u64Iotlb = VTD_IOTLB_IVT | VTD_IOTLB_IIRG_GLOBAL | VTD_IOTLB_DR |
                VTD_IOTLB_DW;
@@ -3654,6 +3670,10 @@ iommu_vtd_te_disarm(void)
      * te_arm once. No DRHD / TES already live → no-op.
      * Soft!=product dual_dod_b=OPEN.
      */
+    if (iommu_iso_count() != 0u) {
+        /* Turning translation off would undo every per-device domain. */
+        return 0;
+    }
     if (vtd_nic_window_live() != 0) {
         vtd_nic_window_te_arm_once();
         return 0;
@@ -4730,4 +4750,130 @@ iommu_vtd_xhci_identity(u8 bus, u8 slot, u8 func)
         (void)vtd_soft_udx_dma_safety_residual();
     }
     return 1;
+}
+
+/* ---- Hooks for per-device domains (iommu_isolate.c) ---- */
+
+gj_paddr_t
+iommu_vtd_table_alloc(void)
+{
+    return vtd_alloc_zero();
+}
+
+void *
+iommu_vtd_table_va(gj_paddr_t pa)
+{
+    return vtd_virt(pa);
+}
+
+void
+iommu_vtd_table_flush(gj_paddr_t pa)
+{
+    vtd_clflush_page(pa);
+    __asm__ volatile ("mfence" ::: "memory");
+}
+
+int
+iommu_vtd_hw_live(void)
+{
+    return (g_fTeArmed && g_nTeMode == GJ_IOMMU_TE_HW) ? 1 : 0;
+}
+
+/* Global context and IOTLB invalidation (with drain) on every live unit. */
+void
+iommu_vtd_flush_all(void)
+{
+    gj_vaddr_t va;
+    u32 iExtra;
+
+    __asm__ volatile ("mfence" ::: "memory");
+    if (iommu_vtd_hw_live() == 0) {
+        return;
+    }
+    va = vtd_drhd_va();
+    if (va != 0) {
+        vtd_hw_global_invalidate((volatile u32 *)va);
+    }
+    for (iExtra = 0; iExtra < g_cDrhdExtra; iExtra++) {
+        volatile u32 *pMmio;
+
+        if (g_aDrhdExtra[iExtra] == 0 || g_aDrhdExtra[iExtra] == g_u64Drhd) {
+            continue;
+        }
+        va = vtd_drhd_va_at(g_aDrhdExtra[iExtra]);
+        if (va == 0) {
+            continue;
+        }
+        pMmio = (volatile u32 *)va;
+        if (vtd_hw_unit_responsive(pMmio)) {
+            vtd_hw_global_invalidate(pMmio);
+        }
+    }
+}
+
+/*
+ * Point one device's context entry at its own second-level table. The bus
+ * gets a private copy of the shared identity context table first, so its
+ * other devices keep their mappings. paPdpt is a 3-level root; a PML4 is
+ * put over it when the unit only walks 4 levels.
+ */
+int
+iommu_vtd_ctx_isolate(u8 u8Bus, u8 u8Devfn, u16 u16Did, gj_paddr_t paPdpt)
+{
+    u64 *pRoot;
+    u64 *pCtx;
+    u64 *pE;
+    u64 u64Slpt;
+    u64 u64Aw;
+
+    if (!g_fVtdReady && iommu_vtd_init_tables() != 0) {
+        return -1;
+    }
+    if (g_u8Aw == 0u && g_u64Drhd != 0) {
+        vtd_ctx_aw_apply();
+    }
+    if (g_aBusCtx[u8Bus] == 0) {
+        gj_paddr_t paNew = vtd_alloc_zero();
+        u64 *pNew = (u64 *)vtd_virt(paNew);
+        const u64 *pShared = (const u64 *)vtd_virt(g_paContext);
+
+        pRoot = (u64 *)vtd_virt(g_paRoot);
+        if (pNew == NULL || pShared == NULL || pRoot == NULL) {
+            return -1;
+        }
+        memcpy(pNew, pShared, GJ_PAGE_SIZE);
+        iommu_vtd_table_flush(paNew);
+        pRoot[(u32)u8Bus * 2u] = (u64)paNew | VTD_ROOT_P;
+        iommu_vtd_table_flush(g_paRoot);
+        g_aBusCtx[u8Bus] = paNew;
+    }
+    u64Slpt = (u64)paPdpt;
+    u64Aw = VTD_CTX_AW_39;
+    if (g_u8Aw == 2u) {
+        gj_paddr_t paPml4 = vtd_alloc_zero();
+        u64 *pPml4 = (u64 *)vtd_virt(paPml4);
+
+        if (pPml4 == NULL) {
+            return -1;
+        }
+        pPml4[0] = (u64)paPdpt | VTD_SL_R | VTD_SL_W;
+        iommu_vtd_table_flush(paPml4);
+        u64Slpt = (u64)paPml4;
+        u64Aw = VTD_CTX_AW_48;
+    }
+    pCtx = (u64 *)vtd_virt(g_aBusCtx[u8Bus]);
+    if (pCtx == NULL) {
+        return -1;
+    }
+    pE = &pCtx[(u32)u8Devfn * 2u];
+    /* Not-present first so the unit never sees a half-written entry. */
+    pE[0] = 0;
+    iommu_vtd_table_flush(g_aBusCtx[u8Bus]);
+    iommu_vtd_flush_all();
+    pE[1] = u64Aw | ((u64)u16Did << VTD_CTX_DID_SHIFT);
+    __asm__ volatile ("mfence" ::: "memory");
+    pE[0] = VTD_CTX_P | VTD_CTX_TT_ML | (u64Slpt & VTD_CTX_SLPT_MASK);
+    iommu_vtd_table_flush(g_aBusCtx[u8Bus]);
+    iommu_vtd_flush_all();
+    return 0;
 }

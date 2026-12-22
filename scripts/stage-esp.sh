@@ -32,9 +32,11 @@ fi
 mkdir -p "$out/EFI/BOOT" "$out/EFI/GREENJADE" "$out/EFI/GREENJADE/user"
 cp -f build/GreenJade.efi "$out/EFI/BOOT/BOOTX64.EFI"
 cp -f build/greenjade.elf "$out/EFI/GREENJADE/KERNEL.ELF"
+# Userspace images; BOOTX64.EFI passes them to the kernel as module "gjblobs".
+cp -f build/gjblobs.img "$out/EFI/GREENJADE/gjblobs.img"
 
-# Freestanding userspace ELFs for product tree (ESP payload; kernel embeds
-# still provide boot live-spawn for init/shell/scsi_mid/hda_client/…)
+# Freestanding userspace ELFs for product tree (ESP payload; boot live-spawn
+# reads init/shell/scsi_mid/hda_client/... from gjblobs.img above)
 # Product SSH is OpenSSH-portable DUT — do not copy abandoned sshd_gj
 # (build/user/sshd.elf). Dual DoD B OPEN.
 user_n=0

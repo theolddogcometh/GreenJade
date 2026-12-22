@@ -90,7 +90,7 @@
 #define EFER_NXE     (1ull << 11)
 
 /* RFLAGS bits cleared on SYSCALL (IF, TF, DF, AC, ... - SDM SFMASK). */
-#define SFMASK_DEFAULT 0x257fdull
+#define SFMASK_DEFAULT 0x657fdull
 
 /* Soft Wave stamp (greppable inventory only; never hard-gates boot). */
 #define GJ_CPU_SYSCALL_SOFT_WAVE 126u
@@ -554,7 +554,7 @@ cpu_syscall_soft_inventory(void)
     kprintf_inv("cpu: syscall soft expect kern_cs=0x08 user_base=0x18 "
             "sysret_cs_raw=0x28 sysret_ss_raw=0x20 "
             "sysret_cs_rpl=0x2b sysret_ss_rpl=0x23 "
-            "user_cs32=0x1b user_ds=0x23 sfmask=0x257fd "
+            "user_cs32=0x1b user_ds=0x23 sfmask=0x657fd "
             "sce=1 nxe=1 cstar_eq_lstar=1 wave=%u\n",
             (unsigned)GJ_CPU_SYSCALL_SOFT_WAVE);
 

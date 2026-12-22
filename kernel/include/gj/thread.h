@@ -113,7 +113,12 @@ enum gj_thread_state {
 #define GJ_THR_STACK_SIZE    (16u * 1024u)
 /* 0.1.521 laptop VFIO: ring-0 #UD at rip=0x2bc58b1 inside g_aThreads (slot 5, offset 17) while rtl8168_udx thr 62 was RUNNING, right after "linux: r8169: phy link=1". 8 KiB #UD'd the same way; 32 KiB is not enough on that link path. */
 #define GJ_THR_KSTACK_SIZE   (48u * 1024u)
-#define GJ_MAX_THREADS       32
+/*
+ * Slot count. Stacks stay inside the kernel image: drivers hand stack buffers
+ * to devices as physical addresses (VA == PA there). 64 KiB of BSS per slot,
+ * and the image must end below the user base at 64 MiB.
+ */
+#define GJ_MAX_THREADS       128
 #define GJ_THR_KSTACK_CANARY     0xC4A1C4A1C4A1C4A1ull
 /* Mid-stack soft canary: early overflow signal before base canary. */
 #define GJ_THR_KSTACK_CANARY_MID 0xA5C3A5C3A5C3A5C3ull
@@ -275,6 +280,8 @@ u32 thread_exit_process(struct gj_process *pProc);
  * Query thread state (GJ_THR_*). Returns GJ_THR_UNUSED if id unknown.
  */
 u32 thread_get_state(u32 u32Id);
+/* Guarantee a boot CPU turn to a QEMU test driver (edu boot module only). */
+void thread_set_test_turn(u32 u32ThrId);
 
 /** Voluntary cooperative yield (becomes RUNNABLE; schedule picks next). */
 void thread_yield(void);
@@ -422,6 +429,7 @@ void thread_note_sleep_self(void);
 
 /** Current thread TCB or NULL if called off-thread / before init. */
 struct gj_thread *thread_current(void);
+
 
 /**
  * Cooperative context switch. Saves/restores SYSCALL USER_* on the thr,

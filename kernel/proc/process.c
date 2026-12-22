@@ -149,6 +149,7 @@
 #include <gj/user_access.h>
 #include <gj/vfs_ram.h>
 #include <gj/vmm.h>
+#include <gj/blob_names.h>
 
 void vfs_ram_fork_dup_fds(struct gj_process *pChild);
 void vfs_ram_exit_fds(struct gj_process *pProc);
@@ -160,12 +161,6 @@ void gj_linux_hot_cred_exit(struct gj_process *pProc);
  * Weak product UDX host embeds (same symbols as spawn/main). Present on
  * DUT pack; 0 on cuts that omit the blob. never_kill_embed uses this.
  */
-extern char gj_ddi_host_elf_blob[] __attribute__((weak));
-extern char gj_ddi_host_elf_blob_end[] __attribute__((weak));
-extern char gj_rtl8168_udx_elf_blob[] __attribute__((weak));
-extern char gj_rtl8168_udx_elf_blob_end[] __attribute__((weak));
-extern char gj_xhci_udx_elf_blob[] __attribute__((weak));
-extern char gj_xhci_udx_elf_blob_end[] __attribute__((weak));
 
 /* ---- Wave 19 exclusive soft inventory (this unit only) ------------------ */
 #define GJ_PROCESS_SOFT_WAVE 116u
@@ -180,7 +175,7 @@ extern char gj_xhci_udx_elf_blob_end[] __attribute__((weak));
 #endif
 #define GJ_WAIT_PID_BASE 100u
 /* Soft fork stub pool (shell pipelines later; not product process table). */
-#define GJ_FORK_STUBS 32u
+#define GJ_FORK_STUBS 128u
 /*
  * LINUX fork clone cap (pages). OpenSSH-portable LINUX fork; 512 was 2MiB;
  * Dual DoD B OPEN; not full COW. 4096 = 16MiB covers sshd-session ~11MiB
@@ -791,7 +786,11 @@ gj_process_init(struct gj_process *pProc, struct gj_cnode *pCnode,
     pProc->u32Sid = 0;
     pProc->u32CttyRdev = 0;
     memset(pProc->aSigHandler, 0, sizeof(pProc->aSigHandler));
+    memset(pProc->aSigFlags, 0, sizeof(pProc->aSigFlags));
+    memset(pProc->aSigRestorer, 0, sizeof(pProc->aSigRestorer));
+    memset(pProc->aSigMask, 0, sizeof(pProc->aSigMask));
     pProc->u64SigPending = 0;
+    pProc->u64SigForceDeliver = 0;
     pProc->u64SigBlocked = 0;
     pProc->u64UserSysRip = 0;
     pProc->u64UserSysRsp = 0;
@@ -852,8 +851,21 @@ gj_process_set_jit(struct gj_process *pProc, int fEnable)
     if (pProc == NULL) {
         return;
     }
-    /* G-JIT-4: u32Jit is cache of GJ_RIGHT_JIT authority */
+    /* G-JIT-1/4: back u32Jit cache with GJ_RIGHT_JIT on slot 0 ROOT_META. */
     pProc->u32Jit = fEnable ? 1u : 0u;
+    if (pProc->pCnode != NULL && pProc->pCnode->pSlots != NULL &&
+        pProc->pCnode->cSlots > GJ_CAP_SLOT_ROOT_META) {
+        struct gj_cap_slot *pSlot =
+            &pProc->pCnode->pSlots[GJ_CAP_SLOT_ROOT_META];
+
+        if (pSlot->u16Type == (u16)GJ_CAP_ROOT_META) {
+            if (fEnable) {
+                pSlot->u16Rights |= (u16)GJ_RIGHT_JIT;
+            } else {
+                pSlot->u16Rights &= (u16)~GJ_RIGHT_JIT;
+            }
+        }
+    }
     if (fEnable) {
         process_soft_inc(&g_u32SoftJitSetOn);
     } else {
@@ -1195,15 +1207,29 @@ int
 gj_process_has_jit(const struct gj_process *pProc)
 {
     /*
-     * CapJit: bool cache OR PROCESS self-right when wired via parent mint.
-     * Authority source is GJ_RIGHT_JIT on task cap (G-JIT-1); cache for speed.
+     * G-JIT-1: resolve GJ_RIGHT_JIT through the process CNode when present
+     * (fail closed if the slot is missing, revoked, or lacks GJ_RIGHT_JIT).
      */
-    if (pProc != NULL && pProc->u32Jit != 0) {
-        process_soft_inc(&g_u32SoftJitQueryHit);
-        return 1;
+    if (pProc == NULL || pProc->u32Jit == 0u) {
+        process_soft_inc(&g_u32SoftJitQueryMiss);
+        return 0;
     }
-    process_soft_inc(&g_u32SoftJitQueryMiss);
-    return 0;
+    if (pProc->pCnode != NULL && pProc->pCnode->pSlots != NULL &&
+        pProc->pCnode->cSlots > GJ_CAP_SLOT_ROOT_META) {
+        struct gj_cap_resolved res;
+        u32 u32Gen =
+            pProc->pCnode->pSlots[GJ_CAP_SLOT_ROOT_META].u32Gen;
+
+        if (gj_cap_resolve(pProc->pCnode, GJ_CAP_SLOT_ROOT_META, u32Gen,
+                           &res) != GJ_OK ||
+            res.u16Type != (u16)GJ_CAP_ROOT_META ||
+            (res.u16Rights & (u16)GJ_RIGHT_JIT) == 0u) {
+            process_soft_inc(&g_u32SoftJitQueryMiss);
+            return 0;
+        }
+    }
+    process_soft_inc(&g_u32SoftJitQueryHit);
+    return 1;
 }
 
 gj_status_t
@@ -1237,6 +1263,9 @@ gj_process_bootstrap_root_meta(struct gj_process *pProc,
      * Not transferable Scheme A PROCESS/CNODE caps.
      */
     u16Rights = (u16)(GJ_RIGHT_READ | GJ_RIGHT_IDENTIFY);
+    if (pProc->u32Jit != 0u) {
+        u16Rights |= (u16)GJ_RIGHT_JIT;
+    }
     st = gj_cap_slot_install(pProc->pCnode, GJ_CAP_SLOT_ROOT_META,
                              (u16)GJ_CAP_ROOT_META, u16Rights, &pMeta->hdr,
                              &ref);
@@ -4097,7 +4126,7 @@ process_linux_fork(u32 u32Ppid, int fExitNow)
             if (pSrc->u32Personality != 0u) {
                 g_aForkStub[i].u32Personality = pSrc->u32Personality;
             }
-            g_aForkStub[i].u32Jit = pSrc->u32Jit;
+            gj_process_set_jit(&g_aForkStub[i], pSrc->u32Jit ? 1 : 0);
             g_aForkStub[i].u32Confined = pSrc->u32Confined;
             g_aForkStub[i].u32Promises = pSrc->u32Promises;
             g_aForkStub[i].u64AnonNext = pSrc->u64AnonNext;
@@ -4111,7 +4140,14 @@ process_linux_fork(u32 u32Ppid, int fExitNow)
             g_aForkStub[i].pUserThr = NULL;
             memcpy(g_aForkStub[i].aSigHandler, pSrc->aSigHandler,
                    sizeof(g_aForkStub[i].aSigHandler));
+            memcpy(g_aForkStub[i].aSigFlags, pSrc->aSigFlags,
+                   sizeof(g_aForkStub[i].aSigFlags));
+            memcpy(g_aForkStub[i].aSigRestorer, pSrc->aSigRestorer,
+                   sizeof(g_aForkStub[i].aSigRestorer));
+            memcpy(g_aForkStub[i].aSigMask, pSrc->aSigMask,
+                   sizeof(g_aForkStub[i].aSigMask));
             g_aForkStub[i].u64SigBlocked = pSrc->u64SigBlocked;
+            g_aForkStub[i].u64SigForceDeliver = 0;
             {
                 size_t iPath;
 

@@ -32,7 +32,7 @@ boot spawn live outside this tree.
 
 Boot embed (parent): `kernel/proc/shell_embed.S` `.incbin`s
 `build/user/dash.elf` (product `/bin/sh`). This `shell.elf` is residual
-smoke only (`bin/greenjade-shell`). Current stamp is `GJ_IMAGE_VERSION` (Dual DoD **A/B OPEN**; never `USBCMD.RS=1`; **0.2.0** reserved). Kernel spawn is isolate:
+smoke only (`bin/greenjade-shell`). Current stamp is `GJ_IMAGE_VERSION` (Dual DoD **A/B OPEN**; `USBCMD.RS=1` only for named GJ-PERSIST/logs; **0.2.0** reserved). Kernel spawn is isolate:
 `shell: live dash SKIP reason=user_pf_i1_isolate` (0.1.140 `#PF I=1`).
 Do not un-isolate this cut. Dual DoD A **OPEN** until host USB path. Dual DoD B **OPEN** until interactive SSH login.
 

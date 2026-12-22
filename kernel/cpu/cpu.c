@@ -1116,8 +1116,21 @@ cpu_load_cr3(u64 u64Cr3)
     if (pCpu->u64Cr3 == u64Cr3) {
         return;
     }
+    /* Publish target CR3 before loading it so a concurrent TLB shootdown
+     * either sees this CPU and sends an IPI, or ran before mov cr3 flushed. */
+    __atomic_store_n(&pCpu->u64Cr3, u64Cr3, __ATOMIC_SEQ_CST);
     __asm__ volatile ("mov %0, %%cr3" : : "r"(u64Cr3) : "memory");
-    pCpu->u64Cr3 = u64Cr3;
+}
+
+u64
+cpu_active_cr3(u32 u32CpuId)
+{
+    struct gj_cpu *pCpu = cpu_for_id(u32CpuId);
+
+    if (pCpu == NULL || pCpu->u32Online == 0) {
+        return 0;
+    }
+    return __atomic_load_n(&pCpu->u64Cr3, __ATOMIC_SEQ_CST) & ~0xfffull;
 }
 
 void

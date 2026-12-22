@@ -43,6 +43,7 @@
 #include <gj/gdt.h>
 #include <gj/idt.h>
 #include <gj/klog.h>
+#include <gj/smep.h>
 #include <gj/smp.h>
 #include <gj/string.h>
 #include <gj/thread.h>
@@ -704,6 +705,17 @@ smp_ap_c_entry(u32 u32CpuIndex)
     idt_load_ap();
     /* STAR/LSTAR/SFMASK/SCE are per CPU. BSP programmed them earlier. */
     cpu_syscall_init();
+    /* CR4.SMEP/SMAP are per CPU too. User threads run on APs. */
+    if (cpu_enable_smep_smap_ap(u32CpuIndex) != 0) {
+        if (u32CpuIndex < GJ_CPU_STATIC_MAX) {
+            g_aSoftSlotStatus[u32CpuIndex] = (u8)GJ_SMP_SOFT_SLOT_FAIL;
+        }
+        kprintf("smp: AP cr4 mismatch cpu=%u - HLT park\n", u32CpuIndex);
+        g_u32ApReady = 1;
+        for (;;) {
+            __asm__ volatile ("cli; hlt" ::: "memory");
+        }
+    }
     /*
      * Unproved leaf, or a repeated SMT id, HLT parks. A proved sibling
      * continues and keeps this core's trust domain.

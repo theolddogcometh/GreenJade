@@ -62,19 +62,19 @@ Driver `.c` must not mint/revoke caps, program IOMMU page tables, or load a `.ko
 
 | Rule | Meaning |
 |------|---------|
-| Do **not** launch | Catalog default skip. Residual only if the operator names `GJ_RTL8168_UDX_LAUNCH=1`. |
 | Do **not** deepen ChipCmd | No in-tree 8168 class rewrite. |
-| Until a Linux-shaped userspace NIC ELF exists | **Nobody programs 8168 BAR.** `ddi_host` is inventory, not the ChipCmd writer. |
+| Live laptop NIC ELF | Userspace `r8169_udx` (`user/drivers/r8169_host/` + `GJ_R8169_SRC`) runs under catalog tag `rtl8168_udx` (`GJ_RTL8168_UDX_LAUNCH=1` in `config.h`). The UEFI stub loads it from the ESP. `GJ_R8169_EMBED=1` is the bring-up override. |
+| `ddi_host` | Inventory only, not the 8168 BAR / ChipCmd writer. |
 | T0 net | **virtio-net** (QEMU). Dual DoD **B stays OPEN**. |
 
-`xhci_udx` is **not** retired (Dual DoD **A**, RS-off).
+`xhci_udx` is **not** retired (Dual DoD **A**; `USBCMD.RS=1` allowed only for the named `GJ-PERSIST/logs` write).
 
 ## Dual DoD (OPEN)
 
 | # | Close when | Not close |
 |---|------------|-----------|
-| **A** | Host USB path on `xhci_udx` | Scratchpad / RS-off / soft BOT lamps. Never `USBCMD.RS=1` unless the operator named that experiment. |
-| **B** | Host **interactive** `ssh -t 10.200.125.50` | Banner / ARP / ping / PK_OK / SUCCESS / `true`. Retired `rtl8168_udx` hop ≠ close. |
+| **A** | Host USB path on `xhci_udx` | Scratchpad / RS-off / soft BOT lamps / `GJ-PERSIST/logs` write alone. `USBCMD.RS=1` is allowed only for the named `GJ-PERSIST/logs` write (operator 2026-12-03). |
+| **B** | Host **interactive** `ssh -t 10.200.125.50` | Banner / ARP / ping / PK_OK / SUCCESS / `true` / remote `echo`. Retired `rtl8168_udx` hop ≠ close. |
 
 Soft inject / SCAN / MAP_BAR / probe lamps ≠ product. Fly stamp is `GJ_IMAGE_VERSION` — do not invent next N; **0.2.0** reserved.
 

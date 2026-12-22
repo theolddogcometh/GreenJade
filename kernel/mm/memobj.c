@@ -84,7 +84,7 @@
 #include <gj/vfs_ram.h>
 #include <gj/vmm.h>
 
-#define GJ_MEMOBJ_POOL 32
+#define GJ_MEMOBJ_POOL 128
 #define GJ_NAMED_MAX   16
 
 static struct gj_memobj g_aMemobjPool[GJ_MEMOBJ_POOL];
@@ -2236,7 +2236,7 @@ soft_residual_lean_once(void)
 
     /* --- pool / named / region / page-cap bounds residual ------------- */
     u32Checks++;
-    if (GJ_MEMOBJ_POOL == 32u && GJ_NAMED_MAX == 16u &&
+    if (GJ_MEMOBJ_POOL == 128u && GJ_NAMED_MAX == 16u &&
         GJ_MEMOBJ_MAX_PAGES == 256u && GJ_PROC_REGION_MAX == 32u &&
         GJ_MEMOBJ_NAME_MAX == 32u) {
         u32Bounds = 1u;

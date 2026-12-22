@@ -167,6 +167,7 @@
  * fixed table; process_spawn remains G-PROC mint residual for UDX driver hosts
  * (ddi_host_gj / rtl8168_udx / xhci_udx). Soft honesty only here. Soft!=product.
  */
+#include <gj/ddi_door.h>
 #include <gj/cap.h>
 #include <gj/config.h>
 #include <gj/cpu.h>
@@ -181,6 +182,7 @@
 #include <gj/thread.h>
 #include <gj/user_access.h>
 #include <gj/vmm.h>
+#include <gj/blob_names.h>
 
 #ifndef GJ_RTL8168_UDX_LAUNCH
 #define GJ_RTL8168_UDX_LAUNCH 0
@@ -191,12 +193,6 @@
  * cut links ddi_host / rtl8168_udx / xhci_udx blobs; else 0 → stub park.
  * Same symbols as main soft host_spawn residual (exclusive spawn.c only).
  */
-extern char gj_ddi_host_elf_blob[] __attribute__((weak));
-extern char gj_ddi_host_elf_blob_end[] __attribute__((weak));
-extern char gj_rtl8168_udx_elf_blob[] __attribute__((weak));
-extern char gj_rtl8168_udx_elf_blob_end[] __attribute__((weak));
-extern char gj_xhci_udx_elf_blob[] __attribute__((weak));
-extern char gj_xhci_udx_elf_blob_end[] __attribute__((weak));
 
 /* Freestanding UDX host stack residual (matches init/sessiond user.ld band). */
 /*
@@ -1654,6 +1650,11 @@ process_spawn_host_launch(struct gj_process *pParent, u32 u32ClassIdx,
         /* 191 glass: try_run never ran on spawn fail — hold3/4 stayed blank. */
         spawn_host_glass_udx(pHost, 0);
         return st;
+    }
+
+    /* Catalog hosts are device drivers. */
+    if (ddi_door_grant_driver_cap(pChild) != GJ_OK) {
+        kprintf("spawn: driver cap grant fail host=%s\n", pHost->szName);
     }
 
     /*

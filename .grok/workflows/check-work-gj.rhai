@@ -83,7 +83,7 @@ let shards = [
         id: "udx",
         mode: "read-only",
         kind: "honesty-auditor",
-        prefixes: ["user/drivers/rtl8168_udx/", "user/drivers/xhci_udx/", "user/udx/"],
+        prefixes: ["user/drivers/r8169_host/", "user/drivers/xhci_udx/", "user/drivers/ddi_host_gj/", "user/udx/"],
     },
     #{
         id: "abi-sshd",
@@ -107,7 +107,7 @@ let shards = [
         id: "docs-honesty",
         mode: "read-only",
         kind: "honesty-auditor",
-        prefixes: ["README.md", "docs/HWTEST_TOMORROW.md", "docs/TODO.md", "docs/ASSURANCE_LITE.md", "AGENTS.md"],
+        prefixes: ["README.md", "docs/FLYLOG.md", "docs/OVERNIGHT.md", "docs/TODO.md", "docs/ASSURANCE_LITE.md", "AGENTS.md"],
     },
 ];
 

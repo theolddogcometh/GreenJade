@@ -28,6 +28,7 @@
 #include <gj/config.h>
 #include <gj/hda.h>
 #include <gj/klog.h>
+#include <gj/pci_cfg.h>
 #include <gj/pmm.h>
 #include <gj/string.h>
 #include <gj/types.h>
@@ -61,7 +62,7 @@ static u32 g_u32Played;
 static u32 g_u32Underruns;
 
 static u32
-pci_cfg_read(u8 u8Bus, u8 u8Slot, u8 u8Func, u8 u8Off)
+pci_cfg_read_locked(u8 u8Bus, u8 u8Slot, u8 u8Func, u8 u8Off)
 {
     u32 u32Addr = 0x80000000u | ((u32)u8Bus << 16) | ((u32)u8Slot << 11) |
                   ((u32)u8Func << 8) | (u8Off & 0xfcu);
@@ -73,6 +74,16 @@ pci_cfg_read(u8 u8Bus, u8 u8Slot, u8 u8Func, u8 u8Off)
         __asm__ volatile("inl %1, %0" : "=a"(u32Val) : "Nd"((u16)0xCFC));
         return u32Val;
     }
+}
+
+static u32
+pci_cfg_read(u8 u8Bus, u8 u8Slot, u8 u8Func, u8 u8Off)
+{
+    u64 u64CfgFlags = gj_pci_cfg_lock();
+    u32 nRet = pci_cfg_read_locked(u8Bus, u8Slot, u8Func, u8Off);
+
+    gj_pci_cfg_unlock(u64CfgFlags);
+    return nRet;
 }
 
 /* HDA controller register offsets (Intel HDA 1.0a) */
